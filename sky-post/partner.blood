@@ -3,6 +3,65 @@ namespace sky_post.partner
 
 const CONTACT_GAP: f32 = 0.001
 
+/// Guide a descending foot onto the head only when the jumper is slowing
+/// to a stop here. Holding a direction through the jump keeps the full run.
+pub fn approach(top: engine.physics.Body, base: engine.physics.Body, run: math.Vec2, solids: [math.Aabb], dt: f32) -> Option<math.Vec3> {
+    if top.grounded || !base.grounded || top.velocity.y > 0.0 || base.velocity.y > 0.0 { return .None }
+    let gap = top.center.sub(base.center)
+    let size = sky_post.tuning.CARRIER
+    let height = 2.0 * size.half_height()
+    let upright = engine.physics.GROUND_NORMAL_Y
+    let lowest = height - sky_post.tuning.STEP_HEIGHT
+    if gap.y < lowest || gap.y > height + sky_post.tuning.SHOULDER_APPROACH { return .None }
+    let offset = math.Vec2.new(gap.x, gap.z)
+    let reach = if base.pinned { sky_post.tuning.BRACED_REACH } else { sky_post.tuning.SHOULDER_REACH }
+    let distance = offset.length()
+    if distance > reach { return .None }
+    // The limit on the contact normal sets the width of the rounded cap.
+    // Do not promise a catch if there is no time left to reach it.
+    let rim = 2.0 * size.radius * (1.0 - upright * upright).sqrt()
+    let time = (gap.y - lowest) / sky_post.tuning.SHOULDER_DESCENT
+    if distance > rim + time * sky_post.tuning.SHOULDER_SPEED { return .None }
+    // At a wall we can still correct depth. Out in the open the stick
+    // must point at the head, so a glancing pass keeps its course.
+    let ahead = top.center.add(math.Vec3.new(run.x, 0.0, run.y).scale(size.run_speed * dt))
+    let blocked = run != math.Vec2.ZERO && !sky_post.crew.is_free(ahead, solids)
+    if run != math.Vec2.ZERO && !blocked {
+        let across = math.Vec2.new(-run.y, run.x).normalize_or_zero().dot(offset).abs()
+        if run.length() > sky_post.tuning.SHOULDER_WALK || run.dot(offset) >= 0.0 || across > rim { return .None }
+    }
+    let walking = math.Vec2.new(base.velocity.x, base.velocity.z)
+    if walking.length() > sky_post.tuning.SHOULDER_BASE_SPEED { return .None }
+    let speed = math.Vec2.new(top.velocity.x, top.velocity.z)
+    let stop = offset.add(speed.scale(speed.length() / (2.0 * sky_post.tuning.STOP_ACCEL)))
+    if stop.length() > reach { return .None }
+    let remaining = (distance - sky_post.tuning.SHOULDER_CENTER).max(0.0)
+    let pull = (remaining / dt).min(sky_post.tuning.SHOULDER_SPEED)
+    let aim = walking.sub(offset.normalize_or_zero().scale(pull))
+    let change = aim.sub(speed)
+    let limit = sky_post.tuning.SHOULDER_ACCEL * dt
+    let guided = if change.length() > limit { speed.add(change.normalize_or_zero().scale(limit)) } else { aim }
+    if blocked {
+        let wall = run.normalize_or_zero()
+        if offset.dot(wall).abs() > rim { return .None }
+        guided = guided.sub(wall.scale(guided.dot(wall)))
+    }
+    // Let an outstretched foot find support on a near miss. A hard fall
+    // still carries its full impact, and the hands never lift a short hop.
+    let reaching = gap.y <= height && remaining > 0.0 && top.velocity.y > -sky_post.tuning.LOUD_LANDING
+    let fall = if reaching { top.velocity.y.max(-sky_post.tuning.SHOULDER_DESCENT) } else { top.velocity.y }
+    .Some(math.Vec3.new(guided.x, fall, guided.y))
+}
+
+/// Settle the last few centimetres of an off-centre landing. This is a
+/// displacement relative to the support, never momentum for the next jump.
+pub fn balance(top: engine.physics.Body, base: engine.physics.Body, dt: f32) -> math.Vec3 {
+    let gap = base.center.sub(top.center)
+    let offset = math.Vec3.new(gap.x, 0.0, gap.z)
+    let remaining = (offset.length() - sky_post.tuning.SHOULDER_CENTER).max(0.0)
+    offset.normalize_or_zero().scale(remaining.min(sky_post.tuning.BALANCE_SPEED * dt))
+}
+
 pub fn on_shoulders(top: engine.physics.Body, base: engine.physics.Body) -> bool {
     if !top.grounded || !base.grounded { return false }
     let gap = top.center.sub(base.center)
