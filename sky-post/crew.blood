@@ -42,6 +42,8 @@ pub struct Carrier {
     jump: Jump = .None
     /// Weight on landing, from 1 on a hard landing to 0 standing normally.
     pub landing: f32 = 0.0
+    /// Took this jump from a braced partner's shoulders.
+    pub boosted: bool = false
     hung: f32 = 0.0
     vault_left: f32 = 0.0
     vault_toward: math.Vec2 = math.Vec2.ZERO
@@ -97,11 +99,21 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     }
     crew.reel(intents, solids, dt)
 
-    for i in 0..2u64 { crew.steer(i, intents[i], is_taut, dt, mut moments) }
+    let push = sky_post.partner.contact(crew.bodies, intents)
+    for i in 0..2u64 {
+        let is_pushed = push is .Some(contact) && contact.receiver == i
+        crew.steer(i, intents[i], is_taut, is_pushed, dt, mut moments)
+    }
     crew.rope.pull(mut crew.bodies, dt)
+    if push is .Some(contact) { contact.share(mut crew.bodies) }
     let falling: [f32; 2] = [-crew.bodies[0].velocity.y, -crew.bodies[1].velocity.y]
     let before = crew.bodies
     for body in mut crew.bodies { body = body.travelled(dt) }
+    for i in 0..2u64 {
+        if falling[i] < 0.0 || !sky_post.partner.on_shoulders(before[i], before[1 - i]) { continue }
+        let by = crew.bodies[1 - i].center.sub(before[1 - i].center)
+        crew.bodies[i].center = crew.bodies[i].center.add(math.Vec3.new(by.x, 0.0, by.z))
+    }
     crew.follow(solids, dt)
     crew.rope.limit(mut crew.bodies)
     for i in 0..2u64 { crew.bodies[i] = sky_post.footing.walked(crew.bodies[i], before[i], solids, crew.props) }
@@ -312,7 +324,7 @@ priv fn Carrier.takes_off(mut carrier: Carrier, body: engine.physics.Body, inten
     jumps
 }
 
-priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, dt: f32, mut moments: Vec<Moment>) {
+priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, is_pushed: bool, dt: f32, mut moments: Vec<Moment>) {
     let body = crew.bodies[i]
     let carrier = crew.carriers[i]
     let jumps = carrier.takes_off(body, intent, dt)
@@ -321,6 +333,8 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     let run = if is_vaulting { carrier.vault_toward } else { intent.run }
     let is_idle = run == math.Vec2.ZERO
     let tuning = TUNING
+    if body.grounded { carrier.boosted = jumps && crew.carriers[1 - i].bracing && sky_post.partner.on_shoulders(body, crew.bodies[1 - i]) }
+    if jumps && carrier.boosted { tuning.jump_speed = sky_post.tuning.BOOST_SPEED }
     let speed = math.Vec2.new(body.velocity.x, body.velocity.z)
     // A tug against someone's planted feet is not a change of direction.
     let turns = speed.dot(run) < -sky_post.tuning.STILL_SPEED
@@ -334,6 +348,7 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     carrier.landing = if jumps || !body.grounded { 0.0 } else { (carrier.landing - dt / sky_post.tuning.LANDING_RECOVERY).max(0.0) }
     if carrier.jump == .Released { tuning.gravity += sky_post.tuning.JUMP_CUT }
     if is_taut && is_idle { tuning.ground_accel = sky_post.tuning.IDLE_GRIP }
+    if is_pushed { tuning.ground_accel = sky_post.tuning.PUSH_BRAKE }
     let is_towing = is_taut && body.grounded && crew.bodies[1 - i].grounded && !crew.carriers[1 - i].bracing
     if is_towing && math.Vec3.new(run.x, 0.0, run.y).dot(crew.pivot(i).sub(body.center)) < 0.0 {
         tuning.run_speed = sky_post.tuning.TOW_SPEED
