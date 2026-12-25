@@ -1,6 +1,9 @@
 /// Where and when the carriers, the rope and the things they touch make sound.
 namespace sky_post.sounds
 
+/// On ice they take long strides: every other fall of a foot at a run is heard.
+const ICE_STEP: f32 = 0.20
+
 @derive(Copy)
 struct Walker {
     step: u64 = 0
@@ -9,10 +12,14 @@ struct Walker {
     high: f32 = 0.0
     airborne: bool = false
     flying: bool = false
+    /// Speed over ground a moment ago, and whether they glide on ice without pushing.
+    speed: f32 = 0.0
+    gliding: bool = false
 }
 
 struct Cues {
     shoes: sky_post.foley.Shoes
+    glide: [u64; 2]
     walkers: [Walker; 2] = [Walker {}; 2]
     land: u64
     cloth: u64
@@ -54,6 +61,7 @@ struct Cues {
 pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
     Cues {
         shoes: sky_post.foley.Shoes.new(mut mixer),
+        glide: [mixer.add(sky_post.foley.glide(0)), mixer.add(sky_post.foley.glide(1))],
         land: mixer.add(sky_post.foley.make(.Land)), cloth: mixer.add(sky_post.foley.make(.Cloth)),
         flutter: [mixer.add(sky_post.foley.flutter(false)), mixer.add(sky_post.foley.flutter(true))],
         brace: mixer.add(sky_post.foley.make(.Brace)), stretch: mixer.add(sky_post.foley.make(.Stretch)),
@@ -86,7 +94,7 @@ pub fn pan(session: sky_post.session.Session, at: math.Vec3) -> f32 {
 
 /// Use the actual top face, including moving decks and temporary tiles.
 /// A sole on a seam belongs to the nearest supporting face.
-pub fn Cues.ground(cues: Cues, world: sky_post.world.World, center: math.Vec3) -> sky_post.level.Ground {
+pub fn Cues.ground(cues: Cues, world: sky_post.world.World, center: math.Vec3) -> sky_post.floors.Floor {
     let feet = center.sub(math.Vec3.new(0.0, sky_post.crew.TUNING.half_height(), 0.0))
     if world.on_boards(feet) { return .Wood }
     let nearest: f32 = 0.44
@@ -104,7 +112,7 @@ pub fn Cues.ground(cues: Cues, world: sky_post.world.World, center: math.Vec3) -
             else if i < world.first_leaf + world.machines.open.len() { .Grass }
             else { .Stone }
     }
-    ground
+    sky_post.maps.floor(world.route.map, feet, ground)
 }
 
 pub fn Sounds.effect(mut sounds: Sounds, clip: u64, gain: f32, position: f32, speed: f32) {
@@ -134,7 +142,23 @@ priv fn Sounds.contact(mut sounds: Sounds, session: sky_post.session.Session, pl
     let foot: f32 = if n % 2 == 0 { -0.035 } else { 0.035 }
     sounds.effect(clip, gain, pan(session, center) + foot, speed)
     sounds.cues.walkers[player].contacts += 1
-    sounds.cues.walkers[player].quiet = 0.096
+    sounds.cues.walkers[player].quiet = if ground == .Ice { ICE_STEP } else { 0.096 }
+}
+
+/// Shoes hiss on ice, more the faster they go and least while they push themselves along.
+priv fn Sounds.glide(mut sounds: Sounds, session: sky_post.session.Session, player: u64, playing: bool) {
+    let body = session.world.crew.bodies[player]
+    let walker = sounds.cues.walkers[player]
+    let speed = math.Vec2.new(body.velocity.x, body.velocity.z).length()
+    // Feet that a turn lifts off the ice leave it slowly, so this looks at the floor and not at `grounded`.
+    let is_on_ice = playing && session.world.route.map == .Winter && sounds.cues.ground(session.world, body.center) == .Ice
+    let is_carried = session.world.crew.is_guided(player)
+    if speed != walker.speed { sounds.cues.walkers[player].gliding = is_carried || speed < walker.speed }
+    sounds.cues.walkers[player].speed = speed
+    let is_gliding = sounds.cues.walkers[player].gliding
+    let pace = (speed / sky_post.tuning.ICE_RUN).min(1.2)
+    let gain: f32 = if !is_on_ice { 0.0 } else if is_gliding { 0.17 * pace } else { 0.05 * pace }
+    sounds.mixer.loop_sound(sounds.cues.glide[player], engine.mixer.Play { gain, rate: 0.80 + 0.28 * pace, pan: pan(session, body.center) })
 }
 
 /// The actor's foot is lowest at each multiple of pi, regardless of the run speed.
@@ -143,7 +167,9 @@ priv fn Sounds.walk(mut sounds: Sounds, session: sky_post.session.Session, playe
     let carrier = session.world.crew.carriers[player]
     let step = (session.actors[player].stride / std.f32.PI).to_u64()
     let walker = sounds.cues.walkers[player]
-    let running = body.grounded && !carrier.bracing && !body.pinned && !session.world.delivered
+    let is_led = session.world.crew.is_guided(player) || session.world.crew.is_carried
+    let is_gliding = walker.gliding && session.world.crew.grips[player] == .Ice
+    let running = body.grounded && !carrier.bracing && !body.pinned && !is_led && !is_gliding && !session.world.delivered
     let planted = step > walker.step && walker.quiet <= 0.0
     if running && planted {
         let pace = math.Vec2.new(body.velocity.x, body.velocity.z).length() / sky_post.crew.TUNING.run_speed
@@ -375,6 +401,7 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
     sounds.fabric(session, moving)
     sounds.parcels(session, moving, dt)
     sounds.ship(session, playing)
+    for i in 0..2u64 { sounds.glide(session, i, moving) }
     if !playing { return }
     if !world.delivered {
         sounds.machinery(session)
