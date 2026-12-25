@@ -23,9 +23,9 @@ pub struct Walker {
     pub fetcher: Option<u64> = .None
     pub seed: u64 = 1
     steps: u64 = 0
-    /// How long the partner has been in trouble, and how long a turn has been fast.
+    /// How long the partner has been in trouble, and how long the time to let go has been on their mind.
     alarm: f32 = 0.0
-    fast: f32 = 0.0
+    eager: f32 = 0.0
 }
 
 priv fn Walker.luck(walker: Walker, every: u64, salt: u64) -> f32 {
@@ -60,17 +60,13 @@ priv fn Walker.means(mut walker: Walker, world: sky_post.world.World) -> engine.
     let pull = engine.input.Intent { brace_held: true, jump_held: true }
     let rink = sky_post.winter.rink_of(me)
     match world.winter.skating.whirl {
-        .None => walker.fast = 0.0
+        .None => walker.eager = 0.0
         .Flying(_) => return engine.input.Intent {}
         .Turning(turn) => {
             let is_anchor = turn.anchor == i
-            let chooses = !is_anchor && sky_post.winter.RINKS[turn.rink].side.is_some() && walker.manner == .Normal
-            let is_now = chooses && sky_post.winter_hands.is_time(world, turn, walker.goal(world, turn.rink))
-            if is_now { return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: true } }
-            if !is_anchor || walker.manner == .Normal { return sky_post.winter_hands.spin(world, i, turn.rink, is_anchor, .Some(walker.goal(world, turn.rink))) }
-            if turn.speed > sky_post.rink.READY_SPEED { walker.fast += dt }
-            let patience = 0.1 + engine.shape.chance(walker.seed * 13 + world.winter.skating.slips * 17 + world.winter.skating.launches) * 1.6
-            return engine.input.Intent { brace_held: walker.fast < patience }
+            let is_now = walker.lets_go(world, turn)
+            if is_anchor { return engine.input.Intent { brace_held: !is_now } }
+            return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: is_now }
         }
     }
     if !me.grounded {
@@ -101,6 +97,8 @@ priv fn Walker.means(mut walker: Walker, world: sky_post.world.World) -> engine.
 
     if you.grounded && sky_post.winter.shared_rink(world) is .Some(n) { return sky_post.winter_hands.spin(world, i, n, walker.plants, .Some(0)) }
     let foot = sky_post.winter.RINKS[sky_post.winter.WALL].wall
+    let is_other_jumping = !you.grounded && rink == .Some(sky_post.winter.WALL) && you.center.x < foot && you.center.y < me.center.y + 3.0
+    if is_other_jumping { return engine.input.Intent {} }
     let height = sky_post.winter.feet(me) - sky_post.winter.feet(you)
     if sky_post.winter.rink_of(you) == .Some(sky_post.winter.WALL) && height > 3.0 {
         let is_placed = (me.center.x - foot - 1.2).abs() < 0.6 || world.crew.carriers[i].bracing
@@ -169,7 +167,8 @@ priv fn Walker.at_gate(walker: Walker, world: sky_post.world.World) -> Option<en
     let you = world.crew.bodies[1 - i]
     let rock = sky_post.winter.ANCHORAGE
     let stay = sky_post.winter.STAY
-    let holds = me.center.z.abs() < 0.8 && (me.center.x - stay).abs() < 0.4 && !world.winter.ice[sky_post.winter.GATE].is_gone() && walker.plants && you.center.x > rock.min.x + 0.2 && you.center.z > rock.min.z
+    let is_niche_first = walker.fetcher.is_some() && !world.stamps[3]
+    let holds = !is_niche_first && me.center.z.abs() < 0.8 && (me.center.x - stay).abs() < 0.4 && !world.winter.ice[sky_post.winter.GATE].is_gone() && walker.plants && you.center.x > rock.min.x + 0.2 && you.center.z > rock.min.z
     if holds { return .Some(engine.input.Intent {}) }
     let is_here = me.center.x > rock.min.x + 0.4 && me.center.x < 296.0
     if !is_here { return .None }
@@ -192,11 +191,23 @@ priv fn Walker.at_gate(walker: Walker, world: sky_post.world.World) -> Option<en
     let is_out = me.center.x > rock.max.x + 0.4
     if is_open {
         if is_out { return .Some(walker.go(world, 299.6, 0.0)) }
-        if you.center.x > 296.0 { return .Some(if sky_post.winter.is_bridge_sound(world) { walker.go(world, 299.0, 0.0) } else { walker.go(world, stay, 0.0) }) }
+        if you.center.x > 295.0 { return .Some(if sky_post.winter.is_bridge_sound(world) { walker.go(world, 299.0, 0.0) } else { walker.go(world, stay, 0.0) }) }
         return .Some(if you.center.x > rock.max.x { walker.go(world, stay, 0.0) } else { walker.go(world, 299.0, 0.0) })
     }
     if you.center.x > rock.max.x + 0.4 && !is_out { return .Some(walker.go(world, stay, 0.0)) }
     .Some(if walker.plants && !is_out { walker.go(world, stay, 0.0) } else { walker.go(world, sky_post.winter.REACH, 0.0) })
+}
+
+/// Whether they let go now. Some hit the moment, others are late to the light, and some do not look.
+priv fn Walker.lets_go(mut walker: Walker, world: sky_post.world.World, turn: sky_post.rink.Turn) -> bool {
+    let skating = world.winter.skating
+    if walker.manner == .Normal { return sky_post.winter_hands.is_time(world, turn, walker.goal(world, turn.rink)) }
+    if turn.speed < sky_post.rink.READY_SPEED { return false }
+    let try_number = walker.seed * 13 + skating.slips * 17 + skating.launches
+    let looks = walker.manner == .Slow || engine.shape.chance(try_number + 5) < 0.6
+    let is_lit = skating.aim(world.crew, sky_post.winter.RINKS).is_some()
+    walker.eager = if is_lit || !looks { walker.eager + sky_post.world.DT } else { 0.0 }
+    walker.eager > 0.1 + engine.shape.chance(try_number) * (if looks { 0.25 } else { 1.6 })
 }
 
 priv fn Walker.goal(walker: Walker, world: sky_post.world.World, rink: u64) -> u64 { if walker.wants_stamp { sky_post.winter_hands.wanted(world, rink) } else { 0 } }
