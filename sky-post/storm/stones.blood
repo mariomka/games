@@ -1,0 +1,194 @@
+/// How somebody crosses from one deck to the next over what hangs between them: stand near the edge,
+/// wait until the next one will be close enough, jump, and hold on while the other one comes.
+namespace sky_post.storm.stones
+
+/// Where they wait, from the edge.
+const EDGE: f32 = 0.5
+/// How long a jump takes, for guessing where things will be.
+const FLIGHT: f32 = 0.6
+/// How far they jump to something level, and how much less for each metre up.
+const FAR: f32 = 3.7
+const LESS: f32 = 0.42
+const HIGHEST: f32 = 2.2
+/// Nobody goes on while the other one is further behind than this from where they would land.
+const ROPE: f32 = 6.4
+/// A foothold inside the edge.
+const HOLD: f32 = 0.45
+const SNUG: f32 = 0.35
+const HALF: f32 = 0.85
+/// How far from the wall the one stands who lends their shoulders.
+pub const FOOT: f32 = 1.0
+const WALL: f32 = 2.4
+/// A sack whose near side has come this close to the winches is about to go down, and one that has
+/// come this close is not worth getting on.
+const SINKING: f32 = 137.0
+const TOO_LATE: f32 = 137.2
+
+/// Whether something hangs between a deck and the next.
+pub fn are_after(on: u64) -> bool {
+    for load in sky_post.storm.loads.LOADS { if load.after == on { return true } }
+    false
+}
+
+/// What someone stands on: a load, or the deck on either side.
+@derive(Copy, Eq)
+pub enum Spot { Near, On(u64), Far, Air }
+
+pub fn spot(world: sky_post.world.World, i: u64, on: u64) -> Spot {
+    let body = world.crew.bodies[i]
+    if !body.grounded { return .Air }
+    if sky_post.storm.loads.under(body, world.storm.ship.cracks, world.seconds) is .Some(n) { return .On(n) }
+    if body.center.x > sky_post.storm.ship.DECKS[on + 1].from - 0.4 { .Far } else { .Near }
+}
+
+/// The next deck as a box, only as far in as matters.
+priv fn beyond(on: u64, seconds: f32) -> math.Aabb {
+    let deck = sky_post.storm.ship.DECKS[on + 1]
+    let top = deck.height(deck.from, seconds)
+    math.Aabb.new(math.Vec3.new(deck.from, top - 1.0, deck.z - deck.wide), math.Vec3.new(deck.from + 4.0, top, deck.z + deck.wide))
+}
+
+priv fn here(on: u64, seconds: f32) -> math.Aabb {
+    let deck = sky_post.storm.ship.DECKS[on]
+    let top = deck.height(deck.to, seconds)
+    math.Aabb.new(math.Vec3.new(deck.from, top - 1.0, deck.z - deck.wide), math.Vec3.new(deck.to, top, deck.z + deck.wide))
+}
+
+/// The nearest thing past `x` that will be there after `ahead` seconds.
+priv fn next_past(world: sky_post.world.World, on: u64, x: f32, ahead: f32) -> math.Aabb {
+    let when = world.seconds + ahead
+    let best = beyond(on, when)
+    for n in 0..sky_post.storm.loads.LOADS.len() {
+        let load = sky_post.storm.loads.LOADS[n]
+        if load.after != on || sky_post.storm.loads.is_gone(world.storm.ship.cracks[n]) { continue }
+        let box = load.box(when)
+        let is_up = box.max.y > load.at.y - 1.6
+        if is_up && box.min.x > x - 0.1 && box.min.x < best.min.x { best = box }
+    }
+    best
+}
+
+/// Who goes on first when both stand beside each other: whoever takes the motor, always this one,
+/// because the other is the companion, or never, because this one is.
+@derive(Copy, Eq)
+pub enum Turn { Even, Leads, Follows }
+
+pub fn cross(world: sky_post.world.World, i: u64, on: u64, end: sky_post.storm.hands.End, turn: Turn) -> sky_post.bot.Act {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let mine = spot(world, i, on)
+    let theirs = spot(world, 1 - i, on)
+    if on == sky_post.storm.ship.BARRELS && at_wall(world, i, on, end, mine, theirs) is .Some(act) { return act }
+    let deck = sky_post.storm.ship.DECKS[on + 1]
+    let is_right = if turn == .Follows { you.z < deck.z } else { end == .Motor }
+    let lane: f32 = if is_right { 0.6 } else { -0.6 }
+    let box = match mine {
+        .Air => return in_the_air(world, i, on, lane)
+        .Far => return steady(me, deck.from + 1.4, deck.z + lane)
+        .Near => here(on, world.seconds)
+        .On(n) => sky_post.storm.loads.LOADS[n].box(world.seconds)
+    }
+    // On something narrow they stand one behind the other.
+    let deep = (box.max.z - box.min.z) * 0.5
+    let is_narrow = deep < 1.0
+    let z = box.center().z + (if is_narrow { 0.0 } else { lane })
+    let has_gone = you.x > box.max.x + 0.2
+    let goes_first = match turn {
+        .Follows => false
+        .Leads => !has_gone
+        .Even => if (you.x - me.x).abs() < 1.2 { end == .Motor } else { me.x > you.x }
+    }
+    let edge = box.max.x - EDGE - (if goes_first || has_gone { 0.0 } else if is_narrow { 0.95 } else { 0.35 })
+    // They keep out of the way until they have come to the end of the deck.
+    if me.x < edge - 1.2 && !is_rotten(mine) { return .Run(edge, z) }
+    let next = next_past(world, on, box.max.x, FLIGHT)
+    let goal = math.Vec2.new((next.min.x + 0.8).max(me.x + 1.2), (me.z).clamp(next.min.z + HOLD, next.max.z - HOLD))
+    if is_rotten(mine) { return .Run(goal.x, goal.y) }
+    let is_their_turn = theirs == .Air || goes_first && theirs != mine && you.x < me.x - 0.3 && next.min.x - you.x > ROPE - 1.0
+    let may_go = if goes_first { !is_their_turn && next.center().x.min(next.min.x + 1.2) - you.x < ROPE } else { has_gone }
+    if on == sky_post.storm.ship.SORTING { return over_boards(world, i, edge, z, goal, has_gone, turn == .Follows) }
+    let off = math.Vec2.new(next.min.x - me.x, goal.y - me.z).length()
+    let rise = next.max.y - (me.y - HALF)
+    let is_sinking = if mine is .On(n) { sky_post.storm.loads.LOADS[n].look == .Sack && box.min.x < SINKING } else { false }
+    let is_worth_it = on != sky_post.storm.ship.WINCHES || mine != .Near || next.min.x > TOO_LATE
+    let is_close = rise < HIGHEST && off < FAR - LESS * rise.max(0.0)
+    let is_free = theirs != .Air || goes_first
+    if is_sinking && is_close { return .Run(goal.x, goal.y) }
+    if may_go && is_close && is_free && is_worth_it { return .Run(goal.x, goal.y) }
+    steady(me, edge, z)
+}
+
+priv fn is_rotten(spot: Spot) -> bool { if spot is .On(n) { sky_post.storm.loads.LOADS[n].look == .Board } else { false } }
+
+/// The boards break behind whoever comes first, so both run at once, and only over whole ones.
+priv fn over_boards(world: sky_post.world.World, i: u64, edge: f32, z: f32, goal: math.Vec2, has_gone: bool, follows: bool) -> sky_post.bot.Act {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i]
+    let are_whole = true
+    for n in 0..sky_post.storm.loads.LOADS.len() {
+        let is_board = sky_post.storm.loads.LOADS[n].look == .Board
+        if is_board && world.storm.ship.cracks[n] > 0.0 { are_whole = false }
+    }
+    let is_beside = (you.center.x - me.x).abs() < 1.1 && you.grounded
+    let is_with_them = has_gone && you.center.x - me.x < 4.6
+    let may_go = if has_gone { is_with_them || are_whole } else { !follows && are_whole && is_beside }
+    let is_there = me.x > edge - 0.6
+    if may_go && (is_there || has_gone) { .Run(goal.x, goal.y) } else { steady(me, edge, z) }
+}
+
+/// Towards whatever they will come down on.
+priv fn in_the_air(world: sky_post.world.World, i: u64, on: u64, lane: f32) -> sky_post.bot.Act {
+    let body = world.crew.bodies[i]
+    let feet = body.center.y - HALF
+    // On the way up there is still time to gain speed.
+    let speed = if body.velocity.y > 0.0 { body.velocity.x.max(5.2) } else { body.velocity.x }
+    let best = math.Vec2.new(body.center.x + 2.0, body.center.z)
+    let closest: f32 = 100.0
+    for n in 0..(sky_post.storm.loads.LOADS.len() + 2) {
+        let is_load = n < sky_post.storm.loads.LOADS.len()
+        if is_load && (sky_post.storm.loads.LOADS[n].after != on || sky_post.storm.loads.is_gone(world.storm.ship.cracks[n])) { continue }
+        let now = if is_load { sky_post.storm.loads.LOADS[n].box(world.seconds) } else if n == sky_post.storm.loads.LOADS.len() { here(on, world.seconds) } else { beyond(on, world.seconds) }
+        let drop = body.velocity.y * body.velocity.y + 2.0 * sky_post.tuning.CARRIER.gravity * (feet - now.max.y)
+        let time = (body.velocity.y + drop.max(0.0).sqrt()) / sky_post.tuning.CARRIER.gravity
+        let box = if is_load { sky_post.storm.loads.LOADS[n].box(world.seconds + time.max(0.0)) } else { now }
+        // Something they are already below is only good to grab hold of.
+        let miss: f32 = if drop < 0.0 { 1.5 + (now.max.y - feet) } else { 0.0 }
+        let there = math.Vec2.new(body.center.x + speed * time, body.center.z)
+        let spot = math.Vec2.new(there.x.clamp(box.min.x + HOLD, box.max.x - HOLD), there.y.clamp(box.min.z + HOLD, (box.max.z - HOLD).max(box.min.z + HOLD)))
+        let off = spot.sub(there).length() + miss
+        if off < closest {
+            closest = off
+            best = spot
+        }
+    }
+    .Run(best.x, best.y)
+}
+
+/// The last bit up to the door in the hull is too high for one: up over the other one's shoulders,
+/// who is then pulled up.
+priv fn at_wall(world: sky_post.world.World, i: u64, on: u64, end: sky_post.storm.hands.End, mine: Spot, theirs: Spot) -> Option<sky_post.bot.Act> {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let wall = sky_post.storm.ship.DECKS[on + 1].from
+    let staging = sky_post.storm.loads.LOADS[sky_post.storm.loads.STAGING].box(world.seconds)
+    let am_low = me.center.y - HALF < staging.max.y + WALL && me.center.x > staging.min.x - 0.3
+    let are_low = you.center.y - HALF < staging.max.y + WALL
+    if mine == .Far {
+        if theirs == .Far { return .None }
+        return .Some(if (me.center.x - wall - 1.5).abs() < 0.7 { if are_low && you.center.x > staging.min.x { .Reel } else { .Brace } } else { .Run(wall + 1.5, 0.0) })
+    }
+    if !am_low && me.center.x < wall - 1.6 { return .None }
+    if theirs == .Far { return if am_low { .Some(.Run(wall + 0.4, 0.0)) } else { .None } }
+    let is_boosted = sky_post.partner.on_shoulders(me, you) || world.crew.carriers[i].boosted
+    if is_boosted { return .Some(.Run(wall + 1.5, 0.0)) }
+    if !am_low { return .None }
+    let foot = wall - FOOT
+    if end == .Live { return .Some(steady(me.center, foot, 0.0)) }
+    let is_ready = world.crew.carriers[1 - i].bracing && (you.center.x - foot).abs() < 1.4 && are_low && you.center.x > staging.min.x
+    .Some(if is_ready || !me.grounded { .Mount } else { .Run(foot - 2.0, 0.0) })
+}
+
+/// Walks there and plants the feet.
+priv fn steady(me: math.Vec3, x: f32, z: f32) -> sky_post.bot.Act {
+    if math.Vec2.new(x - me.x, z - me.z).length() < SNUG { .Brace } else { .Run(x, z) }
+}
