@@ -40,6 +40,7 @@ static id<MTLTexture> glows[GLOWS];
 static NSMutableArray<id<MTLBuffer>> *batches;
 static CGSize fixedSize;
 static BOOL staysBehind;
+static id<MTLTexture> stage;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
 static NSMutableArray<id<MTLTexture>> *paints;
@@ -183,10 +184,7 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     window.contentView.layer = layer;
     window.contentView.wantsLayer = YES;
     [window center];
-    if (staysBehind)
-        [window orderBack:nil];
-    else
-        [window makeKeyAndOrderFront:nil];
+    if (!staysBehind) [window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
     // Asks macOS not to slow this app's timers or put it to sleep between frames.
     static id<NSObject> activity;
@@ -396,6 +394,7 @@ static void fitTargets(CGSize size) {
     depthTarget = makeTarget(MTLPixelFormatDepth32Float, size, SAMPLES, MTLStorageModeMemoryless);
     shapeTarget = makeTarget(MTLPixelFormatRGBA16Float, size, SAMPLES, MTLStorageModePrivate);
     sceneColor = makeTarget(MTLPixelFormatRGBA16Float, size, 1, MTLStorageModePrivate);
+    if (staysBehind) stage = makeTarget(MTLPixelFormatBGRA8Unorm, size, 1, MTLStorageModePrivate);
     CGSize half = CGSizeMake(MAX(1, floor(size.width / 2)), MAX(1, floor(size.height / 2)));
     contactTarget = makeTarget(MTLPixelFormatR8Unorm, half, 1, MTLStorageModePrivate);
     for (int g = 0; g < GLOWS; g++) {
@@ -571,6 +570,14 @@ static uint32_t savePng(id<MTLBuffer> pixels, NSUInteger width, NSUInteger heigh
       dispatch_semaphore_signal(room);
     });
     return atomic_load(&hasFailed) ? failed(@"cannot write a picture", nil) : 1;
+}
+
+// Adds a picture to the end of one file or pipe as bare BGRA rows, for an encoder to read.
+static uint32_t saveRaw(id<MTLBuffer> pixels, NSUInteger width, NSUInteger height, NSString *path) {
+    static FILE *film;
+    if (!film) film = fopen(path.UTF8String, "wb");
+    BOOL isWritten = film && fwrite(pixels.contents, width * 4, height, film) == height && fflush(film) == 0;
+    return isWritten ? 1 : failed([@"cannot write " stringByAppendingString:path], nil);
 }
 
 static NSColor *colorFrom(const blood_f32x4 *c) {
@@ -802,12 +809,15 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
     dispatch_block_t draw = ^{
       drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
     };
-    if (overlay) {
-        dispatch_async(pageQueue, draw);
-    } else {
+    if (!pageQueue) {
         dispatch_queue_attr_t behind =
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         pageQueue = dispatch_queue_create("page", behind);
+    }
+    // A saved picture must show its own words, so there the game waits for them.
+    if (overlay && !staysBehind) {
+        dispatch_async(pageQueue, draw);
+    } else {
         dispatch_sync(pageQueue, draw);
         takePage();
     }
@@ -904,10 +914,11 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
 
         uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dispatch_semaphore_wait(freeFrames, DISPATCH_TIME_FOREVER);
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        id<CAMetalDrawable> drawable = staysBehind ? nil : [layer nextDrawable];
+        id<MTLTexture> screen = staysBehind ? stage : drawable.texture;
         timing->wait_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
         timing->gpu_ns = atomic_load(&gpuNanoseconds);
-        if (!drawable) {
+        if (!screen) {
             dispatch_semaphore_signal(freeFrames);
             return 1;
         }
@@ -923,13 +934,13 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         for (int g = GLOWS - 1; g > 0; g--)
             encodeScreen(commands, growPipeline, frame, glows[g - 1], YES, @[ glows[g] ]);
         NSArray *all = @[ sceneColor, shapeTarget, overlay, contactTarget, glows[0] ];
-        encodeScreen(commands, finishPipeline, frame, drawable.texture, NO, all);
+        encodeScreen(commands, finishPipeline, frame, screen, NO, all);
 
         id<MTLBuffer> pixels = nil;
         if (savePath) {
             pixels = [device newBufferWithLength:width * height * 4 options:MTLResourceStorageModeShared];
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-            [blit copyFromTexture:drawable.texture
+            [blit copyFromTexture:screen
                              sourceSlice:0
                              sourceLevel:0
                             sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -941,7 +952,7 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
             [blit endEncoding];
         }
 
-        [commands presentDrawable:drawable];
+        if (drawable) [commands presentDrawable:drawable];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
           atomic_store(&gpuNanoseconds, (uint64_t)((done.GPUEndTime - done.GPUStartTime) * 1e9));
           dispatch_semaphore_signal(freeFrames);
@@ -952,7 +963,8 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         [commands waitUntilCompleted];
         NSString *path = savePath;
         savePath = nil;
-        return savePng(pixels, width, height, path);
+        BOOL isFilm = [path.pathExtension isEqualToString:@"bgra"];
+        return isFilm ? saveRaw(pixels, width, height, path) : savePng(pixels, width, height, path);
     }
 }
 

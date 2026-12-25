@@ -35,6 +35,10 @@ build:
 play *args: build
     ./build/sky-post {{ args }}
 
+# Film the short reel into DIR: reel.mp4 at 1920x1080 and a light copy, 60 frames per second. Needs ffmpeg
+reel dir: build
+    sh tools/reel.sh {{ dir }}
+
 # A scripted person next to the solo companion, as text: just rehearse pia upper slow 200 260
 rehearse *args:
     mkdir -p build
