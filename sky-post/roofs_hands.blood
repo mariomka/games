@@ -1,0 +1,331 @@
+/// Who plays the city of roofs when nobody holds a device: the bot, the companion and the scripted
+/// people of the sweep. It looks only at the world, so it goes on from anywhere.
+namespace sky_post.roofs
+
+/// The companion helps once something is this many seconds away.
+const COMPANION_FORESIGHT: f32 = 1.5
+const BOT_FORESIGHT: f32 = 1.9
+/// Alone, someone who waits at the end of a cable is thinking. After this the companion jumps.
+const LEAP_PATIENCE: f32 = 6.0
+/// After this many bumps against the same chimney the companion does both halves.
+const MISSES_TO_HELP: u64 = 2
+const SNUG: f32 = 0.45
+
+/// Which half of a place that takes two someone does.
+@derive(Copy, Eq)
+pub enum Half {
+    /// Goes up or across first, and then helps the other.
+    First
+    /// Holds, and goes second.
+    Second
+}
+
+priv fn is_at(body: engine.physics.Body, x: f32, z: f32) -> bool { math.Vec2.new(body.center.x - x, body.center.z - z).length() < SNUG }
+
+priv fn Half.other(half: Half) -> Half { if half == .First { .Second } else { .First } }
+
+/// When one way round does not work, they try the other.
+const TURN_SECONDS: f32 = 20.0
+priv fn swaps(world: sky_post.world.World, place: u64) -> bool { (world.roofs.waited[place] / TURN_SECONDS * 0.5).fract() >= 0.5 }
+
+/// Goes to a spot and plants there.
+priv fn planted_at(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
+    let body = world.crew.bodies[i]
+    let stays = world.crew.carriers[i].bracing && math.Vec2.new(body.center.x - x, body.center.z - z).length() < SNUG * 2.0
+    if stays || is_at(body, x, z) { engine.input.Intent { brace_held: true } } else { sky_post.bot.performed(world, i, .Run(x, z)) }
+}
+
+priv fn reeling_at(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
+    let body = world.crew.bodies[i]
+    let other = world.crew.bodies[1 - i]
+    let is_there = is_at(body, x, z) || world.crew.carriers[i].bracing
+    if !is_there { return sky_post.bot.performed(world, i, .Run(x, z)) }
+    engine.input.Intent { brace_held: true, jump_held: feet(other) < feet(body) - 0.5 }
+}
+
+priv fn run(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent { sky_post.bot.performed(world, i, .Run(x, z)) }
+
+const RESTING: engine.input.Intent = engine.input.Intent {}
+
+/// One half of a place that takes two.
+priv fn halved(world: sky_post.world.World, i: u64, half: Half, place: u64) -> engine.input.Intent {
+    match place {
+        AT_WALL => at_wall(world, i, half)
+        AT_AWNING => at_awning(world, i, half)
+        AT_TRAY => at_tray(world, i, half)
+        _ => at_flue(world, i, half)
+    }
+}
+
+priv fn at_wall(world: sky_post.world.World, i: u64, half: Half) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let top = ROOFS[3].top
+    let am_up = feet(me) > top - 0.3
+    let are_up = feet(you) > top - 0.3 && you.grounded
+    if am_up && me.center.x > WALL { return if are_up { run(world, i, 80.6, me.center.z) } else { reeling_at(world, i, 78.4, 0.0) } }
+    if are_up { return run(world, i, 78.0, 0.0) }
+    if has_help(world, AT_WALL) && half == .First {
+        // By the shutter that the neighbour has opened.
+        let is_on_it = feet(me) > SHUTTER.max.y - 0.2
+        if is_on_it { return run(world, i, 78.4, 2.4) }
+        let is_before = me.center.x < SHUTTER.min.x - 0.2 && (me.center.z - 2.4).abs() < 0.6
+        return run(world, i, if is_before { 75.2 } else { 73.2 }, 2.4)
+    }
+    let foot = WALL - 1.0
+    if half == .Second { return planted_at(world, i, foot, 0.0) }
+    // Off their head and over the edge.
+    if sky_post.partner.on_shoulders(me, you) || world.crew.carriers[i].boosted { return run(world, i, 78.4, 0.0) }
+    let is_ready = world.crew.carriers[1 - i].bracing && (you.center.x - foot).abs() < 1.4
+    if is_ready { sky_post.bot.performed(world, i, .Mount) } else { run(world, i, foot - 2.2, 0.0) }
+}
+
+priv fn at_awning(world: sky_post.world.World, i: u64, half: Half) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let awning = AWNINGS[1]
+    let top = ROOFS[7].top
+    let are_up = feet(you) > top - 0.3 && you.grounded
+    let am_up = feet(me) > top - 0.3
+    if am_up && me.center.x > awning.to - 0.6 { return if are_up { run(world, i, 213.0, me.center.z) } else if me.grounded { reeling_at(world, i, 210.0, 0.0) } else { run(world, i, 211.0, 0.0) } }
+    if are_up { return engine.input.Intent { run: math.Vec2.new(1.0, (-me.center.z * 0.4).clamp(-0.5, 0.5)), jump_held: world.crew.carriers[i].hanging || me.grounded } }
+    let spot: f32 = 206.8
+    if half == .Second {
+        let is_over = me.center.x > awning.from + 1.2
+        return if is_over && (me.center.x - spot).abs() < 1.4 { engine.input.Intent { brace_held: true } } else { run(world, i, spot, -1.1) }
+    }
+    if !me.grounded {
+        // Straight up beside the wall, and on once it is below.
+        return engine.input.Intent { run: math.Vec2.new(1.0, 0.0) }
+    }
+    let is_ready = has_help(world, AT_AWNING) || (awning_under(you) == .Some(1) && world.crew.carriers[1 - i].bracing)
+    if is_ready { run(world, i, 205.4, 1.1) } else { run(world, i, 200.6, 1.1) }
+}
+
+priv fn at_tray(world: sky_post.world.World, i: u64, half: Half) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let out = world.roofs.tray
+    let has_fallen = !you.grounded && feet(you) < TRAY.top - 1.0
+    if has_fallen && me.grounded { return engine.input.Intent { brace_held: true, jump_held: true } }
+    let am_far = me.center.x > TRAY.to - 0.1
+    let are_far = you.center.x > TRAY.to - 0.1 && you.grounded
+    if am_far { return if are_far { run(world, i, 236.0, me.center.z) } else { planted_at(world, i, TRAY.posts[1], POST_Z + 0.5) } }
+    if is_aboard(me, out) {
+        let box = tray_box(out)
+        return if out > 0.97 { run(world, i, 231.8, -0.6) } else { engine.input.Intent { run: sky_post.bot.steer(me, box.center().x, 0.0).scale(0.4) } }
+    }
+    let may_go = half == .First || are_far
+    if !may_go { return planted_at(world, i, TRAY.posts[0], POST_Z + 0.5) }
+    let is_home = out < 0.04
+    let has_partner = are_far || is_pulling(world, 0) || has_help(world, AT_TRAY)
+    if is_home && has_partner && me.center.x > 220.0 { run(world, i, TRAY.home, 0.0) } else { run(world, i, 220.8, 0.0) }
+}
+
+/// The grate below the wall that is not `n`.
+priv fn other_vent(n: u64) -> u64 { if n == FLUE { FLUE + 1 } else { FLUE } }
+
+priv fn at_flue(world: sky_post.world.World, i: u64, half: Half) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let top = ROOFS[16].top
+    let are_up = feet(you) > top - 0.3 && you.center.x > VENTS[FLUE].at.x + 1.2
+    let am_up = feet(me) > top - 0.3
+    let lid = VENTS[FLUE + 2].at
+    if am_up { return if are_up { run(world, i, 481.0, me.center.z) } else if me.center.x < 474.6 || !me.grounded { run(world, i, lid.x, 0.0) } else { planted_at(world, i, lid.x, lid.z) } }
+    // They keep to their own side.
+    let is_mine_front = if are_up { me.center.z > 0.0 } else if you.center.x > 470.6 && you.grounded { you.center.z < 0.0 } else { half == .First }
+    let vent = VENTS[if is_mine_front { FLUE } else { FLUE + 1 }].at
+    if half == .Second && !are_up { return planted_at(world, i, vent.x, vent.z) }
+    if me.grounded { return run(world, i, vent.x, vent.z) }
+    engine.input.Intent { run: math.Vec2.new(1.0, 0.0) }
+}
+
+/// Whether the other one is left below the roof this one stands on, and from where to pull them up.
+priv fn lends_a_hand(world: sky_post.world.World, i: u64) -> Option<f32> {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let is_below = feet(you) < feet(me) - 1.5 && you.center.x < me.center.x + 0.5
+    if !is_below { return .None }
+    for roof in ROOFS { if me.center.x > roof.from && me.center.x < roof.to && you.center.x < roof.from + 0.5 && (feet(me) - roof.top).abs() < 0.2 { return .Some(roof.from + 1.3) } }
+    .None
+}
+
+// Alone or both, wherever there is only one way on.
+
+/// The roof they come from when they stand in a yard, which has steps back up to it.
+priv fn way_back(body: engine.physics.Body) -> Option<f32> {
+    // On the ground, or in the jump up the next step.
+    let above: f32 = if body.grounded { 0.2 } else { 2.4 }
+    for yard in YARDS { if body.center.x > yard.from && body.center.x < yard.to && feet(body) < yard.top + above { return .Some(yard.from) } }
+    .None
+}
+
+/// Up from an awning or a grate, and on to the roof beyond.
+priv fn soaring(world: sky_post.world.World, seat: u64) -> Option<engine.input.Intent> {
+    let body = world.crew.bodies[seat]
+    if body.grounded { return .None }
+    let x = body.center.x
+    for n in 0..AWNINGS.len() {
+        let is_over = x > AWNINGS[n].from - 0.5 && x < AWNINGS[n].to + 1.5 && world.roofs.bounced[n] < 2.4
+        if is_over { return .Some(engine.input.Intent { run: math.Vec2.new(1.0, 0.0) }) }
+    }
+    for n in 0..FLUE {
+        let vent = VENTS[n]
+        let wall = vent.at.x + 1.8
+        let rise = feet(body) - vent.at.y
+        let top = for roof in ROOFS { if roof.from > vent.at.x && roof.from < wall + 0.6 { break roof.top } } else { vent.at.y }
+        let is_near = (x - vent.at.x).abs() < vent.reach + 0.6 && rise > 0.3 && rise < vent.tall + 1.5
+        if !is_near { continue }
+        if feet(body) > top - 0.1 { return .Some(engine.input.Intent { run: math.Vec2.new(1.0, 0.0) }) }
+        return .Some(engine.input.Intent { run: math.Vec2.new(vent.at.x + 0.6 - x, vent.at.z - body.center.z).scale(0.45) })
+    }
+    .None
+}
+
+/// The next stop on the roofs for someone at `x`: before a cable, on a grate, or the mailbox.
+priv fn next_stop(x: f32) -> f32 {
+    let stop = END.x + 0.4
+    for cable in CABLES { if cable.from.x - 1.0 > x - 1.5 { stop = stop.min(cable.from.x - 0.6) } }
+    for n in 0..FLUE { if VENTS[n].at.x > x - 1.5 { stop = stop.min(VENTS[n].at.x + 0.6) } }
+    for awning in AWNINGS { if awning.from > x - 1.0 { stop = stop.min((awning.from + awning.to) * 0.5) } }
+    for place in PLACES { if place.0 > x { stop = stop.min(place.0 + 2.5) } }
+    stop
+}
+
+/// Before a cable, once the other one is there too, whoever stands here throws the rope over it.
+priv fn boards(world: sky_post.world.World, i: u64) -> bool {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    for cable in CABLES {
+        let is_there = (me.x - cable.from.x).abs() < 2.4 && (cable.from.y - me.y).abs() < 3.6
+        let is_joined = you.x > cable.from.x - 5.0 && (you.y - me.y).abs() < 1.0
+        if is_there && is_joined { return true }
+    }
+    false
+}
+
+/// What someone who knows the way presses, whatever has happened so far. `takes` says which half they do.
+pub fn able(world: sky_post.world.World, i: u64, half: Half, foresight: f32) -> engine.input.Intent {
+    if world.roofs.ride is .Some(ride) {
+        // A moment to look before the leap.
+        if ride.waiting > 0.3 { return engine.input.Intent { jump_held: half == .First } }
+        return sky_post.cable.pressed_for(i, ride.wanted(CABLES, world.roofs.obstacles, foresight))
+    }
+    let me = world.crew.bodies[i]
+    if way_back(me) is .Some(edge) { return run(world, i, edge - 1.0, me.center.z) }
+    if place_of(world) is .Some(place) { return halved(world, i, if swaps(world, place) { half.other() } else { half }, place) }
+    if soaring(world, i) is .Some(intent) { return intent }
+    let you = world.crew.bodies[1 - i]
+    if me.grounded && lends_a_hand(world, i) is .Some(edge) { return reeling_at(world, i, edge, me.center.z) }
+    // Nobody goes on without the other.
+    let is_ahead = me.center.x > you.center.x + 5.0 && me.grounded
+    if is_ahead { return RESTING }
+    if me.grounded && boards(world, i) { return engine.input.Intent { run: math.Vec2.new(0.4, 0.0), jump_held: half == .First && !world.crew.carriers[i].holds_jump() } }
+    let is_first = half == .First
+    let last = me.center.x.min(you.center.x)
+    let stop = next_stop(last)
+    let near_end = stop > END.x
+    if near_end { return run(world, i, END.x + (if is_first { 0.8 } else { -0.4 }), if is_first { 0.8 } else { -0.6 }) }
+    run(world, i, stop - (if is_first { 0.0 } else { 1.0 }), if is_first { 0.8 } else { -0.8 })
+}
+
+pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    let out: [engine.input.Intent; 2] = [RESTING; 2]
+    for i in 0..2u64 {
+        out[i] = able(world, i, if i == (bot.seat ?? 0) { .First } else { .Second }, BOT_FORESIGHT)
+        if world.roofs.ride is .Some(ride) {
+            // Showing off is for two.
+            let x = world.crew.bodies[0].center.x
+            let goes_for_stamp = bot.seat.is_none() && ((x > 98.0 && x < 104.6 && !world.stamps[0]) || (x > 262.0 && x < 264.6 && !world.stamps[3]))
+            if goes_for_stamp && ride.waiting == 0.0 { out[i] = sky_post.cable.pressed_for(i, -1.0) }
+        }
+    }
+    out
+}
+
+// The companion.
+
+/// Which half the person has taken, judging by where they stand and whether they hold.
+priv fn taken(world: sky_post.world.World, person: u64, place: u64) -> Half {
+    let you = world.crew.bodies[person]
+    let me = world.crew.bodies[1 - person]
+    let is_holding = world.crew.carriers[person].bracing
+    match place {
+        AT_WALL => {
+            let top = ROOFS[3].top - 0.3
+            if feet(you) > top { .First } else if feet(me) > top || is_holding || sky_post.partner.on_shoulders(me, you) || !me.grounded { .Second } else { .First }
+        }
+        AT_AWNING => {
+            let top = ROOFS[7].top - 0.3
+            let is_loading = is_holding && awning_under(you) == .Some(1)
+            if feet(you) > top { .First } else if feet(me) > top || is_loading { .Second } else { .First }
+        }
+        AT_TRAY => {
+            let is_loading = is_holding && is_pulling(world, 0)
+            if you.center.x > TRAY.to - 0.1 { .First } else if me.center.x > TRAY.to - 0.1 || is_aboard(me, world.roofs.tray) || is_loading { .Second } else { .First }
+        }
+        _ => {
+            let top = ROOFS[16].top - 0.3
+            let is_loading = is_holding && (is_covered(world, FLUE) || is_covered(world, FLUE + 1))
+            if feet(you) > top { .First } else if feet(me) > top || is_loading { .Second } else { .First }
+        }
+    }
+}
+
+pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
+    let you = world.crew.bodies[1 - seat]
+    if world.roofs.ride is .Some(ride) {
+        if ride.waiting > LEAP_PATIENCE { return .Some(engine.input.Intent { jump_held: true }) }
+        return .Some(shared(world, ride, seat, human))
+    }
+    if place_of(world) is .Some(place) {
+        // Not before the person has come to it, and not when they have gone on.
+        let is_here = you.center.x > PLACES[place].0 + 1.0 && you.center.x < PLACES[place].1 + 6.0
+        if !is_here || is_left(world, seat, place) { return .None }
+        let half: Half = if taken(world, 1 - seat, place) == .First { .Second } else { .First }
+        return .Some(halved(world, seat, half, place))
+    }
+    soaring(world, seat)
+}
+
+/// Whether the person is up or across and does nothing to bring the companion after them.
+priv fn is_left(world: sky_post.world.World, seat: u64, place: u64) -> bool {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    if !you.grounded || world.crew.carriers[1 - seat].bracing || !me.grounded { return false }
+    match place {
+        AT_TRAY => you.center.x > TRAY.to && !is_aboard(me, world.roofs.tray)
+        _ => you.center.y > me.center.y + 3.0
+    }
+}
+
+/// The companion climbs over what is in its own way. On what is in the person's it waits for them to
+/// climb, or to find out that they should have, and then plants to lift them further.
+priv fn shared(world: sky_post.world.World, ride: sky_post.cable.Ride, seat: u64, human: engine.input.Intent) -> engine.input.Intent {
+    let .Some(obstacle) = ride.ahead(CABLES, world.roofs.obstacles, COMPANION_FORESIGHT) else { return RESTING }
+    let is_mine = obstacle.lane == seat
+    // Both climbing would let go of the rope.
+    if is_mine { return engine.input.Intent { jump_held: !human.jump_held } }
+    engine.input.Intent { brace_held: human.jump_held || obstacle.misses >= MISSES_TO_HELP }
+}
+
+pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
+    let me = world.crew.bodies[companion.seat].center
+    let you = world.crew.bodies[1 - companion.seat].center
+    if place_of(world) is .Some(place) && is_left(world, companion.seat, place) { return .Some(.Stay) }
+    let first = AWNINGS[0]
+    let is_below_awning = me.x > first.from - 12.0 && me.x < first.to && you.x > first.from
+    if is_below_awning { return .Some(.At((first.from + first.to) * 0.5 - 0.3, 0.0)) }
+    for n in 0..FLUE {
+        let vent = VENTS[n]
+        let is_at_vent = math.Vec2.new(you.x - vent.at.x, you.z - vent.at.z).length() < vent.reach
+        let is_below = me.x > vent.at.x - 11.0 && me.x < vent.at.x + 1.8 && (me.y - HALF - vent.at.y).abs() < 1.0
+        if is_below && (is_at_vent || you.y > me.y + 3.0) { return .Some(.At(vent.at.x + (if you.x > vent.at.x { -0.9 } else { 0.9 }), 0.0)) }
+    }
+    .None
+}
+
+pub fn is_waiting(world: sky_post.world.World, seat: u64) -> bool {
+    if place_of(world) is .Some(place) { is_left(world, seat, place) } else { false }
+}
