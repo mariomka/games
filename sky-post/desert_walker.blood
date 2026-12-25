@@ -4,14 +4,20 @@ namespace sky_post.desert_walker
 
 @derive(Copy, Eq)
 pub enum Manner {
+    /// The bot.
+    Perfect
     Normal
-    /// Walks at two thirds of the speed and thinks twice.
+    /// Walks at four fifths of the speed and thinks twice.
     Slow
     /// Late to everything, folds the cloth at any moment, wanders off to the sides.
     Clumsy
     /// Presses this and that all the time.
     Mashing
 }
+
+const PATIENCE: f32 = 4.0
+const MEMORY: u64 = 40
+const ONE_WAY: f32 = 683.0
 
 @derive(Copy)
 pub struct Walker {
@@ -25,6 +31,12 @@ pub struct Walker {
     steps: u64 = 0
     /// How long the partner has needed them.
     pub alarm: f32 = 0.0
+    /// Whether they walk back to try again.
+    turns_back: bool = false
+    /// What they meant to press lately, the newest at `steps`.
+    meant: [engine.input.Intent; 40] = [engine.input.Intent {}; 40]
+    /// How long they have stood at an edge that leads nowhere.
+    waited: f32 = 0.0
 }
 
 priv fn Walker.luck(walker: Walker, every: u64, salt: u64) -> f32 {
@@ -33,10 +45,15 @@ priv fn Walker.luck(walker: Walker, every: u64, salt: u64) -> f32 {
 
 pub fn Walker.press(mut walker: Walker, world: sky_post.world.World) -> engine.input.Intent {
     walker.steps += 1
-    let intent = walker.means(world)
+    walker.meant[walker.steps % MEMORY] = walker.means(world)
+    // Hands come after eyes, and not always equally late. The bot has none.
+    let late = match walker.manner { .Perfect => 0.0, .Normal => 0.07 + walker.luck(150, 21) * 0.17, .Slow => 0.18 + walker.luck(150, 21) * 0.12, _ => 0.05 }
+    let intent = walker.meant[(walker.steps + MEMORY - (late * 120.0).to_u64()) % MEMORY]
     match walker.manner {
-        .Normal => intent
-        .Slow => engine.input.Intent { run: intent.run.scale(0.7), ..intent }
+        .Perfect => intent
+        // Now and then a finger slips.
+        .Normal => engine.input.Intent { jump_held: intent.jump_held && walker.luck(45, 17) > 0.03, ..intent }
+        .Slow => engine.input.Intent { run: intent.run.scale(0.8), ..intent }
         .Clumsy => {
             let astray = (walker.luck(70, 3) - 0.5) * 1.1
             let is_running = intent.run != math.Vec2.ZERO
@@ -66,44 +83,63 @@ priv fn Walker.means(mut walker: Walker, world: sky_post.world.World) -> engine.
     if kite.is_flying(i) || sky_post.desert_hands.is_coming_down(me) { return sky_post.desert_hands.fly(world, i) }
     let help = sky_post.desert_hands.rescue(world, i)
     walker.alarm = if help.is_some() { walker.alarm + sky_post.world.DT } else { 0.0 }
-    let reaction: f32 = match walker.manner { .Normal => 0.15, .Slow => 0.45, .Clumsy => 0.6, .Mashing => 0.25 }
+    let reaction: f32 = match walker.manner { .Perfect => 0.0, .Normal => 0.15, .Slow => 0.45, .Clumsy => 0.6, .Mashing => 0.25 }
     if help is .Some(place) { return if walker.alarm < reaction { idle } else { sky_post.desert_hands.pull_out(world, i, place.0, place.1) } }
-    if sky_post.desert_hands.is_below_shelf(me) && me.center.x > 11.0 {
-        let is_free = !kite.is_flying(1 - i) && (walker.flies || walker.leads || !sky_post.desert_hands.is_below_shelf(you))
+    if sky_post.desert_hands.follow_rope(world, i) is .Some(intent) { return intent }
+    if sky_post.desert_hands.ledge_over(me) is .Some(ledge) && me.center.x > ledge.rock.min.x - 11.0 {
+        let is_free = !kite.is_flying(1 - i) && (walker.flies || walker.leads || sky_post.desert_hands.ledge_over(you).is_none())
         if !me.grounded { return engine.input.Intent { jump_held: is_free } }
-        return if is_free { sky_post.desert_hands.take_vent(world, i, 0) } else { walker.go(world, 15.4) }
+        return if is_free { sky_post.desert_hands.take_vent(world, i, ledge.vent) } else { walker.go(world, ledge.rock.min.x - 6.6) }
     }
     if sky_post.desert_hands.is_on(me, sky_post.desert.STACK) {
         let is_first = !kite.is_flying(1 - i) && (walker.flies || walker.leads || !sky_post.desert_hands.is_over_stack(you))
         return if is_first { sky_post.desert_hands.take_vent(world, i, 2) } else { sky_post.desert_hands.follow_up(world, i) }
     }
-    if !me.grounded {
-        let goes_first = !walker.flies && me.velocity.y <= 0.0
-        return engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2), jump_held: !goes_first }
-    }
     if sky_post.desert_hands.is_under_mesa(me) && me.grounded {
         let is_free = !kite.is_flying(1 - i) && (walker.flies || walker.leads || !sky_post.desert_hands.is_in_pit(you))
         return if is_free { sky_post.desert_hands.take_vent(world, i, 1) } else { sky_post.desert_hands.make_room(world, i) }
     }
-    if kite.is_flying(1 - i) && sky_post.desert_hands.is_taking_off(me) { return sky_post.desert_hands.tow(world, i) }
-    let is_below = sky_post.desert_hands.is_in_pit(me) || me.center.x > 36.0 && me.center.x < 57.0 || me.center.x > sky_post.desert.LAKE.0 && me.center.x < sky_post.desert.LAKE.1 || me.center.x > 162.0 && me.center.x < sky_post.dunes.LIP
-    if is_below { return sky_post.desert_hands.tow(world, i) }
-    if me.center.x > sky_post.desert.BANK.min.x + 2.0 { return walker.go(world, sky_post.desert.CUSTOMER.x - 0.6 + i.to_f32()) }
-    // At the three brinks the runner goes first, once the other is there.
-    for brink in [33.0f32, 95.6, 158.6] {
-        let is_near = me.center.x > brink - 9.0 && me.center.x < brink + 3.4
-        if !is_near { continue }
-        let has_company = (you.center.x - me.center.x).abs() < 4.0 && you.grounded && you.center.x > brink - 4.2
-        if walker.flies {
-            let has_gone = you.center.x > brink + 2.6 || walker.leads && has_company
-            if has_gone { return sky_post.desert_hands.take_off(world, i) }
-            return walker.go(world, brink - 1.4)
-        }
-        if has_company && me.center.x > brink - 0.7 || me.center.x > brink + 0.8 { return engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2) } }
-        return walker.go(world, brink)
+    let .Some(n) = sky_post.desert_hands.leg_at(me.center.x) else { return walker.stroll(world) }
+    let leg = sky_post.desert_hands.LEGS[n]
+    if leg.how == .Wall { return if walker.flies { sky_post.desert_hands.ride(world, i, leg) } else { sky_post.desert_hands.hold_kite(world, i, leg) } }
+    walker.waited = if world.crew.carriers[i].bracing { walker.waited + sky_post.world.DT } else { 0.0 }
+    if walker.waited > PATIENCE { walker.turns_back = true }
+    // Nobody climbs the great dune again.
+    let is_one_way = me.center.x > ONE_WAY
+    if me.center.x < leg.stage + 0.6 || is_one_way { walker.turns_back = false }
+    if walker.turns_back && me.grounded { return walker.go(world, leg.stage) }
+    if kite.is_flying(1 - i) { return sky_post.desert_hands.tow(world, i) }
+    if !me.grounded { return engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2), jump_held: walker.flies || me.velocity.y > 0.0 } }
+    let is_wading = walker.flies && sky_post.desert.is_in_quicksand(world, i) && n == 1
+    if is_wading { return sky_post.desert_hands.take_off(world, i) }
+    // Nobody flies. Past the point where it takes a kite there is only one way.
+    let is_on_firm = sky_post.desert.path_height(me.center.x) < sky_post.desert.feet(me) + 0.5 && !sky_post.desert.is_in_quicksand(world, i) && !world.desert.slides[i]
+    if me.center.x > leg.commit && (!is_on_firm || leg.end - me.center.x < 1.0) { return sky_post.desert_hands.tow(world, i) }
+    let is_too_late = me.center.x > leg.commit - (if leg.commit - leg.stage < 8.0 { 1.0 } else { 3.0 }) && n > 1 && n + 2 < sky_post.desert_hands.LEGS.len()
+    if is_too_late { walker.turns_back = true }
+    if walker.turns_back { return walker.go(world, leg.stage) }
+    // The runner goes first, once the other is there.
+    let has_company = (you.center.x - me.center.x).abs() < 4.0 && you.grounded && you.center.x > leg.stage - 4.2
+    if walker.flies {
+        let has_gone = you.center.x > leg.stage + 2.4 && you.velocity.x > 1.0 || walker.leads && has_company
+        return if has_gone { sky_post.desert_hands.take_off(world, i) } else { walker.go(world, leg.stage - 1.4) }
     }
+    let is_off = me.center.x > leg.stage + 0.8 && me.velocity.x > 1.0
+    if has_company && me.center.x > leg.stage - 0.7 || is_off { return sky_post.desert_hands.tow(world, i) }
+    walker.go(world, leg.stage)
+}
+
+/// Between legs: on along the way, not far ahead of the other.
+priv fn Walker.stroll(walker: Walker, world: sky_post.world.World) -> engine.input.Intent {
+    let i = walker.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if !me.grounded { return engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2) } }
+    if me.center.x > sky_post.desert.BANK.min.x + 2.0 { return walker.go(world, sky_post.desert.CUSTOMER.x - 0.6 + i.to_f32()) }
     let is_ahead = me.center.x > you.center.x + 4.5
-    if is_ahead { return idle }
+    let blows = sky_post.winds.is_stormy(me.center.x) && sky_post.winds.warning(world.seconds) > 0.5
+    if blows { return engine.input.Intent { brace_held: true } }
+    if is_ahead { return engine.input.Intent {} }
     engine.input.Intent { run: math.Vec2.new(1.0, (0.7 - 1.4 * i.to_f32() - me.center.z) * 0.3) }
 }
 
