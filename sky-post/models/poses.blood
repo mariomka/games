@@ -1,0 +1,389 @@
+/// Stateless animation. Build the mesh once. Each frame, sample the joint named
+/// by Surface.part, then apply the carrier's world placement and facing.
+namespace sky_post.models
+
+@derive(Copy, Eq)
+pub enum Action {
+    Idle
+    Run
+    Jump
+    Fall
+    Brace
+    Hang
+    Climb
+    Land
+    Celebrate
+}
+
+@derive(Copy)
+pub struct Motion {
+    pub action: Action = .Idle
+    /// Continuous clock in seconds. Blinks and cloth motion never restart.
+    pub seconds: f32 = 0.0
+    /// Seconds since entering this action, for takeoff and landing transients.
+    pub elapsed: f32 = 0.0
+    /// Normalised stride amplitude.
+    pub speed: f32 = 1.0
+    /// Optional head turn relative to the body, in radians.
+    pub look: f32 = 0.0
+    pub letter: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Transform {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3.ONE
+    pub visible: bool = true
+}
+
+pub fn Transform.point(t: Transform, point: math.Vec3) -> math.Vec3 {
+    t.at.add(t.turn.mul_vec3(point.mul(t.scale)))
+}
+
+pub fn Transform.normal(t: Transform, normal: math.Vec3) -> math.Vec3 {
+    t.turn.mul_vec3(normal.div(t.scale)).normalize_or_zero()
+}
+
+priv const REST: Transform = Transform {}
+
+pub struct Pose {
+    pub parts: [Transform; 26] = [
+        REST, REST, REST, REST, REST, REST, REST, REST,
+        REST, REST, REST, REST, REST, REST, REST, REST,
+        REST, REST, REST, REST, REST, REST, REST, REST,
+        REST, REST,
+    ]
+}
+
+pub fn Pose.waist(pose: Pose) -> math.Vec3 { pose.parts[BODY].at }
+
+pub fn Pose.grip(pose: Pose, hand: u64) -> math.Vec3 {
+    pose.parts[GLOVE + hand].point(v(0.0, -0.084, 0.0))
+}
+
+priv fn child(parent: Transform, at: math.Vec3, turn: math.Quat) -> Transform {
+    Transform { at: parent.point(at), turn: parent.turn.mul(turn), scale: parent.scale }
+}
+
+@derive(Copy)
+priv struct Gesture {
+    lift: f32 = 0.0
+    lean: f32 = 0.0
+    twist: f32 = 0.0
+    tilt: f32 = 0.0
+    nod: f32 = 0.0
+    stretch: f32 = 1.0
+    bounce: f32 = 0.0
+    breeze: f32 = 0.0
+    stride: f32 = 0.0
+    beat: f32 = 0.0
+    recoil: f32 = 0.0
+}
+
+priv fn gesture(p: Pattern, state: Motion) -> Gesture {
+    let t = state.seconds
+    let age = state.elapsed.max(0.0)
+    let offset: f32 = if p.pia { 0.0 } else { 1.25 }
+    let wave = (t * 3.2 + offset).sin()
+    let g = Gesture { breeze: 0.10 * (t * 5.0 + offset).sin(), beat: wave }
+    match state.action {
+        .Idle => {
+            g.lift = 1.7 * wave
+            g.stretch = 1.0 + wave * 0.015
+            g.tilt = 0.022 * (t * 2.0 + offset).sin()
+            g.nod = -0.04 + wave * 0.025
+            g.twist = (t * 1.9 + offset).sin() * 0.05
+        }
+        .Run => {
+            let phase = t * (if p.pia { 15.0 } else { 13.2 })
+            let stride = state.speed.clamp(0.0, 1.0)
+            g.stride = phase.sin() * stride
+            g.beat = phase.cos() * stride
+            g.lift = -13.0 + 17.0 * g.stride.abs()
+            g.stretch = 0.968 + 0.067 * g.stride.abs()
+            g.twist = 0.22 * g.stride
+            g.tilt = g.beat * 0.061
+            g.lean = 0.26 * stride
+            g.nod = -g.lean * 0.92 + 0.046 * (phase * 2.0).cos()
+            g.bounce = 0.17 * (phase * 2.0 - 0.8).sin()
+            g.breeze += 0.50 * stride
+        }
+        .Jump => {
+            let launch = (-age * 6.0).exp()
+            g.lean = 0.15
+            g.twist = -0.19
+            g.nod = -0.36
+            g.tilt = 0.085
+            g.stretch = 1.025 + 0.11 * launch
+            g.bounce = -0.17 - launch * 0.20
+            g.breeze += 0.38
+        }
+        .Fall => {
+            g.tilt = 0.09 * wave
+            g.lean = -0.08
+            g.nod = 0.29
+            g.stretch = 1.07
+            g.bounce = 0.44 + 0.15 * wave
+            g.breeze += 0.95
+        }
+        .Brace => {
+            g.lift = -58.0 + 2.0 * wave
+            g.lean = -0.31
+            g.twist = -0.13
+            g.nod = 0.37
+            g.stretch = 0.91
+            g.bounce = 0.045 * wave
+        }
+        .Hang => {
+            g.lean = -0.14
+            g.nod = -0.23
+            g.tilt = wave * 0.115
+            g.stretch = 1.065
+            g.bounce = -0.16 + 0.125 * wave
+        }
+        .Climb => {
+            g.stride = (t * 9.0 + offset).sin()
+            g.beat = (t * 9.0 + offset).cos()
+            g.tilt = g.stride * 0.13
+            g.twist = g.stride * 0.21
+            g.lift = 9.0 * g.beat
+            g.stretch = 1.0 + g.beat * 0.04
+            g.nod = -0.39
+            g.bounce = 0.10 * g.beat
+        }
+        .Land => {
+            let hit = (age / 0.085).min(1.0)
+            let recover = ((age - 0.085) / 0.26).clamp(0.0, 1.0)
+            g.recoil = hit * (1.0 - recover * recover * (3.0 - 2.0 * recover))
+            g.lift = -66.0 * g.recoil
+            g.lean = 0.34 * g.recoil
+            g.nod = 0.07 * g.recoil
+            g.stretch = 1.0 - g.recoil * 0.18
+            g.bounce = -0.31 * (age * 20.0).sin() * (-age * 5.0).exp()
+        }
+        .Celebrate => {
+            let hop = (t * 8.5 + offset).sin()
+            g.beat = hop
+            g.lift = hop.max(0.0) * 55.0 + hop.min(0.0) * 28.0
+            g.stretch = 1.0 + hop * 0.09
+            g.tilt = 0.13 * (t * 4.25 + offset).sin()
+            g.nod = -0.14
+            g.bounce = -0.22 * hop
+            g.breeze += 0.2
+        }
+    }
+    g
+}
+
+pub fn pose(who: Carrier, state: Motion) -> Pose {
+    let p = pattern(who)
+    let g = gesture(p, state)
+    let out = Pose {}
+    let width = 1.0 / g.stretch.sqrt()
+    let body = Transform {
+        at: v(0.0, p.waist + g.lift, 0.0),
+        turn: ry(g.twist).mul(rz(g.tilt)).mul(rx(g.lean)),
+        scale: v(width, g.stretch, width),
+    }
+    out.parts[BODY] = body
+    let gather: f32 = match state.action {
+        .Jump | .Climb => 0.53
+        .Run => 0.20 + 0.17 * g.stride.abs()
+        .Brace => 0.29
+        .Hang | .Fall => 0.28
+        .Land => 0.35 * g.recoil
+        .Celebrate => 0.16
+        .Idle => 0.0
+    }
+    out.parts[TAILS] = Transform {
+        at: body.at, turn: ry(g.twist * 0.4).mul(rx(-gather * 0.37)),
+        scale: v(1.0 + gather * 0.18, 1.0 - gather, 1.0 + gather * 0.52),
+    }
+    expression(mut out, p, state, g, body)
+    accessories(mut out, p, state, g, body)
+    for i in 0..2u64 {
+        let side = i.to_f32() * 2.0 - 1.0
+        step(mut out, p, state.action, g, i, side)
+        reach(mut out, p, state.action, g, i, side)
+    }
+    for joint in mut out.parts { joint.at = joint.at.scale(METRES) }
+    out
+}
+
+priv fn expression(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: Transform) {
+    let t = state.seconds
+    let yaw = state.look.clamp(-1.2, 1.2) - g.twist * 0.65
+    let head = child(body, v(0.0, p.neck, 3.0), ry(yaw).mul(rx(g.nod)).mul(rz(-g.tilt * 0.55)))
+    let size: f32 = if p.pia { 1.18 } else { 1.14 }
+    head.scale = v(size, size * (0.76 + 0.24 * g.stretch), size)
+    out.parts[HEAD] = head
+    let cock: f32 = if p.pia { 0.067 } else { -0.047 }
+    out.parts[HAT] = child(head, v(0.0, 49.0 + g.bounce * 5.0, -2.0), rz(cock).mul(rx(-0.068 + g.bounce * 0.12)))
+    let blink_time = if p.pia { (t + 0.73).rem_euclid(3.41) } else { (t + 1.82).rem_euclid(4.09) }
+    let blink = ((blink_time - 0.09).abs() / 0.084).min(1.0)
+    let squint = state.action == .Brace || state.action == .Land
+    let open = if squint { 0.71 } else { 1.0 }
+    let eyes = child(head, v(0.0, 2.0, 0.0), math.Quat.IDENTITY)
+    eyes.scale.y *= (blink * open).max(0.095)
+    let closed = blink < 0.24 || (state.action == .Celebrate && g.beat > 0.1)
+    out.parts[EYES] = Transform { visible: !closed, ..eyes }
+    out.parts[LIDS] = Transform { visible: closed, ..head }
+    let startled = state.action == .Fall || state.action == .Hang
+    let height: f32 = if startled { 26.0 } else if squint { 17.0 } else { 21.0 }
+    out.parts[BROWS] = child(head, v(0.0, height, 0.0), math.Quat.IDENTITY)
+    out.parts[SMILE] = Transform { visible: !startled, ..head }
+    out.parts[GASP] = Transform { visible: startled, ..head }
+    for i in 0..2u64 {
+        let side = i.to_f32() * 2.0 - 1.0
+        let lift = g.bounce + (t * 4.1 + side).sin() * 0.055
+        out.parts[BRAID + i] = child(head, v(side * 49.0, -35.0, -22.0), ry(side * g.breeze).mul(rz(side * lift)))
+    }
+}
+
+priv fn accessories(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: Transform) {
+    let side: f32 = if p.pia { 1.0 } else { -1.0 }
+    let trail = 0.08 * (state.seconds * 4.4).sin() - g.bounce
+    let bag_at = v(side * 36.0, -4.0, if p.pia { -87.0 } else { -76.0 })
+    let bag = child(body, bag_at, ry(std.f32.PI - side * 0.35).mul(rx(-0.19 + trail)).mul(rz(0.10 * side)))
+    out.parts[BAG] = bag
+    let letter = child(bag, v(-4.0, 20.0, 1.0), rz(0.23))
+    out.parts[LETTER] = Transform { visible: state.letter, ..letter }
+    let flutter = (state.seconds * 7.3).sin() * 0.10
+    let turn = ry(g.breeze * 0.60).mul(rx(g.breeze * 0.65 + flutter)).mul(rz(0.10 * g.beat))
+    out.parts[SCARF] = child(body, v(24.0, p.shoulder + 28.0, -36.0), turn)
+}
+
+/// Solve a two-link chain in the plane selected by the pole. Only a genuinely
+/// out-of-reach target stretches the limb. This keeps planted soles still.
+priv fn joint(a: math.Vec3, b: math.Vec3, pole: math.Vec3, upper: f32, lower: f32) -> math.Vec3 {
+    let span = b.sub(a)
+    let distance = span.length().max(0.001)
+    let axis = span.scale(1.0 / distance)
+    let bend = pole.sub(axis.scale(pole.dot(axis))).normalize_or_zero()
+    let along = (distance * distance + upper * upper - lower * lower) / (2.0 * distance)
+    let outside = distance > upper + lower
+    let radius = if outside { 0.0 } else { (upper * upper - along * along).max(0.0).sqrt() }
+    a.add(axis.scale(along)).add(bend.scale(radius))
+}
+
+priv fn link(a: math.Vec3, b: math.Vec3, length: f32) -> Transform {
+    let span = b.sub(a)
+    let turn = math.Quat.from_rotation_arc(math.Vec3.NEG_Y, span.normalize_or_zero())
+    Transform { at: a, turn, scale: v(1.0, span.length() / length, 1.0) }
+}
+
+priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side: f32) {
+    let hip = v(side * 37.0, p.waist + g.lift - HIP_DROP, 0.0)
+    let length = leg_length(p)
+    let ankle = v(side * 46.0, ANKLE, 0.0)
+    let toe: f32 = 0.0
+    match action {
+        .Idle => ankle.z = side * 6.0
+        .Run => {
+            let back = (-side * g.beat).max(0.0)
+            ankle.z = length * 1.06 * side * g.stride
+            ankle.y += length * (back * back * 0.86 + g.stride.abs() * 0.31)
+            toe = 0.95 * back - 0.34 * side * g.stride
+        }
+        .Jump => {
+            ankle.y += length * (0.66 + side * 0.29)
+            ankle.z = length * (side * 1.24 - 0.16)
+            toe = 0.45 - side * 0.52
+        }
+        .Fall => {
+            ankle.x *= 1.5
+            ankle.z = length * side * 0.50
+            ankle.y += length * (0.24 - 0.15 * side)
+            toe = 0.42 - 0.3 * side
+        }
+        .Brace => {
+            ankle.x = side * 89.0
+            ankle.z = side * 69.0
+        }
+        .Hang => {
+            ankle.x *= 1.18
+            ankle.z = length * (side * 0.54 + 0.22 * g.beat)
+            ankle.y += length * (0.28 + side * 0.14)
+            toe = 0.58
+        }
+        .Climb => {
+            let up = (1.0 + side * g.stride) * 0.5
+            ankle.y += length * (0.19 + up)
+            ankle.z = length * (0.56 * up - 0.20)
+            toe = 0.39 - 0.30 * up
+        }
+        .Land => ankle.x += side * 21.0 * g.recoil
+        .Celebrate => {
+            ankle.y += g.lift.max(0.0) * (1.25 + 0.20 * side)
+            ankle.z = -g.lift.max(0.0) * (0.85 + side * 0.5)
+            toe = g.beat.max(0.0) * 0.61
+        }
+    }
+    let pole = v(side * 0.25, 0.0, 1.0)
+    let knee = joint(hip, ankle, pole, length, length)
+    out.parts[THIGH + i] = link(hip, knee, length)
+    out.parts[SHIN + i] = link(knee, ankle, length)
+    out.parts[BOOT + i] = Transform { at: ankle, turn: ry(side * 0.18).mul(rx(toe)) }
+}
+
+priv fn reach(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side: f32) {
+    let body = out.parts[BODY]
+    let shoulder = if p.pia {
+        body.point(v(side * 64.0, p.shoulder - 18.0, 0.0))
+    } else {
+        body.point(v(side * 68.0, p.shoulder - 6.0, 0.0))
+    }
+    let reach = p.upper_arm + p.forearm
+    let lift: f32 = 0.0
+    let spread: f32 = 0.24 + 0.03 * g.beat
+    let elbow: f32 = 0.19
+    let wrist = math.Vec3.ZERO
+    let aiming = action == .Brace || action == .Hang || action == .Climb
+    match action {
+        .Idle => lift = 0.10 + side * 0.04 * g.beat
+        .Run => {
+            lift = 0.46 + side * g.stride * 1.07
+            elbow = 1.19
+            spread = 0.29
+        }
+        .Jump => {
+            spread = 1.17 + side * 0.74
+            lift = 0.58 * side - 0.35
+            elbow = 0.27
+        }
+        .Fall => {
+            spread = 1.65 + 0.23 * side + 0.17 * g.beat
+            elbow = 0.39
+        }
+        .Brace => wrist = v(side * 35.0, shoulder.y - side * 13.0, shoulder.z + reach * 0.91)
+        .Hang => wrist = v(side * 82.0, shoulder.y + reach * 0.76, shoulder.z + reach * 0.60)
+        .Climb => {
+            let high = side * g.stride
+            wrist = v(side * 79.0, shoulder.y + reach * (0.43 + 0.33 * high), shoulder.z + reach * 0.61)
+        }
+        .Land => {
+            spread += 0.92 * g.recoil
+            lift = -0.29 * g.recoil
+        }
+        .Celebrate => {
+            spread = 2.24 + g.beat * 0.32
+            elbow = 0.39 + side * 0.21 * g.beat
+        }
+    }
+    if aiming {
+        let pole = body.normal(v(side, -0.35, -0.23))
+        let hinge = joint(shoulder, wrist, pole, p.upper_arm, p.forearm)
+        out.parts[SLEEVE + i] = link(shoulder, hinge, p.upper_arm)
+        out.parts[CUFF + i] = link(hinge, wrist, p.forearm)
+        let hand_turn = math.Quat.from_rotation_arc(math.Vec3.NEG_Y, wrist.sub(shoulder).normalize_or_zero())
+        out.parts[GLOVE + i] = Transform { at: wrist, turn: hand_turn }
+    } else {
+        let turn = body.turn.mul(rx(lift)).mul(rz(side * spread))
+        let arm = Transform { at: shoulder, turn }
+        let lower = child(arm, v(0.0, -p.upper_arm, 0.0), rx(-elbow))
+        out.parts[SLEEVE + i] = arm
+        out.parts[CUFF + i] = lower
+        out.parts[GLOVE + i] = child(lower, v(0.0, -p.forearm, 0.0), rz(-side * 0.11))
+    }
+}

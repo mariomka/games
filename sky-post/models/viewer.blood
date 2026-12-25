@@ -1,0 +1,255 @@
+/// A turntable and contact sheets. The only file here coupled to the Metal host.
+namespace sky_post.models.viewer
+
+@derive(Copy)
+priv struct Batch {
+    mesh: u32
+    part: u64
+    ink: u64
+    color: math.Vec3
+}
+
+priv struct Asset {
+    batches: Vec<Batch> = []
+}
+
+priv struct Gallery {
+    pia: Asset
+    olmo: Asset
+    shadow: u32
+    cord: u32
+}
+
+priv const SHEETS: [str; 10] = [
+    "01-couriers", "02-turnaround", "03-faces", "04-satchels", "05-run",
+    "06-jump-fall", "07-brace-hang", "08-climb-land", "09-celebrate", "10-blink",
+]
+
+priv fn upload(model: sky_post.models.Model, name: str) -> Asset needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
+    let asset = Asset {}
+    for surface in model.surfaces {
+        let vertices: Vec<engine.mesh.Vertex> = []
+        for vertex in surface.vertices {
+            vertices.push(engine.mesh.Vertex {
+                position: engine.mesh.lanes(vertex.position, 1.0), normal: engine.mesh.lanes(vertex.normal, 0.0),
+            })
+        }
+        let mesh = engine.Host.upload(engine.mesh.Mesh { vertices, indices: surface.indices.clone() })?
+        asset.batches.push(Batch { mesh, part: surface.part, ink: surface.ink, color: sky_post.models.rgb(surface.color) })
+    }
+    std.sys.Stdio.eprintln("$name   ${model.vertex_count()} vertices   ${asset.batches.len()} batches")
+    asset
+}
+
+priv fn put(mut scene: engine.render.Scene, asset: Asset, pose: sky_post.models.Pose,
+            at: math.Vec3, yaw: f32, scale: f32, group: u64) {
+    let turn = math.Quat.from_rotation_y(yaw)
+    for batch in asset.batches {
+        let part = pose.parts[batch.part]
+        if !part.visible { continue }
+        let position = at.add(turn.mul_vec3(part.at.scale(scale)))
+        let instance = engine.render.Instance.at(position, turn.mul(part.turn), part.scale.scale(scale), batch.color, group + batch.ink)
+        scene.add(batch.mesh, instance)
+    }
+}
+
+priv fn show(mut scene: engine.render.Scene, gallery: Gallery, who: sky_post.models.Carrier, motion: sky_post.models.Motion,
+             x: f32, yaw: f32, group: u64) {
+    let pose = sky_post.models.pose(who, motion)
+    let at = math.Vec3.new(x, 0.0, 0.0)
+    let shadow = engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.new(0.69, 0.004, 0.49),
+        sky_post.models.rgb(0xc8b5ae), engine.render.NO_OUTLINE)
+    scene.add(gallery.shadow, shadow)
+    if motion.action == .Brace {
+        let turn = math.Quat.from_rotation_y(yaw)
+        let waist = at.add(turn.mul_vec3(pose.waist()))
+        let hand = at.add(turn.mul_vec3(pose.grip(0).lerp(pose.grip(1), 0.5)))
+        line(mut scene, gallery.cord, waist, hand)
+        line(mut scene, gallery.cord, hand, hand.add(turn.mul_vec3(math.Vec3.new(0.0, 0.17, 0.55))))
+    }
+    match who {
+        .Pia => put(mut scene, gallery.pia, pose, at, yaw, 1.0, group)
+        .Olmo => put(mut scene, gallery.olmo, pose, at, yaw, 1.0, group)
+    }
+}
+
+priv fn line(mut scene: engine.render.Scene, mesh: u32, a: math.Vec3, b: math.Vec3) {
+    let span = b.sub(a)
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, span.normalize_or_zero())
+    let size = math.Vec3.new(0.054, span.length() + 0.018, 0.054)
+    scene.add(mesh, engine.render.Instance.at(a.lerp(b, 0.5), turn, size, sky_post.models.rgb(0xffca42), 96))
+}
+
+@derive(Copy)
+priv struct Camera {
+    height: f32 = 2.35
+    target: f32 = 0.96
+    pitch: f32 = 0.10
+}
+
+priv fn frame(camera: Camera, snapshot: engine.input.Snapshot) -> engine.render.Frame {
+    let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
+    let half = camera.height * 0.5
+    let center = math.Vec3.new(0.0, camera.target, 0.0)
+    let eye = center.add(math.Vec3.new(0.0, camera.pitch.sin(), camera.pitch.cos()).scale(30.0))
+    let view = math.Mat4.look_at_rh(eye, center, math.Vec3.Y)
+    let projection = math.Mat4.orthographic_rh_zo(-half * aspect, half * aspect, -half, half, 0.1, 100.0)
+    let off = std.simd.f32x4.from_array([0.0, -100.0, 0.0, 0.0])
+    engine.render.Frame {
+        view_projection: engine.render.columns(projection.mul(view)),
+        light: engine.mesh.lanes(math.Vec3.new(-0.49, 0.68, 0.82).normalize_or_zero(), 0.0),
+        outline_color: engine.mesh.lanes(sky_post.models.rgb(0x241d35), 1.0),
+        sky_top: engine.mesh.lanes(sky_post.models.rgb(0xffefd7), 1.0),
+        sky_horizon: engine.mesh.lanes(sky_post.models.rgb(0xfff8ea), 1.0),
+        viewport: std.simd.f32x4.from_array([snapshot.width.to_f32(), snapshot.height.to_f32(), 2.1, 260.0]),
+        shadows: [off, off],
+    }
+}
+
+priv fn sheet(mut scene: engine.render.Scene, gallery: Gallery, page: u64, time: f32, yaw: f32) -> Camera {
+    let camera = Camera {}
+    let left = sky_post.models.Motion { seconds: time }
+    let right = sky_post.models.Motion { seconds: time }
+    let separation: f32 = 0.72
+    let a: f32 = 0.25
+    let b: f32 = -0.25
+    match page {
+        1 => {
+            for i in 0..3u64 {
+                let x = i.to_f32() * 0.96
+                let turn = yaw - i.to_f32() * std.f32.HALF_PI
+                show(mut scene, gallery, .Pia, left, x - 2.48, turn, i * 32 + 2)
+                show(mut scene, gallery, .Olmo, right, x + 0.56, turn, i * 32 + 98)
+            }
+            return Camera { height: 3.42, pitch: 0.015 }
+        }
+        2 | 9 => {
+            camera = Camera { target: 1.54, height: 1.08, pitch: 0.012 }
+            separation = 0.44
+            a = 0.01
+            b = -0.025
+            if page == 9 {
+                left.seconds = 2.77
+                right.seconds = 2.36
+            }
+        }
+        3 => {
+            a = 3.36
+            b = 2.88
+            right.letter = true
+            camera.pitch = 0.21
+        }
+        4 => {
+            left.action = .Run
+            right.action = .Run
+            right.seconds += 0.19
+            a = 1.22
+            b = 2.10
+            camera.pitch = 0.25
+        }
+        5 => {
+            left.action = .Jump
+            right.action = .Fall
+            left.elapsed = 0.13
+            a = 1.08
+            b = -0.55
+        }
+        6 => {
+            left.action = .Brace
+            right.action = .Hang
+            a = 0.97
+            b = -0.87
+        }
+        7 => {
+            left.action = .Climb
+            right.action = .Land
+            right.elapsed = 0.085
+            a = 1.08
+            b = -0.73
+        }
+        8 => {
+            left.action = .Celebrate
+            right.action = .Celebrate
+            left.seconds += 0.38
+            right.seconds += 0.38
+            camera.height = 2.66
+            camera.target = 1.13
+        }
+        _ => ()
+    }
+    show(mut scene, gallery, .Pia, left, -separation, a + yaw, 2)
+    show(mut scene, gallery, .Olmo, right, separation, b + yaw, 34)
+    camera
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let save = args.len() == 2 && args[0] == "--shots"
+    let invalid = !args.is_empty() && !save
+    if invalid {
+        std.sys.Stdio.eprintln("usage: sky-models [--shots EXISTING_DIRECTORY]")
+        return 2
+    }
+    provide { engine.MacHost, engine.Host.Mac } {
+        try {
+            view(if save { args[1].clone() } else { "" })?
+            0
+        } catch {
+            engine.HostError { message } => {
+                std.sys.Stdio.eprintln("sky-models: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
+    engine.Host.open("Sky Post    /    A D turn    W S tilt    arrows browse    space pause    Esc close", engine.WindowSize { width: 1600, height: 900 })?
+    let gallery = Gallery {
+        pia: upload(sky_post.models.carrier(.Pia), "Pia")?,
+        olmo: upload(sky_post.models.carrier(.Olmo), "Olmo")?,
+        shadow: engine.Host.upload(engine.mesh.unit_cylinder(48))?,
+        cord: engine.Host.upload(engine.mesh.unit_cylinder(12))?,
+    }
+    let scene = engine.render.Scene.new()
+    let save = !directory.is_empty()
+    let page: u64 = 0
+    let yaw: f32 = 0.0
+    let pitch: f32 = 0.0
+    let time: f32 = 0.53
+    let held = false
+    let paused = save
+    let last = std.perf.now_ns()
+    loop {
+        let input = engine.Host.poll()
+        let quit = input.close_requested != 0 || input.is_down(engine.input.KEY_ESCAPE)
+        if quit { break }
+        let now = std.perf.now_ns()
+        let dt = ((now - last).to_f32() * 0.000000001).min(0.05)
+        last = now
+        if !save {
+            let keys = engine.input.LEFT_HAND
+            if input.is_down(keys.left) { yaw -= dt * 1.7 }
+            if input.is_down(keys.right) { yaw += dt * 1.7 }
+            if input.is_down(keys.up) { pitch = (pitch + dt).min(0.93) }
+            if input.is_down(keys.down) { pitch = (pitch - dt).max(-0.68) }
+            let next = input.is_down(engine.input.RIGHT_HAND.right)
+            let previous = input.is_down(engine.input.RIGHT_HAND.left)
+            let pause = input.is_down(keys.jump)
+            if !held && next { page = (page + 1) % SHEETS.len() }
+            if !held && previous { page = (page + SHEETS.len() - 1) % SHEETS.len() }
+            if !held && pause { paused = !paused }
+            held = next || previous || pause
+        }
+        if !paused { time += dt }
+        scene.clear()
+        let camera = sheet(mut scene, gallery, page, time, yaw)
+        camera.pitch += pitch
+        if save { engine.Host.save_next("$directory/${SHEETS[page]}.png") }
+        let _ = engine.Host.draw(frame(camera, input), scene)?
+        if save {
+            page += 1
+            if page == SHEETS.len() { break }
+        }
+    }
+}
