@@ -1,0 +1,103 @@
+/// One person at the keyboard or a controller. They move one carrier, the companion moves the
+/// other, and anyone who picks up a second device takes over from the companion.
+namespace sky_post.solo
+
+/// The companion takes over again after this long without input from the second player.
+const GUEST_SECONDS: f32 = 12.0
+
+pub struct Solo {
+    /// The carrier the person moves.
+    pub hero: u64
+    pub companion: sky_post.companion.Companion
+    /// What the person plays with. The first thing touched decides.
+    pub device: Option<engine.input.Source> = .None
+    /// What a second player plays with, while there is one.
+    pub guest: Option<engine.input.Source> = .None
+    guest_idle: f32 = 0.0
+    call_was_held: bool = false
+    swap_was_held: bool = false
+}
+
+pub fn Solo.new(hero: u64) -> Solo { Solo { hero, companion: sky_post.companion.Companion { seat: 1 - hero } } }
+
+/// What the people hold, by carrier. Returns also whether they have just changed places.
+pub fn Solo.read(mut solo: Solo, snapshot: engine.input.Snapshot, dt: f32) -> ([engine.input.Intent; 2], bool) {
+    solo.drop_unplugged(snapshot)
+    solo.guest_idle += dt
+    for source in engine.input.sources(snapshot) {
+        if !is_touched(snapshot, source) { continue }
+        if solo.device.is_none() { solo.device = .Some(source) }
+        if solo.device == .Some(source) { continue }
+        let may_join = solo.guest.is_none() || solo.guest == .Some(source)
+        if may_join {
+            solo.guest = .Some(source)
+            solo.guest_idle = 0.0
+        }
+    }
+    if solo.guest.is_some() && solo.guest_idle > GUEST_SECONDS { solo.release() }
+    let has_swapped = solo.press(snapshot)
+    let held: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+    if solo.device is .Some(source) { held[solo.hero] = engine.input.intent_from(snapshot, source) }
+    if solo.guest is .Some(source) { held[1 - solo.hero] = engine.input.intent_from(snapshot, source) }
+    (held, has_swapped)
+}
+
+/// The pause gives the second carrier back to the companion. Whatever moves the menu is what the
+/// person goes on playing with, so they can change devices there.
+pub fn Solo.pause(mut solo: Solo, snapshot: engine.input.Snapshot) {
+    solo.release()
+    for source in engine.input.sources(snapshot) { if is_touched(snapshot, source) { solo.device = .Some(source) } }
+}
+
+/// Forgets what the companion was doing, for a world that is not the one it knew.
+pub fn Solo.restart(mut solo: Solo) { solo.companion = sky_post.companion.Companion { seat: 1 - solo.hero } }
+
+/// Fills in what the companion presses, unless a second player moves that carrier.
+pub fn Solo.complete(mut solo: Solo, mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    if solo.guest.is_some() { return }
+    intents[1 - solo.hero] = solo.companion.play(mut world, intents[solo.hero])
+}
+
+priv fn Solo.release(mut solo: Solo) {
+    if solo.guest.is_none() { return }
+    solo.guest = .None
+    solo.restart()
+}
+
+priv fn Solo.drop_unplugged(mut solo: Solo, snapshot: engine.input.Snapshot) {
+    let plugged = engine.input.sources(snapshot)
+    let has_device = false
+    let has_guest = false
+    for source in plugged {
+        if solo.device == .Some(source) { has_device = true }
+        if solo.guest == .Some(source) { has_guest = true }
+    }
+    if !has_device { solo.device = .None }
+    if !has_guest { solo.release() }
+}
+
+/// Calls the companion or changes places with it. Only new presses count.
+priv fn Solo.press(mut solo: Solo, snapshot: engine.input.Snapshot) -> bool {
+    let call = snapshot.is_down(engine.input.KEY_E) || is_clicked(snapshot, engine.input.PAD_LEFT_CLICK)
+    let swap = snapshot.is_down(engine.input.KEY_Q) || is_clicked(snapshot, engine.input.PAD_RIGHT_CLICK)
+    let is_calling = call && !solo.call_was_held
+    let is_swapping = swap && !solo.swap_was_held
+    solo.call_was_held = call
+    solo.swap_was_held = swap
+    if is_swapping {
+        solo.hero = 1 - solo.hero
+        solo.restart()
+    }
+    if is_calling { solo.companion.call() }
+    is_swapping
+}
+
+priv fn is_clicked(snapshot: engine.input.Snapshot, button: u32) -> bool {
+    for p in 0..snapshot.pad_count.to_u64() { if (snapshot.pads[p].buttons & button) != 0 { return true } }
+    false
+}
+
+/// Whether someone moves a carrier with it right now. Menu buttons and clicks do not count.
+priv fn is_touched(snapshot: engine.input.Snapshot, source: engine.input.Source) -> bool {
+    engine.input.intent_from(snapshot, source) != engine.input.Intent {}
+}

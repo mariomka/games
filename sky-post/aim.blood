@@ -1,0 +1,80 @@
+/// Whether a carrier in the air is about to come down on the partner's head, so that it shows
+/// before it happens. Pure.
+namespace sky_post.aim
+
+/// How far off the middle of the head still counts as coming down on it.
+const REACH: f32 = 0.95
+/// This close they come down on it without meaning to.
+const OVERHEAD: f32 = 0.5
+/// Nobody aims at a head while still going up faster than this, in m/s.
+const RISING: f32 = 4.0
+/// How far above the head the partner puts their hands up.
+const READY: f32 = 1.3
+
+@derive(Copy)
+pub struct Aim {
+    /// The top of the partner's head.
+    pub at: math.Vec3
+    /// How far the soles are above it.
+    pub height: f32
+}
+
+/// Where carrier `i` can come down on the partner, if they can. They may stop running at any time,
+/// so anywhere between straight down and the full jump counts.
+pub fn aim(crew: sky_post.crew.Crew, i: u64) -> Option<Aim> {
+    let top = crew.bodies[i]
+    let base = crew.bodies[1 - i]
+    let is_free = !top.grounded && base.grounded && !crew.carriers[i].hanging && !crew.carriers[i].mantling()
+    if !is_free || top.velocity.y > RISING { return .None }
+    let half = sky_post.tuning.CARRIER.half_height()
+    let gap = top.center.sub(base.center)
+    let gravity = sky_post.crew.TUNING.gravity
+    let height = gap.y - half * 2.0
+    let target = Aim { at: base.center.add(math.Vec3.new(0.0, half, 0.0)), height: height.max(0.0) }
+    // Keep the preview through a guided landing on the rounded side of the cap.
+    if crew.carriers[i].landing_on_partner { return .Some(target) }
+    let room = top.velocity.y * top.velocity.y + 2.0 * gravity * height
+    let falls_past = room < 0.0 || height < -sky_post.tuning.STEP_HEIGHT || (height < 0.0 && top.velocity.y < 0.0)
+    if falls_past { return .None }
+    let seconds = (top.velocity.y + room.sqrt()) / gravity
+    let start = math.Vec2.new(gap.x, gap.z)
+    let motion = math.Vec2.new(top.velocity.x - base.velocity.x, top.velocity.z - base.velocity.z).scale(seconds)
+    let long = motion.dot(motion)
+    let share = if long > 0.0001 { (-start.dot(motion) / long).clamp(0.0, 1.0) } else { 0.0 }
+    let nearest = start.add(motion.scale(share)).length()
+    let is_meant = crew.carriers[i].heads_for_partner || sky_post.partner.is_nearing(top, base) || nearest < OVERHEAD
+    if nearest > REACH || !is_meant { return .None }
+    .Some(target)
+}
+
+/// Whether the partner of carrier `i` should put their hands up for them now.
+pub fn is_coming(crew: sky_post.crew.Crew, i: u64) -> bool {
+    if aim(crew, i) is .Some(aim) { return aim.height < READY && crew.bodies[i].velocity.y < 0.5 }
+    false
+}
+
+/// How far down it looks for ground.
+const DEEPEST: f32 = 9.0
+
+/// The height of whatever lies straight below `feet`, if anything does.
+pub fn ground_below(world: sky_post.world.World, feet: math.Vec3) -> Option<f32> {
+    let top = feet.y - DEEPEST
+    let has_ground = false
+    for solid in world.solids {
+        if !is_over(feet, solid) || solid.max.y < top { continue }
+        top = solid.max.y
+        has_ground = true
+    }
+    for box in world.cargo.boxes {
+        let solid = box.solid()
+        if !is_over(feet, solid) || solid.max.y < top { continue }
+        top = solid.max.y
+        has_ground = true
+    }
+    if has_ground { .Some(top) } else { .None }
+}
+
+priv fn is_over(feet: math.Vec3, solid: math.Aabb) -> bool {
+    let is_inside = feet.x >= solid.min.x && feet.x <= solid.max.x && feet.z >= solid.min.z && feet.z <= solid.max.z
+    is_inside && solid.max.y <= feet.y + 0.12
+}

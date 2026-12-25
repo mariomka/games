@@ -39,6 +39,12 @@ play *args: build
 reel dir: build
     sh tools/reel.sh {{ dir }}
 
+# A scripted person next to the solo companion, as text: just rehearse pia upper slow 200 260
+rehearse *args:
+    mkdir -p build
+    blood build sky_post.rehearsal.main -o build/rehearsal
+    ./build/rehearsal {{ args }}
+
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build
     ./build/sandbox {{ args }}

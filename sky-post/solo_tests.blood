@@ -1,0 +1,129 @@
+namespace sky_post.solo
+
+const FRAME: f64 = 1.0 / 60.0
+const STILL: engine.input.Snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+
+priv fn pressing(key: u64) -> engine.input.Snapshot {
+    let snapshot = STILL
+    snapshot.keys[key / 64] = 1 << (key % 64)
+    snapshot
+}
+
+priv fn holding(mut session: sky_post.session.Session, snapshot: engine.input.Snapshot, seconds: f32) {
+    for _ in 0..(seconds * 60.0).to_u64() { session.advance(snapshot, FRAME) }
+}
+
+priv fn alone(hero: u64, x: f32) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.play_as(.Some(hero))
+    session.visit(x)
+    session.advance(STILL, FRAME)
+    session
+}
+
+priv fn has_guest(session: sky_post.session.Session) -> bool { if session.solo is .Some(solo) { solo.guest.is_some() } else { false } }
+
+priv fn hero_of(session: sky_post.session.Session) -> u64 { if session.solo is .Some(solo) { solo.hero } else { 2 } }
+
+test "either half of the keyboard moves the chosen carrier, and the companion follows" {
+    for hero in [0u64, 1] {
+        for keys in [engine.input.LEFT_HAND, engine.input.RIGHT_HAND] {
+            let session = alone(hero, 80.0)
+            let from = session.world.crew.bodies[hero].center.x
+            holding(mut session, pressing(keys.right), 1.4)
+            assert session.world.crew.bodies[hero].center.x > from + 6.0
+            assert session.world.crew.bodies[1 - hero].center.x > from + 2.0
+            assert !has_guest(session)
+        }
+    }
+}
+
+test "a second player takes over the companion, which comes back once they stop" {
+    let session = alone(0, 80.0)
+    holding(mut session, pressing(engine.input.LEFT_HAND.right), 0.2)
+    let from = session.world.crew.bodies[1].center.x
+    holding(mut session, pressing(engine.input.RIGHT_HAND.left), 0.25)
+    assert has_guest(session)
+    assert session.world.crew.bodies[1].center.x < from - 0.5
+    let left = session.world.crew.bodies[1].center.x
+    holding(mut session, STILL, GUEST_SECONDS - 1.0)
+    assert has_guest(session) && (session.world.crew.bodies[1].center.x - left).abs() < 0.8
+    holding(mut session, STILL, 1.5)
+    assert !has_guest(session)
+}
+
+test "the pause gives the companion back, and the device that ends it plays on" {
+    let session = alone(0, 80.0)
+    holding(mut session, pressing(engine.input.LEFT_HAND.right), 0.2)
+    holding(mut session, pressing(engine.input.RIGHT_HAND.left), 0.2)
+    assert has_guest(session)
+    holding(mut session, pressing(engine.input.KEY_ESCAPE), 0.1)
+    holding(mut session, STILL, 0.1)
+    assert !has_guest(session)
+    holding(mut session, pressing(engine.input.RIGHT_HAND.jump), 0.1)
+    holding(mut session, STILL, 0.1)
+    assert !session.menu.is_open()
+    let from = session.world.crew.bodies[0].center.x
+    holding(mut session, pressing(engine.input.RIGHT_HAND.right), 0.5)
+    assert session.world.crew.bodies[0].center.x > from + 1.5 && !has_guest(session)
+}
+
+test "changing places swaps who the person moves, once a press" {
+    let session = alone(0, 80.0)
+    holding(mut session, pressing(engine.input.LEFT_HAND.right), 0.1)
+    holding(mut session, pressing(engine.input.KEY_Q), 0.5)
+    assert hero_of(session) == 1
+    holding(mut session, STILL, 0.3)
+    let from = session.world.crew.bodies[1].center.x
+    holding(mut session, pressing(engine.input.LEFT_HAND.right), 0.6)
+    assert session.world.crew.bodies[1].center.x > from + 2.0 && !has_guest(session)
+}
+
+test "a call brings the companion closer than it stands by itself" {
+    let session = alone(0, 80.0)
+    holding(mut session, pressing(engine.input.LEFT_HAND.right), 1.0)
+    holding(mut session, STILL, 1.5)
+    let before = session.world.crew.bodies[0].center.distance(session.world.crew.bodies[1].center)
+    holding(mut session, pressing(engine.input.KEY_E), 0.1)
+    holding(mut session, STILL, 1.2)
+    let after = session.world.crew.bodies[0].center.distance(session.world.crew.bodies[1].center)
+    assert after < 1.5 && after < before
+}
+
+test "two players never notice the keys of a game alone" {
+    let session = sky_post.session.Session.new(false)
+    session.visit(80.0)
+    holding(mut session, STILL, 0.3)
+    let places: [math.Vec3; 2] = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+    holding(mut session, pressing(engine.input.KEY_Q), 0.3)
+    holding(mut session, pressing(engine.input.KEY_E), 0.3)
+    assert session.solo.is_none()
+    for i in 0..2u64 { assert session.world.crew.bodies[i].center.distance(places[i]) < 0.05 }
+}
+
+test "the solo demo delivers with either carrier, and passes every picture on the way" {
+    for hero in [0u64, 1] {
+        let session = sky_post.session.Session.new(true)
+        session.play_as(.Some(hero))
+        session.show_solo(hero)
+        let shot: u64 = 0
+        while shot < sky_post.shots.COUNT && session.world.seconds < 300.0 {
+            session.advance(STILL, FRAME)
+            if sky_post.shots.is_due(shot, session) { shot += 1 }
+        }
+        assert session.world.delivered && shot == sky_post.shots.COUNT
+    }
+}
+
+test "a called companion shows at once that it heard, once for each press" {
+    let session = alone(0, 80.0)
+    holding(mut session, STILL, 1.0)
+    let _ = session.take_moments()
+    holding(mut session, pressing(engine.input.KEY_E), 0.5)
+    assert session.actors[1].answering > 0.0
+    let heard: u64 = 0
+    for moment in session.take_moments() { if moment == .Heard(1) { heard += 1 } }
+    assert heard == 1
+    holding(mut session, STILL, 1.0)
+    assert session.actors[1].answering == 0.0
+}

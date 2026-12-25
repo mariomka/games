@@ -159,6 +159,7 @@ pub struct Shown {
     pub letters: u64
     pub stamps: u64
     pub pads: [bool; 2]
+    pub voice: Option<Voice>
     pub can_restart: bool
     pub menu: sky_post.menu.Menu
     /// All that was ever found, for the pages of the menu.
@@ -187,6 +188,8 @@ pub enum Hint {
     LetGo
     Follow
     Boost
+    /// On the partner's head already.
+    Higher
     PullUp
     Again
     Crumble
@@ -208,6 +211,8 @@ pub enum Hint {
     Summit
     Deliver
     Pipe
+    /// The two keys of a game alone.
+    Company
     /// Said once, going on with a game from an older version.
     Rebuilt
     /// A sign one of them stands before, and the bench both sit on.
@@ -228,7 +233,38 @@ pub fn raised_top(session: sky_post.session.Session) -> f32 {
 
 pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
-    Shown { main: main(session), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, can_restart: world.can_restart(), menu: session.menu.at_rest(), found: session.progress }
+    Shown { main: main(session), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, voice: voice(session), can_restart: world.can_restart(), menu: session.menu.at_rest(), found: session.progress }
+}
+
+/// How to speak to someone who plays alone.
+@derive(Copy, Eq)
+pub struct Voice {
+    pub hero: u64
+    pub device: engine.input.Source
+    /// Whether they are the one who holds, stands above or has got across, where the advice asks.
+    pub has_hold: bool
+}
+
+priv fn voice(session: sky_post.session.Session) -> Option<Voice> {
+    let .Some(solo) = session.solo else { return .None }
+    let me = session.world.crew.bodies[solo.hero]
+    let you = session.world.crew.bodies[1 - solo.hero]
+    let has_hold = match session.tip {
+        .LetGo => me.grounded
+        .Launch => me.center.y > you.center.y
+        .PullUp => me.center.y > you.center.y
+        .Higher => me.center.y < you.center.y
+        .Follow => me.center.x > you.center.x
+        _ => false
+    }
+    let first: engine.input.Source = if session.uses_pad[0] || session.uses_pad[1] { .Pad(0) } else { .LeftHand }
+    // Which controller it is makes no difference to the words.
+    let device: engine.input.Source = match solo.device ?? first {
+        .Pad(_) => .Pad(0)
+        .LeftHand => .LeftHand
+        .RightHand => .RightHand
+    }
+    .Some(Voice { hero: solo.hero, device, has_hold })
 }
 
 priv fn banner_of(session: sky_post.session.Session) -> Option<u64> {
@@ -293,6 +329,10 @@ pub fn hint(world: sky_post.world.World) -> Hint {
         if sign_at(body.center) is .Some(sign) { return .Sign(sign) }
         if body.center.distance(sky_post.props.HOUSE) < HOUSE_SEEN { return .Home }
     }
+    // The great lamp only wants someone up there.
+    let is_at_lamp = world.crew.bodies[0].center.x > 384.0 && world.crew.bodies[0].center.x < 394.0
+    let is_stacked = sky_post.partner.on_shoulders(world.crew.bodies[0], world.crew.bodies[1]) || sky_post.partner.on_shoulders(world.crew.bodies[1], world.crew.bodies[0])
+    if is_stacked && !is_at_lamp { return .Higher }
     let lesson = lesson(world)
     if lesson != .None { return lesson }
     for body in world.crew.bodies { for pipe in sky_post.level.PIPES { if body.center.distance(pipe) < PIPE_SEEN { return .Pipe } } }
@@ -397,12 +437,68 @@ priv fn keys(left: str, right: str, button: str, pads: [bool; 2]) -> str {
     "[0:$first] [1:$second]"
 }
 
-priv fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
+/// The key of whoever plays alone, in the colour of their carrier.
+priv fn Voice.key(voice: Voice, left: str, right: str, button: str) -> str {
+    let key = match voice.device {
+        .LeftHand => left
+        .RightHand => right
+        .Pad(_) => button
+    }
+    "[${voice.hero}:$key]"
+}
+
+/// Advice for one person. Nothing here means that the common words will do.
+pub fn Hint.solo_text(hint: Hint, voice: Voice) -> Option<str> {
+    let jump = voice.key("Espacio", "Intro", "@a")
+    let brace = voice.key("⇧ izq", "⇧ der", "@b")
+    let run = voice.key("W A S D", "↑ ← ↓ →", "@stick")
+    let call = voice.key("E", "E", "@left")
+    let swap = voice.key("Q", "Q", "@right")
+    let other = if voice.hero == 0 { "Olmo" } else { "Pía" }
+    let has_hold = voice.has_hold
+    let text = match hint {
+        .Move => "$run  moverse     $jump  saltar"
+        .Company => "$call  llamar a $other     $swap  cambiar de personaje"
+        .Jump => "La cuerda te une a $other. Salta  $jump  sin alejarte mucho"
+        .Plates => "Pisa una placa roja y $other pisará la otra"
+        .HoldPlate => "Sube a la repisa mientras $other pisa la placa naranja. También vale al revés"
+        .Launch => if has_hold { "Mantén  $brace  para plantarte y $other saltará al vacío" } else { "$other te sujeta desde arriba. ¡Salta al vacío!" }
+        .LetGo => if has_hold { "¡Suelta  $brace  cuando $other vaya hacia arriba!" } else { "¡Tira hacia delante! $other te soltará cuando subas" }
+        .Follow => if has_hold { "Falta $other por cruzar. Si se queda abajo, plántate  $brace  y saltará" } else { "Te toca cruzar. Salta, que $other te sujeta desde el otro lado" }
+        .Boost => "Espera al pie del muro y $other se te subirá a la cabeza. O súbete a la suya"
+        .Higher => if has_hold { "Plántate  $brace  y aguanta. $other saltará mucho más alto" } else { "Salta  $jump  y llegarás mucho más alto" }
+        .PullUp => if has_hold { "Mantén  $brace  y  $jump  para subir a $other" } else { "$other tira de ti. Mantén  $jump  para trepar" }
+        .Again => "El tubo es para el correo urgente. Sube a la repisa y, hala, otra vez al columpio"
+        .Crumble => "Estas losas no aguantan nada. ¡No te pares!"
+        .Belay => "Si $other se cae, plántate  $brace  y aguanta"
+        .Baskets => "Una cesta para cada uno. Plántate  $brace  y bajas. Si esperas, subes"
+        .Wheel => "Salta a la pala cuando venga subiendo. $other irá detrás"
+        .Aloft => "Quédate en la pala y baja al otro lado"
+        .Lantern => "Arrímate al farol encendido y llévale la luz al apagado"
+        .Well => "Plántate  $brace  junto al farol y $other se descolgará. También vale al revés"
+        .Steps => "Sube a la repisa del farol. Si esperas en el borde, subirá $other"
+        .GreatLamp => "El farol grande está altísimo. ¿Y si te subes a la cabeza de $other?"
+        .Pipe => "Correo urgente: métete en el tubo y sujétate la gorra"
+        .Wind => "Cuando sople, aguanta con  $brace  o métete detrás de un muro"
+        .WindBridge => "Aquí no hay muros. Plántate  $brace  en cuanto vuelen las hojas"
+        .Lull => "Espera a que amaine y salta"
+        .Barge => "La barca va y viene. Móntate, que $other te sigue"
+        .Lift => "Bájate en la isla y $other seguirá hasta arriba del todo"
+        .Barges => "Cuando se junten las barcas, pasa de una a otra"
+        .Summit => "Ya te lo sabes todo. ¡A por el último tramo!"
+        .Deliver => "¡Ahí está el buzón! Acércate con $other"
+        _ => return .None
+    }
+    .Some(text)
+}
+
+pub fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
     let jump = keys("Espacio", "Intro", "@a", pads)
     let brace = keys("⇧ izq", "⇧ der", "@b", pads)
     let run = keys("W A S D", "↑ ← ↓ →", "@stick", pads)
     match hint {
         .None => ""
+        .Company => ""
         .Move => "$run  moverse     $jump  saltar"
         .Jump => "Vais atados. Saltad  $jump  sin alejaros mucho el uno del otro"
         .Plates => "Pisad a la vez las dos placas rojas. La cuerda llega por los pelos"
@@ -411,6 +507,7 @@ priv fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
         .LetGo => "¡Suelta  $brace  cuando el otro vaya hacia arriba!"
         .Follow => "Falta uno por cruzar. Suelta y salta, que te sujetan desde el otro lado"
         .Boost => "Que uno se quede quieto. El otro se sube a su cabeza y, de ahí, arriba"
+        .Higher => "Abajo, plántate  $brace  y aguanta. Arriba, salta y llegarás mucho más alto"
         .PullUp => "Arriba, mantén  $brace  y  $jump  para recoger cuerda"
         .Again => "El tubo es para el correo urgente. Que suba uno y, hala, otra vez al columpio"
         .Crumble => "Estas losas no aguantan nada. ¡No os paréis!"
@@ -454,10 +551,12 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32) -> eng
         .Ending => {
             let has_all = shown.stamps == sky_post.level.STAMPS.len()
             card(mut page, Card { letter: art.letter, stamp: art.stamps[sky_post.picture.stamp_of(5)], cups: art.cups, note: "Cartas: ${shown.letters} de ${LETTERS.len()}  ·  Sellos: ${shown.stamps} de 10" }, if has_all { COLLECTED } else { DELIVERED }, corner)
-            if shown.can_restart { prompt(mut page, "${keys("Espacio", "Intro", "@a", shown.pads)}  jugar otra vez", [width * 0.04, width * 0.92], height, full - height * 0.10) }
+            let again = if shown.voice is .Some(voice) { voice.key("Espacio", "Intro", "@a") } else { keys("Espacio", "Intro", "@a", shown.pads) }
+            if shown.can_restart { prompt(mut page, "$again  jugar otra vez", [width * 0.04, width * 0.92], height, full - height * 0.10) }
         }
     }
-    let advice = shown.advice.text(shown.pads)
+    let common = shown.advice.text(shown.pads)
+    let advice = if shown.voice is .Some(voice) { shown.advice.solo_text(voice) ?? common } else { common }
     let has_advice = advice.len() > 0
     if has_advice {
         let down = if shown.is_advice_high { height * shown.raised_top } else { full - height * 0.125 }
