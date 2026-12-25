@@ -23,9 +23,10 @@ pub enum Action {
     LedgeGrab
     Push
     Carry
+    Support
+    Balance
 }
 
-@derive(Copy)
 pub struct Motion {
     pub action: Action = .Idle
     /// Continuous clock in seconds. Blinks and cloth motion never restart.
@@ -53,6 +54,8 @@ pub struct Motion {
     /// Half the distance between partners, in local metres.
     pub span: f32 = 0.54
     pub meet_height: f32 = 1.315
+    /// Target between two palms on the near face of a moving parcel.
+    pub parcel: Option<math.Vec3> = .None
 }
 
 @derive(Copy, Eq)
@@ -86,6 +89,12 @@ pub struct Pose {
 pub fn hitch(joints: [Transform; 28]) -> math.Vec3 { joints[RING].at }
 
 priv const PALM: f32 = 33.6
+priv const SUPPORT_SPAN: f32 = 0.317
+priv const SUPPORT_PALM: f32 = 0.063
+
+/// Height under the upper carrier's soles. Their boots straddle the lower
+/// carrier's cap. Keep the two palms under the soles even on a moving base.
+pub fn support_height(base: Carrier) -> f32 { if base == .Pia { 1.604 } else { 1.776 } }
 
 /// The palm of a hand, in model space.
 pub fn grip(joints: [Transform; 28], hand: u64) -> math.Vec3 {
@@ -118,7 +127,7 @@ pub fn pose(who: Carrier, motion: Motion) -> Pose {
         .Celebrate => 0.16
         .Sit => 0.66
         .LedgeGrab | .Push | .Carry | .Skid => 0.29
-        .Turn | .HighFive | .Tired => 0.13
+        .Turn | .HighFive | .Tired | .Support | .Balance => 0.13
         .Idle | .Wave | .Cheerful => 0.0
     }
     out.parts[TAILS] = Transform {
@@ -166,7 +175,7 @@ priv fn expression(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: T
     let tired = state.action == .Tired
     let flinching = state.action == .Land && g.recoil >= 0.52
     let squint = state.action == .Brace || state.action == .Push || state.action == .Skid || flinching
-    let surprised = state.action == .Fall || state.action == .Hang || state.action == .LedgeGrab
+    let surprised = state.action == .Balance || state.action == .Fall || state.action == .Hang || state.action == .LedgeGrab
     let open = if tired { 0.51 } else if squint { 0.694 } else if surprised { 1.094 } else { 1.0 }
     let eyes = child(head, v(0.0, 2.0, 0.0), math.Quat.IDENTITY)
     eyes.scale.y *= (blink * open).max(0.095)
@@ -199,7 +208,8 @@ priv fn accessories(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: 
     if p.pia {
         let raised: f32 = match state.action {
             .Celebrate => 0.73 + 0.16 * g.beat
-            .Hang | .Climb => 0.67
+            .Hang | .Climb | .Support => 0.67
+            .Balance => 0.36
             .Jump | .Fall => 0.51
             .Run => g.stride.abs() * 0.38
             .Brace => 0.40
@@ -285,6 +295,17 @@ priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side
             ankle.z = length * (-0.94 + 0.63 * up)
             toe = 0.43
         }
+        .Balance => {
+            ankle.x = side * SUPPORT_SPAN / METRES
+            ankle.z = -13.0
+        }
+        .Support => {
+            ankle.x = side * 72.0
+            ankle.z = length * side * (g.stride * 0.65 + 0.217)
+            let swing = (-side * g.beat).max(0.0)
+            ankle.y += length * swing * 0.396
+            toe = swing * 0.34
+        }
         .Push | .Carry => {
             let pushing = action == .Push
             let reaching = (-side * g.beat).max(0.0)
@@ -354,7 +375,7 @@ priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, i: u64, side
     let target = math.Vec3.ZERO
     let greeting = signing_side(p, state) == side
     let aiming = action == .Brace || action == .Hang || action == .Climb || action == .Sit
-        || action == .LedgeGrab || action == .Carry || action == .Push || action == .Tired
+        || action == .Support || action == .LedgeGrab || action == .Carry || action == .Push || action == .Tired
         || (greeting && (action == .HighFive || action == .Wave))
     match action {
         .Idle => lift = 0.10 + side * 0.04 * g.beat
@@ -395,7 +416,22 @@ priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, i: u64, side
         }
         .Sit => target = v(side * 47.0, body.at.y - 8.0, leg_length(p) * 0.898)
         .LedgeGrab => target = v(side * 74.0, body.at.y + p.shoulder + reach * 0.827, reach * 0.692)
-        .Push => target = v(side * 64.0, body.at.y + p.shoulder * 0.94, reach * 1.081)
+        .Push => {
+            target = if state.parcel is .Some(face) {
+                face.scale(1.0 / METRES).add(v(side * 67.0, 0.0, 0.0))
+            } else {
+                v(side * 64.0, body.at.y + p.shoulder * 0.94, reach * 1.081)
+            }
+        }
+        .Support => {
+            let high = support_height(if p.pia { .Pia } else { .Olmo })
+            target = v(side * SUPPORT_SPAN, high - SUPPORT_PALM, 0.013).scale(1.0 / METRES)
+        }
+        .Balance => {
+            spread = 1.46 + side * g.beat * 0.238
+            elbow = 0.28
+            lift = 0.12 + side * 0.214
+        }
         .Carry => target = v(side * 82.0, body.at.y + p.shoulder * 0.643, 130.0)
         .Run => {
             lift = 0.46 + side * g.stride * 1.07
@@ -433,7 +469,8 @@ priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, i: u64, side
         let facing = match action {
             .HighFive => v(side * 0.31, 1.0, 0.02)
             .Wave => v(side * (0.21 + 0.446 * g.beat), 1.0, 0.01)
-            .Push => v(0.0, 0.829, 0.48)
+            .Push => v(0.0, 0.919, 0.124)
+            .Support => v(side * 0.22, 0.884, 0.376)
             .Sit => v(-side * 0.326, -0.29, 1.0)
             .Carry => v(-side * 0.46, 0.25, 1.0)
             _ => target.sub(shoulder)

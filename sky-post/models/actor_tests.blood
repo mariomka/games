@@ -186,7 +186,7 @@ test "a shared rest seats both carriers without changing the simulation or leavi
     for i in 0..2u64 {
         let actor = actors[i]
         let at = world.crew.bodies[i].center
-        let visual = at.add(actor.seat_offset).sub(bench)
+        let visual = at.add(actor.placement).sub(bench)
         assert actor.action == .Sit
         assert (visual.x.abs() - sky_post.models.SEAT_SPACING * 0.5).abs() < 0.005
         assert (visual.z - 0.06).abs() < 0.005
@@ -221,4 +221,69 @@ test "a crosswind lifts the hem even when the carrier is still" {
     world.reactions.cloth[0].points[3] = at.add(math.Vec3.X.scale(0.38))
     for _ in 0..15u64 { frame_actor(mut actor, world, 0) }
     assert actor.cloth > 0.83 && rest < 0.04
+}
+
+test "holding a partner aligns both feet above the palms and lets go on takeoff" {
+    for base in 0..2u64 {
+        let top = 1 - base
+        let world = sky_post.world.World.new()
+        let actors = [Actor {}, Actor {}]
+        let foot = math.Vec3.new(0.0, HALF_HEIGHT, 0.0)
+        world.crew.bodies[base].center = foot
+        world.crew.bodies[top].center = foot.add(math.Vec3.Y.scale(HALF_HEIGHT * 2.0))
+        world.crew.bodies[0].grounded = true
+        world.crew.bodies[1].grounded = true
+        world.crew.carriers[base].bracing = true
+        for _ in 0..24u64 {
+            for j in 0..2u64 { frame_actor(mut actors[j], world, j) }
+        }
+        let who = if base == 0 { sky_post.models.Carrier.Pia } else { sky_post.models.Carrier.Olmo }
+        let visual = world.crew.bodies[top].center.add(actors[top].placement)
+        assert actors[base].action == .Support && actors[top].action == .Balance
+        assert (visual.y - foot.y - sky_post.models.support_height(who) * SIZE).abs() < 0.002
+        assert actors[base].hold == 0.0
+        world.crew.bodies[top].grounded = false
+        world.crew.bodies[top].velocity.y = 12.0
+        for _ in 0..18u64 {
+            for j in 0..2u64 { frame_actor(mut actors[j], world, j) }
+        }
+        assert actors[top].action == .Jump && actors[base].action == .Brace
+        assert actors[top].placement.length() < 0.001
+    }
+}
+
+test "both carriers keep their gloves on a sliding parcel and release it at rest" {
+    let floor = math.Aabb.new(math.Vec3.new(-40.0, -0.02, -6.0), math.Vec3.new(40.0, 0.0, 6.0))
+    let idle = engine.input.Intent {}
+    let right = engine.input.Intent { run: math.Vec2.new(1.0, 0.0) }
+    for i in 0..2u64 {
+        let world = sky_post.world.World.new()
+        let actor = Actor {}
+        let places = [math.Vec3.new(-1.3, 0.85, 0.0), math.Vec3.new(1.4, 0.85, 2.0)]
+        world.crew = sky_post.crew.Crew.new([places[i], places[1 - i]])
+        world.cargo = sky_post.cargo.Cargo.new(mut world.crew, [sky_post.cargo.Crate { foot: math.Vec3.ZERO }])
+        let moments: Vec<sky_post.crew.Moment> = []
+        let pushes: u64 = 0
+        for tick in 0..246u64 {
+            let inputs = [idle, idle]
+            if tick < 114 { inputs[i] = right }
+            world.cargo.step(mut world.crew, [floor], inputs)
+            world.crew.step(inputs, [floor], sky_post.world.DT, mut moments)
+            let body = world.crew.bodies[i]
+            actor.update(i, world, body.center, world.crew.bodies[1 - i].center, sky_post.world.DT)
+            if actor.action != .Push || actor.elapsed < 0.125 { continue }
+            let face = world.cargo.boxes[0].solid()
+            let front = math.Quat.from_rotation_y(actor.yaw)
+            let feet = body.center.sub(math.Vec3.Y.scale(HALF_HEIGHT))
+            for hand in 0..2u64 {
+                let grip = sky_post.models.grip(actor.joints, hand)
+                let palm = feet.add(front.mul_vec3(grip.scale(SIZE)))
+                assert (palm.x - face.min.x + 0.042).abs() < 0.023
+                assert (palm.y - face.max.y + 0.072).abs() < 0.013
+                assert palm.z > face.min.z && palm.z < face.max.z
+            }
+            pushes += 1
+        }
+        assert pushes > 35 && actor.action != .Push
+    }
 }
