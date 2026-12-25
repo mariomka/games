@@ -45,6 +45,12 @@ rehearse *args:
     blood build sky_post.rehearsal.main -o build/rehearsal
     ./build/rehearsal {{ args }}
 
+# Scripted people of every kind on the airship, as text: two, two swapped, and each carrier alone
+sweep-storm:
+    mkdir -p build
+    blood build sky_post.storm.sweep.main --release -o build/sweep-storm
+    for party in 0 1 2 3; do ./build/sweep-storm $party 2>&1 & done; wait
+
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build
     ./build/sandbox {{ args }}
