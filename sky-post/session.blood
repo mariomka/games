@@ -1,15 +1,31 @@
-/// Runs the world in real time: devices or the bot in, smooth positions and a camera out.
+/// Runs the world in real time: devices or the bot in, smooth positions, moving figures and a
+/// camera out.
 namespace sky_post.session
 
 /// A carrier who moves further than this in one step was put somewhere else, not moved.
 const TELEPORT: f32 = 2.0
 /// Beyond this the camera cuts instead of travelling.
 const CUT: f32 = 20.0
-/// Where the camera may stand, sideways from the carriers, best first. The island runs to the
+/// Where the camera may stand, sideways from the carriers, best first. The route runs to the
 /// right, so it shows a little more of that side unless a wall would hide someone.
 const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
 /// How long the demo admires the ending before it starts again.
-const CURTAIN_SECONDS: f32 = 5.0
+const CURTAIN_SECONDS: f32 = 9.0
+/// The opening flight, from pressing jump until the carriers can move.
+const LANDING_SECONDS: f32 = 3.2
+const DEMO_TITLE_SECONDS: f32 = 5.0
+pub const RIG: engine.camera.Rig = engine.camera.Rig {
+    pitch: 0.29, fov_y: 0.58, min_distance: 13.0, clearance: 1.7, follow_rate: 4.5, near: 0.5, far: 420.0,
+}
+
+@derive(Copy, Eq)
+pub enum Stage {
+    /// The title over a view of the islands.
+    Title
+    /// Flying down to the carriers.
+    Landing
+    Playing
+}
 
 pub struct Session {
     pub world: sky_post.world.World
@@ -17,6 +33,19 @@ pub struct Session {
     pub rig: engine.camera.Rig
     /// Plays instead of people in the demo.
     pub bot: Option<sky_post.bot.Bot>
+    pub stage: Stage
+    /// How long this stage has lasted.
+    pub stage_seconds: f32
+    pub clock_seconds: f32
+    /// The area they are in, and for how long.
+    pub area: u64
+    pub area_seconds: f32
+    pub actors: [sky_post.actor.Actor; 2]
+    pub effects: sky_post.effects.Effects
+    pub curtain: engine.look.Curtain
+    /// Whether the last input came from a controller, for each player.
+    pub uses_pad: [bool; 2]
+    moments: Vec<sky_post.crew.Moment>
     previous: [math.Vec3; 2]
     latches: [engine.input.JumpLatch; 2]
     seats: engine.input.Seats
@@ -25,13 +54,22 @@ pub struct Session {
 
 pub fn Session.new(is_demo: bool) -> Session {
     let world = sky_post.world.World.new()
-    let rig = engine.camera.Rig {}
     let places: [math.Vec3; 2] = [world.crew.bodies[0].center, world.crew.bodies[1].center]
     Session {
         world,
-        shot: rig.frame_pair(places[0], places[1], 1.6),
-        rig,
+        shot: opening_shot(0.0),
+        rig: RIG,
         bot: if is_demo { .Some(sky_post.bot.Bot {}) } else { .None },
+        stage: .Title,
+        stage_seconds: 0.0,
+        clock_seconds: 0.0,
+        area: 0,
+        area_seconds: 0.0,
+        actors: [sky_post.actor.Actor {}, sky_post.actor.Actor {}],
+        effects: sky_post.effects.Effects.new(),
+        curtain: engine.look.Curtain { closed: 1.0 },
+        uses_pad: [false, false],
+        moments: [],
         previous: places,
         latches: [engine.input.JumpLatch {}, engine.input.JumpLatch {}],
         seats: engine.input.Seats {},
@@ -39,21 +77,94 @@ pub fn Session.new(is_demo: bool) -> Session {
     }
 }
 
+/// Skips the title and the flight.
+pub fn Session.begin(mut session: Session) {
+    session.stage = .Playing
+    session.stage_seconds = 0.0
+    session.curtain.closed = 0.0
+    session.shot = session.clear_shot(session.shown_centers(), 1.6)
+}
+
+/// Puts both carriers at the last checkpoint before `x`, for looking at a place.
+pub fn Session.visit(mut session: Session, x: f32) {
+    let points = sky_post.level.checkpoints()
+    for p in 0..points.len() { if points[p].from <= x { session.world.checkpoint = p } }
+    for i in 0..2u64 {
+        session.world.crew.place(i, points[session.world.checkpoint].places[i])
+        session.previous[i] = session.world.crew.bodies[i].center
+    }
+    session.begin()
+}
+
 pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, elapsed: f64) {
+    let dt = elapsed.to_f32().min(0.1)
+    session.clock_seconds += dt
+    session.stage_seconds += dt
+    let last_x = session.world.crew.bodies[0].center.x.min(session.world.crew.bodies[1].center.x)
+    let area = sky_post.level.area_at(last_x)
+    if session.stage == .Playing { session.area_seconds += dt }
+    if area > session.area || area == 0 && session.area > 0 {
+        session.area = area
+        session.area_seconds = 0.0
+    }
     session.seats = session.seats.update(snapshot)
     let held: [engine.input.Intent; 2] = [
         engine.input.intent(snapshot, session.seats, 0),
         engine.input.intent(snapshot, session.seats, 1),
     ]
-    for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
-    for _ in 0..session.clock.advance(elapsed) { session.step(held) }
+    for i in 0..2u64 { if engine.input.touches_pad(snapshot, session.seats, i) { session.uses_pad[i] = true } else if engine.input.touches_keys(snapshot, i) { session.uses_pad[i] = false } }
+    let is_playing = session.stage == .Playing
+    if is_playing {
+        for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
+    }
+    for _ in 0..session.clock.advance(elapsed) { if is_playing { session.step(held) } }
 
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let shown = session.shown_centers()
+    session.film(held, shown, aspect, elapsed.to_f32())
+    session.moments = session.world.take_moments()
+    session.effects.answer(session.world, session.moments)
+    session.effects.update(session.world, session.shot.target, dt)
+    for i in 0..2u64 { session.actors[i].update(i, session.world, shown[i], shown[1 - i], dt) }
+    let closed = session.curtain.closed
+    session.curtain.closed = (closed - dt * 0.9).max(0.0)
+    session.curtain.text = (session.curtain.text + dt * 4.0).min(1.0)
+}
+
+pub fn Session.take_moments(mut session: Session) -> Vec<sky_post.crew.Moment> { std.mem.take(mut session.moments) }
+
+/// A slow flight along the islands while the title shows.
+priv fn opening_shot(seconds: f32) -> engine.camera.Shot {
+    engine.camera.Shot { target: math.Vec3.new(18.0 + (seconds * 0.12).sin() * 6.0, 3.4, -6.0), distance: 50.0 - (seconds * 0.10).sin() * 4.0 }
+}
+
+priv fn Session.film(mut session: Session, held: [engine.input.Intent; 2], shown: [math.Vec3; 2], aspect: f32, dt: f32) {
     let goal = session.clear_shot(shown, aspect)
-    let is_far = session.shot.target.distance(goal.target) > CUT
-    let shot = if is_far { goal } else { session.rig.follow(session.shot, goal, elapsed.to_f32()) }
-    session.shot = session.rig.holding(shot, shown[0], shown[1], aspect)
+    match session.stage {
+        .Title => {
+            session.shot = opening_shot(session.stage_seconds)
+            let is_pressed = held[0].jump_held || held[1].jump_held || (session.bot.is_some() && session.stage_seconds > DEMO_TITLE_SECONDS)
+            if is_pressed && session.stage_seconds > 0.6 {
+                session.stage = .Landing
+                session.stage_seconds = 0.0
+            }
+        }
+        .Landing => {
+            let t = (session.stage_seconds / LANDING_SECONDS).min(1.0)
+            let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            let from = opening_shot(DEMO_TITLE_SECONDS)
+            session.shot = engine.camera.Shot { target: from.target.lerp(goal.target, eased), distance: from.distance.lerp(goal.distance, eased) }
+            if t == 1.0 {
+                session.stage = .Playing
+                session.stage_seconds = 0.0
+            }
+        }
+        .Playing => {
+            let is_far = session.shot.target.distance(goal.target) > CUT
+            let shot = if is_far { goal } else { session.rig.follow(session.shot, goal, dt) }
+            session.shot = session.rig.holding(shot, shown[0], shown[1], aspect)
+        }
+    }
 }
 
 /// The first shot that sees both carriers in full, or the usual one when none does.
@@ -67,7 +178,11 @@ priv fn Session.clear_shot(session: Session, shown: [math.Vec3; 2], aspect: f32)
 
 priv fn Session.shot_from(session: Session, shown: [math.Vec3; 2], sidestep: f32, aspect: f32) -> engine.camera.Shot {
     let close = session.rig.frame_pair(shown[0], shown[1], aspect)
-    let moved = engine.camera.Shot { target: close.target.add(math.Vec3.new(sidestep, 0.0, 0.0)), distance: close.distance }
+    // The finale steps back to show the tree and the sunset.
+    let is_over = session.world.delivered
+    let room: f32 = if is_over { 4.5 } else { 0.0 }
+    let rise: f32 = if is_over { 1.6 } else { 0.55 }
+    let moved = engine.camera.Shot { target: close.target.add(math.Vec3.new(sidestep, rise, 0.0)), distance: close.distance + room }
     session.rig.holding(moved, shown[0], shown[1], aspect)
 }
 
@@ -84,6 +199,11 @@ pub fn Session.shown_centers(session: Session) -> [math.Vec3; 2] {
         session.previous[0].lerp(session.world.crew.bodies[0].center, blend),
         session.previous[1].lerp(session.world.crew.bodies[1].center, blend),
     ]
+}
+
+/// The world's time at the moment `shown_centers` shows.
+pub fn Session.blend_seconds(session: Session) -> f32 {
+    session.world.seconds - sky_post.world.DT * (1.0 - session.clock.blend())
 }
 
 priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {

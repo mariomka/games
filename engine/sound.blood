@@ -8,6 +8,8 @@ pub enum Wave {
     Sine
     Triangle
     Noise
+    /// A plucked string: the high parts fade first.
+    Pluck
 }
 
 /// One note that glides from one pitch to another and fades out.
@@ -20,6 +22,46 @@ pub struct Note {
     pub volume: f32
     /// Seconds before the note starts.
     pub delay: f32 = 0.0
+    /// Seconds until the note is at its loudest.
+    pub attack: f32 = 0.004
+}
+
+/// The pitch of a piano key, where 69 is the A at 440 Hz.
+pub fn pitch(key: u32) -> f32 { 440.0 * 2.0f32.pow((key.to_f32() - 69.0) / 12.0) }
+
+/// Mixes notes into a sound of exactly `seconds` that can repeat: what rings on past the end is
+/// heard at the start.
+pub fn repeating(notes: [Note], seconds: f32) -> Vec<f32> {
+    let samples = Vec.filled<f32>((seconds * RATE).to_u64(), 0.0)
+    for note in notes { mix(mut samples, note) }
+    for sample in mut samples { sample = sample.clamp(-1.0, 1.0) }
+    samples
+}
+
+/// Wind or water: noise with the highs taken off, that can repeat. `smooth` near 1 is a low wind.
+pub fn rush(seconds: f32, smooth: f32, volume: f32) -> Vec<f32> {
+    let count = (seconds * RATE).to_u64()
+    let samples = Vec.filled<f32>(count, 0.0)
+    let blend = (RATE * 0.5).to_u64()
+    let noise: u32 = 0x1234_5679
+    let once: f32 = 0.0
+    let twice: f32 = 0.0
+    for i in 0..(count + blend) {
+        noise = noise ^ (noise << 13)
+        noise = noise ^ (noise >> 17)
+        noise = noise ^ (noise << 5)
+        once = once.lerp((noise >> 8).to_f32() / 8388608.0 - 1.0, 1.0 - smooth)
+        twice = twice.lerp(once, 1.0 - smooth)
+        // The end fades out over the start, so the seam cannot be heard.
+        let near_start = (i.to_f32() / blend.to_f32()).min(1.0)
+        if i < count {
+            samples[i] += twice * near_start.sqrt() * volume
+        } else {
+            samples[i - count] += twice * (1.0 - (i - count).to_f32() / blend.to_f32()).sqrt() * volume
+        }
+    }
+    for sample in mut samples { sample = sample.clamp(-1.0, 1.0) }
+    samples
 }
 
 /// Mixes the notes into samples between -1 and 1.
@@ -46,10 +88,15 @@ priv fn mix(mut samples: Vec<f32>, note: Note) {
         let value = match note.wave {
             .Sine => (turn * std.f32.PI * 2.0).sin()
             .Triangle => (turn - 0.5).abs() * 4.0 - 1.0
+            .Pluck => {
+                let round = turn * std.f32.PI * 2.0
+                let bright = (1.0 - progress) * (1.0 - progress)
+                round.sin() + ((round * 2.0).sin() * 0.45 + (round * 3.0).sin() * 0.20 * bright) * bright
+            }
             .Noise => (noise >> 8).to_f32() / 8388608.0 - 1.0
         }
-        let attack = (i.to_f32() / (0.004 * RATE)).min(1.0)
+        let attack = (i.to_f32() / (note.attack * RATE)).min(1.0)
         let fade = (1.0 - progress) * (1.0 - progress)
-        samples[first + i] += value * attack * fade * note.volume
+        samples[(first + i) % samples.len()] += value * attack * fade * note.volume
     }
 }

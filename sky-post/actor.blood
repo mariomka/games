@@ -1,0 +1,112 @@
+/// Chooses how a carrier moves for the eye. The simulation never reads any of it.
+namespace sky_post.actor
+
+const HALF_HEIGHT: f32 = 0.85
+/// How long one pose takes to become the next.
+const BLEND_SECONDS: f32 = 0.11
+const LAND_SECONDS: f32 = 0.30
+/// The models are a little taller than the simulation's capsule.
+const SIZE: f32 = 0.94
+const HURRY: f32 = 6.0
+
+pub struct Actor {
+    action: sky_post.models.Action = .Idle
+    /// Seconds since the action began.
+    elapsed: f32 = 0.0
+    clock: f32 = 0.0
+    /// Where in the run cycle they are, in radians.
+    stride: f32 = 0.0
+    pace: f32 = 0.0
+    yaw: f32 = 1.2
+    landed: f32 = 1.0
+    was_grounded: bool = true
+    /// From 0, the rope hangs from the belt, to 1, it runs through the hands.
+    hold: f32 = 0.0
+    /// The pose shown now, and the one shown when the action began.
+    joints: [sky_post.models.Transform; 28] = sky_post.models.STILL
+    from: [sky_post.models.Transform; 28] = sky_post.models.STILL
+}
+
+pub struct Kit { figures: Vec<sky_post.cast.Figure> }
+
+pub fn load() -> Kit needs { engine.Host } fails { engine.HostError } {
+    Kit { figures: [sky_post.cast.upload(sky_post.models.carrier(.Pia))?, sky_post.cast.upload(sky_post.models.carrier(.Olmo))?] }
+}
+
+/// The colour a carrier is known by.
+pub fn coat(player: u64) -> math.Vec3 { sky_post.models.rgb(if player == 0 { 0xef5647 } else { 0x23859a }) }
+
+pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, center: math.Vec3, partner: math.Vec3, dt: f32) {
+    let body = world.crew.bodies[player]
+    let state = world.crew.carriers[player]
+    let speed = math.Vec2.new(body.velocity.x, body.velocity.z).length()
+    actor.clock += dt
+    actor.elapsed += dt
+    actor.landed += dt
+    let has_landed = body.grounded && !actor.was_grounded
+    if has_landed { actor.landed = 0.0 }
+    actor.was_grounded = body.grounded
+
+    let is_running = body.grounded && speed > 0.5
+    let is_landing = actor.landed < LAND_SECONDS && speed < 2.0
+    let action: sky_post.models.Action =
+        if world.delivered && body.grounded { .Celebrate }
+        else if state.climbing && state.hanging { .Climb }
+        else if state.hanging { .Hang }
+        else if state.bracing { .Brace }
+        else if !body.grounded { if body.velocity.y < -7.5 { .Fall } else { .Jump } }
+        else if is_landing { .Land }
+        else if is_running { .Run }
+        else { .Idle }
+    if action != actor.action {
+        actor.from = actor.joints
+        actor.action = action
+        actor.elapsed = if action == .Land { actor.landed } else { 0.0 }
+    }
+    let pace = (speed / HURRY).min(1.0)
+    actor.pace = pace + (actor.pace - pace) * (-12.0 * dt).exp()
+    let steps: f32 = if player == 0 { 2.95 } else { 2.45 }
+    if is_running { actor.stride += speed * steps * dt }
+
+    // Pullers face the pull. Someone at rest turns a little towards the viewer.
+    let away = partner.sub(center)
+    let is_pulling = action == .Brace || action == .Hang || action == .Climb
+    let hold: f32 = if is_pulling { 1.0 } else { 0.0 }
+    actor.hold = hold + (actor.hold - hold) * (-20.0 * dt).exp()
+    let is_beside = math.Vec2.new(away.x, away.z).length() > 0.5
+    let heading = if is_pulling && is_beside { away.x.atan2(away.z) } else { body.yaw }
+    let front = heading - (heading / (std.f32.PI * 2.0)).round() * std.f32.PI * 2.0
+    let goal = match action {
+        .Idle => front * 0.55
+        .Celebrate => front * 0.15
+        _ => front
+    }
+    let turn = goal - actor.yaw
+    let short = turn - (turn / (std.f32.PI * 2.0)).round() * std.f32.PI * 2.0
+    actor.yaw += short * (1.0 - (-13.0 * dt).exp())
+    let shown = actor.yaw - (actor.yaw / (std.f32.PI * 2.0)).round() * std.f32.PI * 2.0
+    // Heads turn towards the viewer, or a side view would never show a face.
+    let glance = (actor.clock * 0.45 + player.to_f32() * 2.0).sin() * 0.2 * (1.0 - actor.pace)
+    let look = if shown.abs() > 2.2 { 0.0 } else { -shown * 0.55 + glance }
+
+    let pose = sky_post.models.pose(if player == 0 { .Pia } else { .Olmo }, sky_post.models.Motion {
+        action, seconds: actor.clock + player.to_f32() * 1.7, elapsed: actor.elapsed, stride: actor.stride,
+        speed: actor.pace, look, letter: player == 0 && world.letters_found() > 0 && !world.delivered,
+    })
+    let t = (actor.elapsed / BLEND_SECONDS).min(1.0)
+    for n in 0..sky_post.models.JOINTS { actor.joints[n] = if t < 1.0 { actor.from[n].towards(pose.parts[n], t) } else { pose.parts[n] } }
+}
+
+/// Where the drawn rope leaves the belt and where it leaves the carrier: the belt again, or the hands.
+pub fn Actor.ties(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
+    let feet = center.sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
+    let turn = math.Quat.from_rotation_y(actor.yaw)
+    let belt = sky_post.models.hitch(actor.joints)
+    let hands = sky_post.models.grip(actor.joints, 0).lerp(sky_post.models.grip(actor.joints, 1), 0.5)
+    [feet.add(turn.mul_vec3(belt.scale(SIZE))), feet.add(turn.mul_vec3(belt.lerp(hands, actor.hold).scale(SIZE)))]
+}
+
+pub fn Actor.draw(actor: Actor, mut scene: engine.render.Scene, kit: Kit, player: u64, center: math.Vec3, group: u64) {
+    let feet = center.sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
+    kit.figures[player].draw(mut scene, actor.joints, feet, math.Quat.from_rotation_y(actor.yaw), SIZE, engine.render.CAST, group)
+}

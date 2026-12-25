@@ -1,16 +1,9 @@
 /// A turntable and contact sheets. The only file here coupled to the Metal host.
 namespace sky_post.models.viewer
 
-@derive(Copy)
-priv struct Batch {
-    mesh: u32
-    part: u64
-    ink: u64
-    color: math.Vec3
-}
-
 priv struct Asset {
-    batches: Vec<Batch> = []
+    figure: sky_post.cast.Figure
+    material: u64
 }
 
 priv struct Gallery {
@@ -18,7 +11,7 @@ priv struct Gallery {
     olmo: Asset
     props: Vec<Asset>
     islands: Vec<Asset>
-    clouds: Asset
+    clouds: u32
     shadow: u32
     cord: u32
 }
@@ -34,36 +27,20 @@ priv const SHEETS: [str; 34] = [
 ]
 
 priv fn upload(model: sky_post.models.Model, name: str) -> Asset needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
-    let asset = Asset {}
-    for surface in model.surfaces {
-        let vertices: Vec<engine.mesh.Vertex> = []
-        for vertex in surface.vertices {
-            vertices.push(engine.mesh.Vertex {
-                position: engine.mesh.lanes(vertex.position, 1.0), normal: engine.mesh.lanes(vertex.normal, 0.0),
-            })
-        }
-        let mesh = engine.Host.upload(engine.mesh.Mesh { vertices, indices: surface.indices.clone() })?
-        asset.batches.push(Batch { mesh, part: surface.part, ink: surface.ink, color: sky_post.models.rgb(surface.color) })
-    }
-    std.sys.Stdio.eprintln("$name   ${model.vertex_count()} vertices   ${asset.batches.len()} batches")
-    asset
+    std.sys.Stdio.eprintln("$name   ${model.vertex_count()} vertices")
+    let carrier = name == "Pia" || name == "Olmo"
+    Asset { figure: sky_post.cast.upload(model)?, material: if carrier { engine.render.CAST } else { engine.render.MATTE } }
 }
 
 priv fn put(mut scene: engine.render.Scene, asset: Asset, pose: sky_post.models.Pose,
             at: math.Vec3, yaw: f32, scale: f32, group: u64) {
-    let turn = math.Quat.from_rotation_y(yaw)
-    for batch in asset.batches {
-        let part = pose.parts[batch.part]
-        if !part.visible { continue }
-        let position = at.add(turn.mul_vec3(part.at.scale(scale)))
-        let instance = engine.render.Instance.at(position, turn.mul(part.turn), part.scale.scale(scale), batch.color, group + batch.ink)
-        scene.add(batch.mesh, instance)
-    }
+    asset.figure.draw(mut scene, pose.parts, at, math.Quat.from_rotation_y(yaw), scale, asset.material, group)
 }
 
 priv fn show(mut scene: engine.render.Scene, gallery: Gallery, who: sky_post.models.Carrier, motion: sky_post.models.Motion,
              x: f32, yaw: f32, group: u64) {
-    let pose = sky_post.models.pose(who, motion)
+    let stride = motion.seconds * (if who == .Pia { 15.0 } else { 13.2 })
+    let pose = sky_post.models.pose(who, sky_post.models.Motion { stride, ..motion })
     let at = math.Vec3.new(x, 0.0, 0.0)
     let shadow = engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.new(0.69, 0.004, 0.49),
         sky_post.models.rgb(0xc8b5ae), engine.render.NO_OUTLINE)
@@ -72,12 +49,12 @@ priv fn show(mut scene: engine.render.Scene, gallery: Gallery, who: sky_post.mod
     let vertical = motion.action == .Hang || motion.action == .Climb
     if pulling || vertical {
         let turn = math.Quat.from_rotation_y(yaw)
-        let grip = pose.grip(0).lerp(pose.grip(1), 0.5)
+        let grip = sky_post.models.grip(pose.parts, 0).lerp(sky_post.models.grip(pose.parts, 1), 0.5)
         let reach = if pulling { math.Vec3.new(0.0, 0.26, 1.0) } else { math.Vec3.Y }
         let palm = at.add(turn.mul_vec3(grip))
         let axis = turn.mul_vec3(reach)
         let first = palm.sub(axis.scale(if pulling { 0.064 } else { 0.19 }))
-        line(mut scene, gallery.cord, at.add(turn.mul_vec3(pose.hitch())), first)
+        line(mut scene, gallery.cord, at.add(turn.mul_vec3(sky_post.models.hitch(pose.parts))), first)
         line(mut scene, gallery.cord, first, palm.add(axis.scale(4.0)))
     }
     match who {
@@ -105,7 +82,7 @@ priv struct Camera {
     right: math.Vec3 = math.Vec3.ZERO
 }
 
-priv fn frame(camera: Camera, snapshot: engine.input.Snapshot) -> engine.render.Frame {
+priv fn frame(camera: Camera, snapshot: engine.input.Snapshot, time: f32) -> engine.render.Frame {
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let half = camera.height * 0.5
     let center = math.Vec3.new(0.0, camera.target, 0.0)
@@ -113,19 +90,20 @@ priv fn frame(camera: Camera, snapshot: engine.input.Snapshot) -> engine.render.
     let eye = center.add(math.Quat.from_rotation_y(camera.orbit).mul_vec3(axis).scale(45.0))
     let view = math.Mat4.look_at_rh(eye, center, math.Vec3.Y)
     let projection = math.Mat4.orthographic_rh_zo(-half * aspect, half * aspect, -half, half, 0.1, 100.0)
-    let sky_top: u32 = if camera.sunset { 0x9475b3 } else if camera.sky { 0x44d3fd } else { 0xffefd7 }
-    let horizon: u32 = if camera.sunset { 0xffb759 } else if camera.sky { 0xd9f3f4 } else { 0xfff8ea }
-    let shadow_a = std.simd.f32x4.from_array([camera.left.x, 0.0, camera.left.z, camera.left.y])
-    let shadow_b = std.simd.f32x4.from_array([camera.right.x, 0.0, camera.right.z, camera.right.y])
-    engine.render.Frame {
-        view_projection: engine.render.columns(projection.mul(view)),
-        light: engine.mesh.lanes(math.Vec3.new(-0.45, if camera.sky { 0.91 } else { 0.68 }, 0.82).normalize_or_zero(), 0.0),
-        outline_color: engine.mesh.lanes(sky_post.models.rgb(0x241d35), 1.0),
-        sky_top: engine.mesh.lanes(sky_post.models.rgb(sky_top), 1.0),
-        sky_horizon: engine.mesh.lanes(sky_post.models.rgb(horizon), 1.0),
-        viewport: std.simd.f32x4.from_array([snapshot.width.to_f32(), snapshot.height.to_f32(), 2.1, 260.0]),
-        shadows: [shadow_a, shadow_b],
+    let base = sky_post.looks.of_area(if camera.sunset { 4 } else { 0 })
+    let neutral = sky_post.models.rgb(0xffefd7)
+    let studio = engine.look.Look {
+        light: math.Vec3.new(-0.45, 0.68, 0.82), sky_top: neutral, sky_horizon: neutral, sky_low: neutral,
+        glow_strength: 0.0, corners: 0.0, ..base
     }
+    let light = if camera.sky { base } else { studio }
+    let look = engine.look.Look { fog_start: 60.0, mist_from: -15.0, mist_to: -32.0, ..light }
+    let frame = look.frame(engine.look.View {
+        rig: engine.camera.Rig { pitch: camera.pitch }, shot: engine.camera.Shot { target: center, distance: 45.0 },
+        width: snapshot.width.to_f32(), height: snapshot.height.to_f32(), seconds: time,
+        feet: [camera.left, camera.right],
+    })
+    engine.render.Frame { view_projection: engine.render.columns(projection.mul(view)), eye: engine.mesh.lanes(eye, time), ..frame }
 }
 
 priv fn sheet(mut scene: engine.render.Scene, gallery: Gallery, page: u64, time: f32, yaw: f32) -> Camera {
@@ -293,15 +271,15 @@ priv fn land(mut scene: engine.render.Scene, gallery: Gallery, i: u64, x: f32, z
 priv fn duo(mut scene: engine.render.Scene, gallery: Gallery, time: f32, x: f32, y: f32, z: f32, gap: f32, running: bool) {
     let a = math.Vec3.new(x, y, z)
     let b = math.Vec3.new(x + gap, y, z - 0.21)
-    let motion = sky_post.models.Motion { action: if running { .Run } else { .Idle }, seconds: time }
+    let motion = sky_post.models.Motion { action: if running { .Run } else { .Idle }, seconds: time, stride: time * 15.0 }
     let pia = sky_post.models.pose(.Pia, motion)
-    let olmo = sky_post.models.pose(.Olmo, sky_post.models.Motion { seconds: time + 0.27, letter: !running, ..motion })
+    let olmo = sky_post.models.pose(.Olmo, sky_post.models.Motion { seconds: time + 0.27, stride: (time + 0.27) * 13.2, letter: !running, ..motion })
     let left_turn: f32 = if running { 1.35 } else { 0.84 }
     let right_turn: f32 = if running { 1.57 } else { 2.45 }
     put(mut scene, gallery.pia, pia, a, left_turn, 1.0, 2)
     put(mut scene, gallery.olmo, olmo, b, right_turn, 1.0, 34)
-    let first = a.add(math.Quat.from_rotation_y(left_turn).mul_vec3(pia.hitch()))
-    let last = b.add(math.Quat.from_rotation_y(right_turn).mul_vec3(olmo.hitch()))
+    let first = a.add(math.Quat.from_rotation_y(left_turn).mul_vec3(sky_post.models.hitch(pia.parts)))
+    let last = b.add(math.Quat.from_rotation_y(right_turn).mul_vec3(sky_post.models.hitch(olmo.parts)))
     let previous = first
     for i in 1..=24u64 {
         let t = i.to_f32() / 24.0
@@ -386,20 +364,20 @@ priv fn rescue(mut scene: engine.render.Scene, gallery: Gallery, time: f32, yaw:
     let turn_b = math.Quat.from_rotation_y(right)
     put(mut scene, gallery.pia, pia, a, left, 1.0, 2)
     put(mut scene, gallery.olmo, olmo, b, right, 1.0, 34)
-    let first = a.add(turn_a.mul_vec3(pia.hitch()))
-    let second = a.add(turn_a.mul_vec3(pia.grip(0)))
-    let third = a.add(turn_a.mul_vec3(pia.grip(1)))
-    let fourth = b.add(turn_b.mul_vec3(olmo.grip(1)))
-    let fifth = b.add(turn_b.mul_vec3(olmo.grip(0)))
-    let last = b.add(turn_b.mul_vec3(olmo.hitch()))
+    let first = a.add(turn_a.mul_vec3(sky_post.models.hitch(pia.parts)))
+    let second = a.add(turn_a.mul_vec3(sky_post.models.grip(pia.parts, 0)))
+    let third = a.add(turn_a.mul_vec3(sky_post.models.grip(pia.parts, 1)))
+    let fourth = b.add(turn_b.mul_vec3(sky_post.models.grip(olmo.parts, 1)))
+    let fifth = b.add(turn_b.mul_vec3(sky_post.models.grip(olmo.parts, 0)))
+    let last = b.add(turn_b.mul_vec3(sky_post.models.hitch(olmo.parts)))
     let rope = [first, second, third, fourth, fifth, last]
     for i in 1..rope.len() { line(mut scene, gallery.cord, rope[i - 1], rope[i]) }
-    let focus = a.add(pia.waist()).lerp(b.add(olmo.waist()), 0.5)
+    let focus = a.add(pia.parts[0].at).lerp(b.add(olmo.parts[0].at), 0.5)
     Camera { height: 5.20, target: focus.y, pitch: 0.13, orbit: yaw + 0.18, sky: true,
         left: math.Vec3.new(a.x, 0.37, a.z) }
 }
 
-priv fn horizon(mut scene: engine.render.Scene, clouds: Asset, camera: Camera) {
+priv fn horizon(mut scene: engine.render.Scene, clouds: u32, camera: Camera) {
     let axis = math.Quat.from_rotation_y(camera.orbit).mul(math.Quat.from_rotation_x(-camera.pitch))
     let center = math.Vec3.new(0.0, camera.target, 0.0)
     let banks: [(f32, f32, f32); 10] = [
@@ -414,9 +392,7 @@ priv fn horizon(mut scene: engine.render.Scene, clouds: Asset, camera: Camera) {
         let point = center.add(axis.mul_vec3(delta))
         let scale = math.Vec3.new(1.0, 0.91, 1.0).scale(camera.height * cloud.2)
         let turn = axis.mul(math.Quat.from_rotation_y(i.to_f32() * 2.92))
-        for batch in clouds.batches {
-            scene.add(batch.mesh, engine.render.Instance.at(point, turn, scale, sky, engine.render.NO_OUTLINE))
-        }
+        scene.add_unshaded(clouds, engine.render.Instance.at(point, turn, scale, sky, engine.render.NO_OUTLINE))
     }
 }
 
@@ -449,7 +425,7 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
     for i in 0..ISLANDS.len() { islands.push(upload(sky_post.models.island(ISLANDS[i]), "Island $i")?) }
     let gallery = Gallery {
         props, islands,
-        clouds: upload(sky_post.models.cloud(), "Cloud")?,
+        clouds: engine.Host.upload(sky_post.cast.mesh_of(sky_post.models.cloud(), 0))?,
         pia: upload(sky_post.models.carrier(.Pia), "Pia")?,
         olmo: upload(sky_post.models.carrier(.Olmo), "Olmo")?,
         shadow: engine.Host.upload(engine.mesh.unit_cylinder(48))?,
@@ -491,7 +467,7 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
         camera.pitch += pitch
         if page >= 29 { horizon(mut scene, gallery.clouds, camera) }
         if save { engine.Host.save_next("$directory/${SHEETS[page]}.png") }
-        let _ = engine.Host.draw(frame(camera, input), scene)?
+        let _ = engine.Host.draw(frame(camera, input, time), scene)?
         if save {
             page += 1
             if page == SHEETS.len() { break }

@@ -1,4 +1,4 @@
-/// What the GPU draws each frame, and the cel shader that draws it.
+/// What the GPU draws each frame.
 namespace engine.render
 
 /// Outline group for things that get no outline, such as clouds.
@@ -6,19 +6,79 @@ pub const NO_OUTLINE: u64 = 1
 /// First group for outlined things. Parts that share a group look like one object.
 pub const FIRST_GROUP: u64 = 2
 
+/// How a surface takes light and moves. The same numbers as in `engine.shader`.
+pub const MATTE: u64 = 0
+/// Leaves, cloth and flags: sways more the higher the vertex.
+pub const FOLIAGE: u64 = 1
+/// Blades that lean in the wind and away from the carriers.
+pub const GRASS: u64 = 2
+pub const CLOUD: u64 = 3
+/// A falling sheet: `x` runs across from -0.5 to 0.5 and `y` down it.
+pub const WATER: u64 = 4
+pub const GLOSS: u64 = 5
+pub const GLOW: u64 = 6
+/// Scenery too far away for sun shadows.
+pub const FAR: u64 = 7
+/// Twisted strands. The sway is the piece's length and the phase how far along the rope it starts.
+pub const ROPE: u64 = 8
+/// A picture with holes, from `engine.shape.Pen.card`. It moves like `FOLIAGE`, or like `GRASS`.
+pub const CARD: u64 = 9
+pub const BLADES: u64 = 10
+/// Ground with a trodden way: its image, and the next one loaded along the way. The sway is 1
+/// where there is a way.
+pub const TURF: u64 = 11
+/// A card of a cloud, coloured by the sky.
+pub const PUFF: u64 = 12
+/// The carriers: like `MATTE` with a bright rim, so they stand out.
+pub const CAST: u64 = 13
+
+/// Everything the shaders need to know about a frame. `engine.look` fills it in.
 @repr(C, nopad)
-@derive(abi.C, abi.Metal)
+@derive(abi.C, abi.Metal, Copy)
 pub struct Frame {
     pub view_projection: [simd<f32, 4>; 4]
-    /// Unit direction towards the light.
+    pub sun_projection: [simd<f32, 4>; 4]
+    /// Position, then seconds since the start.
+    pub eye: simd<f32, 4>
+    /// The view direction, and half the picture's width and height at distance 1.
+    pub forward: simd<f32, 4>
+    pub right: simd<f32, 4>
+    pub above: simd<f32, 4>
+    /// Unit direction towards the light, and towards where the sky shows the sun.
     pub light: simd<f32, 4>
-    pub outline_color: simd<f32, 4>
+    pub sun_seen: simd<f32, 4>
+    pub sun_color: simd<f32, 4>
+    /// Light in the shade from above and from below.
+    pub shade: simd<f32, 4>
+    pub bounce: simd<f32, 4>
+    pub rim: simd<f32, 4>
+    /// Colour, then how far the horizon is lowered, so a camera that looks down still sees sky.
     pub sky_top: simd<f32, 4>
     pub sky_horizon: simd<f32, 4>
-    /// Width and height in pixels, then outline width in pixels, then the distance where haze ends.
+    pub sky_low: simd<f32, 4>
+    /// Colour, then strength.
+    pub sky_glow: simd<f32, 4>
+    pub cloud: simd<f32, 4>
+    pub cloud_shade: simd<f32, 4>
+    /// Where haze starts and how fast it thickens, then the heights where mist starts and is full.
+    pub fog: simd<f32, 4>
+    /// Tint, then strength.
+    pub ink: simd<f32, 4>
+    /// Direction on the ground, then strength.
+    pub wind: simd<f32, 4>
+    /// Where the carriers' feet are.
+    pub players: [simd<f32, 4>; 2]
+    /// Width and height in pixels, then outline width in pixels at 1080 lines.
     pub viewport: simd<f32, 4>
-    /// Round shadows on level ground: centre `x`, ground height, centre `z`, radius.
-    pub shadows: [simd<f32, 4>; 2]
+    /// Brightness where glow starts, glow strength, contact shade strength, dark corners.
+    pub finish: simd<f32, 4>
+    /// Tint of the darks, then contrast.
+    pub grade_dark: simd<f32, 4>
+    /// Tint of the lights, then saturation.
+    pub grade_light: simd<f32, 4>
+    /// How much the picture dims behind the text, how visible the text is, and the curtain.
+    pub curtain: simd<f32, 4>
+    pub curtain_color: simd<f32, 4>
 }
 
 /// One mesh placed in the world.
@@ -32,15 +92,23 @@ pub struct Instance {
     pub rotation: simd<f32, 4>
     /// Colour, then the image painted over it, or 0.
     pub color: simd<f32, 4>
+    /// Material, how much it sways, its own light, and an offset so neighbours move differently.
+    pub extra: simd<f32, 4>
 }
 
-/// `count` instances of one mesh, starting at `first`.
+/// `count` instances of one mesh, starting at `first` in a batch.
 @repr(C, nopad)
 @derive(abi.C, Copy, Eq)
 pub struct Draw {
     pub mesh: u32
+    /// From `engine.Host.keep`, or 0 for this frame's own instances.
+    pub batch: u32
     pub first: u32
     pub count: u32
+    /// 1 when it throws a shadow.
+    pub shades: u32
+    /// 1 when its picture has holes.
+    pub holes: u32
 }
 
 /// How the last frame spent its time.
@@ -66,16 +134,32 @@ pub fn Scene.clear(mut scene: Scene) {
     scene.draws.clear()
 }
 
+/// Whether an instance needs the slower way of drawing.
+pub fn Instance.has_holes(instance: Instance) -> bool {
+    let material = std.simd.f32x4.to_array(instance.extra)[0].to_u64()
+    material == CARD || material == BLADES || material == PUFF || material == WATER
+}
+
 /// Consecutive instances of the same mesh share a draw.
-pub fn Scene.add(mut scene: Scene, mesh: u32, instance: Instance) {
+pub fn Scene.add(mut scene: Scene, mesh: u32, instance: Instance) { scene.push(mesh, instance, 1) }
+
+/// The same without a shadow.
+pub fn Scene.add_unshaded(mut scene: Scene, mesh: u32, instance: Instance) { scene.push(mesh, instance, 0) }
+
+/// Draws kept instances again.
+pub fn Scene.reuse(mut scene: Scene, draws: [Draw]) {
+    for draw in draws { scene.draws.push(draw) }
+}
+
+priv fn Scene.push(mut scene: Scene, mesh: u32, instance: Instance, shades: u32) {
     let first = scene.instances.len().to_u32()
     scene.instances.push(instance)
     let last = scene.draws.len()
-    let extends_last = last > 0 && scene.draws[last - 1].mesh == mesh
+    let extends_last = last > 0 && scene.draws[last - 1].mesh == mesh && scene.draws[last - 1].shades == shades && scene.draws[last - 1].batch == 0
     if extends_last {
         scene.draws[last - 1].count += 1
     } else {
-        scene.draws.push(Draw { mesh, first, count: 1 })
+        scene.draws.push(Draw { mesh, batch: 0, first, count: 1, shades, holes: if instance.has_holes() { 1 } else { 0 } })
     }
 }
 
@@ -85,11 +169,24 @@ pub fn Instance.at(position: math.Vec3, rotation: math.Quat, scale: math.Vec3, c
         scale: engine.mesh.lanes(scale, 0.0),
         rotation: std.simd.f32x4.from_array([rotation.x, rotation.y, rotation.z, rotation.w]),
         color: engine.mesh.lanes(color, 0.0),
+        extra: std.simd.f32x4.splat(0.0),
     }
 }
 
+/// Gives the instance a material. `phase` keeps neighbours from moving as one.
+pub fn Instance.made_of(instance: Instance, material: u64, sway: f32, phase: f32) -> Instance {
+    let extra = std.simd.f32x4.to_array(instance.extra)
+    Instance { extra: std.simd.f32x4.from_array([material.to_f32(), sway, extra[2], phase]), ..instance }
+}
+
+/// Adds light of its own, as a share of its colour.
+pub fn Instance.glowing(instance: Instance, strength: f32) -> Instance {
+    let extra = std.simd.f32x4.to_array(instance.extra)
+    Instance { extra: std.simd.f32x4.from_array([extra[0], extra[1], strength, extra[3]]), ..instance }
+}
+
 /// Repeats an image from `engine.Host.load_image` over the surface, tinted by the colour. Only the
-/// first four images loaded can be used here.
+/// first 28 images loaded can be used here.
 pub fn Instance.painted(instance: Instance, image: u32) -> Instance {
     let color = std.simd.f32x4.to_array(instance.color)
     Instance { color: std.simd.f32x4.from_array([color[0], color[1], color[2], image.to_f32()]), ..instance }
@@ -111,117 +208,6 @@ pub fn shader_source() -> str {
         abi.Metal.metal_decl(frame),
         abi.Metal.metal_decl(instance),
     ])
-    source.push(CEL_SHADER)
+    source.push(engine.shader.SOURCE)
     source
 }
-
-/// The scene pass writes colour plus a number for the surface under each sample. The composite
-/// pass then draws a line wherever neighbouring numbers differ, so objects are outlined where they
-/// touch the ground as well as against the sky.
-const CEL_SHADER: str = r"
-using namespace metal;
-
-struct Varying {
-    float4 clip [[position]];
-    float3 world;
-    float3 normal;
-    float3 color [[flat]];
-    uint surface [[flat]];
-    uint paint [[flat]];
-};
-
-struct Painted {
-    float4 color [[color(0)]];
-    uint surface [[color(1)]];
-};
-
-static float3 turned(float3 v, float4 q) {
-    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
-}
-
-vertex Varying cel_vertex(uint v [[vertex_id]], uint i [[instance_id]],
-                          constant Vertex *vertices [[buffer(0)]],
-                          constant Instance *instances [[buffer(1)]],
-                          constant Frame &frame [[buffer(2)]]) {
-    Instance inst = instances[i];
-    Varying out;
-    out.world = turned(vertices[v].position.xyz * inst.scale.xyz, inst.rotation) + inst.placement.xyz;
-    out.clip = frame.view_projection[0] * out.world.x + frame.view_projection[1] * out.world.y
-             + frame.view_projection[2] * out.world.z + frame.view_projection[3];
-    out.normal = turned(vertices[v].normal.xyz / inst.scale.xyz, inst.rotation);
-    out.color = inst.color.rgb;
-    out.paint = uint(inst.color.w);
-    uint group = uint(inst.placement.w);
-    out.surface = group < 2 ? group : group * 8 + uint(vertices[v].normal.w);
-    return out;
-}
-
-fragment Painted cel_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]],
-                              array<texture2d<float>, 4> paints [[texture(0)]]) {
-    float3 normal = normalize(in.normal);
-    float3 facing = abs(normal);
-    float2 uv = facing.y > 0.7 ? in.world.xz : facing.x > facing.z ? in.world.zy : in.world.xy;
-    uv = float2(uv.x, facing.y > 0.7 ? uv.y : -uv.y) / 5.0;
-    float2 across = dfdx(uv), down = dfdy(uv);
-    if (in.paint > 0) {
-        constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
-        in.color *= paints[in.paint - 1].sample(repeating, uv, gradient2d(across, down)).rgb;
-    }
-    float lit = dot(normal, frame.light.xyz);
-    float soft = max(fwidth(lit), 0.001);
-    float band = 0.55 * smoothstep(-soft, soft, lit - 0.05) + 0.45 * smoothstep(-soft, soft, lit - 0.6);
-    for (int s = 0; s < 2; s++) {
-        float4 shadow = frame.shadows[s];
-        float reach = distance(in.world.xz, shadow.xz);
-        float rim = max(fwidth(reach), 0.001);
-        bool on_ground = normal.y > 0.9 && abs(in.world.y - shadow.y) < 0.08;
-        if (on_ground) band *= smoothstep(shadow.w - rim, shadow.w + rim, reach);
-    }
-    float3 color = in.color * mix(float3(0.46, 0.47, 0.62), float3(1.0), band);
-    float haze = smoothstep(0.4, 1.0, 1.0 / (in.clip.w * frame.viewport.w));
-    Painted out;
-    out.color = float4(mix(color, frame.sky_horizon.rgb, haze), 1.0);
-    out.surface = in.surface;
-    return out;
-}
-
-struct Screen {
-    float4 clip [[position]];
-    float2 uv;
-};
-
-vertex Screen composite_vertex(uint v [[vertex_id]]) {
-    float2 uv = float2((v << 1) & 2, v & 2);
-    return { float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv };
-}
-
-fragment float4 composite_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
-                                   texture2d<float> scene [[texture(0)]],
-                                   texture2d_ms<uint> surfaces [[texture(1)]],
-                                   texture2d<float> overlay [[texture(2)]]) {
-    int2 at = int2(in.clip.xy);
-    int2 last = int2(surfaces.get_width(), surfaces.get_height()) - 1;
-    int reach = max(1, int(round(frame.viewport.z * 0.5)));
-    const int2 around[4] = { int2(reach, 0), int2(-reach, 0), int2(0, reach), int2(0, -reach) };
-    float line = 0.0;
-    float open = 0.0;
-    uint samples = surfaces.get_num_samples();
-    for (uint s = 0; s < samples; s++) {
-        uint here = surfaces.read(uint2(at), s).r;
-        bool is_edge = false;
-        for (int n = 0; n < 4; n++) {
-            uint there = surfaces.read(uint2(clamp(at + around[n], int2(0), last)), s).r;
-            is_edge = is_edge || (here != there && max(here, there) > 1);
-        }
-        line += is_edge ? 1.0 : 0.0;
-        open += here == 0 ? 1.0 : 0.0;
-    }
-    float3 color = scene.read(uint2(at)).rgb;
-    float3 sky = mix(frame.sky_top.rgb, frame.sky_horizon.rgb, smoothstep(0.0, 0.9, in.uv.y));
-    color += (sky - frame.sky_horizon.rgb) * (open / float(samples));
-    color = mix(color, frame.outline_color.rgb, line / float(samples));
-    constexpr sampler smooth(filter::linear);
-    float4 text = overlay.sample(smooth, in.uv);
-    return float4(color * (1.0 - text.a) + text.rgb, 1.0);
-}
-"

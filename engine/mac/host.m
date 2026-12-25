@@ -8,20 +8,35 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <os/lock.h>
 #include <stdatomic.h>
 #include <time.h>
 
 #include "types.h"
 
-enum { FRAMES_IN_FLIGHT = 3, SAMPLES = 4, KEY_COUNT = 128, PAD_CAPACITY = 4, VOICES = 12, PAINTS = 4 };
+enum {
+    FRAMES_IN_FLIGHT = 3,
+    SAMPLES = 4,
+    KEY_COUNT = 128,
+    PAD_CAPACITY = 4,
+    VOICES = 24,
+    PAINTS = 29,
+    SHADE_TEXELS = 4096,
+    GLOWS = 6
+};
 
+static const double MOST_PIXELS = 5.0e6;
 static NSWindow *window;
 static CAMetalLayer *layer;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
-static id<MTLRenderPipelineState> scenePipeline, compositePipeline;
-static id<MTLDepthStencilState> depthState;
-static id<MTLTexture> colorTarget, surfaceTarget, depthTarget, sceneColor, overlay;
+static id<MTLRenderPipelineState> scenePipeline, shadePipeline, holesPipeline, holesShadePipeline, skyPipeline,
+    contactPipeline, brightPipeline, shrinkPipeline, growPipeline, finishPipeline;
+static id<MTLDepthStencilState> depthState, skyDepthState;
+static id<MTLTexture> colorTarget, shapeTarget, depthTarget, sceneColor, shadeMap, contactTarget, overlay;
+static id<MTLTexture> glows[GLOWS];
+static NSMutableArray<id<MTLBuffer>> *batches;
+static CGSize fixedSize;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
 static NSMutableArray<id<MTLTexture>> *paints;
@@ -34,6 +49,11 @@ static AVAudioEngine *audio;
 static NSMutableArray<AVAudioPlayerNode *> *voices;
 static NSMutableArray<AVAudioPCMBuffer *> *sounds;
 static NSUInteger nextVoice;
+static NSMutableDictionary<NSNumber *, AVAudioPlayerNode *> *loops;
+static uint64_t nextAudioTry;
+static dispatch_queue_t pageQueue;
+static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
+static id<MTLTexture> nextOverlay;
 static NSString *savePath;
 static NSString *lastError = @"";
 static uint64_t keysDown[2];
@@ -75,17 +95,62 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 
 static WindowEvents *windowEvents;
 
-static id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString *name, BOOL isScene, NSError **error) {
+typedef enum { INTO_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
+
+// Set while the pipelines for pictures with holes are made.
+static BOOL hasHoles;
+
+static id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString *vertex, NSString *fragment,
+                                               Purpose purpose, NSError **error) {
     MTLRenderPipelineDescriptor *wanted = [MTLRenderPipelineDescriptor new];
-    wanted.vertexFunction = [library newFunctionWithName:[name stringByAppendingString:@"_vertex"]];
-    wanted.fragmentFunction = [library newFunctionWithName:[name stringByAppendingString:@"_fragment"]];
-    wanted.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    if (isScene) {
-        wanted.colorAttachments[1].pixelFormat = MTLPixelFormatR16Uint;
-        wanted.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    wanted.vertexFunction = [library newFunctionWithName:vertex];
+    if (fragment) {
+        MTLFunctionConstantValues *choices = [MTLFunctionConstantValues new];
+        [choices setConstantValue:&hasHoles type:MTLDataTypeBool atIndex:0];
+        wanted.fragmentFunction = [library newFunctionWithName:fragment constantValues:choices error:error];
+        if (!wanted.fragmentFunction) return nil;
+    }
+    MTLRenderPipelineColorAttachmentDescriptor *color = wanted.colorAttachments[0];
+    if (purpose == INTO_SCENE) {
+        color.pixelFormat = MTLPixelFormatRGBA16Float;
+        wanted.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
         wanted.rasterSampleCount = SAMPLES;
     }
+    if (purpose == INTO_SCENE || purpose == INTO_SHADE) wanted.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (purpose == INTO_GLOW || purpose == ONTO_GLOW) color.pixelFormat = MTLPixelFormatRG11B10Float;
+    if (purpose == ONTO_GLOW) {
+        color.blendingEnabled = YES;
+        color.sourceRGBBlendFactor = MTLBlendFactorOne;
+        color.destinationRGBBlendFactor = MTLBlendFactorOne;
+    }
+    if (purpose == INTO_CONTACT) color.pixelFormat = MTLPixelFormatR8Unorm;
+    if (purpose == INTO_WINDOW) color.pixelFormat = MTLPixelFormatBGRA8Unorm;
     return [device newRenderPipelineStateWithDescriptor:wanted error:error];
+}
+
+static BOOL makePipelines(id<MTLLibrary> library, NSError **error) {
+    NSString *screen = @"screen_vertex";
+    scenePipeline = makePipeline(library, @"scene_vertex", @"scene_fragment", INTO_SCENE, error);
+    if (!scenePipeline) return NO;
+    shadePipeline = makePipeline(library, @"shade_vertex", nil, INTO_SHADE, error);
+    if (!shadePipeline) return NO;
+    hasHoles = YES;
+    holesPipeline = makePipeline(library, @"scene_vertex", @"scene_fragment", INTO_SCENE, error);
+    holesShadePipeline = makePipeline(library, @"shade_cut_vertex", @"shade_cut_fragment", INTO_SHADE, error);
+    hasHoles = NO;
+    if (!holesPipeline || !holesShadePipeline) return NO;
+    skyPipeline = makePipeline(library, screen, @"sky_fragment", INTO_SCENE, error);
+    if (!skyPipeline) return NO;
+    contactPipeline = makePipeline(library, screen, @"contact_fragment", INTO_CONTACT, error);
+    if (!contactPipeline) return NO;
+    brightPipeline = makePipeline(library, screen, @"bright_fragment", INTO_GLOW, error);
+    if (!brightPipeline) return NO;
+    shrinkPipeline = makePipeline(library, screen, @"shrink_fragment", INTO_GLOW, error);
+    if (!shrinkPipeline) return NO;
+    growPipeline = makePipeline(library, screen, @"grow_fragment", ONTO_GLOW, error);
+    if (!growPipeline) return NO;
+    finishPipeline = makePipeline(library, screen, @"finish_fragment", INTO_WINDOW, error);
+    return finishPipeline != nil;
 }
 
 static void openWindow(NSString *title, uint32_t width, uint32_t height) {
@@ -100,6 +165,7 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     window.releasedWhenClosed = NO;
     window.delegate = windowEvents;
     window.title = title;
+    window.contentMinSize = NSMakeSize(640, 400);
     layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -121,18 +187,19 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:text(shader, shaderLength) options:nil error:&error];
         if (!library) return failed(@"shader does not compile", error);
-        scenePipeline = makePipeline(library, @"cel", YES, &error);
-        if (!scenePipeline) return failed(@"cel pipeline", error);
-        compositePipeline = makePipeline(library, @"composite", NO, &error);
-        if (!compositePipeline) return failed(@"composite pipeline", error);
+        if (!makePipelines(library, &error)) return failed(@"pipeline", error);
         MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
         depth.depthCompareFunction = MTLCompareFunctionLess;
         depth.depthWriteEnabled = YES;
         depthState = [device newDepthStencilStateWithDescriptor:depth];
+        depth.depthCompareFunction = MTLCompareFunctionLessEqual;
+        depth.depthWriteEnabled = NO;
+        skyDepthState = [device newDepthStencilStateWithDescriptor:depth];
         queue = [device newCommandQueue];
         freeFrames = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
         vertexBuffers = [NSMutableArray new];
         indexBuffers = [NSMutableArray new];
+        batches = [NSMutableArray new];
         openWindow(text(title, titleLength), width, height);
         engine_host_write(NULL, 0, NULL, 0);
         return 1;
@@ -147,6 +214,14 @@ uint32_t engine_host_upload(const Vertex *vertices, size_t vertexCount, const ui
     [vertexBuffers addObject:v];
     [indexBuffers addObject:i];
     return (uint32_t)vertexBuffers.count;
+}
+
+// Batch ids start at 1 too. 0 is the frame's own instances.
+uint32_t engine_host_keep(const Instance *instances, size_t count) {
+    id<MTLBuffer> batch = [device newBufferWithBytes:instances length:count * sizeof *instances options:0];
+    if (!batch) return failed(@"no memory for instances", nil);
+    [batches addObject:batch];
+    return (uint32_t)batches.count;
 }
 
 static id<MTLTexture> paintFrom(CGImageRef image) {
@@ -189,6 +264,16 @@ uint32_t engine_host_load_image(const uint8_t *path, size_t length) {
         [paints addObject:paintFrom(pixels)];
         return (uint32_t)pictures.count;
     }
+}
+
+void engine_host_fix_size(uint32_t width, uint32_t height) { fixedSize = CGSizeMake(width, height); }
+
+static CGSize drawnSize(void) {
+    if (fixedSize.width > 0) return fixedSize;
+    CGSize size = [window.contentView convertSizeToBacking:window.contentView.bounds.size];
+    // The layer stretches the picture when a Retina display has more pixels than this.
+    CGFloat shrink = MIN(1, sqrt(MOST_PIXELS / MAX(1, size.width * size.height)));
+    return CGSizeMake(MAX(1, floor(size.width * shrink)), MAX(1, floor(size.height * shrink)));
 }
 
 static void setKey(unsigned short key, BOOL isDown) {
@@ -250,9 +335,9 @@ void engine_host_poll(Snapshot *out) {
             if (out->pad_count == PAD_CAPACITY) break;
             if (controller.extendedGamepad) out->pads[out->pad_count++] = readPad(controller);
         }
-        CGSize size = [window.contentView convertSizeToBacking:window.contentView.bounds.size];
-        out->width = MAX(1, (uint32_t)size.width);
-        out->height = MAX(1, (uint32_t)size.height);
+        CGSize size = drawnSize();
+        out->width = (uint32_t)size.width;
+        out->height = (uint32_t)size.height;
     }
 }
 
@@ -271,11 +356,21 @@ static id<MTLTexture> makeTarget(MTLPixelFormat format, CGSize size, NSUInteger 
 static void fitTargets(CGSize size) {
     layer.contentsScale = window.backingScaleFactor;
     layer.drawableSize = size;
+    if (!shadeMap) {
+        CGSize shade = CGSizeMake(SHADE_TEXELS, SHADE_TEXELS);
+        shadeMap = makeTarget(MTLPixelFormatDepth32Float, shade, 1, MTLStorageModePrivate);
+    }
     if (sceneColor.width == size.width && sceneColor.height == size.height) return;
-    colorTarget = makeTarget(MTLPixelFormatBGRA8Unorm, size, SAMPLES, MTLStorageModeMemoryless);
+    colorTarget = makeTarget(MTLPixelFormatRGBA16Float, size, SAMPLES, MTLStorageModeMemoryless);
     depthTarget = makeTarget(MTLPixelFormatDepth32Float, size, SAMPLES, MTLStorageModeMemoryless);
-    surfaceTarget = makeTarget(MTLPixelFormatR16Uint, size, SAMPLES, MTLStorageModePrivate);
-    sceneColor = makeTarget(MTLPixelFormatBGRA8Unorm, size, 1, MTLStorageModePrivate);
+    shapeTarget = makeTarget(MTLPixelFormatRGBA16Float, size, SAMPLES, MTLStorageModePrivate);
+    sceneColor = makeTarget(MTLPixelFormatRGBA16Float, size, 1, MTLStorageModePrivate);
+    CGSize half = CGSizeMake(MAX(1, floor(size.width / 2)), MAX(1, floor(size.height / 2)));
+    contactTarget = makeTarget(MTLPixelFormatR8Unorm, half, 1, MTLStorageModePrivate);
+    for (int g = 0; g < GLOWS; g++) {
+        glows[g] = makeTarget(MTLPixelFormatRG11B10Float, half, 1, MTLStorageModePrivate);
+        half = CGSizeMake(MAX(1, floor(half.width / 2)), MAX(1, floor(half.height / 2)));
+    }
 }
 
 static id<MTLBuffer> instancesForFrame(const Instance *instances, size_t count) {
@@ -288,11 +383,14 @@ static id<MTLBuffer> instancesForFrame(const Instance *instances, size_t count) 
     return instanceRing[ringIndex];
 }
 
-static void encodeDraws(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> instances, const Draw *draws, size_t count) {
+static void encodeDraws(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> instances, const Draw *draws, size_t count,
+                        BOOL isShade, BOOL holes) {
     for (size_t d = 0; d < count; d++) {
+        if ((isShade && !draws[d].shades) || (draws[d].holes != 0) != holes) continue;
         id<MTLBuffer> indices = indexBuffers[draws[d].mesh - 1];
+        id<MTLBuffer> batch = draws[d].batch ? batches[draws[d].batch - 1] : instances;
         [encoder setVertexBuffer:vertexBuffers[draws[d].mesh - 1] offset:0 atIndex:0];
-        [encoder setVertexBuffer:instances offset:draws[d].first * sizeof(Instance) atIndex:1];
+        [encoder setVertexBuffer:batch offset:draws[d].first * sizeof(Instance) atIndex:1];
         [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                             indexCount:indices.length / sizeof(uint32_t)
                              indexType:MTLIndexTypeUInt32
@@ -300,6 +398,80 @@ static void encodeDraws(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> insta
                      indexBufferOffset:0
                          instanceCount:draws[d].count];
     }
+}
+
+static void givePaints(id<MTLRenderCommandEncoder> encoder) {
+    for (NSUInteger p = 0; p < MIN(paints.count, PAINTS); p++)
+        [encoder setFragmentTexture:paints[p] atIndex:p];
+}
+
+static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
+                        size_t count) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = shadeMap;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.clearDepth = 1;
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:shadePipeline];
+    [encoder setDepthStencilState:depthState];
+    [encoder setDepthBias:1 slopeScale:2 clamp:0.01f];
+    [encoder setDepthClipMode:MTLDepthClipModeClamp];
+    [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
+    encodeDraws(encoder, instances, draws, count, YES, NO);
+    [encoder setRenderPipelineState:holesShadePipeline];
+    givePaints(encoder);
+    encodeDraws(encoder, instances, draws, count, YES, YES);
+    [encoder endEncoding];
+}
+
+static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
+                        size_t count) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = colorTarget;
+    pass.colorAttachments[0].resolveTexture = sceneColor;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    pass.colorAttachments[1].texture = shapeTarget;
+    pass.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    pass.depthAttachment.texture = depthTarget;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    pass.depthAttachment.clearDepth = 1;
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:scenePipeline];
+    [encoder setDepthStencilState:depthState];
+    [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+    [encoder setCullMode:MTLCullModeBack];
+    [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
+    [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
+    givePaints(encoder);
+    [encoder setFragmentTexture:shadeMap atIndex:PAINTS];
+    encodeDraws(encoder, instances, draws, count, NO, NO);
+    [encoder setRenderPipelineState:holesPipeline];
+    encodeDraws(encoder, instances, draws, count, NO, YES);
+    [encoder setRenderPipelineState:skyPipeline];
+    [encoder setDepthStencilState:skyDepthState];
+    [encoder setCullMode:MTLCullModeNone];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+}
+
+// Fills `into` with one triangle that reads the textures in `from`.
+static void encodeScreen(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> pipeline, const Frame *frame,
+                         id<MTLTexture> into, BOOL keeps, NSArray<id<MTLTexture>> *from) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = into;
+    pass.colorAttachments[0].loadAction = keeps ? MTLLoadActionLoad : MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
+    for (NSUInteger t = 0; t < from.count; t++)
+        [encoder setFragmentTexture:from[t] atIndex:t];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
 }
 
 static uint32_t writePng(id<MTLBuffer> pixels, NSUInteger width, NSUInteger height, NSString *path) {
@@ -323,8 +495,89 @@ static NSColor *colorFrom(const blood_f32x4 *c) {
     return [NSColor colorWithSRGBRed:(*c)[0] green:(*c)[1] blue:(*c)[2] alpha:(*c)[3]];
 }
 
+static NSFont *fontFor(uint32_t face, CGFloat size) {
+    NSFont *plain = [NSFont systemFontOfSize:size weight:face == 1 ? NSFontWeightHeavy : NSFontWeightSemibold];
+    if (face == 2) return [NSFont fontWithName:@"Noteworthy-Bold" size:size] ?: plain;
+    NSFontDescriptor *round = [plain.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+    return [NSFont fontWithDescriptor:round size:size] ?: plain;
+}
+
+// A key or button in its owner's colour, as an image that flows with the words.
+static NSAttributedString *keycap(NSString *name, unichar owner, CGFloat size) {
+    NSColor *ink = [NSColor colorWithSRGBRed:0.17 green:0.13 blue:0.27 alpha:1];
+    NSColor *coral = [NSColor colorWithSRGBRed:0.97 green:0.55 blue:0.45 alpha:1];
+    NSColor *teal = [NSColor colorWithSRGBRed:0.38 green:0.78 blue:0.78 alpha:1];
+    NSColor *fill = owner == '0' ? coral : owner == '1' ? teal : NSColor.whiteColor;
+    NSDictionary *style = @{NSFontAttributeName : fontFor(1, size * 0.82), NSForegroundColorAttributeName : ink};
+    NSSize words = [name sizeWithAttributes:style];
+    CGFloat height = ceil(size * 1.5), width = MAX(height, ceil(words.width + size * 0.8)), line = MAX(1, size * 0.09);
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(width, height)
+                                    flipped:YES
+                             drawingHandler:^BOOL(NSRect box) {
+                               NSRect cap = NSInsetRect(box, line, line);
+                               [ink setFill];
+                               [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:size * 0.36
+                                                                yRadius:size * 0.36] fill];
+                               NSRect top = NSInsetRect(cap, line, line);
+                               top.size.height -= size * 0.12;
+                               [fill setFill];
+                               [[NSBezierPath bezierPathWithRoundedRect:top xRadius:size * 0.28
+                                                                yRadius:size * 0.28] fill];
+                               [name drawAtPoint:NSMakePoint((width - words.width) / 2, NSMidY(top) - words.height / 2)
+                                   withAttributes:style];
+                               return YES;
+                             }];
+    NSTextAttachment *attachment = [NSTextAttachment new];
+    attachment.image = image;
+    attachment.bounds = NSMakeRect(0, -size * 0.42, width, height);
+    return [NSAttributedString attributedStringWithAttachment:attachment];
+}
+
+static NSAttributedString *styled(const Label *label, NSString *words, NSDictionary *style) {
+    NSMutableAttributedString *all = [NSMutableAttributedString new];
+    NSScanner *scanner = [NSScanner scannerWithString:words];
+    scanner.charactersToBeSkipped = nil;
+    while (!scanner.isAtEnd) {
+        NSString *run = nil, *key = nil;
+        if ([scanner scanUpToString:@"[" intoString:&run])
+            [all appendAttributedString:[[NSAttributedString alloc] initWithString:run attributes:style]];
+        BOOL isKey = [scanner scanString:@"[" intoString:nil] && [scanner scanUpToString:@"]" intoString:&key];
+        [scanner scanString:@"]" intoString:nil];
+        if (isKey && key.length > 2)
+            [all appendAttributedString:keycap([key substringFromIndex:2], [key characterAtIndex:0], label->size)];
+    }
+    [all addAttribute:NSParagraphStyleAttributeName
+                value:style[NSParagraphStyleAttributeName]
+                range:NSMakeRange(0, all.length)];
+    return all;
+}
+
+static void drawPanel(const Label *label, NSRect box) {
+    CGFloat radius = label->shape[0], line = label->shape[1];
+    if (label->shape[2] > 0) {
+        [[NSColor colorWithSRGBRed:0.10 green:0.07 blue:0.20 alpha:0.35] setFill];
+        NSRect under = NSOffsetRect(NSInsetRect(box, -line, -line), 0, label->shape[2]);
+        [[NSBezierPath bezierPathWithRoundedRect:under xRadius:radius + line yRadius:radius + line] fill];
+    }
+    NSBezierPath *outer = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(box, -line, -line)
+                                                          xRadius:radius + line
+                                                          yRadius:radius + line];
+    [colorFrom(&label->border) setFill];
+    [outer fill];
+    [colorFrom(&label->panel) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:box xRadius:radius yRadius:radius] fill];
+}
+
 static void drawLabel(const Label *label, NSString *words) {
     NSRect box = NSMakeRect(label->rect[0], label->rect[1], label->rect[2], label->rect[3]);
+    [NSGraphicsContext saveGraphicsState];
+    if (label->shape[3] != 0) {
+        NSAffineTransform *tilt = [NSAffineTransform transform];
+        [tilt translateXBy:NSMidX(box) yBy:NSMidY(box)];
+        [tilt rotateByDegrees:label->shape[3]];
+        [tilt translateXBy:-NSMidX(box) yBy:-NSMidY(box)];
+        [tilt concat];
+    }
     if (label->picture > 0) {
         [pictures[label->picture - 1] drawInRect:box
                                         fromRect:NSZeroRect
@@ -332,30 +585,52 @@ static void drawLabel(const Label *label, NSString *words) {
                                         fraction:1
                                   respectFlipped:YES
                                            hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
         return;
     }
-    [colorFrom(&label->panel) setFill];
-    if (label->panel[3] > 0) [[NSBezierPath bezierPathWithRoundedRect:box xRadius:16 yRadius:16] fill];
-    NSFont *plain = [NSFont systemFontOfSize:label->size weight:NSFontWeightSemibold];
-    NSFontDescriptor *round = [plain.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-    NSMutableParagraphStyle *centred = [NSMutableParagraphStyle new];
-    centred.alignment = NSTextAlignmentCenter;
-    NSDictionary *style = @{
-        NSFontAttributeName : [NSFont fontWithDescriptor:round size:label->size] ?: plain,
+    NSMutableParagraphStyle *lines = [NSMutableParagraphStyle new];
+    lines.alignment = label->align == 1 ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+    NSMutableDictionary *style = [@{
+        NSFontAttributeName : fontFor(label->face, label->size),
         NSForegroundColorAttributeName : colorFrom(&label->color),
-        NSParagraphStyleAttributeName : centred,
-    };
+        NSParagraphStyleAttributeName : lines,
+    } mutableCopy];
     NSStringDrawingOptions wrap = NSStringDrawingUsesLineFragmentOrigin;
-    CGFloat height = ceil([words boundingRectWithSize:box.size options:wrap attributes:style].size.height);
-    box = NSMakeRect(box.origin.x, box.origin.y + (box.size.height - height) / 2, box.size.width, height);
-    [words drawWithRect:box options:wrap attributes:style];
+    NSAttributedString *text = styled(label, words, style);
+    NSSize size = [text boundingRectWithSize:box.size options:wrap].size;
+    if (label->panel[3] > 0) {
+        NSRect panel = box;
+        if (label->align == 2) {
+            CGFloat wide = MIN(box.size.width, ceil(size.width) + label->size * 2.2);
+            panel = NSMakeRect(NSMidX(box) - wide / 2, box.origin.y, wide, box.size.height);
+        }
+        drawPanel(label, panel);
+    }
+    CGFloat height = ceil(size.height);
+    NSRect place = NSMakeRect(box.origin.x, box.origin.y + (box.size.height - height) / 2, box.size.width, height);
+    // Letters without a panel get a drawn outline and a drop, so they read over any picture.
+    if (label->panel[3] == 0 && label->shape[1] > 0) {
+        style[NSForegroundColorAttributeName] = colorFrom(&label->border);
+        style[NSStrokeColorAttributeName] = colorFrom(&label->border);
+        style[NSStrokeWidthAttributeName] = @(-label->shape[1] / label->size * 200);
+        NSAttributedString *outline = styled(label, words, style);
+        [outline drawWithRect:NSOffsetRect(place, 0, label->shape[2]) options:wrap];
+        [outline drawWithRect:place options:wrap];
+    }
+    [text drawWithRect:place options:wrap];
+    [NSGraphicsContext restoreGraphicsState];
 }
 
-void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
+static void takePage(void) {
+    os_unfair_lock_lock(&pageLock);
+    if (nextOverlay) overlay = nextOverlay;
+    nextOverlay = nil;
+    os_unfair_lock_unlock(&pageLock);
+}
+
+static void drawPage(const Label *labels, size_t labelCount, const uint8_t *words, CGSize size) {
     @autoreleasepool {
-        (void)wordsLength;
-        CGSize size = [window.contentView convertSizeToBacking:window.contentView.bounds.size];
-        size_t width = MAX(1, (size_t)size.width), height = MAX(1, (size_t)size.height);
+        size_t width = (size_t)size.width, height = (size_t)size.height;
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
         CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
@@ -370,9 +645,29 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
                  mipmapLevel:0
                    withBytes:CGBitmapContextGetData(context)
                  bytesPerRow:width * 4];
-        overlay = drawn;
+        os_unfair_lock_lock(&pageLock);
+        nextOverlay = drawn;
+        os_unfair_lock_unlock(&pageLock);
         CGContextRelease(context);
         CGColorSpaceRelease(space);
+    }
+}
+
+// Text takes longer to draw than a frame lasts, so another thread does it and the page before stays
+// until it is ready.
+void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
+    CGSize size = drawnSize();
+    NSMutableData *keptLabels = [NSMutableData dataWithBytes:labels length:labelCount * sizeof *labels];
+    NSData *keptWords = [NSData dataWithBytes:words length:wordsLength];
+    dispatch_block_t draw = ^{
+      drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
+    };
+    if (overlay) {
+        dispatch_async(pageQueue, draw);
+    } else {
+        pageQueue = dispatch_queue_create("page", DISPATCH_QUEUE_SERIAL);
+        dispatch_sync(pageQueue, draw);
+        takePage();
     }
 }
 
@@ -381,6 +676,7 @@ static void openAudio(void) {
     audio = [AVAudioEngine new];
     voices = [NSMutableArray new];
     sounds = [NSMutableArray new];
+    loops = [NSMutableDictionary new];
     AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:1];
     for (int i = 0; i < VOICES; i++) {
         [voices addObject:[AVAudioPlayerNode new]];
@@ -399,13 +695,38 @@ uint32_t engine_host_load_sound(const float *samples, size_t count) {
     return (uint32_t)sounds.count - 1;
 }
 
+// The engine stops by itself when headphones come or go. Without an output it tries again later.
+static BOOL audioRuns(void) {
+    if (audio.isRunning) return YES;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now < nextAudioTry) return NO;
+    nextAudioTry = now + 2 * NSEC_PER_SEC;
+    if (![audio startAndReturnError:nil]) return NO;
+    for (AVAudioPlayerNode *loop in loops.allValues)
+        [loop play];
+    return YES;
+}
+
 void engine_host_play(uint32_t sound, float volume) {
-    // The engine stops by itself when headphones come or go.
-    if (!audio.isRunning && ![audio startAndReturnError:nil]) return;
+    if (!audioRuns()) return;
     AVAudioPlayerNode *voice = voices[nextVoice++ % VOICES];
     voice.volume = volume;
     [voice scheduleBuffer:sounds[sound] atTime:nil options:AVAudioPlayerNodeBufferInterrupts completionHandler:nil];
     [voice play];
+}
+
+void engine_host_loop(uint32_t sound, float volume) {
+    if (!audioRuns()) return;
+    AVAudioPlayerNode *loop = loops[@(sound)];
+    if (!loop) {
+        loop = [AVAudioPlayerNode new];
+        loops[@(sound)] = loop;
+        [audio attachNode:loop];
+        [audio connect:loop to:audio.mainMixerNode format:sounds[sound].format];
+        [loop scheduleBuffer:sounds[sound] atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
+        [loop play];
+    }
+    loop.volume = volume;
 }
 
 void engine_host_toggle_fullscreen(void) { [window toggleFullScreen:nil]; }
@@ -413,9 +734,10 @@ void engine_host_toggle_fullscreen(void) { [window toggleFullScreen:nil]; }
 uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t instanceCount, const Draw *draws,
                           size_t drawCount, Timing *timing) {
     @autoreleasepool {
-        CGSize size = [window.contentView convertSizeToBacking:window.contentView.bounds.size];
-        NSUInteger width = MAX(1, (NSUInteger)size.width), height = MAX(1, (NSUInteger)size.height);
-        fitTargets(CGSizeMake(width, height));
+        CGSize size = drawnSize();
+        NSUInteger width = (NSUInteger)size.width, height = (NSUInteger)size.height;
+        fitTargets(size);
+        takePage();
 
         uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dispatch_semaphore_wait(freeFrames, DISPATCH_TIME_FOREVER);
@@ -427,46 +749,18 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
             return 1;
         }
 
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = colorTarget;
-        pass.colorAttachments[0].resolveTexture = sceneColor;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
-        pass.colorAttachments[0].clearColor =
-            MTLClearColorMake(frame->sky_horizon[0], frame->sky_horizon[1], frame->sky_horizon[2], 1);
-        pass.colorAttachments[1].texture = surfaceTarget;
-        pass.colorAttachments[1].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[1].storeAction = MTLStoreActionStore;
-        pass.depthAttachment.texture = depthTarget;
-        pass.depthAttachment.loadAction = MTLLoadActionClear;
-        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
-        pass.depthAttachment.clearDepth = 1;
-
         id<MTLCommandBuffer> commands = [queue commandBuffer];
-        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
-        [encoder setRenderPipelineState:scenePipeline];
-        [encoder setDepthStencilState:depthState];
-        [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
-        [encoder setCullMode:MTLCullModeBack];
-        [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
-        [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
-        for (NSUInteger p = 0; p < MIN(paints.count, PAINTS); p++)
-            [encoder setFragmentTexture:paints[p] atIndex:p];
-        encodeDraws(encoder, instancesForFrame(instances, instanceCount), draws, drawCount);
-        [encoder endEncoding];
-
-        MTLRenderPassDescriptor *finish = [MTLRenderPassDescriptor renderPassDescriptor];
-        finish.colorAttachments[0].texture = drawable.texture;
-        finish.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        finish.colorAttachments[0].storeAction = MTLStoreActionStore;
-        encoder = [commands renderCommandEncoderWithDescriptor:finish];
-        [encoder setRenderPipelineState:compositePipeline];
-        [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
-        [encoder setFragmentTexture:sceneColor atIndex:0];
-        [encoder setFragmentTexture:surfaceTarget atIndex:1];
-        [encoder setFragmentTexture:overlay atIndex:2];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [encoder endEncoding];
+        id<MTLBuffer> own = instancesForFrame(instances, instanceCount);
+        encodeShade(commands, frame, own, draws, drawCount);
+        encodeScene(commands, frame, own, draws, drawCount);
+        encodeScreen(commands, contactPipeline, frame, contactTarget, NO, @[ shapeTarget ]);
+        encodeScreen(commands, brightPipeline, frame, glows[0], NO, @[ sceneColor ]);
+        for (int g = 1; g < GLOWS; g++)
+            encodeScreen(commands, shrinkPipeline, frame, glows[g], NO, @[ glows[g - 1] ]);
+        for (int g = GLOWS - 1; g > 0; g--)
+            encodeScreen(commands, growPipeline, frame, glows[g - 1], YES, @[ glows[g] ]);
+        NSArray *all = @[ sceneColor, shapeTarget, overlay, contactTarget, glows[0] ];
+        encodeScreen(commands, finishPipeline, frame, drawable.texture, NO, all);
 
         id<MTLBuffer> pixels = nil;
         if (savePath) {

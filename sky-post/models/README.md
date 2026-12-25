@@ -1,6 +1,6 @@
 # Sky Post model kit
 
-All geometry lives in `sky_post.models`. Only [viewer.blood](viewer.blood) knows the Metal host's vertex and draw formats. The game entry point, collision geometry and rope simulation are unchanged.
+All geometry lives in `sky_post.models`. The game and [viewer.blood](viewer.blood) both use [the same renderer adapter](../cast.blood). The model builders are independent of the Metal host.
 
 ## Inspect the models
 
@@ -30,7 +30,7 @@ Build each mesh once, then resample the pose for each frame. Positions use metre
 let pia = sky_post.models.carrier(.Pia)
 let olmo = sky_post.models.carrier(.Olmo)
 let running = sky_post.models.pose(.Pia, sky_post.models.Motion {
-    action: .Run, seconds: time, speed: 0.9, look: 0.15, letter: true,
+    action: .Run, seconds: time, stride: distance * 2.95, speed: 0.9, look: 0.15, letter: true,
 })
 let mill = sky_post.models.prop(.Windmill)
 let sails = sky_post.models.prop_pose(.Windmill, time, 0.0)
@@ -39,9 +39,9 @@ let trail = sky_post.models.island(sky_post.models.Island {
 })
 ```
 
-Each `Model.surfaces` entry contains local positions, unit normals, UVs and zero-based `u32` triangle indices with counterclockwise front faces. The UVs are local shape parameters. Colour comes from packed sRGB `surface.color` (`0xRRGGBB`). The helper `rgb` returns the three channels in the range 0–1. Use a distinct outline group per model instance plus `surface.ink` for internal contours. The viewer reserves 32 group numbers per carrier.
+Each `Model.surfaces` entry contains local positions, unit normals, UVs and zero-based `u32` triangle indices with counterclockwise front faces. The UVs are local shape parameters. Colour comes from packed sRGB `surface.color` (`0xRRGGBB`). The helper `rgb` returns the three channels in the range 0–1. Use a distinct outline group per model instance plus `surface.ink` for internal contours. The cast adapter packs colours per vertex and uploads one mesh per joint.
 
-Read `pose.parts[surface.part]` and skip invisible parts. Apply `part.point(position)` and `part.normal(normal)`, then the root yaw and placement. These transforms already include the parent chain. On the GPU, scale the point, rotate, then translate. Divide the normal by the scale before rotating and normalising it. A vertex-colour renderer can combine surfaces by putting the part index, colour and ink on each vertex.
+Read `pose.parts[surface.part]` and skip invisible parts. Apply `part.point(position)` and `part.normal(normal)`, then the root yaw and placement. These transforms already include the parent chain. On the GPU, scale the point, rotate, then translate. Divide the normal by the scale before rotating and normalising it.
 
 ## Drive the carriers
 
@@ -50,7 +50,7 @@ Pass continuous time in seconds to `Motion.seconds` for blinking, movement and c
 | Action | Motion |
 |---|---|
 | `.Idle` | Breathing and small shifts of weight |
-| `.Run` | Alternating strides and swinging arms. `speed` sets amplitude from 0 to 1 |
+| `.Run` | `stride` gives the phase in radians from distance covered. `speed` sets amplitude from 0 to 1 |
 | `.Jump` | Takeoff stretch relaxes as `elapsed` increases |
 | `.Fall` | Arms out, scarf up and startled eyes |
 | `.Brace` | Wide planted stance with the hands in front, facing the pull |
@@ -59,7 +59,7 @@ Pass continuous time in seconds to `Motion.seconds` for blinking, movement and c
 | `.Land` | Deepest compression at 0.085 seconds, recovered at 0.345 seconds |
 | `.Celebrate` | Repeated hops, raised arms and smiling closed eyes |
 
-`pose.waist()`, `pose.hitch()`, `pose.grip(0)` and `pose.grip(1)` return the torso pivot, brass ring and two palm centres in model space. Apply the same root yaw and placement as the mesh. Use the ring and hands for the visible rope, retaining the game's existing physical anchors and bends. See `rescue` in the viewer.
+`hitch(pose.parts)`, `grip(pose.parts, 0)` and `grip(pose.parts, 1)` return the brass ring and two palm centres in model space. Apply the same root yaw and placement as the mesh. Use the ring and hands for the visible rope, retaining the game's existing physical anchors and bends. See `rescue` in the viewer.
 
 ## Place scenery
 
@@ -84,4 +84,4 @@ Use `prop(kind)` for the entries below. Use `Pose {}` for static models and `pro
 just test sky-post/models/mesh_tests.blood sky-post/models/poses_tests.blood sky-post/models/props_tests.blood sky-post/models/islands_tests.blood
 ```
 
-When changing the carriers, include `sky-post/bot_tests.blood` and `sky-post/swing_tests.blood`. Inspect the PNGs for cloth intersections, face readability and alignment of the rope with the hands.
+When changing the carriers, include `sky-post/bot_tests.blood`, `sky-post/swing_tests.blood` and `sky-post/route_tests.blood`. Inspect the PNGs for cloth intersections, face readability and alignment of the rope with the hands.

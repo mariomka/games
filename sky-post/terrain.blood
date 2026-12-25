@@ -1,0 +1,313 @@
+/// The ground: floating islands, ruins, planks and barges, built round the boxes carriers stand on.
+/// Every top is exactly as high as its box, and no edge lies further than `TOLERANCE` from it.
+namespace sky_post.terrain
+
+pub const TOLERANCE: f32 = 0.3
+const CORNER: f32 = 0.5
+const HEM: f32 = 0.16
+const WALL: f32 = 2.4
+
+/// Colours over the shared images. The light of each area does the rest.
+@derive(Copy)
+pub struct Palette {
+    pub turf: math.Vec3
+    pub rock: math.Vec3
+    pub leaves: math.Vec3
+    /// For stones without an image.
+    pub stone_light: math.Vec3
+    pub stone_dark: math.Vec3
+}
+
+/// One island, in two meshes because each carries its own image.
+pub struct Land {
+    pub turf: engine.mesh.Mesh
+    pub rock: engine.mesh.Mesh
+}
+
+pub fn palette(area: u64) -> Palette {
+    let stone_light = rgb(0.86, 0.78, 0.78)
+    let stone_dark = rgb(0.60, 0.54, 0.64)
+    match area {
+        0 => Palette { turf: rgb(0.96, 0.97, 1.0), rock: rgb(1.28, 1.13, 1.00), leaves: rgb(1.0, 1.0, 1.0), stone_light, stone_dark }
+        1 => Palette { turf: rgb(1.04, 0.94, 1.05), rock: rgb(1.20, 1.22, 1.20), leaves: rgb(0.92, 1.0, 1.02), stone_light, stone_dark }
+        2 => Palette { turf: rgb(1.13, 0.99, 0.95), rock: rgb(1.22, 1.08, 0.96), leaves: rgb(1.12, 0.98, 0.85), stone_light, stone_dark }
+        3 => Palette { turf: rgb(1.04, 1.00, 1.30), rock: rgb(1.08, 1.04, 1.12), leaves: rgb(0.95, 1.0, 1.05), stone_light, stone_dark }
+        _ => Palette { turf: rgb(0.98, 0.94, 0.85), rock: rgb(1.10, 0.96, 0.98), leaves: rgb(0.94, 0.86, 0.78), stone_light, stone_dark }
+    }
+}
+
+/// How far across the ground the trodden way runs at `x`. `engine.shader` draws the same curve.
+pub fn way(x: f32) -> f32 { (x * 0.31).sin() * 0.75 + (x * 0.83 + 1.7).sin() * 0.3 }
+
+pub fn rgb(r: f32, g: f32, b: f32) -> math.Vec3 { math.Vec3.new(r, g, b) }
+
+/// A point on the rim of a box with rounded corners, and the way out from there.
+@derive(Copy)
+struct Rim {
+    point: math.Vec3
+    out: math.Vec3
+}
+
+priv fn rims(solid: math.Aabb, step: f32) -> Vec<Rim> {
+    let y = solid.max.y
+    let list: Vec<Rim> = []
+    let corners: [(f32, f32, f32); 4] = [
+        (solid.max.x - CORNER, solid.max.z - CORNER, 0.0),
+        (solid.min.x + CORNER, solid.max.z - CORNER, 1.0),
+        (solid.min.x + CORNER, solid.min.z + CORNER, 2.0),
+        (solid.max.x - CORNER, solid.min.z + CORNER, 3.0),
+    ]
+    for c in 0..4u64 {
+        let corner = corners[c]
+        for a in 0..4u64 {
+            let angle = (corner.2 + a.to_f32() / 3.0) * std.f32.PI * 0.5
+            let out = math.Vec3.new(angle.cos(), 0.0, angle.sin())
+            list.push(Rim { point: math.Vec3.new(corner.0, y, corner.1).add(out.scale(CORNER)), out })
+        }
+        let next = corners[(c + 1) % 4]
+        let angle = (corner.2 + 1.0) * std.f32.PI * 0.5
+        let out = math.Vec3.new(angle.cos(), 0.0, angle.sin())
+        let from = math.Vec3.new(corner.0, y, corner.1).add(out.scale(CORNER))
+        let to = math.Vec3.new(next.0, y, next.1).add(out.scale(CORNER))
+        let count = (from.distance(to) / step).to_u64()
+        for n in 1..count { list.push(Rim { point: from.lerp(to, n.to_f32() / count.to_f32()), out }) }
+    }
+    list
+}
+
+/// A grassy island. `is_wall` stands on something: straight down, without an underside.
+pub fn island(solid: math.Aabb, seed: u64, is_wall: bool) -> Land {
+    let turf = engine.shape.Pen.new()
+    let rim = rims(solid, 0.55)
+    let top = solid.max.y
+    let middle = solid.center()
+    let center = math.Vec3.new(middle.x, top, middle.z)
+    turf.paint(math.Vec3.ONE)
+    let hub = turf.vertex(center, math.Vec3.Y)
+    let edge: Vec<u32> = [turf.vertex(at.point, math.Vec3.Y) for at in rim]
+    for k in 0..rim.len() { turf.link_out(hub, edge[k], edge[(k + 1) % rim.len()], math.Vec3.Y) }
+
+    // The turf curls over the rim and hangs in uneven tongues.
+    let rows: Vec<Vec<u32>> = []
+    for r in 0..4u64 {
+        let row: Vec<u32> = []
+        for k in 0..rim.len() {
+            let at = rim[k]
+            let tongue = 0.24 + 0.42 * engine.shape.chance(seed * 977 + k * 13) * (if k % 2 == 0 { 1.0 } else { 0.45 })
+            let shape: (f32, f32, f32) = match r {
+                0 => (0.0, 0.0, 1.0)
+                1 => (HEM * 0.7, -0.05, 0.6)
+                2 => (HEM, -0.18, 0.1)
+                _ => (HEM * 0.8, -0.18 - tongue, -0.15)
+            }
+            turf.paint(if r < 2 { math.Vec3.ONE } else if r == 2 { rgb(0.80, 0.90, 0.90) } else { rgb(0.50, 0.68, 0.72) })
+            let place = at.point.add(at.out.scale(shape.0)).add(math.Vec3.Y.scale(shape.1))
+            row.push(turf.vertex(place, at.out.scale(1.0 - shape.2.abs()).add(math.Vec3.Y.scale(shape.2))))
+        }
+        rows.push(row)
+    }
+    for r in 0..3u64 {
+        for k in 0..rim.len() {
+            let n = (k + 1) % rim.len()
+            let out = rim[k].out.add(math.Vec3.Y.scale(0.4))
+            turf.link_out(rows[r][k], rows[r][n], rows[r + 1][n], out)
+            turf.link_out(rows[r][k], rows[r + 1][n], rows[r + 1][k], out)
+        }
+    }
+
+    let rock = cliff(solid, seed, is_wall)
+    Land { turf: turf.mesh, rock }
+}
+
+/// Layered rock under a rim, narrowing to a ragged keel.
+pub fn cliff(solid: math.Aabb, seed: u64, is_wall: bool) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let rim = rims(solid, 1.05)
+    let size = solid.extents()
+    let half = size.x.min(size.z) * 0.5
+    let wall = if is_wall { size.y } else { WALL }
+    let keel = if is_wall { 0.0 } else { 2.2 + half * 1.25 }
+    let wall_rows: u64 = if is_wall { (size.y / 0.6).to_u64() } else { 4 }
+    let keel_rows: u64 = if is_wall { 0 } else { 7 }
+    let shift = seed.to_f32() * 7.3
+    let rows: Vec<Vec<math.Vec3>> = []
+    for r in 0..(wall_rows + keel_rows + 1) {
+        let row: Vec<math.Vec3> = []
+        for k in 0..rim.len() {
+            let at = rim[k]
+            let along = at.point.x * 0.7 + at.point.z * 1.1 + shift
+            let rough = engine.shape.chance(seed * 131 + k * 17 + r * 1009)
+            let is_ledge = r % 2 == 1
+            let inset: f32 = 0.03
+            let depth: f32 = 0.12
+            if r <= wall_rows {
+                let t = r.to_f32() / wall_rows.to_f32()
+                let bulge = if is_ledge { 0.0 } else { 0.10 }
+                inset = 0.05 + bulge + rough * 0.10
+                if !is_wall { inset += t * t * 0.5 + engine.shape.hills(along * 0.8, t * 3.0) * t * 0.7 }
+                depth = 0.12 + t * (wall - 0.12) + (if is_wall || r == 0 { 0.0 } else { (rough - 0.5) * 0.3 })
+            } else {
+                let t = (r - wall_rows).to_f32() / keel_rows.to_f32()
+                let ragged = 0.45 + engine.shape.hills(along * 0.55, 3.0) * 0.95
+                inset = (0.9 + t * (half - 0.9)).min(half * 0.985) - (if is_ledge { 0.28 } else { 0.0 }) * (1.0 - t)
+                depth = wall + keel * t * (0.75 + 0.25 * t) * ragged + (rough - 0.5) * 0.45 * (1.0 - t)
+            }
+            row.push(at.point.sub(at.out.scale(inset)).sub(math.Vec3.Y.scale(depth)))
+        }
+        rows.push(row)
+    }
+    for r in 0..(rows.len() - 1) {
+        let fall = r.to_f32() / (rows.len() - 1).to_f32()
+        for k in 0..rim.len() {
+            let n = (k + 1) % rim.len()
+            let layer = engine.shape.chance(seed * 31 + r * 7)
+            let grain = engine.shape.chance(seed * 53 + k * 3 + r * 401)
+            let base = rgb(0.90, 0.86, 0.90).lerp(math.Vec3.ONE, (layer * 0.6 + grain * 0.4).clamp(0.0, 1.0))
+            pen.paint(base.mul(math.Vec3.ONE.lerp(rgb(0.52, 0.46, 0.66), (fall * 1.1).min(1.0))))
+            let out = rim[k].out.add(rim[n].out).add(math.Vec3.Y.scale(if r >= wall_rows { -0.6 } else { 0.0 }))
+            pen.quad(rows[r][k], rows[r][n], rows[r + 1][n], rows[r + 1][k], out)
+        }
+    }
+    pen.mesh
+}
+
+/// Paving over old foundations. Some stones sit a hair lower than their neighbours.
+pub fn paving(solid: math.Aabb, seed: u64) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let size = solid.extents()
+    let columns = (size.x / 1.35).round().to_u64()
+    let lines = (size.z / 1.35).round().to_u64()
+    let wide = size.x / columns.to_f32()
+    let deep = size.z / lines.to_f32()
+    let light = rgb(0.95, 0.84, 0.76)
+    let dark = rgb(0.72, 0.66, 0.76)
+    for c in 0..columns {
+        for l in 0..lines {
+            let luck = engine.shape.chance(seed * 71 + c * 19 + l * 301)
+            let sunk = if luck > 0.8 { 0.035 } else { 0.0 }
+            pen.part((c + l * 3) % 7 + 1)
+            pen.paint(dark.lerp(light, luck))
+            let at = math.Vec3.new(solid.min.x + (c.to_f32() + 0.5) * wide, solid.max.y - 0.2 - sunk, solid.min.z + (l.to_f32() + 0.5) * deep)
+            pen.slab(at, math.Vec3.new(wide * 0.5 - 0.02, 0.2, deep * 0.5 - 0.02), 0.045)
+        }
+    }
+    // Cut stones round the edge, in two courses.
+    let rim: [(f32, f32, f32, f32); 2] = [(solid.max.z, 1.0, 0.0, 0.0), (solid.min.z, -1.0, 0.0, 0.0)]
+    for side in rim {
+        for course in 0..2u64 {
+            let count = (size.x / 1.7).round().to_u64()
+            let long = size.x / count.to_f32()
+            for n in 0..count {
+                let luck = engine.shape.chance(seed * 91 + n * 23 + course * 77)
+                pen.part((n + course) % 6 + 1)
+                pen.paint(dark.lerp(light, luck * 0.8))
+                let at = math.Vec3.new(
+                    solid.min.x + (n.to_f32() + 0.5) * long, solid.max.y - 0.66 - course.to_f32() * 0.52,
+                    side.0 - side.1 * (0.32 + luck * 0.08),
+                )
+                pen.slab(at, math.Vec3.new(long * 0.5 - 0.02, 0.25, 0.34), 0.06)
+            }
+        }
+    }
+    for end in [solid.min.x, solid.max.x] {
+        let inward: f32 = if end == solid.min.x { 1.0 } else { -1.0 }
+        for course in 0..2u64 {
+            for n in 0..5u64 {
+                let luck = engine.shape.chance(seed * 97 + n * 29 + course * 83)
+                pen.part((n + course) % 6 + 1)
+                pen.paint(dark.lerp(light, luck * 0.8))
+                let long = size.z / 5.0
+                let at = math.Vec3.new(end + inward * (0.32 + luck * 0.08), solid.max.y - 0.66 - course.to_f32() * 0.52, solid.min.z + (n.to_f32() + 0.5) * long)
+                pen.slab(at, math.Vec3.new(0.34, 0.25, long * 0.5 - 0.02), 0.06)
+            }
+        }
+    }
+    pen.mesh
+}
+
+/// Planks across a box, on two beams.
+pub fn planks(solid: math.Aabb, seed: u64) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let size = solid.extents()
+    let count = (size.x / 0.52).round().to_u64()
+    let wide = size.x / count.to_f32()
+    let pale = rgb(0.90, 0.68, 0.44)
+    let deep = rgb(0.68, 0.45, 0.30)
+    for n in 0..count {
+        let luck = engine.shape.chance(seed * 41 + n * 7)
+        pen.part(n % 7 + 1)
+        pen.paint(deep.lerp(pale, luck))
+        let over = (engine.shape.chance(seed * 43 + n * 11) - 0.3) * 0.22
+        let at = math.Vec3.new(solid.min.x + (n.to_f32() + 0.5) * wide, solid.max.y - 0.09, solid.center().z)
+        pen.slab(at, math.Vec3.new(wide * 0.5 - 0.014, 0.09, size.z * 0.5 + over), 0.03)
+        // Two nails near each end.
+        pen.paint(rgb(0.36, 0.30, 0.38))
+        for z in [-1.0f32, 1.0] {
+            pen.ball(at.add(math.Vec3.new(0.0, 0.09, z * (size.z * 0.5 - 0.35))), math.Vec3.new(0.045, 0.02, 0.045), 6)
+        }
+    }
+    pen.part(7)
+    pen.paint(rgb(0.55, 0.36, 0.27))
+    for z in [solid.min.z + 0.4, solid.max.z - 0.4] {
+        pen.slab(math.Vec3.new(solid.center().x, solid.max.y - 0.32, z), math.Vec3.new(size.x * 0.5 - 0.1, 0.13, 0.13), 0.03)
+    }
+    pen.mesh
+}
+
+/// A low wall of rough stones, exactly as big as its box.
+pub fn rubble(solid: math.Aabb, seed: u64) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let size = solid.extents()
+    let courses: u64 = 4
+    let tall = size.y / courses.to_f32()
+    for c in 0..courses {
+        let count: u64 = if c % 2 == 0 { 6 } else { 5 }
+        let long = size.z / count.to_f32()
+        for n in 0..count {
+            let luck = engine.shape.chance(seed * 61 + n * 5 + c * 47)
+            pen.part((n * 2 + c) % 7 + 1)
+            pen.paint(rgb(0.66, 0.54, 0.48).lerp(rgb(0.92, 0.78, 0.62), luck))
+            let at = math.Vec3.new(solid.center().x, solid.min.y + (c.to_f32() + 0.5) * tall, solid.min.z + (n.to_f32() + 0.5) * long)
+            pen.slab(at, math.Vec3.new(size.x * 0.5 - luck * 0.05, tall * 0.5 - 0.01, long * 0.5 - 0.015), 0.09)
+        }
+    }
+    pen.mesh
+}
+
+/// One loose slab, 1 by 1 by 1 around the origin, already cracked.
+pub fn loose_slab() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let parts: [(f32, f32, f32, f32, f32); 5] = [
+        (-0.26, -0.24, 0.235, 0.255, 0.9), (0.25, -0.30, 0.245, 0.195, 0.5), (-0.30, 0.26, 0.195, 0.235, 0.3),
+        (0.21, 0.02, 0.285, 0.115, 0.8), (0.20, 0.32, 0.295, 0.175, 0.65),
+    ]
+    for p in 0..parts.len() {
+        let part = parts[p]
+        pen.part(p + 1)
+        pen.paint(rgb(0.72, 0.56, 0.50).lerp(rgb(0.95, 0.80, 0.62), part.4))
+        pen.slab(math.Vec3.new(part.0, 0.0, part.1), math.Vec3.new(part.2, 0.5, part.3), 0.03)
+    }
+    pen.mesh
+}
+
+/// A mail raft, 1 by 1 by 1 for its deck. The deck's top is at 0.
+pub fn raft(size: math.Vec3) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let half = size.scale(0.5)
+    let count: u64 = 8
+    let wide = size.x / count.to_f32()
+    for n in 0..count {
+        pen.part(n % 7 + 1)
+        pen.paint(rgb(0.72, 0.48, 0.32).lerp(rgb(0.93, 0.72, 0.47), engine.shape.chance(n * 13 + 5)))
+        pen.slab(math.Vec3.new(-half.x + (n.to_f32() + 0.5) * wide, -0.09, 0.0), math.Vec3.new(wide * 0.5 - 0.012, 0.09, half.z), 0.03)
+    }
+    // A shallow hull with red and cream stripes.
+    for ring in 0..4u64 {
+        let t = ring.to_f32() / 4.0
+        pen.part(ring + 1)
+        pen.paint(if ring % 2 == 0 { rgb(0.86, 0.30, 0.28) } else { rgb(0.98, 0.93, 0.80) })
+        let shrink = 1.0 - t * t * 0.75
+        pen.slab(math.Vec3.new(0.0, -0.28 - t * 0.8, 0.0), math.Vec3.new((half.x - 0.12) * shrink, 0.11, (half.z - 0.12) * shrink), 0.08)
+    }
+    pen.mesh
+}
