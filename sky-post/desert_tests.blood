@@ -1,0 +1,160 @@
+/// The desert from end to end, and the rules of its sand and its cloth.
+namespace sky_post.desert_tests
+
+const DT: f32 = sky_post.world.DT
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const ON: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const GLIDE: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 }, jump_held: true }
+const PULL: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+/// The two shores of the lake and the middle of it.
+const SHORE: math.Vec3 = math.Vec3 { x: 96.0, y: 1.9, z: 0.0 }
+const DEEP: math.Vec3 = math.Vec3 { x: 101.0, y: 1.9, z: 0.0 }
+
+priv fn all_arrive(party: u64, manner: sky_post.desert_walker.Manner, seed: u64) { assert sky_post.desert_sweep.play(0, manner, party, seed).is_done }
+
+// `just sweep-desert` plays many more.
+
+test "two people get there" { for n in 0..4u64 { all_arrive(0, [sky_post.desert_walker.Manner.Normal, .Slow, .Clumsy, .Mashing][n], n + 1) } }
+
+test "alone as Pía one gets there" { for n in 0..4u64 { all_arrive(1, [sky_post.desert_walker.Manner.Normal, .Slow, .Clumsy, .Mashing][n], n + 1) } }
+
+test "alone as Olmo one gets there" { for n in 0..4u64 { all_arrive(2, [sky_post.desert_walker.Manner.Normal, .Slow, .Clumsy, .Mashing][n], n + 1) } }
+
+/// Both at places of the desert, with the last checkpoint before them.
+priv fn at(stop: u64, a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Desert)
+    world.checkpoint = stop
+    world.crew.place(0, a)
+    world.crew.place(1, b)
+    world
+}
+
+priv fn aside(place: math.Vec3) -> math.Vec3 { place.add(math.Vec3.new(-1.5, 0.0, 1.0)) }
+
+test "nobody reaches the shelf without the hot air" {
+    let world = at(1, math.Vec3.new(20.0, 0.87, 0.0), math.Vec3.new(19.0, 0.87, 1.0))
+    let highest: f32 = 0.0
+    for n in 0..3600u64 {
+        let hop = engine.input.Intent { run: math.Vec2.new(if world.crew.bodies[0].center.x < 21.0 { 1.0 } else { 0.0 }, 0.0), jump_held: n % 120 < 100 }
+        world.step([hop, IDLE])
+        highest = highest.max(sky_post.desert.feet(world.crew.bodies[0]))
+    }
+    assert highest < sky_post.dunes.SHELF - 1.5
+}
+
+test "whoever runs below lifts the one who flies" {
+    let heights: [f32; 2] = [0.0, 0.0]
+    for runs in [false, true] {
+        let world = at(4, SHORE, aside(SHORE))
+        for _ in 0..240u64 { world.step([GLIDE, if runs { ON } else { IDLE }]) }
+        let i: u64 = if runs { 1 } else { 0 }
+        heights[i] = world.crew.bodies[0].center.y
+    }
+    assert heights[1] > heights[0] + 1.0
+}
+
+test "the cloth never opens by itself" {
+    let world = at(5, math.Vec3.new(155.0, 9.3, 0.0), math.Vec3.new(156.0, 9.3, 0.0))
+    for n in 0..1200u64 {
+        world.step([engine.input.Intent { run: ON.run, jump_held: n % 60 < 12 }, ON])
+        assert world.desert.kite.who.is_none() || world.crew.bodies[0].velocity.y < 6.0
+    }
+    let still = at(1, math.Vec3.new(18.0, 6.0, 0.0), math.Vec3.new(16.0, 0.87, 1.0))
+    for _ in 0..240u64 {
+        still.step([IDLE, IDLE])
+        assert still.desert.kite.who.is_none()
+    }
+}
+
+test "quicksand takes whoever stands still, and both start again with sand in the parcel" {
+    let world = at(4, DEEP, aside(SHORE))
+    while world.falls == 0 && world.seconds < 10.0 { world.step([IDLE, IDLE]) }
+    assert world.falls == 1 && world.desert.swallowed == 1
+    assert world.seconds > 2.0 && world.seconds < 5.0
+    assert world.desert.grains > 0.0
+    assert world.crew.bodies[0].center.x < SHORE.x + 1.0
+}
+
+test "a partner on firm sand pulls them out" {
+    let world = at(4, math.Vec3.new(99.6, 1.9, 0.0), SHORE)
+    for _ in 0..150u64 { world.step([IDLE, IDLE]) }
+    let depth = world.desert.bog.depth[0]
+    assert depth > 0.4
+    for _ in 0..360u64 { world.step([IDLE, PULL]) }
+    assert world.falls == 0
+    assert world.desert.bog.depth[0] < 0.05
+}
+
+test "nobody crosses the lake on foot, and under the cloth it bears them" {
+    let alone = at(4, SHORE, aside(SHORE))
+    while alone.falls == 0 && alone.seconds < 20.0 { alone.step([ON, ON]) }
+    assert alone.falls == 1
+    let below = at(4, SHORE, aside(SHORE))
+    let deepest: f32 = 0.0
+    while below.crew.bodies[0].center.x < sky_post.desert.LAKE.1 && below.seconds < 20.0 {
+        below.step([ON, GLIDE])
+        deepest = deepest.max(below.desert.bog.depth[0])
+    }
+    assert below.falls == 0
+    assert deepest < 0.3
+}
+
+test "whoever never stops wades through the pit up to the neck" {
+    let foot = math.Vec3.new(59.0, sky_post.dunes.HOLLOW + 0.9, 0.0)
+    let world = at(2, foot, aside(foot))
+    let deepest: f32 = 0.0
+    for _ in 0..1200u64 {
+        world.step([ON, ON])
+        deepest = deepest.max(world.desert.bog.depth[0])
+    }
+    assert world.falls == 0
+    assert deepest > 0.8
+    assert sky_post.desert_hands.is_under_mesa(world.crew.bodies[0]) && sky_post.desert_hands.is_under_mesa(world.crew.bodies[1])
+}
+
+test "sliding down a dune is smooth and faster than running" {
+    let world = at(2, math.Vec3.new(34.5, sky_post.dunes.SHELF + 0.9, 0.0), math.Vec3.new(33.0, sky_post.dunes.SHELF + 0.9, 1.0))
+    let fastest: f32 = 0.0
+    let last = world.crew.bodies[0].center
+    for n in 0..360u64 {
+        world.step([ON, ON])
+        let now = world.crew.bodies[0].center
+        fastest = fastest.max(world.crew.bodies[0].velocity.x)
+        let has_settled = n > 30 && now.x < 56.0
+        if has_settled {
+            assert world.crew.bodies[0].grounded
+            assert (now.y - last.y).abs() < 0.12
+        }
+        last = now
+    }
+    assert fastest > 9.0
+}
+
+test "the sand meets the rock and itself without a step" {
+    for x in 0..2300u64 {
+        let here = x.to_f32() * 0.1 - 13.0
+        let is_cliff = here > 21.7 && here < 22.2 || here > 73.7 && here < 74.2 || here > sky_post.dunes.LIP - 0.4
+        if is_cliff { continue }
+        assert (sky_post.desert.path_height(here + 0.1) - sky_post.desert.path_height(here)).abs() < 0.12
+    }
+}
+
+test "clean and sandy parcels end in different words" { assert sky_post.maps.ending(.Desert, true, true) != sky_post.maps.ending(.Desert, true, false) }
+
+test "the bot opens the cloth once for each flight" {
+    let session = sky_post.session.Session.new(true)
+    session.go_to(.Desert)
+    session.begin()
+    let openings: u64 = 0
+    let still = engine.input.Snapshot { width: 1600, height: 900 }
+    for _ in 0..3600u64 {
+        session.advance(still, 1.0 / 60.0)
+        for moment in session.take_moments() { if moment is .Blown(.Opened(_)) { openings += 1 } }
+    }
+    assert session.world.delivered
+    assert openings >= 4 && openings <= 6
+}
+
+test "the companion that hangs over the ravine waits for the person to pull it up" {
+    for party in 1..3u64 { for seed in 1..3u64 { assert sky_post.desert_sweep.play(5, .Normal, party, seed).rejoins == 0 } }
+}
