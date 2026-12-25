@@ -21,7 +21,7 @@ enum {
     KEY_COUNT = 128,
     PAD_CAPACITY = 4,
     AUDIO_FRAMES = 3072,
-    PAINTS = 48,
+    PAINTS = 96,
     SHADE_TEXELS = 4096,
     GLOWS = 6,
     SAVES = 6
