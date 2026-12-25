@@ -4,6 +4,10 @@ const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--reel 
 const SCRIPT_FRAME: f64 = 1.0 / 60.0
 /// A film keeps every second frame.
 const FILM_EVERY: u64 = 2
+/// Sound for each frame of a script.
+const SAMPLES: u64 = 735
+/// Far from the end, so nothing fades.
+const NO_FADE: u64 = 1_000_000_000
 const VISIT_SECONDS: f32 = 2.4
 /// Long enough for the carriers to stand before a page covers them.
 const PAGE_SECONDS: f32 = 1.2
@@ -177,6 +181,9 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
     let wake = engine.wake.Wake {}
     let shots_taken: u64 = 0
     let filmed: u64 = 0
+    let is_filming = options.film.len() > 0
+    let track = std.bytes.Bytes.new()
+    let heard = Vec.filled<f32>(SAMPLES * 2, 0.0)
     let fullscreen_was_held = false
     let written: Option<(sky_post.words.Shown, u32, u32)> = .None
     let last = std.perf.now_ns()
@@ -220,7 +227,11 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         }
 
         let moments = session.take_moments()
-        if !options.mute {
+        if is_filming {
+            sounds.update(session, moments, SCRIPT_FRAME.to_f32())
+            sounds.render(mut heard)
+            sky_post.listen.encode(mut track, heard, NO_FADE)
+        } else if !options.mute {
             sounds.update(session, moments, measured.to_f32().min(0.1))
             if wish == .Some(.FullScreen) { sounds.menu(.Confirm) }
             sounds.flush()
@@ -235,7 +246,7 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         }
 
         let is_over = false
-        if options.film.len() > 0 {
+        if is_filming {
             filmed += 1
             if filmed % FILM_EVERY == 0 { engine.Host.save_next("${options.film}/${100000 + filmed / FILM_EVERY}.png") }
             is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > 12.0
@@ -255,5 +266,15 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         let is_finished = report.frames() == options.frames || is_over
         if is_finished { break }
     }
+    if is_filming { keep_sound(options.film, filmed, track) catch { std.sys.IoError { path, .. } => fail engine.HostError { message: "cannot write $path" } } }
     std.sys.Stdio.eprintln(report.summary())
+}
+
+/// The sound of a film, next to its pictures.
+priv fn keep_sound(directory: str, frames: u64, track: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(std.path.join(directory, "film.wav"), .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    let header = sky_post.listen.header(frames * SAMPLES)
+    std.sys.Fs.write_all(file, header.view_of())?
+    std.sys.Fs.write_all(file, track.view_of())?
 }
