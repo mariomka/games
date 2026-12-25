@@ -434,7 +434,9 @@ priv fn round_lip(hit: math.Vec3, end: math.Vec3, delta: math.Vec3, normal: u64,
 pub fn cleared(move points: Vec<math.Vec3>, solids: [math.Aabb]) -> Vec<math.Vec3> {
     let bounds = math.Aabb.EMPTY
     for point in points { bounds = bounds.expand(point) }
-    let near = grown(bounds, SKIN)
+    // Keep sampling through the contact margin as the last point rolls off.
+    // In open air the original spring samples are already the whole curve.
+    let near = grown(bounds, SKIN + TOUCH)
     let boxes = [solid for solid in solids if near.intersects(solid)]
     if boxes.len() == 0 { return points }
     let out = Vec.with_capacity<math.Vec3>(points.len())
@@ -451,21 +453,36 @@ pub fn cleared(move points: Vec<math.Vec3>, solids: [math.Aabb]) -> Vec<math.Vec
                 let touched = grown(solid, TOUCH)
                 if !engine.physics.crosses(last, point, touched) { continue }
                 if clear_tip(last, point, boxes) is .Some(tip) {
-                    out.push(tip)
+                    line_to(mut out, tip)
                 } else if across_face(last, point, solid, boxes) is .Some(pair) {
-                    out.push(pair[0])
-                    out.push(pair[1])
+                    line_to(mut out, pair[0])
+                    line_to(mut out, pair[1])
                 } else {
                     bends.clear()
                     follow(mut bends, last, point, boxes, Slide { reach: last.distance(point) })
-                    for bend in bends { out.push(bend.point) }
+                    for bend in bends { line_to(mut out, bend.point) }
                 }
                 break
             }
         }
-        out.push(point)
+        line_to(mut out, point)
     }
     out
+}
+
+/// When one sample rolls onto a lip, the next may still hang several metres
+/// below it. Keep the exposed face sampled without moving either contact.
+priv fn line_to(mut out: Vec<math.Vec3>, end: math.Vec3) {
+    if out.len() > 0 {
+        let start = out[out.len() - 1]
+        let spacing = sky_post.tuning.STRAND_SPACING
+        let by = end.sub(start)
+        if by.length_sq() > spacing * spacing {
+            let pieces = (by.length() / spacing).ceil().min(24.0)
+            for n in 1..pieces.to_u64() { out.push(start.lerp(end, n.to_f32() / pieces)) }
+        }
+    }
+    out.push(end)
 }
 
 /// At a seam an edge may be covered on one side but still reachable from both
