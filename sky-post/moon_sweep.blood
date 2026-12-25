@@ -1,0 +1,219 @@
+/// Scripted people on the moon, from careful to mashing, two of them or one next to the companion.
+/// `just sweep-moon` prints how each does.
+namespace sky_post.moon_sweep
+
+const DT: f32 = sky_post.world.DT
+
+@derive(Copy, Eq)
+pub enum Manner {
+    Normal
+    /// Does everything a good moment late.
+    Slow
+    /// Pulls too early or too late, forgets to, and stops for no reason.
+    Clumsy
+    /// Hits any key at any time, for seven seconds out of every fifteen.
+    Mashing
+}
+
+pub const MANNERS: [Manner; 4] = [.Normal, .Slow, .Clumsy, .Mashing]
+/// How many steps late the slow ones are.
+const DELAY: u64 = 30
+/// How many steps a fit of mashing lasts, and the calm after it.
+const FIT: u64 = 900
+/// Nobody needs more seconds than this.
+const LIMIT: f32 = 900.0
+
+struct Hands {
+    seat: u64
+    manner: Manner
+    seed: u64
+    ticks: u64 = 0
+    steps: u64 = 0
+    chosen: engine.input.Intent = engine.input.Intent {}
+    is_lost: bool = false
+    left: f32 = 0.0
+    seen: Vec<engine.input.Intent> = []
+    /// How long a clumsy pull still waits.
+    late: f32 = -1.0
+}
+
+@derive(Copy)
+pub struct Outcome {
+    pub seconds: f32 = 0.0
+    pub falls: u64 = 0
+    pub pulls: u64 = 0
+    pub rejoins: u64 = 0
+    pub stall: f32 = 0.0
+    pub stalled_at: f32 = 0.0
+    pub has_finished: bool = false
+    /// The largest step of a carrier that nobody was put back for, in metres.
+    pub jolt: f32 = 0.0
+    pub jolt_at: f32 = 0.0
+}
+
+priv fn Hands.luck(mut hands: Hands) -> f32 {
+    hands.ticks += 1
+    engine.shape.chance(hands.seed * 7919 + hands.ticks * 31)
+}
+
+priv fn Hands.play(mut hands: Hands, able: engine.input.Intent) -> engine.input.Intent {
+    hands.left -= DT
+    let is_due = hands.left <= 0.0
+    match hands.manner {
+        .Normal => able
+        .Slow => {
+            hands.seen.push(able)
+            let n = hands.seen.len()
+            // Eyes lag behind for the pull. Legs know where they are.
+            let old = hands.seen[if n > DELAY { n - DELAY } else { 0 }]
+            engine.input.Intent { reel_held: old.reel_held, brace_held: if able.brace_held { old.brace_held } else { false }, ..able }
+        }
+        .Clumsy => {
+            if is_due {
+                let luck = hands.luck()
+                hands.left = 0.3 + hands.luck() * 1.1
+                hands.is_lost = luck < 0.22
+                hands.chosen = if luck < 0.05 { engine.input.Intent { brace_held: true } } else if luck < 0.10 { engine.input.Intent { jump_held: true, run: able.run } } else if luck < 0.13 { engine.input.Intent { reel_held: true } } else { engine.input.Intent {} }
+            }
+            if hands.is_lost { return hands.chosen }
+            let wants = able.reel_held
+            if wants && hands.late < 0.0 { hands.late = hands.luck() * 0.7 }
+            if !wants { hands.late = -1.0 }
+            if hands.late > 0.0 { hands.late = (hands.late - DT).max(0.0) }
+            engine.input.Intent { reel_held: wants && hands.late == 0.0, ..able }
+        }
+        .Mashing => {
+            if is_due {
+                hands.left = 0.06 + hands.luck() * 0.3
+                let luck = hands.luck()
+                hands.chosen = engine.input.Intent { run: math.Vec2.new(if luck < 0.75 { 1.0 } else { -0.5 }, (hands.luck() - 0.5) * 0.6), jump_held: hands.luck() < 0.5, brace_held: hands.luck() < 0.2 }
+            }
+            // Between two fits they look at what they are doing.
+            hands.steps += 1
+            if hands.steps / FIT % 2 == 0 { hands.chosen } else { able }
+        }
+    }
+}
+
+/// Plays the stretch to the end or until `limit` seconds. With `hero` the companion moves the other.
+pub fn played(manners: [Manner; 2], hero: Option<u64>, seed: u64, from: u64, limit: f32) -> Outcome {
+    let world = sky_post.world.World.on(.Moon)
+    world.checkpoint = from
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[from].places[i]) }
+    let bot = sky_post.bot.Bot { seat: hero }
+    let hands: [Hands; 2] = [Hands { seat: 0, manner: manners[0], seed }, Hands { seat: 1, manner: manners[1], seed: seed + 500 }]
+    let companion = sky_post.companion.Companion { seat: if hero is .Some(seat) { 1 - seat } else { 1 } }
+    let out = Outcome {}
+    let furthest: f32 = -100.0
+    let since: f32 = 0.0
+    while !world.delivered && world.seconds < limit {
+        let able = bot.play(world)
+        let intents = able
+        for i in 0..2u64 { intents[i] = hands[i].play(able[i]) }
+        if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
+        let before = [world.crew.bodies[0].center, world.crew.bodies[1].center]
+        world.step(intents)
+        let was_put = for moment in world.take_moments() { if moment is .Respawned(_) { break true } } else { false }
+        for i in 0..2u64 {
+            let moved = world.crew.bodies[i].center.distance(before[i])
+            if !was_put && moved > out.jolt {
+                out.jolt = moved
+                out.jolt_at = world.crew.bodies[i].center.x
+            }
+        }
+        let x = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+        since += DT
+        if x > furthest + 0.5 {
+            furthest = x
+            since = 0.0
+        }
+        if since > out.stall {
+            out.stall = since
+            out.stalled_at = x
+        }
+    }
+    Outcome { seconds: world.seconds, falls: world.falls, pulls: world.moon.pulls, rejoins: companion.rejoins, has_finished: world.delivered, ..out }
+}
+
+priv fn called(manner: Manner) -> str {
+    match manner { .Normal => "normal ", .Slow => "slow   ", .Clumsy => "clumsy ", .Mashing => "mashing" }
+}
+
+priv fn rounded(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+priv fn line(who: str, manners: [Manner; 2], hero: Option<u64>, seeds: u64) needs { std.sys.Stdio } {
+    let sum = Outcome {}
+    let done: u64 = 0
+    let slowest: f32 = 0.0
+    for seed in 0..seeds {
+        let one = played(manners, hero, seed + 1, 0, LIMIT)
+        if one.has_finished { done += 1 }
+        sum.falls += one.falls
+        sum.pulls += one.pulls
+        sum.rejoins += one.rejoins
+        sum.seconds += one.seconds
+        slowest = slowest.max(one.seconds)
+        if one.jolt > sum.jolt { sum.jolt = one.jolt; sum.jolt_at = one.jolt_at }
+        if one.stall > sum.stall { sum.stall = one.stall; sum.stalled_at = one.stalled_at }
+    }
+    let n = seeds.to_f32()
+    std.sys.Stdio.eprintln("$who ${called(manners[0])} ${called(manners[1])} finished $done/$seeds  mean ${(sum.seconds / n).round()} s  slowest ${slowest.round()} s  falls ${rounded(sum.falls.to_f32() / n)}  pulls ${rounded(sum.pulls.to_f32() / n)}  rejoins ${rounded(sum.rejoins.to_f32() / n)}  longest stall ${sum.stall.round()} s at ${sum.stalled_at.round()}  jolt ${rounded(sum.jolt * 120.0)} m/s at ${sum.jolt_at.round()}")
+}
+
+/// What one party does, four times a second.
+priv fn trace(hero: Option<u64>, from: u64, manner: Manner, seed: u64) needs { std.sys.Stdio } {
+    let world = sky_post.world.World.on(.Moon)
+    world.checkpoint = from
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[from].places[i]) }
+    let bot = sky_post.bot.Bot { seat: hero }
+    let hands: [Hands; 2] = [Hands { seat: 0, manner, seed }, Hands { seat: 1, manner, seed: seed + 500 }]
+    let companion = sky_post.companion.Companion { seat: if hero is .Some(seat) { 1 - seat } else { 1 } }
+    for n in 0..120 * 300u64 {
+        let able = bot.play(world)
+        let intents = able
+        for i in 0..2u64 { intents[i] = hands[i].play(able[i]) }
+        if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
+        world.step(intents)
+        for moment in world.take_moments() {
+            if moment is .Tugged(i) { std.sys.Stdio.eprintln("    ${rounded(world.seconds)} pull of $i") }
+            if moment is .Respawned(i) { std.sys.Stdio.eprintln("    ${rounded(world.seconds)} fall of $i") }
+            if moment is .Shattered(at) { std.sys.Stdio.eprintln("    ${rounded(world.seconds)} crust at ${at.x}") }
+        }
+        if world.delivered { std.sys.Stdio.eprintln("done ${world.seconds}"); return }
+        if n % 30 != 0 { continue }
+        let line = "${rounded(world.seconds)}"
+        for i in 0..2u64 {
+            let b = world.crew.bodies[i]
+            line.push("  | ${rounded(b.center.x)} ${rounded(b.center.y - 0.85)} v ${rounded(b.velocity.x)} ${rounded(b.velocity.y)} ${if b.grounded { "ground" } else { "air" }}${if intents[i].brace_held { " plant" } else { "" }}${if intents[i].jump_held { " jump" } else { "" }}${if intents[i].reel_held { " reel" } else { "" }}${if world.moon.holder == .Some(i) { " parcel" } else { "" }}")
+        }
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+priv fn number(args: [str], at: u64) -> u64 { for n in 0..40u64 { if args.len() > at && args[at] == "${n}" { break n } } else { 0 } }
+
+/// Which party to play: 0 is two people, 1 the two of them the other way round, 2 and 3 someone alone
+/// as Pía or as Olmo. With a checkpoint, a manner and a seed it prints what happens instead.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let party = number(args, 0)
+    let hero: Option<u64> = if party >= 2 { .Some(party - 2) } else { .None }
+    if args.len() > 1 {
+        trace(hero, number(args, 1), MANNERS[number(args, 2)], number(args, 3) + 1)
+        return 0
+    }
+    let seeds: u64 = 12
+    match party {
+        0 => for manner in MANNERS { line("two       ", [manner, manner], .None, runs(manner, seeds)) }
+        1 => {
+            line("two       ", [.Normal, .Mashing], .None, seeds)
+            line("two       ", [.Clumsy, .Normal], .None, seeds)
+            line("two       ", [.Slow, .Clumsy], .None, seeds)
+        }
+        _ => for manner in MANNERS { line(if party == 2 { "alone pia " } else { "alone olmo" }, [manner, manner], hero, runs(manner, seeds)) }
+    }
+    0
+}
+
+/// Whoever leaves nothing to chance plays the same every time.
+priv fn runs(manner: Manner, seeds: u64) -> u64 { if manner is .Normal | .Slow { 1 } else { seeds } }
