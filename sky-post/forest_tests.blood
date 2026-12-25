@@ -1,0 +1,181 @@
+namespace sky_post.forest
+
+const FREE: engine.input.Intent = engine.input.Intent {}
+
+priv fn at(x: f32, top: f32, z: f32) -> math.Vec3 { v(x, top + HALF + 0.02, z) }
+
+/// Both standing somewhere, from a checkpoint on.
+priv fn world_with(point: u64, a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Forest)
+    world.checkpoint = point
+    world.crew.place(0, a)
+    world.crew.place(1, b)
+    hold(mut world, [FREE, FREE], 0.1)
+    world
+}
+
+priv fn hold(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) { for _ in 0..(seconds / DT).to_u64() { world.step(intents) } }
+
+/// Both plant and pull until the rope has this load.
+priv fn load_to(mut world: sky_post.world.World, load: f32) {
+    hold(mut world, [HOLDING, HOLDING], 0.05)
+    let ticks: u64 = 0
+    while world.forest.sling.load < load && ticks < 600 {
+        world.step([PULLING, HOLDING])
+        ticks += 1
+    }
+}
+
+test "without the sling nobody gets over the first ditch" {
+    let world = world_with(0, at(8.0, 0.0, 0.0), at(6.0, 0.0, 0.0))
+    for n in 0..2400u64 {
+        let leaps = engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: n % 60 < 30 }
+        world.step([leaps, leaps])
+    }
+    assert world.crew.bodies[0].center.x < BANK.from && world.crew.bodies[1].center.x < BANK.from
+    assert world.falls == 0
+}
+
+test "out of the ditch there is a way back up" {
+    let world = world_with(0, at(20.0, DITCH.top, 0.0), at(18.0, DITCH.top, 1.0))
+    for _ in 0..1200u64 { world.step([able(world, 0, .First), able(world, 1, .Second)]); if feet(world.crew.bodies[0]).y > -0.1 && feet(world.crew.bodies[1]).y > -0.1 { break } }
+    assert feet(world.crew.bodies[0]).y > -0.1 && feet(world.crew.bodies[1]).y > -0.1
+}
+
+test "a fall that nobody holds takes both back" {
+    let world = world_with(2, at(42.0, CAPS[0].top, 0.0), at(43.0, CAPS[0].top, 1.5))
+    for _ in 0..300u64 { if world.falls > 0 { break }; world.step([FREE, engine.input.Intent { run: math.Vec2.new(0.0, 1.0) }]) }
+    assert world.falls == 1
+    let places = world.route.checkpoints[2].places
+    assert world.crew.bodies[0].center.distance(places[0]) < 1.0
+}
+
+test "planted feet hold whoever falls, and pull them up again" {
+    let world = world_with(2, at(42.0, CAPS[0].top, 0.0), at(43.0, CAPS[0].top, 1.5))
+    hold(mut world, [HOLDING, engine.input.Intent { run: math.Vec2.new(0.0, 1.0) }], 2.5)
+    assert world.falls == 0 && feet(world.crew.bodies[1]).y < CAPS[0].top - 1.0
+    hold(mut world, [PULLING, engine.input.Intent { run: math.Vec2.new(0.0, -1.0) }], 3.0)
+    assert world.crew.bodies[1].grounded && world.falls == 0
+}
+
+priv fn across_log(load: f32) -> sky_post.world.World {
+    let world = world_with(3, at(SHELF_X, LOG.top, SHELF_Z), at(SHELF_X, LOG.top, -SHELF_Z))
+    world.forest.beetle = Beetle { at: v(BEETLE_FROM, LOG.top, 0.0), heading: 1.0, pace: .Stamping(2.0) }
+    hold(mut world, [HOLDING, HOLDING], 0.05)
+    load_to(mut world, load)
+    world
+}
+
+test "the beetle trips over a tight rope and takes the cone with it" {
+    let world = across_log(0.95)
+    hold(mut world, [HOLDING, HOLDING], 3.0)
+    assert world.forest.opened > 0.0 && world.forest.knocks == 0
+    assert !crosses_cone(world)
+}
+
+priv fn crosses_cone(world: sky_post.world.World) -> bool { engine.physics.crosses(at(86.0, LOG.top, 0.0), at(91.0, LOG.top, 0.0), world.solids[world.forest.first]) }
+
+test "a slack rope does nothing to it, and a loose one drags both along" {
+    let slack = across_log(0.0)
+    hold(mut slack, [HOLDING, HOLDING], 4.0)
+    assert slack.forest.opened < 0.0 && slack.forest.knocks == 0 && crosses_cone(slack)
+    let loose = across_log(0.38)
+    hold(mut loose, [HOLDING, HOLDING], 4.0)
+    assert loose.forest.opened < 0.0 && loose.forest.knocks >= 2
+}
+
+test "it runs down whoever stands on its log" {
+    let world = world_with(3, at(77.0, LOG.top, 0.0), at(66.0, LOG.top, 0.0))
+    hold(mut world, [FREE, FREE], 5.0)
+    assert world.forest.knocks > 0 && world.falls > 0
+}
+
+priv fn delivered_with(load: f32) -> sky_post.world.World {
+    let world = world_with(4, at(TRACK_X, YARD.top, TRACK_Z), at(TRACK_X, YARD.top, -TRACK_Z))
+    load_to(mut world, load)
+    let ticks: u64 = 0
+    // They keep it that tight until the parcel comes.
+    while world.forest.parcel.carriage is .Waiting | .Rolling(_) && ticks < 1200 {
+        world.step([if world.forest.sling.load < load { PULLING } else { HOLDING }, HOLDING])
+        ticks += 1
+    }
+    for _ in 0..480u64 { if !(world.forest.parcel.carriage is .Flying(_)) { break }; world.step([HOLDING, HOLDING]) }
+    world
+}
+
+test "the right load brings the button home, and too little or too much does not" {
+    assert delivered_with(0.6).forest.has_parcel()
+    let short = delivered_with(0.25)
+    assert !short.forest.has_parcel() && short.forest.parcel.returns == 1 && short.forest.parcel.fell_short
+    let long = delivered_with(1.0)
+    assert !long.forest.has_parcel() && !long.forest.parcel.fell_short
+    hold(mut long, [FREE, FREE], RETURNS + 0.2)
+    assert long.forest.parcel.carriage == .Waiting
+}
+
+test "the puffball opens for the button, and waits for nobody" {
+    let world = delivered_with(0.6)
+    assert !world.forest.puff.is_away()
+    world.crew.place(0, at(112.0, PUFF.top, 0.0))
+    world.crew.place(1, at(114.0, PUFF.top, 0.0))
+    hold(mut world, [FREE, FREE], PUFF_LASTS - 0.5)
+    assert world.crew.bodies[0].grounded && world.falls == 0
+    hold(mut world, [FREE, FREE], 2.5)
+    assert world.falls > 0
+    hold(mut world, [FREE, FREE], PUFF_GONE)
+    assert !world.forest.puff.is_away()
+}
+
+test "without the parcel the door stays shut" {
+    let world = world_with(4, at(DOOR.x, PORCH.top, 0.8), at(DOOR.x, PORCH.top, -0.8))
+    hold(mut world, [FREE, FREE], 1.0)
+    assert !world.delivered
+    world.forest.parcel.carriage = .Home(0.0)
+    hold(mut world, [FREE, FREE], 0.1)
+    assert world.delivered
+}
+
+test "the companion plants with the person and lets go only at their cue" {
+    for hero in 0..2u64 {
+        let seat = 1 - hero
+        let world = world_with(0, at(12.8, 0.0, 0.0), at(12.0, 0.0, 1.4))
+        if hero == 1 { world = world_with(0, at(12.0, 0.0, 1.4), at(12.8, 0.0, 0.0)) }
+        let companion = sky_post.companion.Companion { seat }
+        // In front, planted, and never pulling.
+        for _ in 0..600u64 {
+            let intents = [HOLDING, HOLDING]
+            intents[seat] = companion.play(mut world, HOLDING)
+            world.step(intents)
+        }
+        assert world.crew.carriers[seat].bracing && world.forest.sling.launches == 0 && world.forest.sling.load == 0.0
+        // While the person pulls, nobody flies.
+        for _ in 0..360u64 {
+            let intents = [PULLING, PULLING]
+            intents[seat] = companion.play(mut world, PULLING)
+            world.step(intents)
+        }
+        assert world.forest.sling.launches == 0 && world.forest.sling.load > 0.9
+        for _ in 0..240u64 {
+            let intents = [HOLDING, HOLDING]
+            intents[seat] = companion.play(mut world, HOLDING)
+            world.step(intents)
+        }
+        assert world.forest.sling.launches == 1 && world.crew.bodies[seat].center.x > BANK.from
+    }
+}
+
+test "the companion climbs out of the ditch up the rope of a person who stays planted" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Forest)
+    session.begin()
+    session.play_as(.Some(0))
+    session.world.crew.bodies[0].center = v(BANK.from + 1.2, BANK.top + HALF, 0.0)
+    session.world.crew.bodies[1].center = v(17.0, DITCH.top + HALF, 0.0)
+    for _ in 0..1200u64 {
+        let intents = [engine.input.Intent { brace_held: true }, engine.input.Intent {}]
+        if press(session.world, 1, intents[0]) is .Some(own) { intents[1] = own }
+        session.world.step(intents)
+        if session.world.crew.bodies[1].grounded && session.world.crew.bodies[1].center.x > BANK.from { return }
+    }
+    assert false
+}
