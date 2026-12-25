@@ -50,12 +50,22 @@ pub fn Transform.normal(t: Transform, normal: math.Vec3) -> math.Vec3 {
 priv const REST: Transform = Transform {}
 
 pub struct Pose {
-    pub parts: [Transform; 26] = [
+    pub parts: [Transform; 28] = [
         REST, REST, REST, REST, REST, REST, REST, REST,
         REST, REST, REST, REST, REST, REST, REST, REST,
         REST, REST, REST, REST, REST, REST, REST, REST,
-        REST, REST,
+        REST, REST, REST, REST,
     ]
+}
+
+/// Centre of the brass ring opposite the satchel, in model space.
+pub fn hitch(joints: [Transform; 28]) -> math.Vec3 { joints[RING].at }
+
+priv const PALM: f32 = 33.6
+
+/// The palm of a hand, in model space.
+pub fn grip(joints: [Transform; 28], hand: u64) -> math.Vec3 {
+    joints[GLOVE + hand].point(v(0.0, -PALM * METRES, 0.0))
 }
 
 priv fn child(parent: Transform, at: math.Vec3, turn: math.Quat) -> Transform {
@@ -172,7 +182,9 @@ priv fn gesture(p: Pattern, state: Motion) -> Gesture {
     g
 }
 
-pub fn pose(who: Carrier, state: Motion) -> Pose {
+pub fn pose(who: Carrier, motion: Motion) -> Pose {
+    let stopped = motion.action == .Run && motion.speed <= 0.0
+    let state = if stopped { Motion { action: .Idle, ..motion } } else { motion }
     let p = pattern(who)
     let g = gesture(p, state)
     let out = Pose {}
@@ -196,6 +208,11 @@ pub fn pose(who: Carrier, state: Motion) -> Pose {
         at: body.at, turn: ry(g.twist * 0.4).mul(rx(-gather * 0.37)),
         scale: v(1.0 + gather * 0.18, 1.0 - gather, 1.0 + gather * 0.52),
     }
+    // The brass ring swings clear of the pockets as the coat gathers.
+    let tab = belt_loop(p)
+    let swing = rx(-0.19 - gather * 0.86 - g.lean * 0.67)
+    let buckle = child(body, tab.at, tab.turn.mul(swing))
+    out.parts[RING] = Transform { at: buckle.point(v(0.0, -10.0 - 20.0 * gather, 12.0 + 16.0 * gather)), turn: buckle.turn }
     expression(mut out, p, state, g, body)
     accessories(mut out, p, state, g, body)
     for i in 0..2u64 {
@@ -239,6 +256,20 @@ priv fn expression(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: T
 
 priv fn accessories(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: Transform) {
     let side: f32 = if p.pia { 1.0 } else { -1.0 }
+    if p.pia {
+        let raised: f32 = match state.action {
+            .Celebrate => 0.73 + 0.16 * g.beat
+            .Hang | .Climb => 0.67
+            .Jump | .Fall => 0.51
+            .Run => g.stride.abs() * 0.38
+            .Brace => 0.40
+            .Land => 0.27 * g.recoil
+            .Idle => 0.0
+        }
+        let cape = child(body, v(0.0, 118.0, 0.0), rx(-g.breeze * 0.11))
+        cape.scale = cape.scale.mul(v(1.0 + raised * 0.10, 1.0 - raised * 0.38, 1.0 - raised * 0.19))
+        out.parts[CAPE] = cape
+    }
     let trail = 0.08 * (state.seconds * 4.4).sin() - g.bounce
     let bag_at = v(side * 36.0, -4.0, if p.pia { -87.0 } else { -76.0 })
     let bag = child(body, bag_at, ry(std.f32.PI - side * 0.35).mul(rx(-0.19 + trail)).mul(rz(0.10 * side)))
@@ -304,7 +335,7 @@ priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side
             toe = 0.58
         }
         .Climb => {
-            let up = (1.0 + side * g.stride) * 0.5
+            let up = (1.0 - side * g.stride) * 0.5
             ankle.y += length * (0.19 + up)
             ankle.z = length * (0.56 * up - 0.20)
             toe = 0.39 - 0.30 * up
@@ -334,7 +365,7 @@ priv fn reach(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, sid
     let lift: f32 = 0.0
     let spread: f32 = 0.24 + 0.03 * g.beat
     let elbow: f32 = 0.19
-    let wrist = math.Vec3.ZERO
+    let target = math.Vec3.ZERO
     let aiming = action == .Brace || action == .Hang || action == .Climb
     match action {
         .Idle => lift = 0.10 + side * 0.04 * g.beat
@@ -352,11 +383,13 @@ priv fn reach(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, sid
             spread = 1.65 + 0.23 * side + 0.17 * g.beat
             elbow = 0.39
         }
-        .Brace => wrist = v(side * 35.0, shoulder.y - side * 13.0, shoulder.z + reach * 0.91)
-        .Hang => wrist = v(side * 82.0, shoulder.y + reach * 0.76, shoulder.z + reach * 0.60)
+        .Brace => target = v(side * 7.0, body.at.y + p.shoulder * 0.65 + side * 6.0, reach * 0.79 + side * 23.0)
+        .Hang => target = v(side * 7.0, body.at.y + p.shoulder + reach * 0.625 + side * 26.0, reach * 0.65)
         .Climb => {
             let high = side * g.stride
-            wrist = v(side * 79.0, shoulder.y + reach * (0.43 + 0.33 * high), shoulder.z + reach * 0.61)
+            let passing = 1.0 - high.abs()
+            let height = body.at.y + p.shoulder + reach * (0.39 + 0.37 * high)
+            target = v(side * (7.0 + 19.0 * passing), height, reach * 0.70)
         }
         .Land => {
             spread += 0.92 * g.recoil
@@ -368,11 +401,14 @@ priv fn reach(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, sid
         }
     }
     if aiming {
+        // Solve for the glove centre so both hands can share a single rope.
+        let axis = target.sub(shoulder).normalize_or_zero()
+        let wrist = target.sub(axis.scale(PALM))
         let pole = body.normal(v(side, -0.35, -0.23))
         let hinge = joint(shoulder, wrist, pole, p.upper_arm, p.forearm)
         out.parts[SLEEVE + i] = link(shoulder, hinge, p.upper_arm)
         out.parts[CUFF + i] = link(hinge, wrist, p.forearm)
-        let hand_turn = math.Quat.from_rotation_arc(math.Vec3.NEG_Y, wrist.sub(shoulder).normalize_or_zero())
+        let hand_turn = math.Quat.from_rotation_arc(math.Vec3.NEG_Y, axis)
         out.parts[GLOVE + i] = Transform { at: wrist, turn: hand_turn }
     } else {
         let turn = body.turn.mul(rx(lift)).mul(rz(side * spread))
@@ -384,10 +420,10 @@ priv fn reach(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, sid
     }
 }
 
-pub const JOINTS: u64 = 26
-pub const STILL: [Transform; 26] = [
-    REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST,
-    REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST,
+pub const JOINTS: u64 = 28
+pub const STILL: [Transform; 28] = [
+    REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST,
+    REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST, REST,
 ]
 
 /// Part of the way to another transform. Whether it shows changes at once.
