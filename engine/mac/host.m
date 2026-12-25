@@ -25,6 +25,7 @@ enum {
     GLOWS = 6
 };
 
+static const double MOST_PIXELS = 5.0e6;
 static NSWindow *window;
 static CAMetalLayer *layer;
 static id<MTLDevice> device;
@@ -164,6 +165,7 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     window.releasedWhenClosed = NO;
     window.delegate = windowEvents;
     window.title = title;
+    window.contentMinSize = NSMakeSize(640, 400);
     layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -269,7 +271,9 @@ void engine_host_fix_size(uint32_t width, uint32_t height) { fixedSize = CGSizeM
 static CGSize drawnSize(void) {
     if (fixedSize.width > 0) return fixedSize;
     CGSize size = [window.contentView convertSizeToBacking:window.contentView.bounds.size];
-    return CGSizeMake(MAX(1, floor(size.width)), MAX(1, floor(size.height)));
+    // The layer stretches the picture when a Retina display has more pixels than this.
+    CGFloat shrink = MIN(1, sqrt(MOST_PIXELS / MAX(1, size.width * size.height)));
+    return CGSizeMake(MAX(1, floor(size.width * shrink)), MAX(1, floor(size.height * shrink)));
 }
 
 static void setKey(unsigned short key, BOOL isDown) {
