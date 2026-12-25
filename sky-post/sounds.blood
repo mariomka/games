@@ -3,10 +3,6 @@ namespace sky_post.sounds
 
 const COUNT: u64 = 13
 const CHIRP: u64 = 11
-/// Volumes move towards what the moment calls for at this rate per second.
-const EASE: f32 = 0.9
-/// Chords, strings, tune, wind and water.
-const LAYERS: u64 = 5
 
 @derive(Copy, Eq)
 pub enum Menu { Move, Confirm, Back }
@@ -15,12 +11,13 @@ pub struct Sounds {
     pub levels: engine.mixer.Levels = engine.mixer.Levels {}
     mixer: engine.mixer.Mixer
     band: sky_post.instruments.Band
+    score: sky_post.music.Score = sky_post.music.Score {}
     stage: sky_post.session.Stage = .Title
     delivered: bool = false
     buffer: Vec<f32>
     ids: Vec<u64>
-    layers: Vec<u64>
-    volumes: [f32; 5]
+    wind: u64
+    water: u64
     /// Seconds until the next bird calls.
     quiet: f32
     calls: u64
@@ -31,13 +28,9 @@ pub fn load() -> Sounds {
     let band = sky_post.instruments.Band.new(mut mixer)
     let ids: Vec<u64> = []
     for i in 0..COUNT { ids.push(mixer.add(engine.sound.render(notes(i)))) }
-    let layers: Vec<u64> = []
-    layers.push(mixer.add(sky_post.music.chords()))
-    layers.push(mixer.add(sky_post.music.strings()))
-    layers.push(mixer.add(sky_post.music.tune()))
-    layers.push(mixer.add(engine.sound.rush(9.0, 0.975, 4.0)))
-    layers.push(mixer.add(engine.sound.rush(7.0, 0.80, 0.9)))
-    Sounds { ids, layers, mixer, band, buffer: Vec.filled<f32>(2048, 0.0), volumes: [0.0; 5], quiet: 3.0, calls: 0 }
+    let wind = mixer.add(engine.sound.rush(9.0, 0.975, 4.0))
+    let water = mixer.add(engine.sound.rush(7.0, 0.80, 0.9))
+    Sounds { ids, wind, water, mixer, band, buffer: Vec.filled<f32>(2048, 0.0), quiet: 3.0, calls: 0 }
 }
 
 /// The first two notes of the call go up to enter and back down to leave.
@@ -54,19 +47,18 @@ pub fn Sounds.menu(mut sounds: Sounds, action: Menu) {
     sounds.mixer.duck_for(0.18)
 }
 
-/// How loud each layer should be now. The strings come in with the walk, and the tune when the
-/// first letter is found, while someone swings and at the end.
-pub fn wanted(session: sky_post.session.Session) -> [f32; 5] {
+/// Remember a short tug long enough for the next beat to answer it.
+priv fn Sounds.follow(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
     let world = session.world
-    let is_playing = session.stage == .Playing
     let is_swinging = world.crew.carriers[0].hanging || world.crew.carriers[1].hanging
-    let has_tune = world.letters_found() > 0 || is_swinging || world.delivered
-    let strings: f32 = if is_playing { 0.55 } else { 0.0 }
-    let tune: f32 = if world.delivered || is_swinging { 0.62 } else if has_tune { 0.34 } else { 0.0 }
-    let is_windy = sky_post.world.gust_at(world.crew.bodies[0].center.x).is_some()
-    let gust = if is_windy { world.gust_warning() * 0.3 + world.gust_strength() * 0.6 } else { 0.0 }
-    let water: f32 = if session.area == 3 { 0.24 } else { 0.0 }
-    [0.60, strings, tune, 0.28 + gust, water]
+    let strain = (world.crew.tension() * 1.5 + (if is_swinging { 0.5 } else { 0.0 })).min(1.0)
+    let tension = strain.max(sounds.score.wanted.tension * (-1.6 * dt).exp())
+    let speed = world.crew.bodies[0].velocity.length() + world.crew.bodies[1].velocity.length()
+    sounds.score.wanted = sky_post.music.State {
+        area: sky_post.music.area_at(session.area), title: session.stage == .Title,
+        progress: world.letters_found().to_f32() / world.letters.len().to_f32(),
+        tension, pace: (speed / (2.0 * sky_post.crew.TUNING.run_speed)).min(1.0), delivered: world.delivered,
+    }
 }
 
 /// Moves every layer towards its volume, and lets a bird call now and then by day.
@@ -77,13 +69,13 @@ pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f3
     if restarted { sounds.menu(.Back) }
     sounds.stage = session.stage
     sounds.delivered = session.world.delivered
-    let goals = wanted(session)
-    for n in 0..LAYERS {
-        sounds.volumes[n] = sounds.volumes[n].lerp(goals[n], 1.0 - (-EASE * dt).exp())
-        let pans: [f32; 5] = [0.11, -0.34, 0.18, -0.38, 0.44]
-        let bus: engine.mixer.Bus = if n < 3 { .Music } else { .Ambience }
-        sounds.mixer.loop_sound(sounds.layers[n], engine.mixer.Play { bus, gain: sounds.volumes[n], pan: pans[n] })
-    }
+    sounds.follow(session, dt)
+    let world = session.world
+    let is_windy = sky_post.world.gust_at(world.crew.bodies[0].center.x).is_some()
+    let gust = if is_windy { world.gust_warning() * 0.3 + world.gust_strength() * 0.6 } else { 0.0 }
+    let water: f32 = if session.area == 3 { 0.24 } else { 0.0 }
+    sounds.mixer.loop_sound(sounds.wind, engine.mixer.Play { bus: .Ambience, gain: 0.17 + gust * 0.3, pan: -0.38 })
+    sounds.mixer.loop_sound(sounds.water, engine.mixer.Play { bus: .Ambience, gain: water, pan: 0.44 })
     sounds.quiet -= dt
     let is_call_due = sounds.quiet < 0.0
     if is_call_due {
@@ -100,7 +92,7 @@ pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f3
     let room = engine.Host.audio_room() * 2
     while room > 0 {
         let count = std.num.min(room, sounds.buffer.len())
-        sounds.mixer.render(sounds.levels, mut sounds.buffer.slice_mut(0, count))
+        sounds.score.render(sounds.band, mut sounds.mixer, sounds.levels, mut sounds.buffer.slice_mut(0, count))
         engine.Host.write_audio(sounds.buffer.view_of()[0..count])
         room -= count
     }
