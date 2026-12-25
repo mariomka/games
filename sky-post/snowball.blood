@@ -1,29 +1,51 @@
-/// A snowball that grows as it rolls. Two people roll it at a walk, one alone only creeps. It drops
-/// off the edge onto a spike of ice, where it stays as a stepping stone. Pure.
+/// A snowball that two people steer. It rolls away from whoever leans on it, grows on fresh snow and
+/// wears off on bare rock. Only a full one goes through the notch at the edge, where it drops onto a
+/// spike of ice and stays as a stepping stone. Pure.
 namespace sky_post.snowball
 
-const START_RADIUS: f32 = 0.6
-const FULL_RADIUS: f32 = 1.7
-const GROWTH: f32 = 0.09
-const PAIR_SPEED: f32 = 2.6
-const LONE_SPEED: f32 = 0.5
-const SPEEDS_UP: f32 = 5.0
+pub const START_RADIUS: f32 = 0.6
+pub const FULL_RADIUS: f32 = 1.7
+/// Radius gained for each metre of snow, and lost for each metre of rock.
+const GROWTH: f32 = 0.10
+const WEAR: f32 = 0.06
+const PAIR_SPEED: f32 = 2.8
+const LONE_SPEED: f32 = 0.9
+const SPEEDS_UP: f32 = 6.0
 /// Half the box that stands for it, as a share of the radius: feet sink into the round top.
-const SQUARE: f32 = 0.87
+pub const SQUARE: f32 = 0.87
 const TOUCH: f32 = 0.12
 /// Room between the chest and the snow, and how hard someone hurries to keep it, in m/s per metre.
 const ARM: f32 = 0.04
 const CATCH_UP: f32 = 8.0
+/// How much standing off the middle turns it, from 0 to 1.
+const VEER: f32 = 0.6
+/// Room that is always left to walk round it.
+const PASSAGE: f32 = 0.95
+/// This close to the notch a full ball finds its own way into the middle.
+const FUNNEL: f32 = 4.0
+const FUNNEL_SPEED: f32 = 1.0
+const NOTCH_HALF: f32 = 0.7
 const DROP_SECONDS: f32 = 0.85
 
-/// From where it lies to where it ends.
+/// Bare rock in the snow, an oval around `at`.
+@derive(Copy)
+pub struct Patch {
+    pub at: math.Vec2
+    pub half: math.Vec2
+}
+
+/// The ground it rolls on, from where it lies to where it ends.
 @derive(Copy)
 pub struct Track {
     /// Where it touches the ground at first.
     pub start: math.Vec3
-    /// Past this it falls.
+    /// How far its middle gets along the way, and back again.
     pub edge: f32
-    /// Where its flat top comes to rest.
+    pub back: f32
+    /// Half the width of the ground.
+    pub half_width: f32
+    pub bare: Patch
+    /// Where its flat top comes to rest, right behind the notch.
     pub rest: math.Vec3
 }
 
@@ -40,17 +62,31 @@ pub struct Ball {
     pub track: Track
     pub center: math.Vec3
     pub radius: f32 = START_RADIUS
-    pub speed: f32 = 0.0
-    /// How far it has turned, in radians.
-    pub turned: f32 = 0.0
+    /// Over the ground, x and z.
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    /// How it has turned by rolling.
+    pub turn: math.Quat = math.Quat.IDENTITY
     pub stage: Stage = .Rolling
     /// Who pushes it now.
     pub pushers: [bool; 2] = [false, false]
+    /// How fast the radius changes.
+    swelling: f32 = 0.0
+    let_go: math.Vec3 = math.Vec3.ZERO
 }
 
 pub fn Ball.new(track: Track) -> Ball { Ball { track, center: track.start.add(math.Vec3.Y.scale(START_RADIUS)) } }
 
 pub fn Ball.solid(ball: Ball) -> math.Aabb { box_around(ball.center, ball.radius) }
+
+pub fn Ball.is_full(ball: Ball) -> bool { ball.radius >= FULL_RADIUS - 0.001 }
+
+/// Whether it lies at the edge and is too small to go on.
+pub fn Ball.is_too_small(ball: Ball) -> bool { ball.stage == .Rolling && !ball.is_full() && ball.center.x > ball.track.edge - 0.6 }
+
+pub fn Patch.holds(patch: Patch, x: f32, z: f32) -> bool {
+    let off = math.Vec2.new((x - patch.at.x) / patch.half.x, (z - patch.at.y) / patch.half.y)
+    off.length() < 1.0
+}
 
 priv fn box_around(center: math.Vec3, radius: f32) -> math.Aabb {
     let half = radius * SQUARE
@@ -61,7 +97,7 @@ priv fn box_around(center: math.Vec3, radius: f32) -> math.Aabb {
 pub fn Ball.set(mut ball: Ball) {
     ball.radius = FULL_RADIUS
     ball.center = resting(ball.track)
-    ball.speed = 0.0
+    ball.velocity = math.Vec2.ZERO
     ball.pushers = [false, false]
     ball.stage = .Set
 }
@@ -72,66 +108,101 @@ pub fn Ball.step(mut ball: Ball, bodies: [engine.physics.Body; 2], intents: [eng
     ball.pushers = [false, false]
     match ball.stage {
         .Set => ()
-        .Dropping(age) => ball.drop(age + dt)
+        .Dropping(age) => ball.drop(age + dt, dt)
         .Rolling => ball.roll(bodies, intents, dt)
     }
 }
 
 priv fn Ball.roll(mut ball: Ball, bodies: [engine.physics.Body; 2], intents: [engine.input.Intent; 2], dt: f32) {
+    let push = math.Vec2.ZERO
     let hands: u64 = 0
-    let is_blocked = false
     for i in 0..2u64 {
-        if !ball.is_beside(bodies[i]) { continue }
-        let is_ahead = bodies[i].center.x > ball.center.x
-        is_blocked = is_blocked || is_ahead
-        let is_pushing = !is_ahead && intents[i].run.x > 0.3 && !intents[i].brace_held
+        let away = ball.away_from(bodies[i])
+        let is_pushing = ball.is_beside(bodies[i]) && intents[i].run.dot(away) > 0.2 && !intents[i].brace_held
         ball.pushers[i] = is_pushing
-        if is_pushing { hands += 1 }
+        if !is_pushing { continue }
+        push = push.add(away)
+        hands += 1
     }
-    let wanted: f32 = if is_blocked || hands == 0 { 0.0 } else if hands == 1 { LONE_SPEED } else { PAIR_SPEED }
-    ball.speed += (wanted - ball.speed).clamp(-SPEEDS_UP * dt, SPEEDS_UP * dt)
-    if is_blocked { ball.speed = 0.0 }
-    let way = ball.speed * dt
-    ball.radius = (ball.radius + way * GROWTH).min(FULL_RADIUS)
-    ball.turned += way / ball.radius
-    ball.center = math.Vec3.new(ball.center.x + way, ball.track.start.y + ball.radius, ball.center.z)
-    if ball.center.x > ball.track.edge {
-        ball.radius = FULL_RADIUS
+    let wanted = if hands == 2 { push.scale(PAIR_SPEED * 0.5) } else { push.scale(LONE_SPEED) }
+    let is_near_notch = ball.is_full() && ball.track.edge - ball.center.x < FUNNEL && wanted.x > 0.0
+    if is_near_notch { wanted.y += ((ball.track.rest.z - ball.center.z) * 1.5).clamp(-FUNNEL_SPEED, FUNNEL_SPEED) }
+    let change = wanted.sub(ball.velocity)
+    ball.velocity = ball.velocity.add(change.scale((SPEEDS_UP * dt / change.length().max(0.0001)).min(1.0)))
+    for i in 0..2u64 {
+        let is_in_the_way = !ball.pushers[i] && ball.is_beside(bodies[i]) && ball.velocity.dot(ball.away_from(bodies[i])) < ball.velocity.length() * -0.6
+        if is_in_the_way { ball.velocity = math.Vec2.ZERO }
+    }
+    ball.travel(dt)
+    let is_through = ball.is_full() && ball.center.x > ball.track.edge - 0.02 && (ball.center.z - ball.track.rest.z).abs() < NOTCH_HALF
+    if is_through {
+        ball.let_go = ball.center
         ball.stage = .Dropping(0.0)
     }
 }
 
-/// Whether someone on the ground touches one of the two sides it rolls between.
-priv fn Ball.is_beside(ball: Ball, body: engine.physics.Body) -> bool {
+/// Rolls it on over snow or rock, as far as the ground goes.
+priv fn Ball.travel(mut ball: Ball, dt: f32) {
+    let track = ball.track
+    let room = track.half_width - ball.radius - PASSAGE
+    let x = (ball.center.x + ball.velocity.x * dt).clamp(track.back, track.edge)
+    let z = (ball.center.z + ball.velocity.y * dt).clamp(track.start.z - room, track.start.z + room)
+    let way = math.Vec2.new(x - ball.center.x, z - ball.center.z)
+    ball.velocity = way.scale(1.0 / dt)
+    let gain = if track.bare.holds(x, z) { -WEAR } else { GROWTH }
+    let radius = (ball.radius + way.length() * gain).clamp(START_RADIUS, FULL_RADIUS)
+    ball.swelling = (radius - ball.radius) / dt
+    ball.radius = radius
+    ball.center = math.Vec3.new(x, track.start.y + radius, z)
+    ball.spin(way)
+}
+
+priv fn Ball.spin(mut ball: Ball, way: math.Vec2) {
+    let long = way.length()
+    if long < 0.000001 { return }
+    let axis = math.Vec3.new(way.y / long, 0.0, -way.x / long)
+    ball.turn = math.Quat.from_axis_angle(axis, long / ball.radius).mul(ball.turn)
+}
+
+/// The way it rolls when this one leans on it.
+priv fn Ball.away_from(ball: Ball, body: engine.physics.Body) -> math.Vec2 {
+    let to = math.Vec2.new(ball.center.x - body.center.x, ball.center.z - body.center.z)
+    let is_behind = to.x.abs() >= to.y.abs()
+    math.Vec2.new(if is_behind { to.x } else { to.x * VEER }, if is_behind { to.y * VEER } else { to.y }).normalize_or_zero()
+}
+
+/// Whether someone on the ground touches its side.
+pub fn Ball.is_beside(ball: Ball, body: engine.physics.Body) -> bool {
     let solid = ball.solid()
-    let reach = sky_post.tuning.CARRIER.radius + TOUCH
     let feet = body.center.y - sky_post.tuning.CARRIER.half_height()
     let is_level = body.grounded && (feet - solid.min.y).abs() < 0.3
-    let is_near = body.center.x > solid.min.x - reach && body.center.x < solid.max.x + reach
-    let is_past_side = body.center.x > solid.min.x && body.center.x < solid.max.x
-    is_level && is_near && !is_past_side && (body.center.z - ball.center.z).abs() < solid.max.z - ball.center.z + 0.3
+    let near = body.center.clamp(solid.min, solid.max)
+    let gap = math.Vec2.new(near.x - body.center.x, near.z - body.center.z).length()
+    is_level && ball.stage == .Rolling && gap < sky_post.tuning.CARRIER.radius + TOUCH
 }
 
 /// Whoever pushes walks at its pace with their hands on it, instead of running into it again and again.
 pub fn Ball.slow_down(ball: Ball, bodies: [engine.physics.Body; 2], mut intents: [engine.input.Intent; 2]) {
-    let back = ball.solid().min.x
+    let half = ball.radius * SQUARE
     for i in 0..2u64 {
         if !ball.pushers[i] { continue }
-        let gap = back - bodies[i].center.x - sky_post.tuning.CARRIER.radius - ARM
-        let pace = ball.speed * (1.0 - GROWTH * SQUARE) + gap * CATCH_UP
-        intents[i].run.x = intents[i].run.x.min(pace.max(0.0) / sky_post.tuning.CARRIER.run_speed)
+        let to = math.Vec2.new(ball.center.x - bodies[i].center.x, ball.center.z - bodies[i].center.z)
+        let is_behind = to.x.abs() >= to.y.abs()
+        let sense: f32 = if (if is_behind { to.x } else { to.y }) > 0.0 { 1.0 } else { -1.0 }
+        let gap = (if is_behind { to.x.abs() } else { to.y.abs() }) - half - sky_post.tuning.CARRIER.radius - ARM
+        let speed = (if is_behind { ball.velocity.x } else { ball.velocity.y }) * sense
+        let pace = (speed - ball.swelling * SQUARE + gap * CATCH_UP).max(0.0) / sky_post.tuning.CARRIER.run_speed
+        if is_behind { intents[i].run.x = sense * (intents[i].run.x * sense).min(pace) } else { intents[i].run.y = sense * (intents[i].run.y * sense).min(pace) }
     }
 }
 
-priv fn Ball.drop(mut ball: Ball, age: f32) {
+priv fn Ball.drop(mut ball: Ball, age: f32, dt: f32) {
     if age >= DROP_SECONDS { return ball.set() }
-    let from = math.Vec3.new(ball.track.edge, ball.track.start.y + FULL_RADIUS, ball.track.start.z)
+    let from = ball.let_go
     let to = resting(ball.track)
     let t = age / DROP_SECONDS
     // A little hop, then down.
     ball.center = math.Vec3.new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t * t + t * (1.0 - t) * 0.8, from.z + (to.z - from.z) * t)
-    ball.turned += dt_turn(to.x - from.x)
+    ball.spin(math.Vec2.new(to.x - from.x, to.z - from.z).scale(dt / DROP_SECONDS))
     ball.stage = .Dropping(age)
 }
-
-priv fn dt_turn(way: f32) -> f32 { way / DROP_SECONDS * sky_post.world.DT / FULL_RADIUS }
