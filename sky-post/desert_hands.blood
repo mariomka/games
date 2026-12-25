@@ -1,0 +1,197 @@
+/// Who does what in the desert when nobody plays: the moves for two, the bot and the companion.
+namespace sky_post.desert_hands
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const PULL: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+/// Where one leaves the ground at the lip of the great dune.
+const LEAP: f32 = sky_post.dunes.LIP - 1.2
+
+/// From here on each flight is about to begin and the one before is over.
+const BRINKS: [f32; 3] = [30.0, 93.0, 156.0]
+
+priv fn feet(body: engine.physics.Body) -> f32 { sky_post.desert.feet(body) }
+
+/// On, along the middle of the way.
+priv fn onward(me: engine.physics.Body, jump_held: bool) -> engine.input.Intent {
+    engine.input.Intent { run: math.Vec2.new(1.0, (-me.center.z * 0.25).clamp(-0.5, 0.5)), jump_held }
+}
+
+priv fn go(me: engine.physics.Body, x: f32, z: f32) -> engine.input.Intent { engine.input.Intent { run: sky_post.bot.steer(me, x, z) } }
+
+/// The rock or the shore a flight here is meant to end on.
+priv fn landing(x: f32) -> f32 {
+    if x < BRINKS[0] { return sky_post.desert.SHELF.min.x }
+    if x < BRINKS[1] { return sky_post.desert.MESA.min.x }
+    if x < BRINKS[2] { sky_post.desert.LAKE.1 } else { sky_post.desert.BANK.min.x }
+}
+
+pub fn is_below_shelf(body: engine.physics.Body) -> bool { body.center.x > 8.0 && body.center.x < sky_post.desert.SHELF.min.x && feet(body) < 6.6 }
+
+pub fn is_on(body: engine.physics.Body, rock: math.Aabb) -> bool { body.grounded && body.center.x > rock.min.x - 0.4 && body.center.x < rock.max.x && feet(body) > rock.max.y - 0.3 }
+
+pub fn is_in_pit(body: engine.physics.Body) -> bool { body.center.x > 55.0 && body.center.x < sky_post.desert.MESA.min.x && feet(body) < 0.0 }
+
+/// Keeps the cloth open until there is ground to come down on.
+pub fn fly(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let is_rising_to_shelf = me.center.x < sky_post.desert.SHELF.min.x && me.center.x > 14.0 && feet(me) < sky_post.dunes.SHELF + 0.9
+    if is_rising_to_shelf { return engine.input.Intent { run: sky_post.bot.steer(me, sky_post.dunes.VENTS[0].at.x, 0.0), jump_held: true } }
+    let is_rising_to_mesa = is_under_mesa(me) && feet(me) < sky_post.dunes.MESA + 0.9
+    if is_rising_to_mesa { return engine.input.Intent { run: sky_post.bot.steer(me, sky_post.dunes.VENTS[1].at.x, 0.0), jump_held: true } }
+    let is_rising_from_stack = is_over_stack(me) && me.velocity.x < 3.4 && feet(me) < 2.0
+    if is_rising_from_stack { return engine.input.Intent { run: sky_post.bot.steer(me, sky_post.dunes.VENTS[2].at.x, 0.0), jump_held: true } }
+    onward(me, !is_past_edge(me))
+}
+
+priv fn is_past_edge(me: engine.physics.Body) -> bool { me.center.x > landing(me.center.x) + 1.4 }
+
+/// Has let go of the cloth over firm ground and only has to drop onto it.
+pub fn is_coming_down(me: engine.physics.Body) -> bool { !me.grounded && is_past_edge(me) && !is_taking_off(me) }
+
+/// Goes up with the hot air under the shelf, or under the mesa.
+pub fn take_vent(world: sky_post.world.World, seat: u64, n: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let vent = sky_post.dunes.VENTS[n]
+    let is_in = math.Vec2.new(me.center.x - vent.at.x, me.center.z).length() < 0.7
+    if is_in { engine.input.Intent { jump_held: !world.crew.carriers[seat].holds_jump() || !me.grounded } } else { go(me, vent.at.x, 0.0) }
+}
+
+/// Runs below the partner who flies, and leaps with them where the dune ends.
+pub fn tow(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let is_leaping = me.center.x > LEAP && me.center.x < sky_post.dunes.FAR_BANK
+    onward(me, is_leaping && (me.grounded || me.velocity.y > 0.0))
+}
+
+/// At the foot of the mesa, past the pit.
+pub fn is_under_mesa(body: engine.physics.Body) -> bool { body.center.x > sky_post.desert.PIT.1 - 0.2 && body.center.x < sky_post.desert.MESA.min.x && feet(body) < sky_post.dunes.MESA }
+
+pub fn is_over_stack(body: engine.physics.Body) -> bool { body.center.x > sky_post.desert.STACK.min.x - 0.4 && body.center.x < sky_post.desert.STACK.max.x + 0.4 }
+
+/// In the air past the end of the great dune.
+pub fn is_over_ravine(body: engine.physics.Body) -> bool { !body.grounded && body.center.x > sky_post.dunes.LIP && body.center.x < sky_post.dunes.FAR_BANK }
+
+/// On the rock in the ravine: waits below the partner who rises, and leaps when they are up.
+pub fn follow_up(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let is_high = world.desert.kite.is_flying(1 - seat) && feet(you) > sky_post.dunes.STACK + 6.0
+    if is_high { onward(me, true) } else { go(me, sky_post.desert.STACK.min.x + 0.9, 1.6) }
+}
+
+/// Out of the way of whoever goes up there first.
+pub fn make_room(world: sky_post.world.World, seat: u64) -> engine.input.Intent { go(world.crew.bodies[seat], sky_post.desert.PIT.1 + 0.8, 2.4) }
+
+/// Takes off behind a partner who runs ahead.
+pub fn take_off(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    onward(me, !me.grounded || !world.crew.carriers[seat].holds_jump())
+}
+
+/// The way over the quicksand from here on takes both.
+pub fn is_taking_off(body: engine.physics.Body) -> bool {
+    let x = body.center.x
+    x > BRINKS[0] && x < 60.0 || x > BRINKS[1] && x < sky_post.desert.LAKE.1 || x > BRINKS[2] && x < 200.0
+}
+
+/// Where one has got to firm ground and the other still needs the rope.
+pub fn rescue(world: sky_post.world.World, seat: u64) -> Option<(f32, bool)> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let is_far = you.center.x < me.center.x
+    let is_above_me = world.desert.kite.is_flying(1 - seat) && feet(you) > feet(me) - 0.4
+    let is_dangling_at_stack = is_on(me, sky_post.desert.STACK) && !you.grounded && you.center.y < me.center.y - 0.6
+    if is_dangling_at_stack { return .Some((me.center.x, true)) }
+    if !me.grounded || !is_far || is_above_me { return .None }
+    if is_on(me, sky_post.desert.SHELF) && is_below_shelf(you) { return .Some((sky_post.desert.SHELF.min.x + 1.0, !you.grounded || you.center.x > 20.4)) }
+    if is_on(me, sky_post.desert.MESA) && you.center.x > 55.0 && you.center.x < sky_post.desert.MESA.min.x + 0.4 && feet(you) < sky_post.dunes.MESA - 0.3 { return .Some((sky_post.desert.MESA.min.x + 1.0, true)) }
+    let is_past_lake = me.center.x > sky_post.desert.LAKE.1 && me.center.x < 130.0 && you.center.x > 95.0 && you.center.x < sky_post.desert.LAKE.1
+    if is_past_lake { return .Some((sky_post.desert.LAKE.1 + 1.0, true)) }
+    let is_over_ravine = is_on(me, sky_post.desert.BANK) && you.center.x > 180.0 && you.center.x < sky_post.dunes.FAR_BANK + 0.4 && !is_on(you, sky_post.desert.BANK)
+    if is_over_ravine { return .Some((sky_post.dunes.FAR_BANK + 1.0, !you.grounded)) }
+    .None
+}
+
+/// Plants at the brink and pulls.
+pub fn pull_out(world: sky_post.world.World, seat: u64, brink: f32, is_time: bool) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let is_placed = (me.center.x - brink).abs() < 0.9 || world.crew.carriers[seat].bracing
+    if !is_placed { return go(me, brink, you.center.z.clamp(-3.0, 3.0)) }
+    if is_time { PULL } else { IDLE }
+}
+
+// The bot: two people who know the way.
+
+pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    let out: [engine.input.Intent; 2] = [IDLE, IDLE]
+    if world.delivered { return out }
+    for seat in 0..2u64 {
+        let is_mine = bot.seat.is_none() || bot.seat == .Some(seat)
+        if !is_mine { continue }
+        // Pía is light and flies first. Over the lake they change places.
+        let is_at_lake = world.crew.bodies[seat].center.x > 84.0 && world.crew.bodies[seat].center.x < 140.0
+        let person = sky_post.desert_walker.Walker { seat, flies: (seat == 0) != is_at_lake, leads: bot.seat.is_some(), alarm: 1.0 }
+        out[seat] = person.press(world)
+    }
+    out
+}
+
+// The companion.
+
+/// What it does wherever only one thing will do. The person always picks first: whoever runs down or
+/// out onto the sand gets a kite over them, and whoever flies gets somebody to pull.
+pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let kite = world.desert.kite
+    if world.crew.carriers[seat].hanging { return .None }
+    if kite.is_flying(seat) || is_coming_down(me) { return .Some(fly(world, seat)) }
+    if is_under_mesa(me) && me.grounded {
+        let is_next = is_on(you, sky_post.desert.MESA) || is_under_mesa(you) && human.brace_held
+        return .Some(if is_next { take_vent(world, seat, 1) } else { make_room(world, seat) })
+    }
+    if is_on(me, sky_post.desert.STACK) {
+        let is_next = is_on(you, sky_post.desert.BANK) || is_on(you, sky_post.desert.STACK) && human.brace_held
+        return .Some(if is_next { take_vent(world, seat, 2) } else { follow_up(world, seat) })
+    }
+    let is_with_flyer = kite.is_flying(1 - seat) && (is_taking_off(you) && is_taking_off(me) || is_over_ravine(me))
+    if is_with_flyer { return .Some(tow(world, seat)) }
+    if is_in_pit(me) || me.center.x > sky_post.desert.LAKE.0 && me.center.x < sky_post.desert.LAKE.1 && you.center.x > me.center.x { return .Some(onward(me, false)) }
+    let is_off = you.velocity.x > 1.5 && you.center.x > me.center.x + 1.6
+    let is_near_shore = you.center.x > sky_post.desert.LAKE.0 - 0.6 && you.center.x < sky_post.desert.LAKE.1
+    if is_near_shore && you.velocity.x > 1.5 && !kite.is_flying(1 - seat) && you.grounded && me.center.x > sky_post.desert.LAKE.0 - 4.0 { return .Some(take_off(world, seat)) }
+    let is_on_foot = world.desert.slides[1 - seat] || sky_post.desert.is_in_quicksand(world, 1 - seat)
+    if is_off && is_on_foot && is_taking_off(you) && is_taking_off(me) { return .Some(take_off(world, seat)) }
+    let is_going_up = !me.grounded && me.center.x > 15.0 && me.center.x < sky_post.desert.SHELF.min.x
+    if is_going_up { return .Some(engine.input.Intent { jump_held: true }) }
+    if is_below_shelf(me) && is_on(you, sky_post.desert.SHELF) { return .Some(take_vent(world, seat, 0)) }
+    let is_sent_up = is_below_shelf(me) && is_below_shelf(you) && you.center.x > 13.0 && human.brace_held && you.grounded
+    if is_sent_up { return .Some(take_vent(world, seat, 0)) }
+    .None
+}
+
+pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
+    let seat = companion.seat
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    if rescue(world, seat) is .Some(help) {
+        let is_placed = (me.center.x - help.0).abs() < 0.9 || world.crew.carriers[seat].bracing
+        return .Some(if !is_placed { .At(help.0, you.center.z.clamp(-3.0, 3.0)) } else if help.1 { .Reel } else { .Stay })
+    }
+    let customer = sky_post.desert.CUSTOMER
+    if you.center.x > customer.x - 2.5 { return .Some(.At(customer.x - 1.0, if you.center.z > 0.6 { 0.0 } else { 1.4 })) }
+    // It waits behind whoever stands at the top or at the shore, and never leads.
+    let is_at_brink = you.center.x > 31.0 && you.center.x < 36.0 || you.center.x > 157.0 && you.center.x < 162.0
+    let is_at_lake = you.center.x > 94.0 && you.center.x < 97.4
+    if is_at_lake { return .Some(.At(you.center.x - 0.3, if you.center.z > 0.0 { -1.0 } else { 1.0 })) }
+    if is_at_brink { return .Some(.At(you.center.x - 1.5, if you.center.z > 0.0 { -0.9 } else { 0.9 })) }
+    .None
+}
+
+/// Whether only the person can bring it along.
+pub fn is_waiting(world: sky_post.world.World, seat: u64) -> bool {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    me.center.x < sky_post.dunes.FAR_BANK && is_on(you, sky_post.desert.BANK) && me.center.x > 160.0
+}

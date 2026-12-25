@@ -1,0 +1,387 @@
+/// The desert, on trial for the second season: a parcel cloth to fly with, dunes to slide down and
+/// quicksand. Its way, what it remembers and what it says.
+namespace sky_post.desert
+
+const HALF: f32 = 0.85
+const WIDE: f32 = sky_post.dunes.WIDE
+/// Feet this close above sand they were standing on stay on it.
+const STICKS: f32 = 0.35
+/// How the steep side of a dune speeds them up, how hard their legs work against it, and the most.
+const SLIDE: f32 = 9.5
+const LEAN: f32 = 4.0
+const TOP_SPEED: f32 = 11.0
+/// How fast they carve to the side meanwhile, and how firmly.
+const CARVE: f32 = 4.0
+const CARVE_GRIP: f32 = 16.0
+/// Slower than this they are back on their feet.
+const SLIDE_ENDS: f32 = 6.4
+/// Jumps out of the quicksand leave the ground without the usual spring for this long.
+const HOP_SECONDS: f32 = 0.3
+const ROPE_LIES: f32 = 0.06
+/// Whoever stands this deep lets sand into the parcel.
+const SPILLS_AT: f32 = 0.9
+const SPILL: f32 = 0.25
+
+pub const SHELF: math.Aabb = rock(22.0, 34.0, sky_post.dunes.SHELF)
+pub const MESA: math.Aabb = rock(74.0, 84.0, sky_post.dunes.MESA)
+pub const BANK: math.Aabb = rock(sky_post.dunes.FAR_BANK, 234.0, sky_post.dunes.BANK)
+pub const STACK: math.Aabb = math.Aabb { min: math.Vec3 { x: 200.0, y: sky_post.dunes.STACK - 14.0, z: -3.0 }, max: math.Vec3 { x: 207.4, y: sky_post.dunes.STACK, z: 3.0 } }
+/// Whoever comes in too fast ends up against this.
+pub const CLIFF: math.Aabb = rock(234.0, 239.0, 12.0)
+pub const CUSTOMER: math.Vec3 = math.Vec3 { x: 224.0, y: sky_post.dunes.BANK, z: -1.4 }
+/// Where the lake begins and ends.
+pub const LAKE: (f32, f32) = (97.0, 123.0)
+/// The pit at the foot of the long face.
+pub const PIT: (f32, f32) = (60.5, 71.8)
+
+priv fn rock(from: f32, to: f32, top: f32) -> math.Aabb {
+    math.Aabb { min: math.Vec3 { x: from, y: top - 14.0, z: -WIDE }, max: math.Vec3 { x: to, y: top, z: WIDE } }
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn checkpoint(from: f32, top: f32) -> sky_post.level.Checkpoint {
+    let stand = top + HALF + 0.06
+    sky_post.level.Checkpoint { from, places: [v(from + 1.2, stand, 0.8), v(from + 0.2, stand, -0.8)] }
+}
+
+pub fn route() -> sky_post.maps.Route {
+    let blocks: Vec<sky_post.level.Block> = []
+    for solid in [SHELF, MESA, STACK, BANK, CLIFF] { blocks.push(sky_post.level.Block { solid, ground: .Tile }) }
+    for solid in sky_post.dunes.cores() { blocks.push(sky_post.level.Block { solid, ground: .Grass }) }
+    sky_post.maps.Route {
+        map: .Desert,
+        blocks,
+        props: [],
+        checkpoints: [
+            checkpoint(-11.0, 0.0), checkpoint(8.5, 0.0), checkpoint(24.0, sky_post.dunes.SHELF), checkpoint(77.0, sky_post.dunes.MESA),
+            checkpoint(94.2, sky_post.dunes.SHORE), checkpoint(123.6, sky_post.dunes.SHORE), checkpoint(154.6, sky_post.dunes.CREST), checkpoint(200.8, sky_post.dunes.STACK), checkpoint(214.0, sky_post.dunes.BANK),
+        ],
+        borders: [-100.0],
+        letters: [],
+        stamps: [],
+        gusts: [],
+        fall_depth: 28.0,
+        lost_depth: sky_post.kite.ROPE + 1.0,
+        finish: sky_post.maps.Finish { place: CUSTOMER.add(v(0.0, HALF, 1.4)), reach: 2.6, needs_letter: false },
+    }
+}
+
+/// Worth a sound or a puff.
+@derive(Copy, Eq)
+pub enum News {
+    /// The cloth opened over somebody, or folded.
+    Opened(u64)
+    Folded(u64)
+    /// Quicksand closed over somebody here.
+    Swallowed(math.Vec3)
+}
+
+/// What this map remembers in `World.desert`.
+@derive(Copy)
+pub struct State {
+    pub kite: sky_post.kite.Kite = sky_post.kite.Kite {}
+    pub bog: sky_post.quicksand.Bog = sky_post.quicksand.Bog {}
+    /// Who slides down a dune, or still has the speed of it.
+    pub slides: [bool; 2] = [false; 2]
+    /// Who stands on sand of any kind.
+    pub on_sand: [bool; 2] = [false; 2]
+    /// Sand that got into the parcel, from 0 to 1, and how often somebody was swallowed.
+    pub grains: f32 = 0.0
+    pub swallowed: u64 = 0
+    /// How long both have been under the shelf without anybody getting up.
+    pub puzzled: f32 = 0.0
+    /// How long ago each hopped out of quicksand.
+    hopped: [f32; 2] = [10.0; 2]
+    jump_was_held: [bool; 2] = [false; 2]
+    /// How they lean while they slide.
+    leans: [math.Vec2; 2] = [math.Vec2.ZERO; 2]
+}
+
+pub fn start(mut world: sky_post.world.World) { world.desert = State {} }
+
+pub fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
+
+/// Whether someone stands in quicksand.
+pub fn is_in_quicksand(world: sky_post.world.World, i: u64) -> bool {
+    let at = world.crew.bodies[i].center
+    world.desert.on_sand[i] && sky_post.dunes.reach_at(at.x, at.z) is .Some(reach) && reach.kind == .Quick
+}
+
+/// What keeps someone from sinking.
+pub fn help(world: sky_post.world.World, i: u64) -> sky_post.quicksand.Help {
+    if world.desert.kite.lightens(world.crew, i) { return .Light }
+    let other = 1 - i
+    let is_pulled = world.crew.carriers[other].bracing && world.crew.carriers[other].holds_reel() && world.crew.tension() > 0.0 && !is_in_quicksand(world, other)
+    if is_pulled { .Pulled } else { .None }
+}
+
+/// The parcel hangs in the middle of the rope.
+pub fn parcel(world: sky_post.world.World) -> math.Vec3 { world.crew.bodies[0].center.lerp(world.crew.bodies[1].center, 0.5) }
+
+pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    let dt = sky_post.world.DT
+    let state = world.desert
+    let wanted = intents
+    for i in 0..2u64 {
+        world.crew.grips[i] = .Firm
+        let is_press = intents[i].jump_held && !state.jump_was_held[i]
+        state.jump_was_held[i] = intents[i].jump_held
+        state.hopped[i] += dt
+        if is_in_quicksand(world, i) {
+            let help = help(world, i)
+            intents[i].run = intents[i].run.scale(state.bog.pace(i, help))
+            intents[i].brace_held = false
+            let speed = state.bog.hop(i, help)
+            if is_press && speed > 0.0 {
+                world.crew.bodies[i].velocity.y = speed
+                world.crew.bodies[i].grounded = false
+                state.on_sand[i] = false
+                state.hopped[i] = 0.0
+                world.report(.Jumped(i))
+            }
+            intents[i].jump_held = false
+        } else if state.hopped[i] < HOP_SECONDS { intents[i].jump_held = false }
+        let is_sliding = state.slides[i] && !world.crew.carriers[i].bracing && world.crew.bodies[i].grounded
+        if is_sliding {
+            world.crew.grips[i] = .Ice
+            state.leans[i] = intents[i].run
+            intents[i].run = math.Vec2.ZERO
+        }
+    }
+    let drafts: [f32; 2] = [sky_post.dunes.updraft(world.crew.bodies[0].center), sky_post.dunes.updraft(world.crew.bodies[1].center)]
+    let kite = state.kite
+    let had = kite.who
+    kite.before(mut world.crew, mut wanted, drafts, dt)
+    // Whoever hangs from the cloth swings as it lets them.
+    for i in 0..2u64 { if kite.is_flying(1 - i) && !world.crew.bodies[i].grounded { intents[i].run = wanted[i].run } }
+    if had != kite.who {
+        if had is .Some(i) { world.report(.Blown(.Folded(i))) }
+        if kite.who is .Some(i) { world.report(.Blown(.Opened(i))) }
+    }
+    state.kite = kite
+    world.desert = state
+}
+
+pub fn after(mut world: sky_post.world.World) {
+    let dt = sky_post.world.DT
+    for i in 0..2u64 {
+        let at = world.crew.bodies[i].center
+        let was_on = world.desert.on_sand[i]
+        world.desert.on_sand[i] = false
+        let .Some(reach) = sky_post.dunes.reach_at(at.x, at.z) else {
+            world.desert.slides[i] = false
+            world.desert.bog.dry(i, dt)
+            continue
+        }
+        let is_quick = reach.kind == .Quick
+        if !is_quick { world.desert.bog.dry(i, dt) }
+        let surface = reach.height(at.x) - world.desert.bog.depth[i]
+        let above = feet(world.crew.bodies[i]) - surface
+        let velocity = world.crew.bodies[i].velocity
+        let sticks = was_on && above < STICKS && velocity.y <= 0.5
+        // Far below the surface somebody hangs beside the sand and not in it.
+        if above > 0.0 && !sticks || above < -2.2 {
+            world.desert.slides[i] = false
+            if is_quick { world.desert.bog.dry(i, dt * 0.2) }
+            continue
+        }
+        let falling = -velocity.y
+        world.crew.bodies[i].center.y = surface + HALF
+        if velocity.y > 1.0 { continue }
+        world.crew.bodies[i].grounded = true
+        world.crew.bodies[i].velocity.y = 0.0
+        world.desert.on_sand[i] = true
+        let is_landing = !was_on && falling > sky_post.tuning.LOUD_LANDING
+        if is_landing { world.report(.Landed(i)) }
+        if is_quick { wade(mut world, i, reach, dt) } else { slide(mut world, i, reach, dt) }
+    }
+    let are_below = sky_post.desert_hands.is_below_shelf(world.crew.bodies[0]) && sky_post.desert_hands.is_below_shelf(world.crew.bodies[1])
+    world.desert.puzzled = if are_below { world.desert.puzzled + dt } else { 0.0 }
+    let deepest = world.desert.bog.depth[0].max(world.desert.bog.depth[1])
+    if deepest > SPILLS_AT { world.desert.grains = (world.desert.grains + SPILL * dt).min(1.0) }
+}
+
+/// One step in quicksand. Whoever is swallowed takes both back to the last safe place.
+priv fn wade(mut world: sky_post.world.World, i: u64, reach: sky_post.dunes.Reach, dt: f32) {
+    world.desert.slides[i] = false
+    let body = world.crew.bodies[i]
+    let speed = math.Vec2.new(body.velocity.x, body.velocity.z).length()
+    let help = help(world, i)
+    let is_gone = world.desert.bog.sink(i, speed, help, dt)
+    let bottom = reach.bottom(body.center.x)
+    world.desert.bog.depth[i] = world.desert.bog.depth[i].min(bottom)
+    if !is_gone || bottom < sky_post.quicksand.DEEPEST { return }
+    world.report(.Blown(.Swallowed(body.center)))
+    world.desert = State { grains: (world.desert.grains + SPILL).min(1.0), swallowed: world.desert.swallowed + 1 }
+    world.falls += 1
+    let places = world.route.checkpoints[world.checkpoint].places
+    for p in 0..2u64 {
+        world.crew.place(p, places[p])
+        world.report(.Respawned(p))
+    }
+}
+
+/// Steep sand runs away under them, and what speed it gives lasts a little on the flat.
+priv fn slide(mut world: sky_post.world.World, i: u64, reach: sky_post.dunes.Reach, dt: f32) {
+    let way = reach.falls_to(world.crew.bodies[i].center.x)
+    let speed = world.crew.bodies[i].velocity.x
+    let was_sliding = world.desert.slides[i]
+    if world.crew.carriers[i].bracing {
+        world.desert.slides[i] = false
+        return
+    }
+    if way == 0.0 {
+        world.desert.slides[i] = was_sliding && speed.abs() > SLIDE_ENDS
+        return
+    }
+    world.desert.slides[i] = true
+    let made_up = if was_sliding { sky_post.tuning.ICE_STOP } else { 0.0 }
+    let lean = world.desert.leans[i]
+    let push = way * (SLIDE + made_up) + lean.x * LEAN
+    let across = world.crew.bodies[i].velocity.z
+    world.crew.bodies[i].velocity.z = across + (lean.y * CARVE - across).clamp(-CARVE_GRIP * dt, CARVE_GRIP * dt)
+    world.crew.bodies[i].velocity.x = (speed + push * dt).clamp(-TOP_SPEED, TOP_SPEED)
+}
+
+/// A free spot on firm sand beside a partner who stands on some.
+pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
+    let partner = world.crew.bodies[1 - i]
+    if !partner.grounded || !world.desert.on_sand[1 - i] { return .None }
+    for offset in [math.Vec2.new(-1.2, 0.0), math.Vec2.new(1.2, 0.0), math.Vec2.new(0.0, 1.2), math.Vec2.new(0.0, -1.2)] {
+        let x = partner.center.x + offset.x
+        let z = partner.center.z + offset.y
+        let .Some(reach) = sky_post.dunes.reach_at(x, z) else { continue }
+        if reach.kind == .Quick || reach.falls_to(x) != 0.0 || z.abs() > WIDE - 0.5 { continue }
+        let place = v(x, reach.height(x) + HALF + 0.06, z)
+        if sky_post.crew.is_free(place, world.solids) { return .Some(place) }
+    }
+    .None
+}
+
+/// A point of the rope as it lies on the sand and not in it.
+pub fn on_top(at: math.Vec3) -> math.Vec3 {
+    let .Some(reach) = sky_post.dunes.reach_at(at.x, at.z) else { return at }
+    let surface = reach.height(at.x) + ROPE_LIES
+    let is_buried = at.y < surface && at.y > surface - 1.2
+    if is_buried { v(at.x, surface, at.z) } else { at }
+}
+
+/// How high the way runs.
+pub fn path_height(x: f32) -> f32 {
+    for solid in [SHELF, MESA, BANK] { if x >= solid.min.x && x <= solid.max.x { return solid.max.y } }
+    if sky_post.dunes.reach_at(x, 0.0) is .Some(reach) { return reach.height(x) }
+    if x > sky_post.dunes.LIP {
+        let t = ((x - sky_post.dunes.LIP) / (sky_post.dunes.FAR_BANK - sky_post.dunes.LIP)).clamp(0.0, 1.0)
+        return -2.6 + (sky_post.dunes.BANK + 2.6) * t
+    }
+    0.0
+}
+
+/// The place to come down on, while it matters. It belongs in the picture.
+pub fn sights(world: sky_post.world.World) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    // The cloth stands well above whoever hangs from it.
+    if world.desert.kite.who is .Some(i) { out.push(world.crew.bodies[i].center.add(v(0.0, 3.2, 0.0))) }
+    let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+    if first > 12.0 && first < 24.0 { out.push(v(24.0, SHELF.max.y + 1.0, 0.0)) }
+    if first > 44.0 && first < 76.0 { out.push(v(76.0, MESA.max.y + 1.0, 0.0)) }
+    if first > 182.0 && first < 214.0 { out.push(v(214.0, BANK.max.y + 1.0, 0.0)) }
+    out
+}
+
+// What it says.
+
+@derive(Copy, Eq)
+pub enum Hint {
+    /// Only when nobody has found out by themselves.
+    Cloth
+    Slope
+    /// Somebody sinks.
+    Sinking
+    Lake
+    Ravine
+    Sign(u64)
+}
+
+pub const SIGNS: [math.Vec3; 3] = [math.Vec3 { x: 11.0, y: 0.0, z: -2.8 }, math.Vec3 { x: 57.8, y: sky_post.dunes.HOLLOW, z: -3.2 }, math.Vec3 { x: 94.6, y: sky_post.dunes.SHORE, z: -3.2 }]
+const SIGN_SEEN: f32 = 1.9
+/// This long under the shelf means that they are lost.
+const PUZZLED_SECONDS: f32 = 14.0
+/// Deep enough to say something.
+const KNEES: f32 = 0.35
+
+pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
+    let a = world.crew.bodies[0]
+    let b = world.crew.bodies[1]
+    let last = a.center.x.min(b.center.x)
+    let first = a.center.x.max(b.center.x)
+    for i in 0..2u64 { if is_in_quicksand(world, i) && world.desert.bog.depth[i] > KNEES && help(world, i) != .Light { return .Desert(.Sinking) } }
+    for n in 0..SIGNS.len() { if a.center.distance(SIGNS[n]) < SIGN_SEEN || b.center.distance(SIGNS[n]) < SIGN_SEEN { return .Desert(.Sign(n)) } }
+    if world.seconds < 9.0 && last < 0.0 { return .Move }
+    let is_split = sky_post.desert_hands.is_below_shelf(a) && feet(b) > sky_post.dunes.SHELF - 0.5 || sky_post.desert_hands.is_below_shelf(b) && feet(a) > sky_post.dunes.SHELF - 0.5
+    if is_split { return .PullUp }
+    if world.desert.puzzled > PUZZLED_SECONDS { return .Desert(.Cloth) }
+    if last > 28.0 && first < 40.0 { return .Desert(.Slope) }
+    if last > 89.0 && first < 100.0 { return .Desert(.Lake) }
+    if last > 154.0 && first < 168.0 { return .Desert(.Ravine) }
+    .None
+}
+
+pub fn Hint.text(hint: Hint, jump: str, climb: str, brace: str) -> str {
+    match hint {
+        .Cloth => "Saltad en el aire caliente sin soltar  $jump .  ¡La tela del paquete vuela!"
+        .Slope => "Uno baja la duna a toda pastilla. El otro salta, mantiene  $jump  y a volar"
+        .Sinking => "¡Que te traga! No te pares. Desde tierra firme, el otro tira:  $brace  y  $climb"
+        .Lake => "Con el otro volando encima, uno pesa la mitad. Y la arena ni se entera"
+        .Ravine => "Cuesta abajo, salto al final y los dos colgados de una sola tela"
+        .Sign(n) => SIGN_WORDS[n]
+    }
+}
+
+pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str) -> str {
+    match hint {
+        .Cloth => "Salta en el aire caliente sin soltar  $jump .  ¡La tela del paquete vuela!"
+        .Slope => "Baja la duna y $other volará detrás. O salta, mantén  $jump  y que corra $other"
+        .Sinking => "¡La arena traga! Si eres tú, no te pares. Si es $other, tira:  $brace  y  $climb"
+        .Lake => "Corre y $other te aligera desde arriba. O vuela tú y que corra $other"
+        .Ravine => "Cuesta abajo, salto al final y $other y tú colgados de una sola tela"
+        .Sign(n) => SIGN_WORDS[n]
+    }
+}
+
+/// The signs in the order of `SIGNS`.
+const SIGN_WORDS: [str; 3] = [
+    "«Paquete: un reloj de arena sin arena. No abrir, no volcar, no volar.»",
+    "«Arena movediza. Si lee esto con calma, ya va tarde.»",
+    "«Lago de arena. Prohibido bañarse, pararse y dudar.»",
+]
+
+pub fn area_name(area: u64) -> str { "Las dunas" }
+
+pub fn area_line(area: u64) -> str { "Que no le entre ni un grano" }
+
+/// Sand in the parcel shows in the end: the glass runs.
+pub fn ending(is_sandy: bool) -> str { if is_sandy { SANDY } else { CLEAN } }
+
+const SANDY: str = """
+¡Entregado!
+
+Un reloj de arena vacío.
+La clienta le da la vuelta.
+Dura tres minutos justos.
+
+«Lo pedí sin arena», dice.
+Os miráis las botas.
+"""
+
+const CLEAN: str = """
+¡Entregado!
+
+Un reloj de arena vacío.
+La clienta lo mira al
+trasluz: ni un grano.
+
+«La arena la pongo yo», dice.
+«Aquí me sobra.»
+"""
