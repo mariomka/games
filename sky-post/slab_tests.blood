@@ -1,0 +1,72 @@
+namespace sky_post.world
+
+priv fn retrieve(visit: f32, direction: f32, slot: u64, delay_ticks: u64) {
+    let session = sky_post.session.Session.new(false)
+    session.visit(visit)
+    let world = session.world
+    let run = engine.input.Intent { run: math.Vec2.new(direction, 0.0) }
+    let hold = engine.input.Intent { brace_held: true }
+    let idle = engine.input.Intent {}
+    let climb = engine.input.Intent { jump_held: true }
+    let reel = engine.input.Intent { brace_held: true, jump_held: true }
+    let shore = world.crew.bodies[0].center.y
+    let slab = sky_post.level.crumbling()[slot]
+    let index = world.first_slab + slot
+    for _ in 0..360u64 { world.step([run, hold]) }
+    assert world.crumbled[slot] > CRUMBLE_SECONDS
+    for _ in 0..delay_ticks {
+        world.step([idle, hold])
+        assert world.solids[index] != slab
+    }
+    assert world.crew.carriers[1].bracing && !world.crew.bodies[0].grounded
+    for _ in 0..360u64 { world.step([climb, reel]) }
+    let rescued = world.crew.bodies[0]
+    assert rescued.grounded && rescued.center.y >= shore - 0.1
+    assert world.crumbled[slot] == 0.0 && world.solids[index] == slab
+    for _ in 0..80u64 { world.step([idle, hold]) }
+    for _ in 0..160u64 { world.step([idle, idle]) }
+    assert world.falls == 0 && world.crew.bodies[0].grounded
+}
+
+test "slabs wait through a delayed rescue and return after both carriers reach the bank" {
+    for seconds in [2u64, 3, 8] {
+        let delay = seconds * 120
+        retrieve(115.0, -1.0, 2, delay)
+        retrieve(115.0, 1.0, 3, delay)
+        retrieve(131.0, -1.0, 5, delay)
+        retrieve(173.0, -1.0, 10, delay)
+        retrieve(421.0, -1.0, 13, delay)
+    }
+}
+
+/// Both bodies are clear when the timer expires. Move the bank so only
+/// the low span, the high span or neither passes the missing slab.
+priv fn waits_at(edge: math.Vec3, hanging: u64) -> bool {
+    let world = World.new()
+    let slab = sky_post.level.crumbling()[0]
+    world.crumbled[0] = CRUMBLE_SECONDS + GONE_SECONDS + DT
+    world.solids[world.first_slab] = sky_post.level.moved(slab, math.Vec3.NEG_Y.scale(GONE_DEPTH))
+    let bank = math.Aabb.new(edge.sub(math.Vec3.new(0.0, 6.0, 4.0)), edge.add(math.Vec3.new(5.0, 0.0, 4.0)))
+    world.solids[0] = bank
+    world.crew.place(hanging, edge.add(math.Vec3.new(-5.0, -3.0, 0.0)))
+    world.crew.place(1 - hanging, edge.add(math.Vec3.new(5.0, 0.85, 0.0)))
+    world.crew.bodies[1 - hanging].grounded = true
+    world.crew.carriers[1 - hanging].bracing = true
+    let bodies = world.crew.bodies
+    world.crew.rope.follow(bodies[0].center, bodies[1].center, [bank], .None, DT)
+    assert world.crew.rope.bends.len() == 1
+    world.crew.rope.length = world.crew.rope.span(bodies[0].center, bodies[1].center) - 0.2
+    let intents = [engine.input.Intent {}, engine.input.Intent {}]
+    intents[1 - hanging].brace_held = true
+    world.step(intents)
+    world.solids[world.first_slab] != slab
+}
+
+test "only the span to a hanging carrier's first bend needs room to climb" {
+    let slab = sky_post.level.crumbling()[0]
+    for i in 0..2u64 {
+        assert waits_at(math.Vec3.new(slab.max.x + 1.0, slab.max.y, 0.0), i)
+        assert !waits_at(math.Vec3.new(slab.min.x - 1.0, slab.max.y, 0.0), i)
+        assert !waits_at(math.Vec3.new(slab.max.x + 1.0, slab.max.y, 3.0), i)
+    }
+}
