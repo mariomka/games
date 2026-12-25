@@ -1,0 +1,259 @@
+/// The game and the offline renderer make exactly the same interleaved stereo frames.
+namespace engine.mixer
+
+const BLOCK: u64 = 256
+const VOICES: u64 = 96
+const RATE: f32 = engine.sound.RATE
+
+@derive(Copy, Eq)
+pub enum Bus { Music, Effects, Ambience }
+
+/// Linear gains, 0 to 1. Changes are ramped, including during a note.
+@derive(Copy)
+pub struct Levels {
+    pub master: f32 = 1.0
+    pub music: f32 = 1.0
+    pub effects: f32 = 1.0
+    pub ambience: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct Play {
+    pub bus: Bus = .Effects
+    pub gain: f32
+    pub pan: f32 = 0.0
+    pub rate: f32 = 1.0
+    /// Delay, length and final fade in seconds. Zero length lets the clip ring out.
+    pub delay: f32 = 0.0
+    pub length: f32 = 0.0
+    pub release: f32 = 0.004
+}
+
+@derive(Copy)
+struct Pair { left: f32 = 0.0, right: f32 = 0.0 }
+
+@derive(Copy)
+struct Frame {
+    music: Pair = Pair {}
+    effects: Pair = Pair {}
+    ambience: Pair = Pair {}
+}
+
+@derive(Copy)
+struct Voice {
+    clip: u64
+    bus: Bus
+    repeats: bool
+    at: f64 = 0.0
+    delay: u64
+    left: u64
+    fade: f32
+    volume: Pair = Pair {}
+    target: Pair
+    speed: f32
+    rate: f32
+}
+
+pub struct Mixer {
+    clips: Vec<Vec<f32>> = []
+    voices: Vec<Voice>
+    block: Vec<Frame>
+    levels: Levels = Levels {}
+    fresh: bool = true
+    duck: f32 = 1.0
+    hold: u64 = 0
+    /// Two unequal, damped reflections kept on the music bus.
+    room: Room
+    pub space: f32 = 0.18
+}
+
+struct Room {
+    a: Vec<f32>
+    b: Vec<f32>
+    i: u64 = 0
+    j: u64 = 0
+    tail: Pair = Pair {}
+    wet: f32 = 0.0
+}
+
+pub fn Mixer.new() -> Mixer {
+    Mixer {
+        voices: Vec.with_capacity<Voice>(VOICES),
+        block: Vec.filled<Frame>(BLOCK, Frame {}),
+        room: Room { a: Vec.filled<f32>(2719, 0.0), b: Vec.filled<f32>(4049, 0.0) },
+    }
+}
+
+/// Takes a mono clip at the game's sample rate. The extra sample makes interpolation across
+/// the loop seam the same as interpolation anywhere else in the clip.
+pub fn Mixer.add(mut mixer: Mixer, move samples: Vec<f32>) -> u64 requires samples.len() > 0 {
+    let id = mixer.clips.len()
+    let first = samples[0]
+    samples.push(first)
+    mixer.clips.push(move samples)
+    id
+}
+
+pub fn Mixer.play(mut mixer: Mixer, clip: u64, play: Play) {
+    mixer.start(clip, play, false)
+}
+
+/// Updating a loop changes its position and pitch without restarting its clock.
+pub fn Mixer.loop_sound(mut mixer: Mixer, clip: u64, play: Play) {
+    for voice in mut mixer.voices {
+        let matches = voice.repeats && voice.clip == clip
+        if matches {
+            voice.target = balance(play)
+            voice.rate = play.rate.clamp(0.25, 4.0)
+            return
+        }
+    }
+    mixer.start(clip, play, true)
+}
+
+priv fn balance(play: Play) -> Pair {
+    let right = play.pan.clamp(-1.0, 1.0) * 0.5 + 0.5
+    Pair { left: play.gain * (1.0 - right).sqrt(), right: play.gain * right.sqrt() }
+}
+
+priv fn Mixer.start(mut mixer: Mixer, clip: u64, play: Play, repeats: bool) {
+    let is_full = mixer.voices.len() >= VOICES
+    if is_full { return }
+    let speed = play.rate.clamp(0.25, 4.0)
+    let available = (mixer.clips[clip].len() - 1).to_f32() / speed
+    let left = if play.length > 0.0 { (play.length * RATE).min(available) } else { available }
+    mixer.voices.push(Voice {
+        clip, bus: play.bus, repeats, speed, rate: speed, target: balance(play),
+        delay: (play.delay * RATE).round().to_u64(), left: left.to_u64(),
+        fade: 1.0 / (play.release * RATE).max(1.0),
+    })
+}
+
+/// Clear space under a foreground cue, with a quick dip and a slower recovery.
+pub fn Mixer.duck_for(mut mixer: Mixer, seconds: f32) {
+    mixer.hold = std.num.max(mixer.hold, (seconds * RATE).to_u64())
+}
+
+/// Let the old harmony ring briefly into a new phrase. Leave the room tail and cues alone.
+pub fn Mixer.release_music(mut mixer: Mixer, seconds: f32) {
+    let frames = (seconds * RATE).max(1.0).to_u64()
+    for v in mut mixer.voices {
+        let is_music = v.bus == .Music && !v.repeats
+        if !is_music { continue }
+        if v.delay > 0 { v.left = 0 }
+        if v.left > frames {
+            v.left = frames
+            v.fade = 1.0 / frames.to_f32()
+        }
+    }
+}
+
+priv fn Voice.draw(mut voice: Voice, samples: [f32], mut block: [Frame]) {
+    let skip = std.num.min(voice.delay, block.len())
+    voice.delay -= skip
+    let end = (samples.len() - 1).to_f64()
+    let slew: f32 = if voice.repeats { 0.00055 } else { 0.05 }
+    for i in skip..block.len() {
+        let exhausted = !voice.repeats && (voice.left == 0 || voice.at >= end)
+        if exhausted {
+            voice.left = 0
+            break
+        }
+        let index = voice.at.to_u64()
+        let fraction = (voice.at - index.to_f64()).to_f32()
+        let sample = samples[index].lerp(samples[index + 1], fraction)
+        let fade: f32 = if voice.repeats { 1.0 } else { (voice.left.to_f32() * voice.fade).min(1.0) }
+        voice.volume.left = voice.volume.left.lerp(voice.target.left, slew)
+        voice.volume.right = voice.volume.right.lerp(voice.target.right, slew)
+        let l = sample * fade * voice.volume.left
+        let r = sample * fade * voice.volume.right
+        match voice.bus {
+            .Music => {
+                block[i].music.left += l
+                block[i].music.right += r
+            }
+            .Effects => {
+                block[i].effects.left += l
+                block[i].effects.right += r
+            }
+            .Ambience => {
+                block[i].ambience.left += l
+                block[i].ambience.right += r
+            }
+        }
+        voice.speed = voice.speed.lerp(voice.rate, slew)
+        voice.at += voice.speed.to_f64()
+        if voice.repeats {
+            while voice.at >= end { voice.at -= end }
+        } else {
+            voice.left -= 1
+        }
+    }
+}
+
+priv fn Room.reflect(mut room: Room, dry: Pair, space: f32) -> Pair {
+    room.wet = room.wet.lerp(space, 0.0003)
+    room.tail.left = room.tail.left.lerp(room.a[room.i], 0.28)
+    room.tail.right = room.tail.right.lerp(room.b[room.j], 0.28)
+    let feedback = 0.26 + room.wet * 0.32
+    room.a[room.i] = dry.left + room.tail.right * feedback
+    room.b[room.j] = dry.right + room.tail.left * feedback
+    room.i = (room.i + 1) % room.a.len()
+    room.j = (room.j + 1) % room.b.len()
+    Pair { left: dry.left + room.tail.right * room.wet, right: dry.right + room.tail.left * room.wet }
+}
+
+priv fn fader(current: f32, target: f32) -> f32 {
+    let gain = target.clamp(0.0, 1.0)
+    if (gain - current).abs() < 0.00001 { gain } else { current.lerp(gain, 0.003) }
+}
+
+/// A linked soft knee keeps the stereo image still even if several impacts coincide.
+priv fn limit(l: f32, r: f32) -> f32 {
+    let peak = l.abs().max(r.abs())
+    let excess = peak - 0.68
+    if excess <= 0.0 { 1.0 } else { (0.68 + excess / (1.0 + 5.0 * excess)) / peak }
+}
+
+pub fn Mixer.render(mut mixer: Mixer, levels: Levels, mut out: [f32]) requires out.len() % 2 == 0 {
+    if mixer.fresh {
+        mixer.levels = Levels {
+            master: levels.master.clamp(0.0, 1.0), music: levels.music.clamp(0.0, 1.0),
+            effects: levels.effects.clamp(0.0, 1.0), ambience: levels.ambience.clamp(0.0, 1.0),
+        }
+        mixer.fresh = false
+    }
+    let offset: u64 = 0
+    while offset < out.len() {
+        let count = std.num.min(BLOCK, (out.len() - offset) / 2)
+        for voice in mut mixer.voices {
+            let clip = voice.clip
+            voice.draw(mixer.clips[clip], mut mixer.block.slice_mut(0, count))
+        }
+        mixer.voices.retain { v => v.repeats || v.left > 0 }
+        for i in 0..count {
+            let frame = mixer.block[i]
+            mixer.block[i] = Frame {}
+            mixer.levels.master = fader(mixer.levels.master, levels.master)
+            mixer.levels.music = fader(mixer.levels.music, levels.music)
+            mixer.levels.ambience = fader(mixer.levels.ambience, levels.ambience)
+            mixer.levels.effects = fader(mixer.levels.effects, levels.effects)
+            if mixer.hold > 0 {
+                mixer.hold -= 1
+                mixer.duck = mixer.duck.lerp(0.46, 0.0035)
+            } else {
+                mixer.duck = mixer.duck.lerp(1.0, 0.00013)
+            }
+            let music = mixer.room.reflect(frame.music, mixer.space)
+            let m = mixer.levels.music * mixer.duck
+            let a = mixer.levels.ambience * mixer.duck
+            let e = mixer.levels.effects
+            let l = music.left * m + frame.ambience.left * a + frame.effects.left * e
+            let r = music.right * m + frame.ambience.right * a + frame.effects.right * e
+            let gain = limit(l, r) * mixer.levels.master
+            out[offset] = l * gain
+            out[offset + 1] = r * gain
+            offset += 2
+        }
+    }
+}

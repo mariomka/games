@@ -1,128 +1,105 @@
 /// The sound of each moment, the air around the carriers and the music.
 namespace sky_post.sounds
 
-const COUNT: u64 = 22
-const CHIRP: u64 = 11
-/// Volumes move towards what the moment calls for at this rate per second.
-const EASE: f32 = 0.9
-/// Chords, strings, tune, wind and water.
-const LAYERS: u64 = 5
-/// The first ones follow the music volume, the rest the effects volume.
-const MUSIC_LAYERS: u64 = 3
+@derive(Copy, Eq)
+pub enum Menu { Move, Confirm, Back }
 
 pub struct Sounds {
-    ids: Vec<u32>
-    layers: Vec<u32>
-    volumes: [f32; 5]
-    /// Seconds until the next bird calls.
-    quiet: f32
-    calls: u64
+    pub levels: engine.mixer.Levels = engine.mixer.Levels {}
+    mixer: engine.mixer.Mixer
+    band: sky_post.instruments.Band
+    score: sky_post.music.Score = sky_post.music.Score {}
+    previous: Option<sky_post.menu.Menu> = .None
+    touches: u64 = 0
+    delivered: bool = false
+    cues: Cues
+    air: Ambience
 }
 
-pub fn load() -> Sounds needs { engine.Host } {
-    let ids: Vec<u32> = []
-    for i in 0..COUNT { ids.push(engine.Host.load_sound(engine.sound.render(notes(i)))) }
-    let layers: Vec<u32> = []
-    layers.push(engine.Host.load_sound(sky_post.music.chords()))
-    layers.push(engine.Host.load_sound(sky_post.music.strings()))
-    layers.push(engine.Host.load_sound(sky_post.music.tune()))
-    layers.push(engine.Host.load_sound(engine.sound.rush(9.0, 0.975, 4.0)))
-    layers.push(engine.Host.load_sound(engine.sound.rush(7.0, 0.80, 0.9)))
-    Sounds { ids, layers, volumes: [0.0; 5], quiet: 3.0, calls: 0 }
+pub fn load() -> Sounds {
+    let mixer = engine.mixer.Mixer.new()
+    let band = sky_post.instruments.Band.new(mut mixer)
+    let cues = Cues.new(mut mixer)
+    let air = Ambience.new(mut mixer)
+    Sounds { cues, air, mixer, band }
 }
 
-/// How loud each layer should be now. The strings come in with the walk, and the tune when the
-/// first letter is found, while someone swings and at the end.
-pub fn wanted(session: sky_post.session.Session) -> [f32; 5] {
+/// The first two notes of the call go up to enter and back down to leave.
+pub fn Sounds.menu(mut sounds: Sounds, action: Menu) {
+    if sounds.levels.effects == 0.0 { return }
+    sounds.touches += 1
+    let is_back = action == .Back
+    let is_move = action == .Move
+    let steps: [u32; 5] = [66, 69, 71, 74, 69]
+    let first: u32 = if is_move { steps[sounds.touches % steps.len()] } else if is_back { 74 } else { 69 }
+    let second: u32 = if is_back { 69 } else { 74 }
+    sounds.band.note(mut sounds.mixer, .Mallet, first, engine.mixer.Play {
+        gain: if is_move { 0.12 } else { 0.23 }, pan: -0.08, length: if is_move { 0.12 } else { 0.36 }, release: 0.095,
+    })
+    if is_move { return }
+    sounds.band.note(mut sounds.mixer, .Guitar, second, engine.mixer.Play { gain: 0.30, pan: 0.08, delay: 0.086 })
+    sounds.mixer.duck_for(0.18)
+}
+
+priv fn Sounds.options(mut sounds: Sounds, menu: sky_post.menu.Menu, paused: bool) {
+    let m = menu.settings.music.to_f32() / sky_post.menu.LOUDEST.to_f32()
+    let e = menu.settings.effects.to_f32() / sky_post.menu.LOUDEST.to_f32()
+    let dim = paused && menu.place != .Options
+    sounds.levels.music = if dim { m * 0.65 } else { m }
+    sounds.levels.effects = e
+    sounds.levels.ambience = if paused { e * 0.28 } else { e }
+    let now = menu.at_rest()
+    let before = sounds.previous ?? now
+    sounds.previous = .Some(now)
+    if before.place != now.place {
+        let leaving = now.place == .Title || before.place == .Pause && now.place == .Closed ||
+            now.place == .Pause && before.place != .Closed
+        sounds.menu(if leaving { .Back } else { .Confirm })
+    } else if before.letter != now.letter {
+        sounds.effect(sounds.cues.paper, 0.31, 0.08, 1.13)
+    } else if before.row != now.row || before.settings != now.settings {
+        sounds.menu(.Move)
+    }
+}
+
+/// Remember a short tug long enough for the next beat to answer it.
+priv fn Sounds.follow(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
     let world = session.world
-    let is_playing = session.stage == .Playing
     let is_swinging = world.crew.carriers[0].hanging || world.crew.carriers[1].hanging
-    let has_tune = world.letters_found() > 0 || is_swinging || world.delivered
-    let strings: f32 = if is_playing { 0.55 } else { 0.0 }
-    let tune: f32 = if world.delivered || is_swinging { 0.62 } else if has_tune { 0.34 } else { 0.0 }
-    let is_windy = world.windy_place().is_some()
-    let gust = if is_windy { world.gust_warning() * 0.3 + world.gust_strength() * 0.6 } else { 0.0 }
-    let water: f32 = if session.area == 3 { 0.24 } else { 0.0 }
-    [0.60, strings, tune, 0.28 + gust, water]
-}
-
-/// Moves every layer towards its volume, and lets a bird call now and then by day.
-pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) needs { engine.Host } {
-    let goals = wanted(session)
-    for n in 0..LAYERS {
-        sounds.volumes[n] = sounds.volumes[n].lerp(goals[n], 1.0 - (-EASE * dt).exp())
-        let setting = if n < MUSIC_LAYERS { session.menu.settings.music } else { session.menu.settings.effects }
-        engine.Host.loop_sound(sounds.layers[n], sounds.volumes[n] * part(setting))
-    }
-    sounds.quiet -= dt
-    let is_call_due = sounds.quiet < 0.0
-    if is_call_due {
-        sounds.calls += 1
-        sounds.quiet = 3.0 + engine.shape.chance(sounds.calls * 7) * 7.0
-        let has_birds = session.area < 3
-        if has_birds { engine.Host.play(sounds.ids[CHIRP + sounds.calls % 2], (0.10 + engine.shape.chance(sounds.calls) * 0.12) * part(session.menu.settings.effects)) }
+    let at_rest = session.menu.is_open() || world.delivered
+    let strain = if at_rest { 0.0 } else { (world.crew.tension() * 1.5 + (if is_swinging { 0.5 } else { 0.0 })).min(1.0) }
+    let tension = strain.max(sounds.score.wanted.tension * (-1.6 * dt).exp())
+    let speed = world.crew.bodies[0].velocity.length() + world.crew.bodies[1].velocity.length()
+    sounds.score.wanted = sky_post.music.State {
+        area: sky_post.music.area_at(session.area), title: session.stage == .Title,
+        progress: world.letters_found().to_f32() / world.letters.len().to_f32(),
+        tension, pace: if at_rest { 0.0 } else { (speed / (2.0 * sky_post.crew.TUNING.run_speed)).min(1.0) }, delivered: world.delivered,
     }
 }
 
-/// How loud a volume setting is.
-priv fn part(volume: u64) -> f32 { volume.to_f32() / sky_post.menu.LOUDEST.to_f32() }
+/// React to the last frame of play, independently of when the device asks for its next samples.
+pub fn Sounds.update(mut sounds: Sounds, session: sky_post.session.Session, moments: [sky_post.crew.Moment], dt: f32) {
+    let paused = session.menu.is_open() && session.stage == .Playing
+    sounds.options(session.menu, paused)
+    let restarted = sounds.delivered && !session.world.delivered && !session.menu.is_open()
+    if restarted { sounds.menu(.Back) }
+    sounds.delivered = session.world.delivered
+    sounds.follow(session, dt)
+    sounds.actions(session, moments, dt)
+    sounds.ambience(session, dt)
+}
 
-pub fn Sounds.play(sounds: Sounds, moments: [sky_post.crew.Moment], volume: u64) needs { engine.Host } {
-    for moment in moments {
-        let choice: (u64, f32) = match moment {
-            .Jumped(player) => (player, 0.35)
-            .Landed(_) => (2, 0.4)
-            .Braced(_) => (3, 0.6)
-            .Snapped => (4, 0.35)
-            .Respawned(_) => (5, 0.5)
-            .Pressed => (6, 0.5)
-            .Opened => (7, 0.7)
-            .PickedUp => (8, 0.6)
-            .Delivered => (8, 0.9)
-            .Crumbled => (9, 0.8)
-            .Stamped => (10, 0.6)
-            .Charged => (13, 0.4)
-            .Kindled(_) => (14, 0.7)
-            .Rang(bell) => (15 + bell % 4, 0.6)
-            .Startled(_) => (19, 0.5)
-            .Posted(_) => (20, 0.7)
-            .Rested(_) => (21, 0.5)
-            .Clapped => (10, 0.5)
-        }
-        engine.Host.play(sounds.ids[choice.0], choice.1 * part(volume))
+pub fn Sounds.render(mut sounds: Sounds, mut out: [f32]) {
+    sounds.score.render(sounds.band, mut sounds.mixer, sounds.levels, mut out)
+}
+
+pub fn Sounds.flush(mut sounds: Sounds) needs { engine.Host } {
+    let buffer = [0.0f32; 2048]
+    let room = engine.Host.audio_room() * 2
+    while room > 0 {
+        let count = std.num.min(room, buffer.len())
+        sounds.render(mut buffer[0..count])
+        engine.Host.write_audio(buffer[0..count])
+        room -= count
     }
 }
-
-priv fn notes(sound: u64) -> Vec<engine.sound.Note> {
-    match sound {
-        0 => [note(.Triangle, 420.0, 720.0, 0.14, 0.0)]
-        1 => [note(.Triangle, 300.0, 540.0, 0.14, 0.0)]
-        2 => [note(.Sine, 150.0, 70.0, 0.12, 0.0), note(.Noise, 1.0, 1.0, 0.05, 0.0)]
-        3 => [note(.Triangle, 190.0, 130.0, 0.10, 0.0), note(.Noise, 1.0, 1.0, 0.03, 0.0)]
-        4 => [note(.Triangle, 520.0, 250.0, 0.22, 0.0)]
-        5 => [note(.Sine, 300.0, 900.0, 0.28, 0.0)]
-        6 => [note(.Triangle, 660.0, 660.0, 0.10, 0.0)]
-        7 => [note(.Triangle, 392.0, 392.0, 0.20, 0.0), note(.Triangle, 523.0, 523.0, 0.35, 0.15), note(.Noise, 1.0, 1.0, 0.5, 0.0)]
-        9 => [note(.Noise, 1.0, 1.0, 0.45, 0.0), note(.Noise, 1.0, 1.0, 0.18, 0.14), note(.Sine, 120.0, 45.0, 0.4, 0.0)]
-        10 => [note(.Pluck, 1175.0, 1175.0, 0.5, 0.0), note(.Pluck, 1760.0, 1760.0, 0.8, 0.09)]
-        11 => [note(.Sine, 2600.0, 3300.0, 0.09, 0.0), note(.Sine, 3100.0, 2500.0, 0.12, 0.13), note(.Sine, 2700.0, 3500.0, 0.08, 0.31)]
-        12 => [note(.Sine, 3400.0, 2700.0, 0.16, 0.0), note(.Sine, 3400.0, 2700.0, 0.16, 0.24)]
-        13 => [note(.Sine, 880.0, 1320.0, 0.5, 0.0), note(.Pluck, 1320.0, 1320.0, 0.6, 0.1)]
-        14 => [note(.Pluck, 587.0, 587.0, 1.0, 0.0), note(.Pluck, 880.0, 880.0, 1.0, 0.12), note(.Pluck, 1175.0, 1175.0, 1.4, 0.24), note(.Sine, 1760.0, 1760.0, 1.0, 0.36)]
-        15 => bell(587.0)
-        16 => bell(659.0)
-        17 => bell(740.0)
-        18 => bell(880.0)
-        19 => [note(.Noise, 1.0, 1.0, 0.07, 0.0), note(.Noise, 1.0, 1.0, 0.07, 0.09), note(.Noise, 1.0, 1.0, 0.07, 0.18), note(.Sine, 2800.0, 3600.0, 0.08, 0.05), note(.Sine, 3000.0, 2400.0, 0.08, 0.2)]
-        20 => [note(.Noise, 1.0, 1.0, 0.35, 0.0), note(.Sine, 140.0, 620.0, 0.35, 0.0)]
-        21 => [note(.Pluck, 440.0, 440.0, 1.2, 0.0), note(.Pluck, 554.0, 554.0, 1.2, 0.2), note(.Pluck, 659.0, 659.0, 1.6, 0.4)]
-        _ => [note(.Triangle, 523.0, 523.0, 0.18, 0.0), note(.Triangle, 659.0, 659.0, 0.18, 0.13), note(.Triangle, 784.0, 784.0, 0.18, 0.26), note(.Triangle, 1047.0, 1047.0, 0.6, 0.39)]
-    }
-}
-
-priv fn note(wave: engine.sound.Wave, from_hz: f32, to_hz: f32, seconds: f32, delay: f32) -> engine.sound.Note {
-    let volume: f32 = if wave == .Noise { 0.18 } else { 0.45 }
-    engine.sound.Note { wave, from_hz, to_hz, seconds, volume, delay }
-}
-
-priv fn bell(hz: f32) -> Vec<engine.sound.Note> { [note(.Sine, hz, hz, 1.6, 0.0), note(.Sine, hz * 2.4, hz * 2.4, 0.9, 0.0), note(.Pluck, hz * 2.0, hz * 2.0, 0.8, 0.0)] }

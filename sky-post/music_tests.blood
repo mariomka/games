@@ -1,0 +1,92 @@
+namespace sky_post.music
+
+test "a border, delivery and restart all wait for the next dotted quarter" {
+    let mixer = engine.mixer.Mixer.new()
+    let band = sky_post.instruments.Band.new(mut mixer)
+    let score = Score {}
+    let beat = 3 * EIGHTH * 2
+    let out = Vec.filled<f32>(beat, 0.0)
+    let levels = engine.mixer.Levels {}
+    score.render(band, mut mixer, levels, mut out.slice_mut(0, 418))
+    score.wanted.area = .Ruins
+    score.render(band, mut mixer, levels, mut out.slice_mut(418, beat))
+    assert score.playing.area == .Morning && score.left == 0
+    score.render(band, mut mixer, levels, mut out.slice_mut(0, 2))
+    assert score.playing.area == .Ruins && score.step == 1
+    score.wanted.delivered = true
+    score.render(band, mut mixer, levels, mut out.slice_mut(2, beat))
+    assert !score.playing.delivered
+    score.render(band, mut mixer, levels, mut out)
+    assert score.playing.delivered && score.step == 3
+    score.wanted = State {}
+    score.render(band, mut mixer, levels, mut out)
+    assert !score.playing.delivered && score.playing.area == .Morning && score.step == 3
+}
+
+priv fn opening(state: State) -> Vec<f32> {
+    let mixer = engine.mixer.Mixer.new()
+    let band = sky_post.instruments.Band.new(mut mixer)
+    let score = Score { wanted: state }
+    let audio = Vec.filled<f32>(EIGHTH * BAR * 4, 0.0)
+    score.render(band, mut mixer, engine.mixer.Levels {}, mut audio)
+    audio
+}
+
+test "all six orchestrations have a distinct opening with headroom" {
+    let openings: Vec<Vec<f32>> = []
+    for area in [Area.Morning, .Ruins, .Wind, .Falls, .Hollow, .Sunset] {
+        let out = opening(State { area, progress: 0.5 })
+        let energy: f32 = 0.0
+        for sample in out {
+            assert sample.abs() < 0.65
+            energy += sample * sample
+        }
+        let rms = (energy / out.len().to_f32()).sqrt()
+        assert rms > 0.015 && rms < 0.15
+        for earlier in openings { assert earlier != out }
+        openings.push(move out)
+    }
+}
+
+test "the walk, more letters, pulling and the ending each change what is actually played" {
+    let dry = opening(State {})
+    assert dry != opening(State { pace: 1.0 })
+    assert dry != opening(State { progress: 1.0 })
+    assert dry != opening(State { tension: 1.0 })
+    assert opening(State { progress: 1.0 }) != opening(State { progress: 1.0, delivered: true })
+}
+
+test "the band draws back for the pickup and the first call returns with another player" {
+    let mixer = engine.mixer.Mixer.new()
+    let band = sky_post.instruments.Band.new(mut mixer)
+    let state = State { area: .Wind, progress: 0.6 }
+    let out = Vec.filled<f32>(EIGHTH * BAR * 2, 0.0)
+    let bars: Vec<f32> = []
+    for bar in [0u64, 15, 32] {
+        let score = Score { wanted: state, playing: state, step: bar * BAR }
+        score.render(band, mut mixer, engine.mixer.Levels {}, mut out)
+        let energy: f32 = 0.0
+        for sample in out { energy += sample * sample }
+        bars.push(energy)
+    }
+    assert bars[1] > 0.0 && bars[1] < bars[0] * 0.25
+    assert bars[2] > bars[0] * 0.40 && bars[2] != bars[0]
+}
+
+test "one continuous phrase and uneven device reads have identical timing and samples" {
+    let levels = engine.mixer.Levels {}
+    let state = State { area: .Hollow, pace: 0.8, tension: 0.3, progress: 0.5 }
+    let whole = opening(state)
+    let out = Vec.filled<f32>(whole.len(), 0.0)
+    let mixer = engine.mixer.Mixer.new()
+    let band = sky_post.instruments.Band.new(mut mixer)
+    let score = Score { wanted: state }
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(at + 2 * (151 + at % 1047), whole.len())
+        score.render(band, mut mixer, levels, mut out.slice_mut(at, end))
+        at = end
+    }
+    assert out == whole
+    assert score.step == 2 * BAR && score.left == 0
+}
