@@ -1,0 +1,103 @@
+/// Plays a script of mouse and keys into the real window, to look at what a hand would see. One
+/// command on each line: `over TARGET [PART]`, `press`, `release`, `click`, `wheel NOTCHES`,
+/// `key CODE`, `wait SECONDS` and `shot NAME`. A target is `row N`, `before N`, `after N`, `level N`,
+/// `map N`, `maps-before`, `maps-after`, `letter-before`, `letter-after`, `back`, `on` or `skip`,
+/// and the part says how far across it.
+namespace sky_post.drive
+
+/// Frames a command takes to be seen.
+const FRAMES: u64 = 2
+/// The first page needs this many to open.
+const OPENING_FRAMES: u64 = 100
+
+pub struct Drive {
+    lines: Vec<str>
+    n: u64 = 0
+    left: u64 = OPENING_FRAMES
+    /// Where the mouse is, as parts of the window.
+    across: f32 = 0.5
+    down: f32 = 0.5
+    key: Option<u32> = .None
+}
+
+pub fn Drive.new(script: str) -> Drive {
+    let lines: Vec<str> = []
+    for line in script.split("\n") { if line.trim().len() > 0 { lines.push(line.trim()) } }
+    Drive { lines }
+}
+
+pub fn Drive.is_over(drive: Drive) -> bool { drive.n == drive.lines.len() && drive.left == 0 }
+
+/// Does what is due before a frame. Returns the name of the picture to take of it.
+pub fn Drive.act(mut drive: Drive, session: sky_post.session.Session, snapshot: engine.input.Snapshot) -> Option<str> needs { engine.MacHost } fails { engine.HostError } {
+    if drive.left > 0 {
+        drive.left -= 1
+        return .None
+    }
+    if drive.key is .Some(key) {
+        drive.key = .None
+        engine.MacHost.type_key(key, 0, 0)
+        drive.left = FRAMES
+        return .None
+    }
+    if drive.n == drive.lines.len() { return .None }
+    let line = drive.lines[drive.n].clone()
+    let words = line.split(" ")
+    drive.n += 1
+    drive.left = FRAMES
+    match words[0] {
+        "over" => {
+            let .Some(target) = target_of(words) else { fail engine.HostError { message: "no such target: $line" } }
+            let place: Option<[f32; 4]> = .None
+            for spot in session.pointer.spots { if spot.target == target { place = .Some(spot.rect) } }
+            let .Some(rect) = place else { fail engine.HostError { message: "not on this page: $line" } }
+            let part: u64 = if words[1].contains("-") || words[1] == "back" || words[1] == "on" || words[1] == "skip" { 2 } else { 3 }
+            drive.across = (rect[0] + rect[2] * number(words, part, 0.5)) / snapshot.width.to_f32()
+            drive.down = (rect[1] + rect[3] * 0.5) / snapshot.height.to_f32()
+            engine.MacHost.move_mouse(drive.across, drive.down)
+        }
+        "press" => engine.MacHost.press_mouse(drive.across, drive.down, 1)
+        "release" => engine.MacHost.press_mouse(drive.across, drive.down, 0)
+        "click" => {
+            engine.MacHost.press_mouse(drive.across, drive.down, 1)
+            engine.MacHost.press_mouse(drive.across, drive.down, 0)
+        }
+        "wheel" => engine.MacHost.turn_wheel(number(words, 1, 1.0))
+        "key" => {
+            let key = number(words, 1, 0.0).to_u32()
+            engine.MacHost.type_key(key, 1, 0)
+            drive.key = .Some(key)
+        }
+        "wait" => drive.left = (number(words, 1, 1.0) * 60.0).to_u64()
+        "shot" => return .Some(words[1].clone())
+        _ => fail engine.HostError { message: "no such command: $line" }
+    }
+    .None
+}
+
+priv fn number(words: [str], n: u64, missing: f32) -> f32 {
+    if n < words.len() { (std.num.parse_f64(words[n]) ?? 0.0).to_f32() } else { missing }
+}
+
+priv fn target_of(words: [str]) -> Option<sky_post.pointer.Target> {
+    if words.len() < 2 { return .None }
+    let n = number(words, 2, 0.0).to_u64()
+    match words[1] {
+        "row" => .Some(.Row(n))
+        "before" => .Some(.Before(n))
+        "after" => .Some(.After(n))
+        "level" => .Some(.Level(n))
+        "map" => .Some(.Map(n))
+        "maps-before" => .Some(.MapsBefore)
+        "maps-after" => .Some(.MapsAfter)
+        "letter-before" => .Some(.LetterBefore)
+        "letter-after" => .Some(.LetterAfter)
+        "back" => .Some(.Back)
+        "on" => .Some(.GoOn)
+        "skip" => .Some(.Skip)
+        _ => .None
+    }
+}
+
+/// Where the mouse is in a picture, for whoever draws the pointer the picture lacks.
+pub fn Drive.place(drive: Drive) -> str { "${drive.across} ${drive.down}" }

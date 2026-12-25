@@ -28,6 +28,8 @@ enum {
 };
 
 static const double MOST_PIXELS = 5.0e6;
+// How far two fingers move for what one click of a wheel does.
+static const double POINTS_PER_NOTCH = 36;
 static NSWindow *window;
 static CAMetalLayer *layer;
 static id<MTLDevice> device;
@@ -61,6 +63,10 @@ static NSString *savePath;
 static NSString *lastError = @"";
 static uint64_t keysDown[2], keysCommanded[2];
 static BOOL closeRequested;
+// Where the mouse is on the screen, so a window that moves under it does not count as movement.
+static NSPoint mousePlace, pressPlace;
+static BOOL mouseIsInside, mouseHasMoved, mouseHasPressed, mouseIsDown;
+static float wheelTurned;
 
 static uint32_t failed(NSString *what, NSError *error) {
     lastError = error ? [NSString stringWithFormat:@"%@: %@", what, error.localizedDescription] : what;
@@ -93,6 +99,65 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
     keysDown[0] = keysDown[1] = 0;
+    mouseIsDown = NO;
+}
+@end
+
+// AppKit brings the mouse here, but not the click that only brings the window forward.
+@interface PictureView : NSView
+@end
+
+@implementation PictureView
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return NO;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.trackingAreas.count > 0) return;
+    NSTrackingAreaOptions options = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:options owner:self userInfo:nil]];
+}
+- (void)follow:(NSEvent *)event {
+    NSPoint place = [self.window convertPointToScreen:event.locationInWindow];
+    if (!NSEqualPoints(place, mousePlace)) mouseHasMoved = YES;
+    mousePlace = place;
+    mouseIsInside = NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds);
+}
+- (void)mouseMoved:(NSEvent *)event {
+    [self follow:event];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    [self follow:event];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self follow:event];
+    pressPlace = mousePlace;
+    mouseHasPressed = mouseIsDown = YES;
+}
+- (void)mouseUp:(NSEvent *)event {
+    [self follow:event];
+    mouseIsDown = NO;
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    mouseIsInside = YES;
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    mouseIsInside = NO;
+}
+- (void)scrollWheel:(NSEvent *)event {
+    // What a trackpad still rolls after the fingers left would run past what they wanted.
+    if (event.momentumPhase != NSEventPhaseNone) return;
+    CGFloat turned = event.scrollingDeltaY;
+    if (event.hasPreciseScrollingDeltas)
+        wheelTurned -= turned / POINTS_PER_NOTCH;
+    else if (turned != 0)
+        wheelTurned -= turned > 0 ? 1 : -1;
 }
 @end
 
@@ -176,6 +241,10 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     window.delegate = windowEvents;
     window.title = title;
     window.contentMinSize = NSMakeSize(640, 400);
+    window.contentView = [PictureView new];
+    window.acceptsMouseMovedEvents = YES;
+    [window makeFirstResponder:window.contentView];
+    mousePlace = NSEvent.mouseLocation;
     layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -345,6 +414,41 @@ static Pad readPad(GCController *controller) {
     };
 }
 
+// A place on the screen in the pixels the picture is drawn with, whatever stretches it over the window.
+static NSPoint drawnPoint(NSPoint place, CGSize drawn) {
+    NSView *view = window.contentView;
+    NSPoint point = [view convertPoint:[window convertPointFromScreen:place] fromView:nil];
+    NSSize seen = view.bounds.size;
+    return NSMakePoint(point.x / seen.width * drawn.width, (1 - point.y / seen.height) * drawn.height);
+}
+
+static Mouse readMouse(CGSize drawn) {
+    NSPoint at = drawnPoint(mousePlace, drawn), pressed = drawnPoint(pressPlace, drawn);
+    Mouse mouse = {.x = at.x,
+                   .y = at.y,
+                   .pressed_x = pressed.x,
+                   .pressed_y = pressed.y,
+                   .wheel = wheelTurned,
+                   .is_inside = mouseIsInside,
+                   .has_moved = mouseHasMoved,
+                   .has_pressed = mouseHasPressed,
+                   .is_down = mouseIsDown};
+    mouseHasMoved = mouseHasPressed = NO;
+    wheelTurned = 0;
+    return mouse;
+}
+
+void engine_host_show_pointer(uint32_t isWanted) {
+    static BOOL isHidden;
+    BOOL mustHide = !isWanted && mouseIsInside && window.isKeyWindow;
+    if (mustHide == isHidden) return;
+    isHidden = mustHide;
+    if (mustHide)
+        [NSCursor hide];
+    else
+        [NSCursor unhide];
+}
+
 void engine_host_poll(Snapshot *out) {
     @autoreleasepool {
         NSEvent *event;
@@ -365,6 +469,7 @@ void engine_host_poll(Snapshot *out) {
         CGSize size = drawnSize();
         out->width = (uint32_t)size.width;
         out->height = (uint32_t)size.height;
+        if (window) out->mouse = readMouse(size);
     }
 }
 
@@ -1009,4 +1114,40 @@ void engine_host_type_key(uint32_t key, uint32_t down, uint32_t command) {
                               isARepeat:NO
                                 keyCode:(unsigned short)key];
     [NSApp postEvent:event atStart:NO];
+}
+
+// AppKit gives no clicks to a window nobody sees, so pretended events go straight to its view.
+static NSEvent *mouseEvent(NSEventType type, float across, float down) {
+    NSView *view = window.contentView;
+    NSPoint point = NSMakePoint(across * view.bounds.size.width, (1 - down) * view.bounds.size.height);
+    return [NSEvent mouseEventWithType:type
+                              location:[view convertPoint:point toView:nil]
+                         modifierFlags:0
+                             timestamp:0
+                          windowNumber:window.windowNumber
+                               context:nil
+                           eventNumber:0
+                            clickCount:1
+                              pressure:0];
+}
+
+void engine_host_move_mouse(float across, float down) {
+    if (mouseIsDown)
+        [window.contentView mouseDragged:mouseEvent(NSEventTypeLeftMouseDragged, across, down)];
+    else
+        [window.contentView mouseMoved:mouseEvent(NSEventTypeMouseMoved, across, down)];
+}
+
+void engine_host_press_mouse(float across, float down, uint32_t isDown) {
+    if (isDown)
+        [window.contentView mouseDown:mouseEvent(NSEventTypeLeftMouseDown, across, down)];
+    else
+        [window.contentView mouseUp:mouseEvent(NSEventTypeLeftMouseUp, across, down)];
+}
+
+void engine_host_turn_wheel(float notches) {
+    CGEventRef event =
+        CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, (int32_t)(-notches * POINTS_PER_NOTCH));
+    [window.contentView scrollWheel:[NSEvent eventWithCGEvent:event]];
+    CFRelease(event);
 }
