@@ -1,7 +1,7 @@
 /// The two carriers and the rope between them: jumping, bracing, hanging, reeling and vaulting.
 namespace sky_post.crew
 
-pub const TUNING: engine.physics.Tuning = engine.physics.Tuning {}
+pub const TUNING: engine.physics.Tuning = sky_post.tuning.CARRIER
 /// The rope follows its edges before, during and after each move.
 const FOLLOWS_PER_STEP: f32 = 3.0
 
@@ -27,6 +27,13 @@ pub enum Moment {
 }
 
 @derive(Copy, Eq)
+enum Jump {
+    None
+    Held
+    Released
+}
+
+@derive(Copy, Eq)
 pub struct Carrier {
     pub bracing: bool = false
     /// In the air on a taut rope whose other end is braced.
@@ -35,6 +42,9 @@ pub struct Carrier {
     pub climbing: bool = false
     coyote: f32 = 0.0
     buffer: f32 = 0.0
+    jump: Jump = .None
+    /// Weight on landing, from 1 on a hard landing to 0 standing normally.
+    pub landing: f32 = 0.0
     hung: f32 = 0.0
     vault_left: f32 = 0.0
     vault_toward: math.Vec2 = math.Vec2.ZERO
@@ -105,7 +115,11 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
             crew.carriers[i].flying = false
             crew.carriers[1 - i].hold = sky_post.tuning.LANDING_HOLD_SECONDS
         }
-        if has_landed && falling[i] > sky_post.tuning.LOUD_LANDING { moments.push(.Landed(i)) }
+        if has_landed && falling[i] > sky_post.tuning.LOUD_LANDING {
+            let impact = falling[i] - sky_post.tuning.LOUD_LANDING
+            crew.carriers[i].landing = (impact / (sky_post.tuning.HARD_LANDING - sky_post.tuning.LOUD_LANDING)).min(1.0)
+            moments.push(.Landed(i))
+        }
         crew.carriers[i].jump_was_held = intents[i].jump_held
     }
     crew.rope.settle(crew.bodies[0].center, crew.bodies[1].center, solids, dt)
@@ -276,22 +290,45 @@ priv fn Crew.is_catching(crew: Crew, i: u64) -> bool {
     crew.carriers[i].bracing && !partner.grounded && is_below && partner.velocity.y < -sky_post.tuning.CATCH_SPEED
 }
 
-priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, dt: f32, mut moments: Vec<Moment>) {
-    let body = crew.bodies[i]
-    let carrier = crew.carriers[i]
+/// A tap can end a jump, never a fling, a scramble or a bounce on a taut rope.
+priv fn Carrier.takes_off(mut carrier: Carrier, body: engine.physics.Body, intent: engine.input.Intent, dt: f32) -> bool {
     let is_press = intent.jump_held && !carrier.jump_was_held
     carrier.coyote = if body.grounded { sky_post.tuning.COYOTE_SECONDS } else { (carrier.coyote - dt).max(0.0) }
     carrier.buffer = if is_press { sky_post.tuning.BUFFER_SECONDS } else { (carrier.buffer - dt).max(0.0) }
-    let jumps = carrier.buffer > 0.0 && carrier.coyote > 0.0 && !carrier.bracing
+    if carrier.bracing { carrier.buffer = 0.0 }
+    let jumps = carrier.buffer > 0.0 && carrier.coyote > 0.0
+    let has_ended = body.grounded || body.velocity.y <= 0.0 || carrier.flying || carrier.hanging || carrier.vault_left > 0.0
+    if has_ended { carrier.jump = .None }
     if jumps {
         carrier.buffer = 0.0
         carrier.coyote = 0.0
-        moments.push(.Jumped(i))
+        carrier.jump = .Held
     }
+    if carrier.jump == .Held && !intent.jump_held { carrier.jump = .Released }
+    jumps
+}
+
+priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, dt: f32, mut moments: Vec<Moment>) {
+    let body = crew.bodies[i]
+    let carrier = crew.carriers[i]
+    let jumps = carrier.takes_off(body, intent, dt)
+    if jumps { moments.push(.Jumped(i)) }
     let is_vaulting = carrier.vault_left > 0.0
     let run = if is_vaulting { carrier.vault_toward } else { intent.run }
     let is_idle = run == math.Vec2.ZERO
     let tuning = TUNING
+    let speed = math.Vec2.new(body.velocity.x, body.velocity.z)
+    // A tug against someone's planted feet is not a change of direction.
+    let turns = speed.dot(run) < -sky_post.tuning.STILL_SPEED
+    if turns { tuning.ground_accel = sky_post.tuning.TURN_ACCEL }
+    if is_idle {
+        tuning.ground_accel = sky_post.tuning.STOP_ACCEL
+        tuning.air_accel = sky_post.tuning.AIR_COAST
+    }
+    let slows = speed.length() > tuning.run_speed * run.length()
+    if slows { tuning.ground_accel += carrier.landing * sky_post.tuning.LANDING_BRAKE }
+    carrier.landing = if jumps || !body.grounded { 0.0 } else { (carrier.landing - dt / sky_post.tuning.LANDING_RECOVERY).max(0.0) }
+    if carrier.jump == .Released { tuning.gravity += sky_post.tuning.JUMP_CUT }
     if is_taut && is_idle { tuning.ground_accel = sky_post.tuning.IDLE_GRIP }
     let is_towing = is_taut && body.grounded && crew.bodies[1 - i].grounded && !crew.carriers[1 - i].bracing
     if is_towing && math.Vec3.new(run.x, 0.0, run.y).dot(crew.pivot(i).sub(body.center)) < 0.0 {
