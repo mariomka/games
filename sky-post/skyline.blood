@@ -697,7 +697,7 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
         scene.add(kit.grate, engine.render.Instance.at(vent.at.add(v(0.0, 0.03, 0.0)), math.Quat.IDENTITY, v(vent.reach - 0.25, 1.0, vent.reach - 0.25), math.Vec3.ONE, next))
         next += 1
     }
-    kit.smoke(mut scene, world, x)
+    kit.smoke(mut scene, session, x)
     let along = (x / END.x).clamp(0.0, 1.0)
     // Close by it goes out of the picture, and the real one comes in.
     let aside = 70.0 * smooth(940.0, 1030.0, x)
@@ -732,8 +732,17 @@ priv fn Kit.banks(kit: Kit, mut scene: engine.render.Scene, x: f32, time: f32) {
     }
 }
 
+/// One puff of smoke: where it is, how big and which of the four pictures.
+@derive(Copy)
+struct Puff {
+    at: math.Vec3
+    size: f32
+    picture: u64
+}
+
 /// Every puff climbs from its grate and thins out. A wisp between puffs says more is coming.
-priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, x: f32) {
+fn puffs_of(world: sky_post.world.World, x: f32) -> Vec<Puff> {
+    let out: Vec<Puff> = []
     let life: f32 = 1.5
     for g in 0..VENTS.len() {
         let vent = VENTS[g]
@@ -749,7 +758,7 @@ priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, world: sky_post.worl
             let size = (0.75 + age * 1.75) * (0.16 + 0.84 * strength) * (1.0 - age * age * age * 0.8) * (vent.reach * 0.5)
             let turn = ((shifted / life).floor().to_u64() * 5 + n) * 3 + g * 911
             let at = vent.at.add(v((engine.shape.chance(turn) - 0.5) * 0.9 * vent.reach, 0.3 + age * tall, (engine.shape.chance(turn + 1) - 0.5) * 0.6 * vent.reach - 0.4))
-            kit.puff(mut scene, n, at, size)
+            out.push(Puff { at, size, picture: n % 4 })
         }
     }
     // Before a tall chimney smoke streams all the time, in the lane of whoever needs it.
@@ -763,12 +772,34 @@ priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, world: sky_post.worl
             let turn = ((shifted / life).floor().to_u64() * 7 + n) * 3
             let across = hurdle.x - 0.6 - sky_post.cable.DRAFT_REACH * engine.shape.chance(turn)
             let at = v(across, foot + age * 6.4, z - 0.35 + (engine.shape.chance(turn + 1) - 0.5) * 0.5)
-            kit.puff(mut scene, n, at, (0.5 + age * 1.1) * (1.0 - age * age * age * 0.8))
+            out.push(Puff { at, size: (0.5 + age * 1.1) * (1.0 - age * age * age * 0.8), picture: n % 4 })
         }
     }
+    out
 }
 
-priv fn Kit.puff(kit: Kit, mut scene: engine.render.Scene, n: u64, at: math.Vec3, size: f32) {
-    let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 1.5, 1.0), SMOKE.lerp(v(0.52, 0.50, 0.78), night(at.x)), engine.render.NO_OUTLINE)
-    scene.add_unshaded(kit.puffs[n % 4], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.30).painted(kit.paint.clouds))
+/// How far behind the middle of a carrier no part of them reaches.
+const BEHIND: f32 = 0.75
+
+/// A puff that would hide someone goes behind them. It slides away from the eye and grows with the
+/// distance, so the column looks the same.
+fn Puff.behind(puff: Puff, eye: math.Vec3, centers: [math.Vec3]) -> Puff {
+    let far = puff.at.z
+    for center in centers {
+        let seen = eye.add(center.sub(eye).scale((puff.at.z - eye.z) / (center.z - eye.z)))
+        let is_over = (seen.x - puff.at.x).abs() < puff.size + 1.1 && (seen.y - puff.at.y).abs() < puff.size * 0.75 + 1.5
+        if is_over { far = far.min(center.z - BEHIND) }
+    }
+    let share = (far - eye.z) / (puff.at.z - eye.z)
+    Puff { at: eye.add(puff.at.sub(eye).scale(share)), size: puff.size * share, picture: puff.picture }
+}
+
+priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32) {
+    let eye = session.rig.eye(session.shot)
+    let centers = session.shown_centers()
+    for free in puffs_of(session.world, x) {
+        let puff = free.behind(eye, centers)
+        let cloud = engine.render.Instance.at(puff.at, math.Quat.IDENTITY, v(puff.size, puff.size * 1.5, 1.0), SMOKE.lerp(v(0.52, 0.50, 0.78), night(puff.at.x)), engine.render.NO_OUTLINE)
+        scene.add_unshaded(kit.puffs[puff.picture], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.30).painted(kit.paint.clouds))
+    }
 }
