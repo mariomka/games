@@ -30,9 +30,9 @@ static NSWindow *window;
 static CAMetalLayer *layer;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
-static id<MTLRenderPipelineState> scenePipeline, shadePipeline, holesPipeline, holesShadePipeline, skyPipeline,
-    contactPipeline, brightPipeline, shrinkPipeline, growPipeline, finishPipeline;
-static id<MTLDepthStencilState> depthState, skyDepthState;
+static id<MTLRenderPipelineState> scenePipeline, shadePipeline, holesPipeline, holesShadePipeline, ghostPipeline,
+    skyPipeline, contactPipeline, brightPipeline, shrinkPipeline, growPipeline, finishPipeline;
+static id<MTLDepthStencilState> depthState, behindDepthState, skyDepthState;
 static id<MTLTexture> colorTarget, shapeTarget, depthTarget, sceneColor, shadeMap, contactTarget, overlay;
 static id<MTLTexture> glows[GLOWS];
 static NSMutableArray<id<MTLBuffer>> *batches;
@@ -95,7 +95,7 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 
 static WindowEvents *windowEvents;
 
-typedef enum { INTO_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
+typedef enum { INTO_SCENE, OVER_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
 
 // Set while the pipelines for pictures with holes are made.
 static BOOL hasHoles;
@@ -111,12 +111,14 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString 
         if (!wanted.fragmentFunction) return nil;
     }
     MTLRenderPipelineColorAttachmentDescriptor *color = wanted.colorAttachments[0];
-    if (purpose == INTO_SCENE) {
+    BOOL isScene = purpose == INTO_SCENE || purpose == OVER_SCENE;
+    if (isScene) {
         color.pixelFormat = MTLPixelFormatRGBA16Float;
         wanted.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
         wanted.rasterSampleCount = SAMPLES;
+        if (purpose == OVER_SCENE) wanted.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     }
-    if (purpose == INTO_SCENE || purpose == INTO_SHADE) wanted.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (isScene || purpose == INTO_SHADE) wanted.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     if (purpose == INTO_GLOW || purpose == ONTO_GLOW) color.pixelFormat = MTLPixelFormatRG11B10Float;
     if (purpose == ONTO_GLOW) {
         color.blendingEnabled = YES;
@@ -139,6 +141,8 @@ static BOOL makePipelines(id<MTLLibrary> library, NSError **error) {
     holesShadePipeline = makePipeline(library, @"shade_cut_vertex", @"shade_cut_fragment", INTO_SHADE, error);
     hasHoles = NO;
     if (!holesPipeline || !holesShadePipeline) return NO;
+    ghostPipeline = makePipeline(library, @"ghost_vertex", @"ghost_fragment", OVER_SCENE, error);
+    if (!ghostPipeline) return NO;
     skyPipeline = makePipeline(library, screen, @"sky_fragment", INTO_SCENE, error);
     if (!skyPipeline) return NO;
     contactPipeline = makePipeline(library, screen, @"contact_fragment", INTO_CONTACT, error);
@@ -176,6 +180,11 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     [window center];
     [window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
+    // Asks macOS not to slow this app's timers or put it to sleep between frames.
+    static id<NSObject> activity;
+    activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                            reason:@"playing"];
+    (void)activity;
     [NSApp activate];
 }
 
@@ -192,6 +201,10 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         depth.depthCompareFunction = MTLCompareFunctionLess;
         depth.depthWriteEnabled = YES;
         depthState = [device newDepthStencilStateWithDescriptor:depth];
+        depth.depthCompareFunction = MTLCompareFunctionGreater;
+        depth.depthWriteEnabled = NO;
+        behindDepthState = [device newDepthStencilStateWithDescriptor:depth];
+        depth.depthWriteEnabled = YES;
         depth.depthCompareFunction = MTLCompareFunctionLessEqual;
         depth.depthWriteEnabled = NO;
         skyDepthState = [device newDepthStencilStateWithDescriptor:depth];
@@ -384,10 +397,27 @@ static id<MTLBuffer> instancesForFrame(const Instance *instances, size_t count) 
     return instanceRing[ringIndex];
 }
 
+typedef enum { SHADES, HOLED_SHADES, SOLIDS, GHOSTS, HOLED } Kind;
+
+static BOOL isKind(const Draw *draw, Kind kind) {
+    switch (kind) {
+    case SHADES:
+        return draw->shades && !draw->holes;
+    case HOLED_SHADES:
+        return draw->shades && draw->holes;
+    case SOLIDS:
+        return !draw->holes && !draw->ghosts;
+    case GHOSTS:
+        return draw->ghosts != 0;
+    case HOLED:
+        return draw->holes != 0;
+    }
+}
+
 static void encodeDraws(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> instances, const Draw *draws, size_t count,
-                        BOOL isShade, BOOL holes) {
+                        Kind kind) {
     for (size_t d = 0; d < count; d++) {
-        if ((isShade && !draws[d].shades) || (draws[d].holes != 0) != holes) continue;
+        if (!isKind(&draws[d], kind)) continue;
         id<MTLBuffer> indices = indexBuffers[draws[d].mesh - 1];
         id<MTLBuffer> batch = draws[d].batch ? batches[draws[d].batch - 1] : instances;
         [encoder setVertexBuffer:vertexBuffers[draws[d].mesh - 1] offset:0 atIndex:0];
@@ -419,10 +449,10 @@ static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     [encoder setDepthBias:1 slopeScale:2 clamp:0.01f];
     [encoder setDepthClipMode:MTLDepthClipModeClamp];
     [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
-    encodeDraws(encoder, instances, draws, count, YES, NO);
+    encodeDraws(encoder, instances, draws, count, SHADES);
     [encoder setRenderPipelineState:holesShadePipeline];
     givePaints(encoder);
-    encodeDraws(encoder, instances, draws, count, YES, YES);
+    encodeDraws(encoder, instances, draws, count, HOLED_SHADES);
     [encoder endEncoding];
 }
 
@@ -449,9 +479,16 @@ static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
     givePaints(encoder);
     [encoder setFragmentTexture:shadeMap atIndex:PAINTS];
-    encodeDraws(encoder, instances, draws, count, NO, NO);
+    encodeDraws(encoder, instances, draws, count, SOLIDS);
+    // Before the carriers themselves, which then cover every stripe that a wall does not.
+    [encoder setRenderPipelineState:ghostPipeline];
+    [encoder setDepthStencilState:behindDepthState];
+    encodeDraws(encoder, instances, draws, count, GHOSTS);
+    [encoder setRenderPipelineState:scenePipeline];
+    [encoder setDepthStencilState:depthState];
+    encodeDraws(encoder, instances, draws, count, GHOSTS);
     [encoder setRenderPipelineState:holesPipeline];
-    encodeDraws(encoder, instances, draws, count, NO, YES);
+    encodeDraws(encoder, instances, draws, count, HOLED);
     [encoder setRenderPipelineState:skyPipeline];
     [encoder setDepthStencilState:skyDepthState];
     [encoder setCullMode:MTLCullModeNone];
@@ -662,19 +699,41 @@ static void takePage(void) {
     os_unfair_lock_unlock(&pageLock);
 }
 
+// Pages are kept and drawn over, because asking for this much memory can stall the frame. There are
+// enough of them that none is still on its way to the screen when its turn comes again.
+enum { PAGES = 6 };
+static id<MTLTexture> pages[PAGES];
+static CGContextRef canvas;
+
+static CGContextRef clearCanvas(size_t width, size_t height) {
+    BOOL fits = canvas && CGBitmapContextGetWidth(canvas) == width && CGBitmapContextGetHeight(canvas) == height;
+    if (fits) {
+        memset(CGBitmapContextGetData(canvas), 0, CGBitmapContextGetBytesPerRow(canvas) * height);
+        return canvas;
+    }
+    if (canvas) CGContextRelease(canvas);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
+    CGColorSpaceRelease(space);
+    CGContextTranslateCTM(canvas, 0, height);
+    CGContextScaleCTM(canvas, 1, -1);
+    for (int p = 0; p < PAGES; p++)
+        pages[p] = makeTarget(MTLPixelFormatBGRA8Unorm, CGSizeMake(width, height), 1, MTLStorageModeShared);
+    return canvas;
+}
+
 static void drawPage(const Label *labels, size_t labelCount, const uint8_t *words, CGSize size) {
     @autoreleasepool {
         size_t width = (size_t)size.width, height = (size_t)size.height;
-        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
-        CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
-        CGContextTranslateCTM(context, 0, height);
-        CGContextScaleCTM(context, 1, -1);
+        static int turn;
+        CGContextRef context = clearCanvas(width, height);
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
         for (size_t i = 0; i < labelCount; i++)
             drawLabel(&labels[i], text(words + labels[i].start, labels[i].length));
         NSGraphicsContext.currentContext = nil;
-        id<MTLTexture> drawn = makeTarget(MTLPixelFormatBGRA8Unorm, CGSizeMake(width, height), 1, MTLStorageModeShared);
+        id<MTLTexture> drawn = pages[turn];
+        turn = (turn + 1) % PAGES;
         [drawn replaceRegion:MTLRegionMake2D(0, 0, width, height)
                  mipmapLevel:0
                    withBytes:CGBitmapContextGetData(context)
@@ -682,8 +741,6 @@ static void drawPage(const Label *labels, size_t labelCount, const uint8_t *word
         os_unfair_lock_lock(&pageLock);
         nextOverlay = drawn;
         os_unfair_lock_unlock(&pageLock);
-        CGContextRelease(context);
-        CGColorSpaceRelease(space);
     }
 }
 
@@ -699,7 +756,9 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
     if (overlay) {
         dispatch_async(pageQueue, draw);
     } else {
-        pageQueue = dispatch_queue_create("page", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t behind =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        pageQueue = dispatch_queue_create("page", behind);
         dispatch_sync(pageQueue, draw);
         takePage();
     }

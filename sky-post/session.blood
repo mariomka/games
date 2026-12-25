@@ -10,6 +10,7 @@ const CURTAIN_SECONDS: f32 = 14.0
 const TIP_SECONDS: f32 = 1.4
 /// The opening flight, from choosing to play until the carriers can move.
 const LANDING_SECONDS: f32 = 3.2
+const SETTLE_STEPS: u64 = 40
 const DEMO_TITLE_SECONDS: f32 = 5.0
 @derive(Copy, Eq)
 pub enum Stage {
@@ -60,14 +61,23 @@ pub struct Session {
     clock: engine.clock.FixedClock
 }
 
-pub fn Session.new(is_demo: bool) -> Session {
+/// A new world with both carriers already standing on the ground.
+priv fn fresh_world() -> sky_post.world.World {
     let world = sky_post.world.World.new()
+    let still: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+    for _ in 0..SETTLE_STEPS { world.step(still) }
+    let _ = world.take_moments()
+    world
+}
+
+pub fn Session.new(is_demo: bool) -> Session {
+    let world = fresh_world()
     let places: [math.Vec3; 2] = [world.crew.bodies[0].center, world.crew.bodies[1].center]
     Session {
         world,
         shot: opening_shot(0.0),
         rig: sky_post.film.RIG,
-        film: sky_post.film.Film.new(opening_shot(0.0)),
+        film: sky_post.film.Film {},
         bot: if is_demo { .Some(sky_post.bot.Bot {}) } else { .None },
         stage: .Title,
         stage_seconds: 0.0,
@@ -146,7 +156,7 @@ pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) 
 /// Goes on from the last checkpoint reached, with everything found so far.
 priv fn Session.go_on(mut session: Session) {
     let x = session.progress.place.to_f32() / 10.0 + 0.1
-    session.world = sky_post.world.World.new()
+    session.world = fresh_world()
     session.world.letters = session.progress.letters
     session.world.stamps = session.progress.stamps
     session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
@@ -171,7 +181,7 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
     if order is .Some(wanted) {
         match wanted {
             .Play => {
-                session.world = sky_post.world.World.new()
+                session.world = fresh_world()
                 session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
                 session.area = 0
                 session.area_seconds = 0.0
@@ -180,7 +190,7 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
             .Continue => session.go_on()
             .Resume => ()
             .ToTitle => {
-                session.world = sky_post.world.World.new()
+                session.world = fresh_world()
                 session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
                 session.stage = .Title
                 session.stage_seconds = 0.0
@@ -265,6 +275,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let shown = session.shown_centers()
     session.shoot(aspect, moving_dt)
     let news = session.world.take_moments()
+    for moment in news { if moment is .Respawned(_) { session.film.has_respawn = true } }
     session.effects.answer(session.world, news)
     for moment in news { session.moments.push(moment) }
     session.effects.update(session.world, session.shot.target, moving_dt)
@@ -280,7 +291,7 @@ pub fn Session.take_moments(mut session: Session) -> Vec<sky_post.crew.Moment> {
 
 /// A slow flight along the islands while the title shows.
 priv fn opening_shot(seconds: f32) -> engine.camera.Shot {
-    engine.camera.Shot { target: math.Vec3.new(18.0 + (seconds * 0.12).sin() * 6.0, 3.4, -6.0), distance: 50.0 - (seconds * 0.10).sin() * 4.0 }
+    engine.camera.Shot { target: math.Vec3.new(11.0 + (seconds * 0.12).sin() * 2.5, 4.4, -4.0), distance: 34.0 - (seconds * 0.10).sin() * 2.0 }
 }
 
 priv fn Session.take_of(session: Session, aspect: f32, dt: f32) -> sky_post.film.Take {
@@ -313,10 +324,6 @@ priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
     }
 }
 
-pub fn Session.sees_both(session: Session, shot: engine.camera.Shot, shown: [math.Vec3; 2]) -> bool {
-    sky_post.film.sees_both(session.rig, shot, shown, session.world.solids)
-}
-
 /// Carrier centres blended between the last two steps, so motion is smooth at any refresh rate.
 pub fn Session.shown_centers(session: Session) -> [math.Vec3; 2] {
     let blend = session.clock.blend()
@@ -341,12 +348,16 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
         session.bot = .Some(bot)
         let is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > CURTAIN_SECONDS
         if is_over {
-            session.world = sky_post.world.World.new()
+            session.world = fresh_world()
             session.bot = .Some(sky_post.bot.Bot {})
         }
     }
     session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+    let seconds = session.world.seconds
     session.world.step(intents)
+    // The press that starts over must not also be a jump.
+    let has_restarted = session.world.seconds < seconds
+    if has_restarted { session.is_muted = true }
     for i in 0..2u64 {
         let center = session.world.crew.bodies[i].center
         if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }

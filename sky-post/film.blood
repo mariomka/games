@@ -2,10 +2,12 @@
 namespace sky_post.film
 
 pub const RIG: engine.camera.Rig = engine.camera.Rig {
-    pitch: 0.29, fov_y: 0.58, min_distance: 13.0, clearance: 1.7, follow_rate: 6.0, near: 0.5, far: 420.0,
+    pitch: 0.29, fov_y: 0.58, min_distance: 13.0, clearance: 1.7, near: 0.5, far: 420.0,
 }
 /// Beyond this the camera cuts instead of travelling.
 const CUT: f32 = 20.0
+/// The same right after someone came back at a checkpoint.
+const CUT_BACK: f32 = 6.0
 /// Where the camera may stand, sideways from the carriers, best first. The route runs to the
 /// right, so it shows a little more of that side unless a wall would hide someone.
 const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
@@ -14,20 +16,40 @@ const SETTLE_SECONDS: f32 = 1.0
 /// How far ahead it looks, as seconds of their motion, and at most how many metres.
 const LEAD_SECONDS: f32 = 0.42
 const LEAD_MOST: f32 = 3.4
-/// Up and down it follows this much slower during a jump, so hops do not rock the picture.
-const AIR_RATE: f32 = 1.7
+/// How stiffly it follows, per second: along the way, up and down on the ground and in the air, and
+/// when someone is out of sight. A hop must not rock the picture.
+const ALONG: f32 = 6.5
+const LIFT: f32 = 6.0
+const LIFT_AIR: f32 = 3.0
+const HURRY: f32 = 15.0
+/// Out of sight this long, it follows as stiffly as it can.
+const HURRY_SECONDS: f32 = 0.4
+/// Nobody falls this fast after a hop on level ground.
+const FALL_SPEED: f32 = 11.5
+const TURN: f32 = 3.2
+/// Goals keep `RIG.clearance` around everyone. Only past this does the picture jump to keep up.
+const LAST_CLEARANCE: f32 = 0.9
+/// Goals make room for this many seconds of everyone's motion.
+const FORESIGHT: f32 = 0.24
 /// A look over each new area, without taking the controls away.
 const VISTA_SECONDS: f32 = 4.2
 /// The ending pulls back this long.
 const FAREWELL_SECONDS: f32 = 13.0
 
 pub struct Film {
-    /// Where the shot wants to be. The shot follows this, so it starts and stops softly.
-    aim: engine.camera.Shot
+    /// How fast each part of the shot moves now. Springs move it, so its speed never jumps.
+    speed: math.Vec3 = math.Vec3.ZERO
+    zoom: f32 = 0.0
+    yaw_speed: f32 = 0.0
+    /// Whether someone came back at a checkpoint since the last shot.
+    pub has_respawn: bool = false
+    pitch_speed: f32 = 0.0
     /// Their speed together, smoothed.
     drift: math.Vec3 = math.Vec3.ZERO
     sidestep: u64 = 0
     settled: f32 = 0.0
+    /// How urgent it is to see everyone again, 0 to 1. It grows, because a sudden pull is a jolt.
+    hurry: f32 = 0.0
     /// Which way it leans to look past someone.
     lean: f32 = 1.0
 }
@@ -42,15 +64,17 @@ pub struct Take {
     pub vista: f32
 }
 
-pub fn Film.new(shot: engine.camera.Shot) -> Film { Film { aim: shot } }
-
 /// Starts over at the best shot, without travelling there.
 pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
     film.drift = math.Vec3.ZERO
+    film.speed = math.Vec3.ZERO
+    film.zoom = 0.0
+    film.yaw_speed = 0.0
+    film.pitch_speed = 0.0
+    film.hurry = 0.0
     film.settled = SETTLE_SECONDS
     rig = RIG
-    film.aim = film.goal(rig, world, take)
-    film.aim
+    film.goal(rig, world, take)
 }
 
 /// The next shot. Leans and tilts the rig too.
@@ -62,15 +86,37 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     film.turn(mut rig, world, take)
 
     let goal = film.goal(rig, world, take)
-    let is_far = shot.target.distance(goal.target) > CUT
+    let is_far = shot.target.distance(goal.target) > if film.has_respawn { CUT_BACK } else { CUT }
+    film.has_respawn = false
     if is_far { return film.cut(mut rig, world, take) }
     let is_airborne = !bodies[0].grounded || !bodies[1].grounded
-    let height = film.aim.target.y
-    film.aim = rig.follow(film.aim, goal, take.dt)
-    // With someone out of sight there is no time for grace.
     let is_hiding = !sees_both(rig, shot, take.centers, world.solids)
-    if is_hiding { film.aim = goal } else if is_airborne { film.aim.target.y = height.lerp(goal.target.y, 1.0 - (-AIR_RATE * take.dt).exp()) }
-    rig.holding(rig.follow(shot, film.aim, take.dt), take.centers[0], take.centers[1], take.aspect)
+    let urge = take.dt / HURRY_SECONDS
+    let is_falling = bodies[0].velocity.y.min(bodies[1].velocity.y) < -FALL_SPEED
+    let is_urgent = is_hiding || is_falling
+    film.hurry = (film.hurry + if is_urgent { urge } else { -urge }).clamp(0.0, 1.0)
+    let calm_lift = if is_airborne { LIFT_AIR } else { LIFT }
+    let along = ALONG + (HURRY - ALONG) * film.hurry
+    let lift = calm_lift + (HURRY - calm_lift) * film.hurry
+    let next = engine.camera.Shot {
+        target: math.Vec3.new(
+            spring(shot.target.x, goal.target.x, mut film.speed.x, along, take.dt),
+            spring(shot.target.y, goal.target.y, mut film.speed.y, lift, take.dt),
+            spring(shot.target.z, goal.target.z, mut film.speed.z, along, take.dt),
+        ),
+        distance: spring(shot.distance, goal.distance, mut film.zoom, along, take.dt),
+    }
+    let last = engine.camera.Rig { clearance: LAST_CLEARANCE, ..rig }
+    last.holding(next, take.centers[0], take.centers[1], take.aspect)
+}
+
+/// Moves a value towards `goal` without overshooting, the same at any frame rate.
+priv fn spring(from: f32, goal: f32, mut speed: f32, stiffness: f32, dt: f32) -> f32 {
+    let off = from - goal
+    let push = (speed + stiffness * off) * dt
+    let fade = (-stiffness * dt).exp()
+    speed = (speed - stiffness * push) * fade
+    goal + (off + push) * fade
 }
 
 /// The first shot that sees both carriers in full, or the usual one when none does.
@@ -106,7 +152,13 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
     let pace = (film.drift.x.abs() * 0.16).min(1.4)
     let target = close.target.add(math.Vec3.new(sidestep + lead + vista * 6.0 - farewell * 1.2, 0.55 + plunge + vista * 0.8 + farewell * 3.4, 0.0))
     let distance = close.distance + pace + vista * 10.0 + farewell * 15.0
-    rig.holding(engine.camera.Shot { target, distance }, take.centers[0], take.centers[1], take.aspect)
+    // Room for where a leap takes them, not only for where they are.
+    let soon: [math.Vec3; 2] = [
+        take.centers[0].add(world.crew.bodies[0].velocity.scale(FORESIGHT)),
+        take.centers[1].add(world.crew.bodies[1].velocity.scale(FORESIGHT)),
+    ]
+    let ready = rig.holding(engine.camera.Shot { target, distance }, soon[0], soon[1], take.aspect)
+    rig.holding(ready, take.centers[0], take.centers[1], take.aspect)
 }
 
 /// Turns a little when one carrier stands right behind the other, and slowly in the ending.
@@ -121,9 +173,8 @@ priv fn Film.turn(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.wo
     let farewell = farewell(world)
     let yaw = film.lean * hidden * 0.36 - (film.drift.x / 7.0).clamp(-1.0, 1.0) * 0.05 + vista(take.vista) * 0.10 + farewell * 0.16
     let pitch = RIG.pitch + hidden * 0.10 - vista(take.vista) * 0.03 - farewell * 0.13
-    let blend = 1.0 - (-2.2 * take.dt).exp()
-    rig.yaw = rig.yaw.lerp(yaw, blend)
-    rig.pitch = rig.pitch.lerp(pitch, blend)
+    rig.yaw = spring(rig.yaw, yaw, mut film.yaw_speed, TURN, take.dt)
+    rig.pitch = spring(rig.pitch, pitch, mut film.pitch_speed, TURN, take.dt)
 }
 
 /// How much of the look around an area is due, from 0 up to 1 and back.

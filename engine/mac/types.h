@@ -146,8 +146,9 @@ typedef struct Draw {
     uint32_t count;
     uint32_t shades;
     uint32_t holes;
+    uint32_t ghosts;
 } Draw;
-_Static_assert(sizeof(Draw) == 24, "Draw: size");
+_Static_assert(sizeof(Draw) == 28, "Draw: size");
 _Static_assert(_Alignof(Draw) == 4, "Draw: align");
 _Static_assert(offsetof(Draw, mesh) == 0, "Draw.mesh: offset");
 _Static_assert(offsetof(Draw, batch) == 4, "Draw.batch: offset");
@@ -155,6 +156,7 @@ _Static_assert(offsetof(Draw, first) == 8, "Draw.first: offset");
 _Static_assert(offsetof(Draw, count) == 12, "Draw.count: offset");
 _Static_assert(offsetof(Draw, shades) == 16, "Draw.shades: offset");
 _Static_assert(offsetof(Draw, holes) == 20, "Draw.holes: offset");
+_Static_assert(offsetof(Draw, ghosts) == 24, "Draw.ghosts: offset");
 
 typedef struct Timing {
     uint64_t wait_ns;
