@@ -184,6 +184,13 @@ static float sunlit(float3 world, float3 normal, constant Frame &frame, depth2d<
     return smoothstep(0.25, 0.75, sum / 9.0);
 }
 
+// Shadows of clouds that pass over the islands, 0 where one is.
+static float overcast(float3 world, constant Frame &frame) {
+    float2 at = (world.xz + frame.light.xz * world.y) * 0.085 - frame.wind.xy * frame.eye.w * 0.028;
+    float cover = noise(at) * 0.65 + noise(at * 2.3 + 7.0) * 0.35;
+    return 1.0 - smoothstep(0.60, 0.68, cover);
+}
+
 static float3 painted(float3 world, float3 normal, uint paint, float3 color, array<texture2d<float>, 29> paints) {
     constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
     float3 weight = pow(abs(normal), 6.0);
@@ -276,9 +283,12 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         float middle = sin(in.world.x * 0.31) * 0.75 + sin(in.world.x * 0.83 + 1.7) * 0.3;
         float ragged = (layered(in.world.xz * 1.6) - 0.47) * 1.5 + (noise(in.world.xz * 7.0) - 0.5) * 0.25;
         float off = abs(in.world.z - middle) + ragged;
-        float trodden = (1.0 - smoothstep(1.02, 1.10, off)) * step(0.9, normal.y) * in.length;
-        float3 dirt = painted(in.world, normal, in.paint + 1, float3(0.99, 1.0, 1.22), paints);
-        albedo = mix(albedo * (1.0 - 0.16 * (1.0 - smoothstep(1.10, 1.32, off)) * in.length), dirt, trodden);
+        // Worn away in patches, with crumbs of earth in the grass and tufts in the earth.
+        float crumbs = (noise(in.world.xz * 19.0) - 0.5) * 0.34;
+        float trodden = (1.0 - smoothstep(0.90, 1.16, off + crumbs)) * step(0.9, normal.y) * in.length;
+        float3 dirt = painted(in.world, normal, in.paint + 1, float3(1.0, 1.07, 1.45), paints);
+        dirt *= 0.90 + 0.14 * smoothstep(0.9, 0.2, off);
+        albedo = mix(albedo * (1.0 - 0.13 * (1.0 - smoothstep(1.05, 1.55, off)) * in.length), dirt, trodden);
     } else if (in.paint > 0) albedo = painted(in.world, normal, in.paint, albedo, paints);
 
     if (in.material == ROPE) {
@@ -311,6 +321,11 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         tone = 0.86 + 0.14 * smoothstep(0.50, 0.60, facing);
     }
 
+    // Cloud shadows drift over everything that stands on the ground.
+    bool is_airborne = in.material == PUFF || in.material == CLOUD || in.material == GLOW || in.material == ROPE || is_water;
+    float open_sky = is_airborne ? 1.0 : overcast(in.world, frame);
+    lit *= mix(in.material == CAST ? 0.75 : 0.40, 1.0, open_sky);
+
     // The rope is what matters most, so it stays light in the shade.
     if (in.material == ROPE) lit = max(lit, 0.6);
     if (is_water) lit = max(lit, 0.8);
@@ -318,9 +333,23 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     // Shade is cooler and a little richer than light, never just darker.
     float up = normal.y * 0.5 + 0.5;
     float3 ambient = mix(frame.bounce.rgb, frame.shade.rgb, up);
+    // The bright clouds below light the cliffs.
+    bool is_cliff = in.paint > 0 && in.material == 0;
+    if (is_cliff) ambient *= mix(1.50, 1.18, up) * float3(1.08, 0.99, 0.86);
+    if (is_cliff) {
+        // Moss creeps over the ledges, and sun has bleached the corners that stick out.
+        float moss = smoothstep(0.35, 0.75, normal.y + (noise(in.world.xz * 2.3 + in.world.y) - 0.5) * 0.9);
+        albedo = mix(albedo, float3(0.55, 0.62, 0.30), moss * 0.75);
+        float dust = smoothstep(0.55, 0.75, layered(in.world.xy * 0.5 + in.world.z * 0.4));
+        albedo = mix(albedo, albedo * float3(1.12, 1.06, 0.98), dust);
+    }
     float grey = dot(albedo, float3(0.3, 0.59, 0.11));
     float3 deep = max(mix(float3(grey), albedo, 1.18), 0.0) * ambient;
-    float3 bright = albedo * frame.sun_color.rgb * tone;
+    // Pale walls and coats keep their colour better than leaves do under a yellow sun.
+    float3 sunlight = frame.sun_color.rgb;
+    bool is_green = is_card || in.material == GRASS || in.material == FOLIAGE || in.material == TURF;
+    if (!is_green) sunlight = mix(float3(dot(sunlight, float3(0.33))), sunlight, 0.68);
+    float3 bright = albedo * sunlight * tone;
     float3 color = mix(deep, bright, lit);
 
     // The picture has the light and shade of a cloud. The sky decides their colours.
@@ -340,8 +369,10 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
     }
     if (in.material == FOLIAGE || in.material == GRASS || in.material == CARD || in.material == BLADES) {
-        float glow = pow(max(dot(-view, sun), 0.0), 3.0);
-        color += albedo * frame.sun_color.rgb * glow * 0.35 * shadow;
+        // Leaves turned away from the sun let some of it through, yellower than it came.
+        float behind = is_card ? smoothstep(0.10, -0.55, facing) * smoothstep(0.0, 0.7, shadow + 0.25) : 0.0;
+        float glow = pow(max(dot(-view, sun), 0.0), 3.0) * 0.35 * shadow;
+        color += albedo * frame.sun_color.rgb * float3(1.05, 1.10, 0.55) * (glow + behind * 0.55) * open_sky;
     }
     if (in.material != PUFF && !is_water) color += albedo * in.glow;
 
@@ -517,6 +548,14 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
     float3 body = scene.read(uint2(source)).rgb;
     float3 ink = body * body * 0.30 * frame.ink.rgb + frame.ink.rgb * 0.045;
     color = mix(color, ink, line * frame.ink.w * (1.0 - 0.85 * saturate(far)));
+
+    // Shafts of light slant down behind the carriers, broader and softer far away.
+    float2 shaft_at = float2(in.uv.x * frame.viewport.x / frame.viewport.y, in.uv.y);
+    float2 slant = normalize(float2(-frame.light.x, frame.light.y));
+    float across = dot(shaft_at, float2(slant.y, -slant.x)) + frame.eye.x * 0.012;
+    float beam = noise(float2(across * 5.0, frame.eye.w * 0.05)) * 0.6 + noise(float2(across * 13.0, frame.eye.w * 0.09 + 5.0)) * 0.4;
+    float room = smoothstep(16.0, 42.0, closest) * smoothstep(1.0, 0.1, in.uv.y);
+    color += frame.sky_glow.rgb * smoothstep(0.48, 0.82, beam) * room * (0.09 + 0.18 * frame.sky_glow.w);
 
     color += bloom.sample(smooth, in.uv).rgb * frame.finish.y;
 
