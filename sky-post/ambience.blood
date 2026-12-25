@@ -1,10 +1,19 @@
 /// Wind comes from both sides. Water, sails and calls belong to places in the view.
 namespace sky_post.sounds
 
+@derive(Copy)
+struct Cascade {
+    at: math.Vec3
+    in_rock: bool = false
+}
+
 struct Ambience {
     wind: [u64; 2]
     water: [u64; 2]
-    falls: Vec<math.Vec3>
+    falls: Vec<Cascade>
+    drop: u64
+    drops: u64 = 0
+    until_drop: f32 = 1.6
     sail: u64
     passes: Vec<u64>
     birds: Vec<u64>
@@ -49,12 +58,16 @@ priv fn wash(seconds: f32, source: u32, water: bool) -> Vec<f32> {
 pub fn Ambience.new(mut mixer: engine.mixer.Mixer) -> Ambience {
     let birds: Vec<u64> = []
     for i in 0..5u64 { birds.push(mixer.add(sky_post.foley.bird(i))) }
-    let falls: Vec<math.Vec3> = []
+    let falls: Vec<Cascade> = []
     for island in sky_post.scenery.islands() {
-        if island.fall is .Some(brim) { falls.push(brim) }
+        if island.fall is .Some(brim) { falls.push(Cascade { at: brim }) }
+    }
+    // The last two openings in the Hollow look out on water beyond the rock.
+    for cell in [2u64, 3] {
+        falls.push(Cascade { at: sky_post.scenery.niche_center(cell), in_rock: true })
     }
     Ambience {
-        birds, falls,
+        birds, falls, drop: mixer.add(sky_post.foley.make(.Drop)),
         wind: [mixer.add(wash(8.81, 0x891E_4188, false)), mixer.add(wash(10.47, 0x82A2_3685, false))],
         water: [mixer.add(wash(6.13, 0x9186_BB54, true)), mixer.add(wash(7.97, 0x79B9_301D, true))],
         sail: mixer.add(sky_post.foley.make(.Sail)), passes: Vec.filled<u64>(sky_post.picture.MILLS.len(), 0),
@@ -69,13 +82,35 @@ struct Water { gain: f32, position: f32 }
 pub fn Ambience.cascades(air: Ambience, session: sky_post.session.Session) -> Water {
     let weight: f32 = 0.0
     let side: f32 = 0.0
-    for at in air.falls {
-        let reach = (1.0 - session.shot.target.distance(at) / 34.0).max(0.0)
-        let near = reach * reach
+    let target = session.shot.target
+    let inside = (target.x - sky_post.hollow.FROM).min(sky_post.hollow.TO - target.x)
+    let cover = (0.5 + inside / 11.0).clamp(0.0, 1.0)
+    for fall in air.falls {
+        let radius: f32 = if fall.in_rock { 21.0 } else { 34.0 }
+        let strength = if fall.in_rock { cover * 0.19 } else { 1.0 - cover }
+        let reach = (1.0 - target.distance(fall.at) / radius).max(0.0)
+        let near = reach * reach * strength
         weight += near
-        side += near * pan(session, at)
+        side += near * pan(session, fall.at)
     }
     Water { gain: 0.23 * (1.0 - (-weight * 2.0).exp()), position: side / weight.max(0.001) * 0.68 }
+}
+
+/// One bead, a soft return from the opposite wall, occasionally another from the same ledge.
+priv fn Ambience.drip(mut air: Ambience, mut mixer: engine.mixer.Mixer, water: Water) {
+    air.drops += 1
+    let n = air.drops
+    let luck = engine.shape.chance(n * 19)
+    air.until_drop = 2.7 + engine.shape.chance(n * 71) * 3.4
+    let gain = (water.gain * 3.8).min(0.145)
+    let side = (water.position + engine.shape.chance(n * 23) - 0.5).clamp(-0.74, 0.74)
+    let rate = 0.74 + luck * 0.57
+    let drop = engine.mixer.Play { bus: .Ambience, gain, rate, pan: side }
+    mixer.play(air.drop, drop)
+    mixer.play(air.drop, engine.mixer.Play { gain: gain * 0.22, pan: -side, delay: 0.074 + luck * 0.036, ..drop })
+    if engine.shape.chance(n * 31) > 0.66 {
+        mixer.play(air.drop, engine.mixer.Play { gain: gain * 0.61, rate: rate * 1.19, delay: 0.21 + luck * 0.24, ..drop })
+    }
 }
 
 pub fn gust(world: sky_post.world.World) -> f32 {
@@ -146,6 +181,11 @@ pub fn Sounds.ambience(mut sounds: Sounds, session: sky_post.session.Session, dt
     sounds.air.mills(mut sounds.mixer, session, wind)
     let paused = session.menu.is_open() && session.stage == .Playing
     if paused || session.world.delivered { return }
+    let wet = area == .Hollow && water.gain >= 0.012
+    if wet {
+        sounds.air.until_drop -= dt
+        if sounds.air.until_drop <= 0.0 { sounds.air.drip(mut sounds.mixer, water) }
+    }
     sounds.air.quiet -= dt
     if sounds.air.quiet <= 0.0 { sounds.call(area) }
 }
