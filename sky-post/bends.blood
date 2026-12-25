@@ -373,8 +373,9 @@ priv fn grown(solid: math.Aabb, by: f32) -> math.Aabb {
     math.Aabb.new(solid.min.sub(math.Vec3.splat(by)), solid.max.add(math.Vec3.splat(by)))
 }
 
-/// Keep a sliding sample on the same side as the strand that supports it. Projecting
-/// from the middle of a wall to whichever face is nearest can flip a whole loop across it.
+/// A point with inertia may still dangle beside an edge the tight line has
+/// left. Keep it there and let `cleared` route its neighbours around the lip.
+/// A point directly across the thickness of a plank stays on the near side.
 pub fn slid(place: math.Vec3, offset: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
     if offset.length_sq() < 0.000001 { return place }
     let end = place.add(offset)
@@ -382,17 +383,49 @@ pub fn slid(place: math.Vec3, offset: math.Vec3, solids: [math.Aabb]) -> math.Ve
         let box = grown(solid, TOUCH)
         if !engine.physics.crosses(place, end, box) { continue }
         let fraction: f32 = 0.0
+        let normal: u64 = 0
         let delta = end.sub(place)
         for axis in 0..3u64 {
             let start = lane(place, axis)
             let by = lane(delta, axis)
             if by.abs() < 0.00001 { continue }
             let face = lane(if by > 0.0 { box.min } else { box.max }, axis)
-            fraction = fraction.max((face - start) / by)
+            let entry = (face - start) / by
+            if entry > fraction {
+                fraction = entry
+                normal = axis
+            }
         }
-        end = place.add(delta.scale(fraction))
+        let hit = place.add(delta.scale(fraction))
+        end = round_lip(hit, end, delta, normal, box)
     }
     end
+}
+
+/// When the last hanging sample slides inwards, ease it up the side, then
+/// along the top. Snapping it straight to the top can lift metres in one tick.
+priv fn round_lip(hit: math.Vec3, end: math.Vec3, delta: math.Vec3, normal: u64, box: math.Aabb) -> math.Vec3 {
+    let slip = sky_post.tuning.SLIP_DISTANCE
+    if delta.length_sq() < slip * slip { return hit }
+    let best = hit
+    let farthest: f32 = 0.0
+    for axis in 0..3u64 {
+        if axis == normal { continue }
+        let by = lane(delta, axis)
+        let reach = by.abs().min(slip)
+        if reach < 0.00001 { continue }
+        let face = lane(if by > 0.0 { box.max } else { box.min }, axis)
+        let gap = if by > 0.0 { face - lane(end, axis) } else { lane(end, axis) - face }
+        if gap <= 0.0 { return end }
+        let around = 1.0 - gap / reach
+        if around <= farthest { continue }
+        farthest = around
+        let direction = match axis { 0 => math.Vec3.X, 1 => math.Vec3.Y, _ => math.Vec3.Z }
+        let edge = hit.add(direction.scale(face - lane(hit, axis)))
+        let side = end.add(direction.scale(face - lane(end, axis)))
+        best = if around < 0.5 { hit.lerp(edge, 2.0 * around) } else { edge.lerp(side, 2.0 * around - 1.0) }
+    }
+    best
 }
 
 /// Sag and the motion left over from a slip can put two clear samples on opposite
@@ -419,6 +452,9 @@ pub fn cleared(move points: Vec<math.Vec3>, solids: [math.Aabb]) -> Vec<math.Vec
                 if !engine.physics.crosses(last, point, touched) { continue }
                 if clear_tip(last, point, boxes) is .Some(tip) {
                     out.push(tip)
+                } else if across_face(last, point, solid, boxes) is .Some(pair) {
+                    out.push(pair[0])
+                    out.push(pair[1])
                 } else {
                     bends.clear()
                     follow(mut bends, last, point, boxes, Slide { reach: last.distance(point) })
@@ -453,13 +489,7 @@ priv fn clear_tip(from: math.Vec3, to: math.Vec3, boxes: [math.Aabb]) -> Option<
                         if along == ideal { break }
                         continue
                     }
-                    let blocked = for other in boxes {
-                        let touched = grown(other, TOUCH)
-                        if engine.physics.crosses(from, point, touched) || engine.physics.crosses(point, to, touched) {
-                            break true
-                        }
-                    } else { false }
-                    if !blocked {
+                    if clear_span(from, point, boxes) && clear_span(point, to, boxes) {
                         shortest = cost
                         best = .Some(point)
                         if along == ideal { break }
@@ -467,6 +497,34 @@ priv fn clear_tip(from: math.Vec3, to: math.Vec3, boxes: [math.Aabb]) -> Option<
                 }
             }
         }
+    }
+    best
+}
+
+priv fn clear_span(from: math.Vec3, to: math.Vec3, boxes: [math.Aabb]) -> bool {
+    for box in boxes {
+        if engine.physics.crosses(from, to, grown(box, TOUCH)) { return false }
+    }
+    true
+}
+
+/// Two samples on opposite sides of a thin slab need two turns. A wall
+/// adjoining the slab can hide the closest edge from the load-bearing
+/// solver even when the slack can lie across that face.
+priv fn across_face(from: math.Vec3, to: math.Vec3, solid: math.Aabb, boxes: [math.Aabb]) -> Option<[math.Vec3; 2]> {
+    let rim = grown(solid, SKIN)
+    let start = faces(from, rim)
+    let end = faces(to, rim)
+    let best: Option<[math.Vec3; 2]> = .None
+    let shortest = std.f32.INFINITY
+    for i in 0..start.len() {
+        let a = start[i]
+        let b = end[i]
+        let cost = from.distance(a) + a.distance(b) + b.distance(to)
+        if cost >= shortest { continue }
+        if !clear_span(from, a, boxes) || !clear_span(a, b, boxes) || !clear_span(b, to, boxes) { continue }
+        best = .Some([a, b])
+        shortest = cost
     }
     best
 }
