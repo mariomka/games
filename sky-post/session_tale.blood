@@ -1,0 +1,290 @@
+/// Tells the scenes of `sky_post.tale` in a session, and joins the maps with them.
+namespace sky_post.session
+
+/// How long a button has to be held to leave a tale.
+const SKIP_SECONDS: f32 = 0.8
+/// The sign fills in this many steps, so the page is not written again every frame.
+pub const SKIP_STEPS: u64 = 10
+const FADE_SECONDS: f32 = 0.3
+/// A tale that begins where they play moves the camera over this gently.
+const APPROACH_SECONDS: f32 = 1.8
+/// How far beside the place where a map ends they stand, so they do not cover it.
+const ASIDE: math.Vec3 = math.Vec3 { x: -1.5, y: 0.6, z: 1.2 }
+/// A map without a view of its own begins from here.
+const FIRST_SIGHT: sky_post.tale.View = sky_post.tale.View { at: math.Vec3 { x: 4.0, y: 3.4, z: 0.0 }, distance: 27.0, yaw: -0.42, pitch: 0.10 }
+/// Both stay in the picture with this much room in any window.
+const TALE_CLEARANCE: f32 = 0.9
+/// The journey: when the mark comes down, and how fast the way to the next place is drawn.
+const MARK_SECONDS: f32 = 1.0
+const DOT_SECONDS: f32 = 0.16
+
+/// What comes after a tale.
+@derive(Copy, Eq)
+pub enum Then {
+    /// On to the map it leads to.
+    GoOn
+    /// Back to the page it was chosen on.
+    Return
+}
+
+@derive(Copy)
+pub struct Telling {
+    pub tale: sky_post.tale.Tale
+    then: Then
+    pub n: u64 = 0
+    /// How long this scene has lasted.
+    pub seconds: f32 = 0.0
+    /// How long someone has held the button to leave.
+    held: f32 = 0.0
+    /// Whether nobody has held it since the tale began.
+    is_armed: bool = false
+    bot: sky_post.bot.Bot = sky_post.bot.Bot {}
+    /// The ground at the spot of this scene.
+    foot: math.Vec3 = math.Vec3.ZERO
+    /// Where the camera stood when the tale began in the middle of play.
+    before: Option<(engine.camera.Shot, engine.camera.Rig)> = .None
+}
+
+/// All that a page needs to know, so it is written again only when it looks different.
+@derive(Copy, Eq)
+pub struct Sheet {
+    pub tale: sky_post.tale.Tale
+    pub n: u64
+    pub over: sky_post.tale.Over
+    /// Counts up while the map of the journey is drawn.
+    pub drawn: u64
+    /// How much of the sign to leave is full, up to `SKIP_STEPS`.
+    pub held: u64
+}
+
+/// Values of `Sheet.drawn`: the mark in the air, on the paper, and from then on one more dot each.
+pub const MARK_FALLS: u64 = 1
+pub const MARK_LANDS: u64 = 2
+/// Dots between two places.
+pub const DOTS: u64 = 12
+
+pub fn Telling.sheet(telling: Telling) -> Sheet {
+    let since = telling.seconds - MARK_SECONDS
+    let over = telling.scene().over
+    let is_journey = over is .Journey(_)
+    let drawn: u64 = if !is_journey || since < 0.0 { 0 } else if since < 0.10 { MARK_FALLS } else if since < 0.7 { MARK_LANDS } else {
+        MARK_LANDS + std.num.min(((since - 0.7) / DOT_SECONDS).to_u64(), DOTS)
+    }
+    let held = ((telling.held / SKIP_SECONDS).min(1.0) * SKIP_STEPS.to_f32()).to_u64()
+    Sheet { tale: telling.tale, n: telling.n, over, drawn, held }
+}
+
+pub fn Telling.scene(telling: Telling) -> sky_post.tale.Scene { sky_post.tale.scene(telling.tale, telling.n) }
+
+/// Starts a tale over whatever is on show.
+pub fn Session.tell(mut session: Session, tale: sky_post.tale.Tale, then: Then) {
+    let is_playing = session.stage == .Playing && !session.menu.is_open()
+    let telling = Telling { tale, then }
+    if is_playing { telling.before = .Some((session.shot, session.rig)) }
+    session.telling = .Some(telling)
+    session.stage = .Telling
+    session.stage_seconds = 0.0
+    session.menu.place = .Closed
+    session.tip = .None
+    session.open_scene()
+}
+
+/// Whether the painted sky of the title belongs in the picture.
+pub fn Session.has_title_view(session: Session) -> bool {
+    let is_opening = if session.telling is .Some(telling) { telling.scene().lens == .Opening } else { false }
+    session.world.route.map == .Islands && (session.stage == .Title || session.stage == .Landing || is_opening)
+}
+
+/// Builds the place of the current scene and puts both there.
+priv fn Session.open_scene(mut session: Session) {
+    let .Some(old) = session.telling else { return }
+    let telling = old
+    let scene = telling.scene()
+    let map = scene.spot.map()
+    let is_end = scene.spot is .End(_)
+    let is_there = session.world.route.map == map && session.world.delivered == is_end
+    // After a map they simply go on standing where they finished it.
+    let goes_on = is_there && is_end && telling.before.is_some()
+    // The first steps are taken in a world where no scene has touched anything.
+    let is_used = scene.spot is .Start(_) && telling.n > 0
+    if !is_there || is_used { session.go_to(map) }
+    if !is_there { session.curtain.closed = if telling.n == 0 && map == .Islands && !is_end { session.curtain.closed } else { 1.0 } }
+    if is_end && !is_there {
+        session.world.checkpoint = session.world.route.checkpoints.len() - 1
+        session.world.delivered = true
+        session.world.letters = [true; 6]
+    }
+    telling.foot = session.foot_of(scene.spot)
+    telling.bot = sky_post.bot.Bot {}
+    if scene.spot is .Islands(x, _) {
+        for p in 0..session.world.route.checkpoints.len() { if session.world.route.checkpoints[p].from <= x { session.world.checkpoint = p } }
+        session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
+        // Nothing to find gets between them and the camera.
+        session.world.stamps = [true; 10]
+        session.world.letters = [true; 6]
+    }
+    if scene.places is .Some(places) && !goes_on {
+        for i in 0..2u64 {
+            let at = telling.foot.add(math.Vec3.new(places[i].x, 0.6, places[i].y))
+            let ground = sky_post.aim.ground_below(session.world, at) ?? telling.foot.y
+            let center = math.Vec3 { y: ground + sky_post.crew.TUNING.half_height() + 0.02, ..at }
+            session.world.crew.place(i, center)
+        }
+    }
+    session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+    session.area = session.world.route.area_at(telling.foot.x)
+    session.curtain.text = 0.0
+    if scene.over is .Card(_) { session.moments.push(.PickedUp) }
+    session.telling = .Some(telling)
+}
+
+/// The ground a scene is looked at from.
+priv fn Session.foot_of(session: Session, spot: sky_post.tale.Spot) -> math.Vec3 {
+    let route = session.world.route
+    let above = match spot {
+        .Start(_) => route.checkpoints[0].places[0].lerp(route.checkpoints[0].places[1], 0.5)
+        .End(_) => route.finish.place.add(ASIDE)
+        .Islands(x, high) => math.Vec3.new(x, high, if high > 4.5 { -2.0 } else { 0.0 })
+        .Bench(_, n) => if n < route.benches.len() { route.benches[n].add(math.Vec3.new(0.0, 0.5, 0.81)) } else { route.finish.place.add(ASIDE) }
+    }
+    math.Vec3 { y: sky_post.aim.ground_below(session.world, above) ?? (above.y - sky_post.crew.TUNING.half_height()), ..above }
+}
+
+/// Moves the tale on by one frame. `is_held` says whether anyone holds the button to leave.
+fn Session.tell_on(mut session: Session, is_held: bool, dt: f32) {
+    let .Some(old) = session.telling else { return }
+    let telling = old
+    let was_drawn = telling.sheet().drawn
+    telling.seconds += dt
+    telling.is_armed = telling.is_armed || !is_held
+    // Letting go empties the sign faster than holding fills it.
+    telling.held = if is_held && telling.is_armed { telling.held + dt } else { (telling.held - dt * 3.0).max(0.0) }
+    let sheet = telling.sheet()
+    let has_landed = was_drawn < MARK_LANDS && sheet.drawn >= MARK_LANDS
+    if has_landed { session.moments.push(.Stamped) }
+    session.telling = .Some(telling)
+    if telling.held >= SKIP_SECONDS {
+        session.end_tale(false)
+        return
+    }
+    let left = telling.scene().seconds - telling.seconds
+    if left < FADE_SECONDS { session.curtain.text = session.curtain.text.min((left / FADE_SECONDS).max(0.0)) }
+    if left > 0.0 { return }
+    if telling.n + 1 == sky_post.tale.count(telling.tale) {
+        session.end_tale(true)
+        return
+    }
+    telling.n += 1
+    telling.seconds = 0.0
+    session.telling = .Some(telling)
+    session.open_scene()
+}
+
+/// `is_told` when it was seen to its end, so the camera is already where the next map begins.
+priv fn Session.end_tale(mut session: Session, is_told: bool) {
+    let .Some(telling) = session.telling else { return }
+    session.telling = .None
+    session.story.seen[sky_post.tale.number(telling.tale)] = true
+    session.menu.seen = session.story.seen
+    session.is_muted = [true, true]
+    session.curtain.text = 0.0
+    if telling.then == .Return {
+        session.open_title()
+        session.menu.place = .Keepsakes
+        session.menu.tale = sky_post.tale.number(telling.tale)
+        for n in 0..session.menu.items().len() { if session.menu.items()[n] == .Tale { session.menu.row = n } }
+        return
+    }
+    let .Some(map) = sky_post.tale.leads_to(telling.tale) else {
+        session.open_title()
+        return
+    }
+    session.arrive_at(map, is_told)
+}
+
+/// The first steps of a map in the story. `is_there` when both already stand in it and are in the picture.
+priv fn Session.arrive_at(mut session: Session, map: sky_post.maps.Map, is_there: bool) {
+    let hero: Option<u64> = if session.solo is .Some(solo) { .Some(solo.hero) } else { .None }
+    if map != .Islands { session.story = sky_post.save.Story { map, has_begun: true, ..session.story } }
+    if !is_there {
+        session.go_to(map)
+        session.curtain.closed = 1.0
+    }
+    session.begin_run(hero)
+    session.stage_seconds = 0.0
+    let shot = session.shot
+    let rig = session.rig
+    if is_there { session.take_off_from(shot, rig) } else if map == .Islands {
+        session.take_off_from(opening_shot(0.0, 1.6), opening_rig(0.0))
+    } else {
+        session.start_playing()
+        session.curtain.closed = 1.0
+        session.show_map()
+    }
+}
+
+/// A map entered by the story starts over, with everything ever found still in the album.
+priv fn Session.begin_run(mut session: Session, hero: Option<u64>) {
+    session.play_as(hero)
+    session.started = 0
+    session.area = 0
+    session.area_seconds = 0.0
+    if session.world.route.map == .Islands { return }
+    session.progress = sky_post.save.Progress { place: 0, run_letters: [false; 6], run_stamps: [false; 10], hero, ..session.progress }
+}
+
+/// Goes on after the end of a map: a tale nobody has seen yet, then the next map, or the title.
+fn Session.move_on(mut session: Session) {
+    let .Some(tale) = sky_post.tale.after(session.world.route.map) else {
+        session.open_title()
+        return
+    }
+    if !session.story.seen[sky_post.tale.number(tale)] {
+        session.tell(tale, .GoOn)
+        return
+    }
+    if sky_post.tale.leads_to(tale) is .Some(map) { session.arrive_at(map, false) } else { session.open_title() }
+}
+
+/// How much the world dims behind what lies over it.
+fn Session.tale_dim(session: Session) -> f32 {
+    let .Some(telling) = session.telling else { return 0.0 }
+    match telling.scene().over {
+        .Nothing => 0.0
+        .Card(_) => 0.42
+        .Journey(_) => 0.55
+    }
+}
+
+/// Where the camera stands in a scene.
+fn Session.tale_view(session: Session, telling: Telling, aspect: f32) -> (engine.camera.Shot, engine.camera.Rig) {
+    let scene = telling.scene()
+    let t = (telling.seconds / scene.seconds).clamp(0.0, 1.0)
+    let eased = t * t * (3.0 - 2.0 * t)
+    let view = match scene.lens {
+        .Opening => return (opening_shot(session.stage_seconds, aspect), opening_rig(session.stage_seconds))
+        .Arrival => {
+            if sky_post.maps.arrival(session.world) is .Some(own) { return own }
+            FIRST_SIGHT
+        }
+        .Glide(from, to) => sky_post.tale.View {
+            at: from.at.lerp(to.at, eased), distance: from.distance.lerp(to.distance, eased),
+            yaw: from.yaw.lerp(to.yaw, eased), pitch: from.pitch.lerp(to.pitch, eased),
+        }
+    }
+    let rig = engine.camera.Rig { yaw: view.yaw, pitch: view.pitch, clearance: TALE_CLEARANCE, ..sky_post.film.RIG }
+    let shot = engine.camera.Shot { target: telling.foot.add(view.at), distance: view.distance }
+    let centers = session.shown_centers()
+    let whole = rig.holding(shot, centers[0], centers[1], aspect)
+    let end = (whole, engine.camera.Rig { clearance: sky_post.film.RIG.clearance, ..rig })
+    let is_leaving_play = telling.n == 0 && telling.seconds < APPROACH_SECONDS
+    if telling.before is .Some(before) && is_leaving_play {
+        let s = telling.seconds / APPROACH_SECONDS
+        let gone = s * s * (3.0 - 2.0 * s)
+        return (
+            engine.camera.Shot { target: before.0.target.lerp(whole.target, gone), distance: before.0.distance.lerp(whole.distance, gone) },
+            engine.camera.Rig { yaw: before.1.yaw.lerp(rig.yaw, gone), pitch: before.1.pitch.lerp(rig.pitch, gone), ..end.1 },
+        )
+    }
+    end
+}
