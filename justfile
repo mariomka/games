@@ -35,7 +35,7 @@ build:
 play *args: build
     ./build/sky-post {{ args }}
 
-# Film the short reel into DIR/reel.mp4, 1920x1080 at 60 frames per second. Needs ffmpeg
+# Film the short reel into DIR: reel.mp4 at 1920x1080 and a light copy, 60 frames per second. Needs ffmpeg
 reel dir: build
     sh tools/reel.sh {{ dir }}
 

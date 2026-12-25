@@ -14,18 +14,22 @@ struct Take {
     /// Seconds played before the camera rolls.
     skip: f32
     seconds: f32
+    /// Whether the area says its name, as it does to those who walk in.
+    has_name: bool = false
+    /// The game's name stands over this many seconds at the end.
+    signed: f32 = 0.0
 }
 
 const TAKES: [Take; 9] = [
-    Take { from: -100.0, skip: 1.6, seconds: 1.3 },
-    Take { script: .Meadow, from: -3.0, skip: 0.2, seconds: 4.2 },
-    Take { from: 33.0, skip: 7.0, seconds: 3.4 },
-    Take { from: 131.0, skip: 4.2, seconds: 2.4 },
-    Take { from: 210.0, skip: 6.0, seconds: 2.4 },
-    Take { from: 326.0, skip: 0.6, seconds: 4.6 },
-    Take { from: 350.0, skip: 1.4, seconds: 4.4 },
-    Take { from: 374.0, skip: 1.4, seconds: 5.6 },
-    Take { from: 469.0, skip: 1.0, seconds: 4.2 },
+    Take { from: -100.0, skip: 1.6, seconds: 1.2 },
+    Take { script: .Meadow, from: -3.0, skip: 0.2, seconds: 3.7 },
+    Take { from: 38.2, skip: 0.75, seconds: 2.4 },
+    Take { from: 131.0, skip: 1.8, seconds: 2.3 },
+    Take { from: 214.0, skip: 0.7, seconds: 2.1 },
+    Take { script: .Lamps, from: 326.0, skip: 0.6, seconds: 4.3, has_name: true },
+    Take { from: 350.0, skip: 2.2, seconds: 2.1 },
+    Take { from: 374.0, skip: 1.7, seconds: 5.4 },
+    Take { from: 469.0, skip: 1.3, seconds: 7.4, signed: 2.7 },
 ]
 
 priv fn Take.frames(take: Take) -> u64 { (take.seconds * FPS).round().to_u64() }
@@ -38,9 +42,41 @@ priv fn Take.open(take: Take, snapshot: engine.input.Snapshot) -> sky_post.sessi
         session.join(take.from)
         if take.script != .Route { session.bot = .Some(sky_post.bot.Bot { script: take.script }) }
     }
+    // An open letter would push the camera aside.
+    if !has_title { for found in mut session.world.letters { found = true } }
     for _ in 0..(take.skip * FPS).round().to_u64() { session.advance(snapshot, DT) }
     let _ = session.take_moments()
     session
+}
+
+/// What stands over the picture. Advice and letters are for those who play, and would cover the view.
+@derive(Copy, Eq)
+enum Over {
+    Nothing
+    Title
+    Area(u64)
+    /// The game's name alone, in the clear sky on the left.
+    Name
+}
+
+priv fn Take.over(take: Take, session: sky_post.session.Session, left: u64) -> Over {
+    if left.to_f32() < take.signed * FPS { return .Name }
+    if session.stage == .Title { return .Title }
+    if !take.has_name { return .Nothing }
+    if sky_post.words.shown(session).banner is .Some(area) { .Area(area) } else { .Nothing }
+}
+
+priv fn page(over: Over, session: sky_post.session.Session, art: sky_post.pages.Art, width: f32, height: f32) -> engine.text.Page {
+    if over == .Name {
+        let page = engine.text.Page.new()
+        let wide = height * 0.70
+        page.show(art.logo, engine.text.rgba(width * 0.03, height * 0.04, wide, wide * 0.41667), 0.0)
+        return page
+    }
+    let shown = sky_post.words.shown(session)
+    let banner: Option<u64> = if over is .Area(area) { .Some(area) } else { .None }
+    let main: sky_post.words.Main = if over == .Title { .Title } else { .Nothing }
+    sky_post.words.page(sky_post.words.Shown { main, advice: .None, banner, ..shown }, art, width, height)
 }
 
 /// Saves every frame to `reel.bgra` in `directory`, which may be a pipe, and the sound to `reel.wav`.
@@ -55,18 +91,18 @@ pub fn record(directory: str, kit: sky_post.picture.Kit, art: sky_post.pages.Art
     for take in TAKES {
         let session = take.open(engine.Host.poll())
         std.sys.Stdio.eprintln("${filmed.to_f32() / FPS}s  from ${take.from}")
-        let written: Option<sky_post.words.Shown> = .None
-        for _ in 0..take.frames() {
+        let written: Option<Over> = .None
+        for frame in 0..take.frames() {
             let snapshot = engine.Host.poll()
             session.advance(snapshot, DT)
             sounds.update(session, session.take_moments(), DT.to_f32())
             sounds.render(mut stereo)
             sky_post.listen.encode(mut track, stereo, (total - filmed) * SAMPLES)
-            let wanted = sky_post.words.shown(session)
+            let wanted = take.over(session, take.frames() - frame)
             if written != .Some(wanted) {
-                let is_new = written is .Some(old) && old.main != wanted.main
+                let is_new = frame > 0 && wanted == .Name
                 if is_new { session.curtain.text = 0.0 }
-                engine.Host.write(sky_post.words.page(wanted, art, snapshot.width.to_f32(), snapshot.height.to_f32()))
+                engine.Host.write(page(wanted, session, art, snapshot.width.to_f32(), snapshot.height.to_f32()))
                 written = .Some(wanted)
             }
             sky_post.picture.draw(mut scene, session, kit)
