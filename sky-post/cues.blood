@@ -17,6 +17,7 @@ struct Cues {
     walkers: [Walker; 2] = [Walker {}; 2]
     land: u64
     cloth: u64
+    flutter: [u64; 2]
     brace: u64
     stretch: u64
     reel: u64
@@ -32,6 +33,9 @@ struct Cues {
     clap: u64
     light: u64
     leaf: u64
+    axle: u64
+    paddles: Vec<u64>
+    tilts: Vec<f32>
     length: f32 = sky_post.tuning.FULL_LENGTH
     wound: f32 = 0.0
     since_reel: f32 = 1.0
@@ -46,6 +50,7 @@ pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
         shoes: sky_post.foley.Shoes.new(mut mixer),
         grounds: [block.ground for block in sky_post.level.blocks()],
         land: mixer.add(sky_post.foley.make(.Land)), cloth: mixer.add(sky_post.foley.make(.Cloth)),
+        flutter: [mixer.add(sky_post.foley.flutter(false)), mixer.add(sky_post.foley.flutter(true))],
         brace: mixer.add(sky_post.foley.make(.Brace)), stretch: mixer.add(sky_post.foley.make(.Stretch)),
         reel: mixer.add(sky_post.foley.make(.Reel)), fling: mixer.add(sky_post.foley.make(.Fling)),
         creak: mixer.add(sky_post.foley.creak()), plate: mixer.add(sky_post.foley.make(.Plate)),
@@ -54,6 +59,9 @@ pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
         wing: mixer.add(sky_post.foley.make(.Wing)), pipe: mixer.add(sky_post.foley.make(.Pipe)),
         clap: mixer.add(sky_post.foley.make(.Clap)), light: mixer.add(sky_post.foley.make(.Light)),
         leaf: mixer.add(sky_post.foley.make(.Leaf)),
+        axle: mixer.add(sky_post.foley.make(.Axle)),
+        paddles: Vec.filled<u64>(sky_post.level.WHEELS.len(), 0),
+        tilts: Vec.filled<f32>(sky_post.level.PULLEYS.len(), 0.0),
     }
 }
 
@@ -70,6 +78,7 @@ pub fn pan(session: sky_post.session.Session, at: math.Vec3) -> f32 {
 /// A sole on a seam belongs to the nearest supporting face.
 pub fn Cues.ground(cues: Cues, world: sky_post.world.World, center: math.Vec3) -> sky_post.level.Ground {
     let feet = center.sub(math.Vec3.new(0.0, sky_post.crew.TUNING.half_height(), 0.0))
+    if world.on_boards(feet) { return .Wood }
     let nearest: f32 = 0.44
     let ground: sky_post.level.Ground = .Stone
     for i in 0..world.solids.len() {
@@ -79,6 +88,7 @@ pub fn Cues.ground(cues: Cues, world: sky_post.world.World, center: math.Vec3) -
         if gap >= nearest { continue }
         nearest = gap
         ground = if i < cues.grounds.len() { cues.grounds[i] }
+            else if i < world.first_slab { .Grass }
             else if i < world.first_barge { .Tile }
             else if i < world.first_leaf { .Wood }
             else if i < world.first_leaf + world.machines.open.len() { .Grass }
@@ -140,6 +150,18 @@ priv fn Sounds.walk(mut sounds: Sounds, session: sky_post.session.Session, playe
     sounds.cues.walkers[player].airborne = !body.grounded
     sounds.cues.walkers[player].flying = flying
     sounds.cues.walkers[player].quiet -= dt
+}
+
+priv fn Sounds.fabric(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+    for i in 0..2u64 {
+        let cloth = session.world.reactions.cloth[i]
+        let speed = session.world.crew.bodies[i].velocity.length()
+        let pace = (speed / sky_post.crew.TUNING.run_speed).min(1.35)
+        let lift = if playing { (cloth.bend() - 0.12).max(0.0) } else { 0.0 }
+        sounds.mixer.loop_sound(sounds.cues.flutter[i], engine.mixer.Play {
+            gain: lift * lift * (0.10 + 0.10 * pace), rate: 0.82 + 0.24 * pace, pan: pan(session, cloth.points[3]),
+        })
+    }
 }
 
 /// Reeling follows metres wound in. Ignore the instant change of length when a swing catches.
@@ -219,21 +241,57 @@ priv fn Sounds.flock(mut sounds: Sounds, session: sky_post.session.Session, n: u
 
 priv fn Sounds.bell(mut sounds: Sounds, session: sky_post.session.Session, n: u64) {
     let keys: [u32; 9] = [74, 69, 74, 78, 81, 76, 83, 86, 81]
-    let position = pan(session, sky_post.level.BELLS[n])
+    let position = pan(session, sky_post.reactions.bell_at(n))
+    let key = keys[n % keys.len()]
     let again = sounds.cues.bell == .Some(n) && sounds.cues.since_bell < 2.0
     let strength: f32 = if again { 0.35 } else { 1.0 }
     sounds.cues.bell = .Some(n)
     sounds.cues.since_bell = 0.0
     sounds.effect(sounds.cues.plate, 0.094 * strength, position, 1.72)
-    sounds.chime(.Bell, keys[n], 0.35 * strength, position, 0.006)
-    sounds.chime(.Bell, keys[n] - 12, 0.096 * strength, position, 0.022)
+    sounds.chime(.Bell, key, 0.35 * strength, position, 0.006)
+    sounds.chime(.Bell, key - 12, 0.096 * strength, position, 0.022)
+}
+
+/// One groan as each paddle passes the top. The pulleys speak only as rope actually moves.
+priv fn Sounds.machinery(mut sounds: Sounds, session: sky_post.session.Session) {
+    let world = session.world
+    let listener = session.shot.target
+    for n in 0..sky_post.level.WHEELS.len() {
+        let wheel = sky_post.level.WHEELS[n]
+        let turn = (world.seconds / wheel.period * sky_post.level.PADDLES.to_f32()).to_u64()
+        let crossed = turn == sounds.cues.paddles[n] + 1
+        sounds.cues.paddles[n] = turn
+        let near = (1.0 - listener.distance(wheel.hub) / 18.0).max(0.0)
+        if crossed && near > 0.0 {
+            sounds.effect(sounds.cues.axle, 0.31 * near, pan(session, wheel.hub), 0.78)
+        }
+    }
+    for n in 0..sky_post.level.PULLEYS.len() {
+        let pulley = sky_post.level.PULLEYS[n]
+        let tilt = world.machines.tilts[n]
+        let travel = (tilt - sounds.cues.tilts[n]) * pulley.travel
+        let reached = travel != 0.0 && (tilt.abs() == 1.0 || tilt == 0.0)
+        if !reached && travel.abs() < 0.67 { continue }
+        sounds.cues.tilts[n] = tilt
+        let down = pulley.baskets[if travel > 0.0 { 0 } else { 1 }].center()
+        let near = (1.0 - listener.distance(down) / 16.0).max(0.0)
+        if near == 0.0 { continue }
+        let side = pan(session, down)
+        if reached {
+            sounds.effect(sounds.cues.axle, 0.33 * near, side, 1.20)
+        } else {
+            sounds.effect(sounds.cues.reel, 0.23 * near, side, 0.72 + tilt.abs() * 0.20)
+        }
+    }
 }
 
 pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, moments: [sky_post.crew.Moment], dt: f32) {
     let world = session.world
     let playing = session.stage == .Playing && !session.menu.is_open()
     sounds.rope(session, playing && !world.delivered, dt)
+    sounds.fabric(session, playing && !world.delivered)
     if !playing { return }
+    if !world.delivered { sounds.machinery(session) }
     let bodies = world.crew.bodies
     sounds.cues.since_bell += dt
     for moment in moments {
@@ -243,12 +301,18 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
             .Jumped(i) => {
                 let position = pan(session, bodies[i].center)
                 sounds.effect(sounds.cues.cloth, 0.42, position, if i == 0 { 1.18 } else { 0.93 })
-                sounds.contact(session, i, 0.24)
+                if world.crew.carriers[i].boosted {
+                    sounds.effect(sounds.cues.brace, 0.31, position, 1.19)
+                    sounds.chime(.Guitar, 74, 0.17, position, 0.024)
+                } else {
+                    sounds.contact(session, i, 0.24)
+                }
             }
             .Landed(i) => {
                 let position = pan(session, bodies[i].center)
                 let fall = (sounds.cues.walkers[i].high - bodies[i].center.y).max(0.0)
-                let weight = (fall / 5.0).min(1.0).sqrt()
+                let drop = (fall / 5.0).min(1.0).sqrt()
+                let weight = drop * 0.60 + world.crew.carriers[i].landing * 0.40
                 sounds.contact(session, i, 0.22 + weight * 0.20)
                 sounds.effect(sounds.cues.land, 0.10 + weight * 0.46, position, 1.17 - weight * 0.36)
                 sounds.effect(sounds.cues.cloth, 0.11 + weight * 0.19, position, 0.9)

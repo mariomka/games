@@ -25,6 +25,8 @@ const ENDING_SECONDS: f32 = 1.5
 pub struct World {
     pub crew: sky_post.crew.Crew
     pub reactions: sky_post.reactions.Reactions
+    pub planks: Vec<sky_post.planks.Section>
+    pub cargo: sky_post.cargo.Cargo
     /// What the carriers can touch now: the blocks, the crumbling slabs, the barges, the paddles and
     /// the baskets, the leaves, the gate, the step.
     pub solids: Vec<math.Aabb>
@@ -59,7 +61,14 @@ pub struct World {
 }
 
 pub fn World.new() -> World {
-    let solids: Vec<math.Aabb> = [block.solid for block in sky_post.level.blocks()]
+    let blocks = sky_post.level.blocks()
+    let solids: Vec<math.Aabb> = [block.solid for block in blocks]
+    let planks = sky_post.planks.sections(blocks)
+    for plank in planks {
+        if plank.index == solids.len() { solids.push(plank.rest) } else { solids[plank.index] = plank.rest }
+    }
+    for at in sky_post.reactions.POSTS { solids.push(sky_post.reactions.post(at)) }
+    for court in sky_post.level.courts() { solids.push(court) }
     let first_slab = solids.len()
     for slab in sky_post.level.crumbling() { solids.push(slab) }
     let first_barge = solids.len()
@@ -74,10 +83,13 @@ pub fn World.new() -> World {
     solids.push(sky_post.level.STEP.at(1.0))
     let crew = sky_post.crew.Crew.new(sky_post.level.checkpoints()[0].places)
     crew.props = sky_post.props.solids()
+    let cargo = sky_post.cargo.Cargo.new(mut crew, sky_post.cargo.parcels())
     let reactions = sky_post.reactions.Reactions.new(crew.bodies)
     World {
         crew,
         reactions,
+        planks,
+        cargo,
         solids,
         gate_open: 0.0,
         step_open: 1.0,
@@ -113,8 +125,10 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     let mine: [engine.input.Intent; 2] = if world.delivered { [engine.input.Intent {}, engine.input.Intent {}] } else { intents }
     world.haul(mine)
     world.sail()
+    world.flex()
     world.blow()
     world.crumble()
+    world.cargo.step(mut world.crew, world.solids, mine)
     world.machines.amuse(mut world.crew, DT, mut world.moments)
     world.crew.step(mine, world.solids, DT, mut world.moments)
     world.rescue()
@@ -125,6 +139,26 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     let gust = world.gust_strength()
     world.reactions.step(world.crew.bodies, world.seconds, gust)
     world.reactions.fittings(world.crew.bodies, world.machines.rung)
+    world.reactions.ring_posts(world.crew, mut world.moments)
+}
+
+priv fn World.flex(mut world: World) {
+    for n in 0..world.planks.len() {
+        let index = world.planks[n].index
+        let deck = world.planks[n].step(world.crew)
+        world.lower_or_raise(index, deck)
+    }
+}
+
+/// Surfaces whose wooden top moves independently of the original island.
+pub fn World.on_boards(world: World, feet: math.Vec3) -> bool {
+    for plank in world.planks { if on_lid(feet, world.solids[plank.index]) { return true } }
+    for box in world.cargo.boxes { if on_lid(feet, box.solid()) { return true } }
+    false
+}
+
+priv fn on_lid(feet: math.Vec3, box: math.Aabb) -> bool {
+    (feet.y - box.max.y).abs() < 0.1 && feet.x >= box.min.x && feet.x <= box.max.x && feet.z >= box.min.z && feet.z <= box.max.z
 }
 
 /// Weighs who stands in the baskets.
@@ -359,7 +393,7 @@ priv fn World.move_lifts(mut world: World) {
         if is_pressed && !world.pressed[p] { world.moments.push(.Pressed) }
         world.pressed[p] = is_pressed
     }
-    let unlocks = !world.gate_unlocked && world.pressed[0] && world.pressed[1]
+    let unlocks = !world.gate_unlocked && (world.pressed[0] && world.pressed[1] || world.is_past_gate())
     if unlocks {
         world.gate_unlocked = true
         world.moments.push(.Opened)
@@ -400,11 +434,23 @@ priv fn World.stands_on(world: World, plate: math.Vec3) -> bool {
 }
 
 /// Letters, stamps and the mailbox.
+/// Whoever gets round the gate has earned it.
+priv fn World.is_past_gate(world: World) -> bool {
+    let line = sky_post.level.GATE.rest.max.x + 0.5
+    for body in world.crew.bodies { if !body.grounded || body.center.x < line { return false } }
+    true
+}
+
+/// Whether someone goes by a letter, at the front or at the back of the path.
+priv fn is_passing(center: math.Vec3, letter: math.Vec3) -> bool {
+    math.Vec2.new(center.x - letter.x, center.y - letter.y).length() < sky_post.level.LETTER_REACH
+}
+
 priv fn World.gather(mut world: World) {
     for i in 0..2u64 {
         let center = world.crew.bodies[i].center
         for n in 0..world.letters.len() {
-            let is_found = !world.letters[n] && center.distance(sky_post.level.LETTERS[n]) < sky_post.level.LETTER_REACH
+            let is_found = !world.letters[n] && is_passing(center, sky_post.level.LETTERS[n])
             if !is_found { continue }
             world.letters[n] = true
             world.reading = .Some(n)

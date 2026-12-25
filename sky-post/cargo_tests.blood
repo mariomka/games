@@ -1,0 +1,93 @@
+namespace sky_post.cargo
+
+const FLOOR: math.Aabb = math.Aabb { min: math.Vec3 { x: -40.0, y: -0.02, z: -6.0 }, max: math.Vec3 { x: 40.0, y: 0.0, z: 6.0 } }
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+
+priv fn quiet() -> sky_post.crew.Crew {
+    sky_post.crew.Crew.new([math.Vec3.new(-12.0, 0.85, 0.0), math.Vec3.new(-13.0, 0.85, 0.0)])
+}
+
+test "fast parcels never cross a two centimetre floor or narrow shutter" {
+    let wall = math.Aabb.new(math.Vec3.new(2.0, -0.1, -3.0), math.Vec3.new(2.02, 10.0, 3.0))
+    for speed in [400.0f32, 900.0, 2000.0] {
+        let crew = quiet()
+        let shot = Crate { foot: math.Vec3.new(0.0, 3.0, 0.0), velocity: math.Vec3.new(speed, -speed, 0.0) }
+        let cargo = Cargo.new(mut crew, [shot])
+        cargo.step(mut crew, [wall, FLOOR], [IDLE, IDLE])
+        let box = cargo.boxes[0]
+        assert box.foot.y == 0.0 && box.grounded
+        assert (box.solid().max.x - wall.min.x).abs() < EPS
+        assert box.velocity == math.Vec3.ZERO && crew.props[0] == box.solid()
+    }
+}
+
+test "stacking four falling boxes is stable even when the top one is delivered first" {
+    for reversed in [false, true] {
+        let crew = quiet()
+        let boxes: Vec<Crate> = []
+        for i in 0..4u64 {
+            let level = if reversed { 3 - i } else { i }
+            boxes.push(Crate { foot: math.Vec3.new(0.0, 1.0 + 1.5 * level.to_f32(), 0.0) })
+        }
+        let cargo = Cargo.new(mut crew, boxes)
+        let energy: f32 = 0.0
+        for box in boxes { energy += box.foot.y * sky_post.tuning.CARRIER.gravity }
+        for n in 0..1800u64 {
+            cargo.step(mut crew, [FLOOR], [IDLE, IDLE])
+            let next: f32 = 0.0
+            for i in 0..4u64 {
+                let box = cargo.boxes[i]
+                let level = if reversed { 3 - i } else { i }
+                next += box.foot.y * sky_post.tuning.CARRIER.gravity + box.velocity.length_sq() * 0.5
+                assert box.foot.is_finite() && box.velocity.is_finite()
+                if n > 120 {
+                    assert box.grounded && box.velocity == math.Vec3.ZERO
+                    assert (box.foot.y - HIGH * level.to_f32()).abs() < EPS
+                }
+            }
+            assert next <= energy + 0.002
+            energy = next
+        }
+    }
+}
+
+test "walking into a stack pushes it and carries the passenger on its lid" {
+    let top = math.Vec3.new(0.0, HIGH * 2.0 + 0.85, 0.0)
+    let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.3, 0.85, 0.0), top])
+    let cargo = Cargo.new(mut crew, [Crate { foot: math.Vec3.Y.scale(HIGH) }, Crate { foot: math.Vec3.ZERO }])
+    let moments: Vec<sky_post.crew.Moment> = []
+    for n in 0..300u64 {
+        let run = if n < 180 { RIGHT } else { IDLE }
+        cargo.step(mut crew, [FLOOR], [run, IDLE])
+        crew.step([run, IDLE], [FLOOR], DT, mut moments)
+        let upper = cargo.boxes[0]
+        let lower = cargo.boxes[1]
+        assert upper.foot.sub(lower.foot).distance(math.Vec3.Y.scale(HIGH)) < 0.001
+        assert crew.bodies[1].center.distance(upper.foot.add(math.Vec3.Y.scale(HIGH + 0.85))) < 0.005
+        assert crew.bodies[0].center.x < lower.foot.x - 0.85
+        assert lower.velocity.x <= sky_post.tuning.BOX_SPEED
+    }
+    assert cargo.boxes[0].foot.x > 2.5
+    assert cargo.boxes[1].velocity == math.Vec3.ZERO
+}
+
+test "a braced partner stops the parcel and a fallen parcel waits for a clear return" {
+    let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.0, 0.85, 0.0), math.Vec3.new(1.7, 0.85, 0.0)])
+    let cargo = Cargo.new(mut crew, [Crate { foot: math.Vec3.ZERO }])
+    let moments: Vec<sky_post.crew.Moment> = []
+    for _ in 0..180u64 {
+        cargo.step(mut crew, [FLOOR], [RIGHT, BRACE])
+        crew.step([RIGHT, BRACE], [FLOOR], DT, mut moments)
+    }
+    assert (cargo.boxes[0].foot.x - 0.83).abs() < 0.01
+    assert crew.bodies[1].center.x == 1.7
+    cargo.boxes[0].foot.y = -20.0
+    crew.props[0] = cargo.boxes[0].solid()
+    cargo.step(mut crew, [FLOOR], [IDLE, IDLE])
+    assert cargo.boxes[0].foot.y == -20.0
+    crew.place(0, math.Vec3.new(-2.0, 0.85, 0.0))
+    cargo.step(mut crew, [FLOOR], [IDLE, IDLE])
+    assert cargo.boxes[0].foot == math.Vec3.ZERO
+}

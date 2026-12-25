@@ -1,0 +1,62 @@
+/// Each short section carries the same boards for drawing, footing and rope contact.
+namespace sky_post.planks
+
+const DT: f32 = sky_post.world.DT
+
+@derive(Copy)
+pub struct Section {
+    pub rest: math.Aabb
+    pub index: u64
+    pub dip: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+/// A bridge has open air below both sides. The projecting swing ledges are rigid.
+pub fn flexes(block: sky_post.level.Block) -> bool {
+    block.ground == .Wood && block.solid.min.z < 0.0 && block.solid.max.z > 0.0
+}
+
+pub fn sections(blocks: [sky_post.level.Block]) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let more = blocks.len()
+    for i in 0..blocks.len() {
+        if !flexes(blocks[i]) { continue }
+        let deck = blocks[i].solid
+        let count = (deck.extents().x / sky_post.tuning.PLANK_SPAN).round().max(1.0).to_u64()
+        let wide = deck.extents().x / count.to_f32()
+        let from = deck.min.x
+        for n in 0..count {
+            let to = if n + 1 == count { deck.max.x } else { deck.min.x + (n + 1).to_f32() * wide }
+            let rest = math.Aabb.new(math.Vec3 { x: from, ..deck.min }, math.Vec3 { x: to, ..deck.max })
+            out.push(Section { rest, index: if n == 0 { i } else { more } })
+            if n > 0 { more += 1 }
+            from = to
+        }
+    }
+    out
+}
+
+priv fn Section.load(plank: Section, crew: sky_post.crew.Crew, i: u64) -> f32 {
+    let body = crew.bodies[i]
+    if !body.grounded { return 0.0 }
+    let feet = body.center.y - sky_post.tuning.CARRIER.half_height()
+    let dx = (body.center.x - plank.rest.center().x).abs()
+    let width = plank.rest.extents().x
+    if dx >= width || (feet - plank.rest.max.y).abs() > sky_post.tuning.PLANK_TRAVEL { return 0.0 }
+    if body.center.z < plank.rest.min.z || body.center.z > plank.rest.max.z { return 0.0 }
+    let passenger = if sky_post.partner.on_shoulders(crew.bodies[1 - i], body) { 1.0 } else { 0.0 }
+    let weight = 1.0 + passenger + crew.carriers[i].landing
+    weight * (1.0 - dx / width)
+}
+
+pub fn Section.step(mut plank: Section, crew: sky_post.crew.Crew) -> math.Aabb {
+    let load = plank.load(crew, 0) + plank.load(crew, 1)
+    if load == 0.0 && plank.dip == 0.0 && plank.speed == 0.0 { return plank.rest }
+    let spring = sky_post.tuning.PLANK_FLEX
+    let goal = load * sky_post.tuning.PLANK_DIP
+    plank.speed = (plank.speed + (goal - plank.dip) * spring * DT) / (1.0 + (sky_post.tuning.PLANK_DRAG + spring * DT) * DT)
+    let next = plank.dip + plank.speed * DT
+    plank.dip = next.clamp(0.0, sky_post.tuning.PLANK_TRAVEL)
+    if next != plank.dip { plank.speed = 0.0 }
+    sky_post.level.moved(plank.rest, math.Vec3.Y.scale(-plank.dip))
+}

@@ -70,6 +70,11 @@ test "soles read what the carrier stands on, including moving decks and temporar
         at.y = block.solid.max.y + sky_post.crew.TUNING.half_height()
         assert sounds.cues.ground(world, at) == block.ground
     }
+    for court in sky_post.level.courts() {
+        let at = court.center()
+        at.y = court.max.y + sky_post.crew.TUNING.half_height()
+        assert sounds.cues.ground(world, at) == .Grass
+    }
     world.solids[world.first_leaf] = sky_post.level.leaves()[0].solid
     for n in [world.first_slab, world.first_barge, world.first_moving, world.first_leaf] {
         let solid = world.solids[n]
@@ -99,7 +104,7 @@ test "running triggers one contact per half stride, standing still and pause tri
     assert sounds.cues.walkers[0].contacts == contacts
 }
 
-priv fn landing(height: f32) -> f32 {
+priv fn landing(height: f32, impact: f32) -> f32 {
     let sounds = load()
     let session = sky_post.session.Session.new(false)
     session.begin()
@@ -107,6 +112,7 @@ priv fn landing(height: f32) -> f32 {
     sounds.actions(session, [], 0.02)
     session.world.crew.bodies[0].center.y -= height
     session.world.crew.bodies[0].grounded = true
+    session.world.crew.carriers[0].landing = impact
     sounds.actions(session, [.Landed(0)], 0.02)
     let out = Vec.filled<f32>(22050, 0.0)
     sounds.mixer.render(sounds.levels, mut out)
@@ -116,7 +122,30 @@ priv fn landing(height: f32) -> f32 {
 }
 
 test "a long fall lands heavier than a hop" {
-    assert landing(5.5) > 2.0 * landing(0.42)
+    assert landing(5.5, 0.6) > 2.0 * landing(0.42, 0.6)
+    assert landing(2.0, 0.9) > landing(2.0, 0.1)
+}
+
+test "a raised hem flutters until pause and a shoulder boost has no hard footstep" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let out = Vec.filled<f32>(44100, 0.0)
+    let collar = session.world.reactions.cloth[0].points[0]
+    session.world.reactions.cloth[0].points[3] = collar.add(math.Vec3.X)
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) > 0.002
+    session.menu.open(.Pause)
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out.view_of()[40000..44100]) < 0.00001
+    session.menu.place = .Closed
+    session.world.crew.carriers[0].boosted = true
+    sounds.actions(session, [.Jumped(0)], 0.016)
+    assert sounds.cues.walkers[0].contacts == 0
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) > 0.025
 }
 
 test "the rope only creaks under load, the reel answers a pull and one catch cannot chatter" {
@@ -202,6 +231,26 @@ test "a repeated bell recedes, a new bell speaks up, and the lamps carry sound a
     assert peak(out.view_of()[44100..88200]) > 0.01
 }
 
+test "baskets rub as they move, knock once at the stop and stay quiet at a distance" {
+    let session = sky_post.session.Session.new(false)
+    session.visit(139.0)
+    let sounds = load()
+    session.world.machines.tilts[0] = 0.08
+    sounds.actions(session, [], 0.016)
+    assert sounds.cues.hits == 0
+    session.world.machines.tilts[0] = 0.25
+    sounds.actions(session, [], 0.016)
+    assert sounds.cues.hits == 1
+    session.world.machines.tilts[0] = 1.0
+    session.world.machines.tilts[1] = -1.0
+    for _ in 0..4u64 { sounds.actions(session, [], 0.016) }
+    assert sounds.cues.hits == 2
+    session.shot.target = sky_post.level.WHEELS[0].hub
+    session.world.seconds = sky_post.level.WHEELS[0].period / sky_post.level.PADDLES.to_f32()
+    for _ in 0..4u64 { sounds.actions(session, [], 0.016) }
+    assert sounds.cues.hits == 3
+}
+
 test "a source behind the carriers follows a camera turn and narrows as it backs away" {
     let session = sky_post.session.Session.new(false)
     session.begin()
@@ -213,4 +262,22 @@ test "a source behind the carriers follows a camera turn and narrows as it backs
     assert pan(session, at) < near
     session.rig.yaw = -0.4
     assert pan(session, at) < 0.0
+}
+
+test "the lit rope and each new lamp restore the high voice until the carriers reach sunset" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    session.area = 4
+    sounds.update(session, [], 0.017)
+    assert sounds.score.wanted.area == .Hollow && sounds.score.wanted.light == 0.0
+    session.world.machines.glow = 1.0
+    sounds.update(session, [], 0.017)
+    assert sounds.score.wanted.light == 0.25
+    session.world.machines.burning[1] = 2.0
+    sounds.update(session, [], 0.017)
+    assert sounds.score.wanted.light == 0.5
+    session.area = 5
+    sounds.update(session, [], 0.017)
+    assert sounds.score.wanted.area == .Sunset && sounds.score.wanted.light == 0.0
 }
