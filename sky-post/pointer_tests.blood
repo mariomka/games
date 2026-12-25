@@ -1,0 +1,318 @@
+namespace sky_post.pointer
+
+const FRAME: f64 = 1.0 / 60.0
+
+/// A session on a window of some size, with a hand on the mouse.
+struct Desktop {
+    session: sky_post.session.Session
+    snapshot: engine.input.Snapshot
+}
+
+priv fn seated(width: u32, height: u32) -> Desktop {
+    let session = sky_post.session.Session.new(false)
+    session.menu.seen = [true; 5]
+    session.story.seen = [true; 5]
+    session.menu.can_continue = true
+    session.progress.letters = [true; 6]
+    let desktop = Desktop { session, snapshot: engine.input.Snapshot { width, height } }
+    desktop.wait()
+    desktop
+}
+
+/// One frame of the program: play, then draw the page.
+priv fn Desktop.wait(mut desktop: Desktop) {
+    let snapshot = desktop.snapshot
+    desktop.session.advance(snapshot, FRAME)
+    desktop.snapshot.mouse = engine.input.Mouse { has_moved: 0, has_pressed: 0, wheel: 0.0, ..snapshot.mouse }
+    desktop.snapshot.keys = [0, 0]
+    let icons: [u32; 14] = [1; 14]
+    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[1; 10]; 8], mount: 1, pictures: [[1; 6]; 8], logo: 1, bough: 1, fence: 1, board: 1, postcards: [1; 7], journey: 1, marks: [1; 4], icons }
+    let spots: Vec<Spot> = []
+    let _ = sky_post.words.page(sky_post.words.shown(desktop.session), art, snapshot.width.to_f32(), snapshot.height.to_f32(), mut spots)
+    desktop.session.pointer.spots = spots
+}
+
+priv fn Desktop.rect(desktop: Desktop, target: Target) -> [f32; 4] {
+    for spot in desktop.session.pointer.spots { if spot.target == target { return spot.rect } }
+    assert false
+    [0.0; 4]
+}
+
+/// Moves to a part of the width of what is drawn there.
+priv fn Desktop.move_to(mut desktop: Desktop, target: Target, across: f32) {
+    let rect = desktop.rect(target)
+    let old = desktop.snapshot.mouse
+    desktop.snapshot.mouse = engine.input.Mouse { x: rect[0] + rect[2] * across, y: rect[1] + rect[3] * 0.5, has_moved: 1, is_inside: 1, ..old }
+    desktop.wait()
+}
+
+priv fn Desktop.press(mut desktop: Desktop, is_down: u32) {
+    let old = desktop.snapshot.mouse
+    desktop.snapshot.mouse = engine.input.Mouse { pressed_x: old.x, pressed_y: old.y, has_pressed: is_down, is_down, ..old }
+    desktop.wait()
+}
+
+priv fn Desktop.click(mut desktop: Desktop, target: Target) {
+    desktop.move_to(target, 0.5)
+    desktop.press(1)
+    desktop.press(0)
+}
+
+priv fn Desktop.turn(mut desktop: Desktop, notches: f32) {
+    desktop.snapshot.mouse.wheel = notches
+    desktop.wait()
+}
+
+priv fn Desktop.tap(mut desktop: Desktop, key: u64) {
+    desktop.snapshot.keys[key / 64] = 1 << (key % 64)
+    desktop.wait()
+    desktop.wait()
+}
+
+priv fn Desktop.row_of(desktop: Desktop, item: sky_post.menu.Item) -> u64 {
+    let items = desktop.session.menu.items()
+    for n in 0..items.len() { if items[n] == item { return n } }
+    assert false
+    0
+}
+
+priv fn Desktop.open(mut desktop: Desktop, item: sky_post.menu.Item) { desktop.click(.Row(desktop.row_of(item))) }
+
+const DOWN: u64 = engine.input.RIGHT_HAND.down
+const SPACE: u64 = engine.input.LEFT_HAND.jump
+
+test "moving selects what is under the mouse and a click accepts it, in windows of every shape and on Retina" {
+    for size in [(1600u32, 900u32), (3200, 1800), (1024, 768), (900, 1200), (2560, 1080), (640, 400)] {
+        let desktop = seated(size.0, size.1)
+        for n in 0..desktop.session.menu.items().len() {
+            desktop.move_to(.Row(n), 0.9)
+            assert desktop.session.menu.row == n && desktop.session.menu.place == .Title
+        }
+        desktop.open(.Options)
+        assert desktop.session.menu.place == .Options
+        desktop.open(.Back)
+        assert desktop.session.menu.place == .Title
+    }
+}
+
+test "everything that can be clicked lies inside the window, and no two of a kind overlap" {
+    for size in [(1600u32, 900u32), (1024, 768), (900, 1200), (2560, 1080)] {
+        for place in [sky_post.menu.Place.Title, .Pause, .Options, .Controls, .Solo, .Maps, .Keepsakes, .Letters, .Album] {
+            let desktop = seated(size.0, size.1)
+            desktop.session.menu.place = place
+            desktop.wait()
+            let spots = desktop.session.pointer.spots.clone()
+            assert spots.len() > 0
+            for spot in spots {
+                assert spot.rect[0] >= 0.0 && spot.rect[1] >= 0.0
+                assert spot.rect[0] + spot.rect[2] <= size.0.to_f32() && spot.rect[1] + spot.rect[3] <= size.1.to_f32()
+                // Its middle belongs to it, or to something drawn over it in the same row.
+                let found = desktop.session.pointer.at(spot.rect[0] + spot.rect[2] * 0.5, spot.rect[1] + spot.rect[3] * 0.5)
+                assert found.is_some()
+                let is_row = spot.target is .Row(_)
+                if !is_row { assert found == .Some(spot.target) }
+            }
+        }
+    }
+}
+
+test "every page can be left with the mouse alone" {
+    for item in [sky_post.menu.Item.Solo, .Maps, .Keepsakes, .Options, .Controls] {
+        let desktop = seated(1600, 900)
+        desktop.open(item)
+        assert desktop.session.menu.place != .Title
+        if item == .Controls { desktop.click(.Back) } else { desktop.open(.Back) }
+        assert desktop.session.menu.place == .Title
+    }
+    let desktop = seated(1600, 900)
+    desktop.open(.Keepsakes)
+    for item in [sky_post.menu.Item.Letters, .Album] {
+        desktop.open(item)
+        assert desktop.session.menu.place != .Keepsakes
+        desktop.click(.Back)
+        assert desktop.session.menu.place == .Keepsakes
+    }
+}
+
+test "a mouse at rest never takes the selection back from the keyboard" {
+    let desktop = seated(1600, 900)
+    desktop.move_to(.Row(1), 0.5)
+    assert desktop.session.pointer.is_shown
+    desktop.tap(DOWN)
+    assert desktop.session.menu.row == 2 && !desktop.session.pointer.is_shown
+    for _ in 0..30u64 { desktop.wait() }
+    assert desktop.session.menu.row == 2 && !desktop.session.pointer.is_shown
+    // It takes both up again where it moves.
+    desktop.move_to(.Row(1), 0.6)
+    assert desktop.session.menu.row == 1 && desktop.session.pointer.is_shown
+    // A key held all along hides it only once.
+    desktop.snapshot.keys[DOWN / 64] = 1 << (DOWN % 64)
+    desktop.wait()
+    desktop.snapshot.keys[DOWN / 64] = 1 << (DOWN % 64)
+    desktop.move_to(.Row(3), 0.6)
+    desktop.snapshot.keys[DOWN / 64] = 1 << (DOWN % 64)
+    desktop.wait()
+    assert desktop.session.menu.row == 3 && desktop.session.pointer.is_shown
+}
+
+test "a controller hides the pointer too" {
+    let desktop = seated(1600, 900)
+    desktop.move_to(.Row(1), 0.5)
+    desktop.snapshot.pad_count = 1
+    desktop.snapshot.pads[0] = engine.input.Pad { id: 7, stick_y: -1.0 }
+    desktop.wait()
+    assert desktop.session.menu.row == 2 && !desktop.session.pointer.is_shown
+}
+
+test "a page that opens under the mouse keeps its own selection until the mouse moves" {
+    let desktop = seated(1600, 900)
+    desktop.move_to(.Row(desktop.row_of(.Options)), 0.5)
+    desktop.press(1)
+    for _ in 0..10u64 { desktop.wait() }
+    desktop.press(0)
+    assert desktop.session.menu.place == .Options && desktop.session.menu.row == 0
+    assert desktop.session.pointer.pointed.is_none()
+    // One held click is one click, also on what came under it.
+    assert desktop.session.menu.settings == sky_post.menu.Settings {}
+}
+
+test "a key pressed while the mouse moves still counts" {
+    let desktop = seated(1600, 900)
+    desktop.snapshot.keys[SPACE / 64] = 1 << (SPACE % 64)
+    desktop.move_to(.Row(desktop.row_of(.Options)), 0.5)
+    assert desktop.session.menu.place == .Options
+}
+
+test "a volume follows the mouse from silence to full, also outside its row, until the button comes up" {
+    let desktop = seated(1600, 900)
+    desktop.open(.Options)
+    let effects = desktop.row_of(.Effects)
+    desktop.move_to(.Level(effects), 0.5)
+    desktop.press(1)
+    assert desktop.session.menu.settings.effects == 5
+    desktop.move_to(.Level(effects), 0.01)
+    assert desktop.session.menu.settings.effects == 0
+    desktop.move_to(.Level(desktop.row_of(.Music)), 0.99)
+    assert desktop.session.menu.settings == sky_post.menu.Settings {}
+    assert desktop.session.menu.row == effects
+    desktop.move_to(.Level(effects), 0.3)
+    desktop.press(0)
+    assert desktop.session.menu.settings.effects == 3
+    desktop.move_to(.Level(effects), 0.8)
+    assert desktop.session.menu.settings.effects == 3
+    // Beside the dots a click only selects.
+    desktop.move_to(.Row(effects), 0.1)
+    desktop.press(1)
+    assert desktop.session.menu.settings.effects == 3
+}
+
+test "each dot sets the volume that lights it" {
+    let desktop = seated(1600, 900)
+    desktop.open(.Options)
+    let row = desktop.row_of(.Music)
+    let cells = sky_post.menu.LOUDEST + 1
+    for wanted in 0..cells {
+        desktop.move_to(.Level(row), (wanted.to_f32() + 0.5) / cells.to_f32())
+        desktop.press(1)
+        desktop.press(0)
+        assert desktop.session.menu.settings.music == wanted
+    }
+}
+
+test "both pages of maps are reached with the mouse, and pointing at a card chooses nothing" {
+    let desktop = seated(1600, 900)
+    desktop.open(.Maps)
+    let chosen = desktop.session.menu.map
+    desktop.move_to(.Map(2), 0.5)
+    assert desktop.session.menu.map == chosen && desktop.session.menu.row == 0
+    desktop.press(1)
+    desktop.press(0)
+    assert desktop.session.menu.map == 2 && desktop.session.world.route.map == sky_post.maps.ALL[2]
+    desktop.click(.MapsAfter)
+    assert desktop.session.menu.map == sky_post.maps.PER_PAGE
+    desktop.click(.MapsBefore)
+    assert desktop.session.menu.map == sky_post.maps.PER_PAGE - 1
+    desktop.turn(1.0)
+    assert desktop.session.menu.map == sky_post.maps.PER_PAGE
+    desktop.turn(1.0)
+    assert desktop.session.menu.map == sky_post.maps.PER_PAGE
+    desktop.turn(-1.0)
+    assert desktop.session.menu.map == sky_post.maps.PER_PAGE - 1
+    desktop.click(.Before(0))
+    assert desktop.session.menu.map == sky_post.maps.PER_PAGE - 2
+}
+
+test "arrows and the wheel turn the letters, and the wheel stops at both ends" {
+    let desktop = seated(1600, 900)
+    desktop.open(.Keepsakes)
+    desktop.open(.Letters)
+    desktop.session.menu.letter = 0
+    desktop.click(.LetterAfter)
+    assert desktop.session.menu.letter == 1
+    desktop.click(.LetterBefore)
+    desktop.turn(-1.0)
+    assert desktop.session.menu.letter == 0
+    // A trackpad turns by parts of a notch.
+    desktop.turn(0.6)
+    assert desktop.session.menu.letter == 0
+    desktop.turn(0.6)
+    assert desktop.session.menu.letter == 1
+    for _ in 0..20u64 { desktop.turn(1.0) }
+    assert desktop.session.menu.letter == 5
+}
+
+test "a scene is chosen by its arrows or the wheel, told with a click and left with another" {
+    let desktop = seated(1600, 900)
+    desktop.open(.Keepsakes)
+    let row = desktop.row_of(.Tale)
+    desktop.click(.After(row))
+    assert desktop.session.menu.tale == 1
+    desktop.turn(1.0)
+    assert desktop.session.menu.tale == 2
+    desktop.open(.Tale)
+    assert desktop.session.stage == .Telling && desktop.session.pointer.is_shown
+    for _ in 0..40u64 { desktop.wait() }
+    desktop.click(.Skip)
+    assert desktop.session.telling.is_none() && desktop.session.menu.place == .Keepsakes
+}
+
+test "the end of a map goes on with a click, once it may" {
+    let desktop = seated(1600, 900)
+    desktop.session.begin()
+    desktop.session.world.delivered = true
+    desktop.wait()
+    assert !desktop.session.pointer.is_shown
+    while !desktop.session.world.can_restart() { desktop.wait() }
+    desktop.wait()
+    desktop.click(.GoOn)
+    assert !desktop.session.world.delivered
+}
+
+test "the mouse does nothing in the game, and does not show" {
+    let desktop = seated(1600, 900)
+    desktop.open(.Play)
+    let quiet = seated(1600, 900)
+    quiet.session.menu.place = .Closed
+    quiet.session.begin()
+    desktop.session.begin()
+    for n in 0..120u64 {
+        let old = desktop.snapshot.mouse
+        desktop.snapshot.mouse = engine.input.Mouse { x: 10.0 * n.to_f32(), y: 450.0, pressed_x: 800.0, pressed_y: 450.0, has_moved: 1, has_pressed: 1, is_down: 1, wheel: 1.0, ..old }
+        desktop.wait()
+        quiet.wait()
+        assert !desktop.session.pointer.is_shown && !desktop.session.menu.is_open()
+    }
+    for i in 0..2u64 { assert desktop.session.world.crew.bodies[i].center == quiet.session.world.crew.bodies[i].center }
+}
+
+test "the pause opened with a key shows no pointer until it moves, and a click on it makes nobody jump" {
+    let desktop = seated(1600, 900)
+    desktop.session.begin()
+    for _ in 0..60u64 { desktop.wait() }
+    desktop.tap(engine.input.KEY_ESCAPE)
+    assert desktop.session.menu.place == .Pause && !desktop.session.pointer.is_shown
+    desktop.open(.Resume)
+    assert !desktop.session.menu.is_open() && !desktop.session.pointer.is_shown
+    for _ in 0..4u64 { desktop.wait() }
+    assert desktop.session.world.crew.bodies[0].grounded && desktop.session.world.crew.bodies[1].grounded
+}
