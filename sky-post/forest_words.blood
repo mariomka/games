@@ -2,11 +2,13 @@
 /// comes to those who have stood there for a while.
 namespace sky_post.forest
 
-const AREA_NAMES: [str; 4] = ["El suelo del bosque", "Las setas", "El tronco", "El vecindario"]
-const AREA_LINES: [str; 4] = [
+const AREA_NAMES: [str; 6] = ["El suelo del bosque", "El tronco", "Las bellotas", "La cuerda floja", "Los farolillos", "El vecindario"]
+const AREA_LINES: [str; 6] = [
     "En este bosque, o encoges o no entregas",
-    "Se pisan. No se comen",
     "Lo usa un escarabajo. Lo de compartir lo lleva regular",
+    "Caen solas. O con ayuda",
+    "No es la vuestra. Esta la ha tejido una profesional",
+    "De noche reparten los caracoles. Sin prisa",
     "Paquete para el tronco: un botón. Para ellos, una mesa",
 ]
 
@@ -19,12 +21,19 @@ pub enum Hint {
     Ring
     Follow
     Ditch
+    Hoist
     Beetle
     Loose
     Parcel
     Short
     Far
     Puff
+    Fern
+    Web
+    Spider
+    Tired
+    Bench(u64)
+    Sign(u64)
 }
 
 pub fn area_name(area: u64) -> str { AREA_NAMES[area].clone() }
@@ -53,12 +62,19 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     if world.seconds < 9.0 && last < 4.0 { return .Move }
     if hangs(world, 0) || hangs(world, 1) { return .PullUp }
     if state.puff.age > 0.0 && !state.puff.is_away() { return .Forest(.Puff) }
+    if world.machines.resting() is .Some(bench) { return .Forest(.Bench(bench)) }
     if state.sling.flight is .Some(_) { return .None }
+    if state.tired.sunk > 0.3 && last > CAPS[1].from - 0.4 { return .Forest(.Tired) }
+    for n in 0..WEBS.len() {
+        if state.catches[n].who.is_none() { continue }
+        return if WEBS[n].has_spider && state.catches[n].seconds > 1.4 { .Forest(.Spider) } else if state.catches[n].seconds > 2.0 { .Forest(.Web) } else { .None }
+    }
+    for n in 0..SIGNS.len() { if a.center.distance(SIGNS[n]) < SIGN_SEEN || b.center.distance(SIGNS[n]) < SIGN_SEEN { return .Forest(.Sign(n)) } }
     let is_patient = state.lingered > PATIENCE
     let are_split = place_of(a) != place_of(b) && a.grounded && b.grounded
     if last < BANK.from {
         if !is_patient || last < 2.0 { return .None }
-        if feet(a).y < -1.0 || feet(b).y < -1.0 { return .Forest(.Ditch) }
+        if feet(a).y < -1.0 || feet(b).y < -1.0 { return .Forest(if a.center.x.max(b.center.x) > BANK.from && are_split { .Hoist } else { .Ditch }) }
         return .Forest(if state.sling.is_set { .Ring } else if are_split { .Follow } else { .Load })
     }
     let is_on_log = last > EDGE.from && last < YARD.from && state.opened < 0.0
@@ -68,26 +84,52 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     }
     if last > YARD.from && !state.has_parcel() {
         if state.parcel.carriage is .Lost(_) { return .Forest(if state.parcel.fell_short { .Short } else { .Far }) }
-        return if state.lingered > SHORT_PATIENCE { .Forest(.Parcel) } else { .None }
+        // The first try is theirs alone.
+        let is_lost = state.parcel.returns > 0 || state.lingered > PATIENCE * 2.0
+        return if is_lost && state.lingered > 1.5 { .Forest(.Parcel) } else { .None }
     }
-    if are_split && state.lingered > SHORT_PATIENCE { return .Forest(.Follow) }
+    if are_split && state.lingered > SHORT_PATIENCE {
+        let place = if place_of(a) < place_of(b) { place_of(a) } else { place_of(b) }
+        return match way_of_second(world, place) { .Fern => .Forest(.Fern), .Fly | .Web => .Forest(.Follow), .Haul => .Forest(.Hoist), _ => .None }
+    }
     if is_patient && last < PORCH.from { .Forest(if state.sling.is_set { .Ring } else { .Load }) } else { .None }
 }
 
 priv fn hangs(world: sky_post.world.World, i: u64) -> bool { world.crew.carriers[i].hanging && world.crew.bodies[i].velocity.length() < sky_post.tuning.DANGLE_SPEED }
+
+/// What both think on each bench, in the order of `BENCHES`.
+const BENCH_WORDS: [str; 2] = [
+    "Una brizna de hierba. De cerca impone. ¿Y si nos la quedamos de paraguas?",
+    "Mira, una hormiga con prisa. Será de correos",
+]
+/// The signs in the order of `SIGNS`.
+const SIGN_WORDS: [str; 5] = [
+    "«Las setas: se pisan. No se comen.»",
+    "«Helecho plegable. Quien lo abre no pasa. Quien pasa da las gracias.»",
+    "«Expedición de bultos. Rodando se entrega antes.»",
+    "«Hormigas, S. L. Déjenlo aquí, que ya lo subimos nosotras.»",
+    "«Telaraña habitada. Aforo: una persona, y un ratito.»",
+]
 
 pub fn Hint.text(hint: Hint, climb: str, brace: str) -> str {
     match hint {
         .Load => "Plantaos los dos  $brace  y tensad  $climb . Quien suelte  $brace  sale volando"
         .Ring => "El aro es donde caeréis. Más tensión, más lejos"
         .Follow => "Falta uno. Otra vez: plantaos  $brace , tensad  $climb  y que suelte el de atrás"
-        .Ditch => "Por la izquierda se sube. O que os recojan con la cuerda"
+        .Ditch => "Por la izquierda se sube"
+        .Hoist => "De un salto no llega nadie. Que quien esté arriba se plante  $brace  y recoja  $climb"
         .Beetle => "Cada uno a una repisa del tronco, con la cuerda tensa cuando vuelva el bicho"
         .Loose => "Con poca tensión os lleva de paseo. Plantaos  $brace  y tensad  $climb  bien"
         .Parcel => "Plantaos  $brace  uno a cada lado del camino, y tensad  $climb  antes de que llegue"
         .Short => "Devuelto al remitente. Le ha faltado tensión"
         .Far => "Devuelto al remitente. Os habéis pasado de tensión"
-        .Puff => "Es un pedo de lobo. Cuando revienta, revienta. ¡Volando!"
+        .Puff => "Es un pedo de lobo. Cuando reviente, quien siga encima sale por los aires"
+        .Fern => "El helecho se desenrolla si alguien se planta  $brace  en su raíz. Y no lo suelta"
+        .Web => "Bien pegado. Que pase el otro por encima: plantaos  $brace  y tensad  $climb"
+        .Spider => "Viene la dueña. ¡Que pase el otro antes de que llegue!"
+        .Tired => "Con dos encima, esta seta se cansa. ¡Arriba!"
+        .Bench(n) => BENCH_WORDS[n]
+        .Sign(n) => SIGN_WORDS[n]
     }
 }
 
@@ -97,11 +139,18 @@ pub fn Hint.solo_text(hint: Hint, climb: str, brace: str, other: str) -> str {
         .Ring => "El aro es donde caerás. Más tensión, más lejos"
         .Follow => "Falta $other. Plántate  $brace  y tensa  $climb . Cuando dejes de tensar, vendrá volando"
         .Ditch => "Por la izquierda se sube"
+        .Hoist => "Que quien esté arriba se plante  $brace , y a subir por la cuerda  $climb"
         .Beetle => "Ponte en una repisa del tronco y $other irá a la otra. Cuerda tensa cuando vuelva el bicho"
         .Loose => "Con poca tensión os lleva de paseo. Plántate  $brace  y tensa  $climb  bien"
         .Parcel => "Plántate  $brace  a un lado del camino y tensa  $climb  antes de que llegue"
         .Short => "Devuelto al remitente. Le ha faltado tensión"
         .Far => "Devuelto al remitente. Te has pasado de tensión"
-        .Puff => "Es un pedo de lobo. Cuando revienta, revienta. ¡Volando!"
+        .Puff => "Es un pedo de lobo. Cuando reviente, quien siga encima sale por los aires"
+        .Fern => "El helecho se desenrolla si alguien se planta  $brace  en su raíz. Y no lo suelta"
+        .Web => "Bien pegado. Quien se quede atrás pasa por encima: $brace  y  $climb"
+        .Spider => "Viene la dueña. ¡Deprisa, por encima!"
+        .Tired => "Con dos encima, esta seta se cansa. ¡Arriba!"
+        .Bench(n) => BENCH_WORDS[n]
+        .Sign(n) => SIGN_WORDS[n]
     }
 }

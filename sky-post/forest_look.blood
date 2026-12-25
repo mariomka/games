@@ -9,11 +9,13 @@ const ROWS: [(f32, f32, f32, math.Vec3); 4] = [
     (-38.0, 13.0, 3.6, math.Vec3 { x: 0.74, y: 1.02, z: 0.68 }), (-56.0, 14.0, 4.4, math.Vec3 { x: 0.90, y: 1.20, z: 0.76 }),
 ]
 const FROM: f32 = -44.0
-const TO: f32 = 186.0
+const TO: f32 = 200.0
+/// Trunks that ledges and boughs grow from: where, and how thick.
+const HOSTS: [(math.Vec3, f32); 2] = [(math.Vec3 { x: 126.6, y: 0.0, z: -11.0 }, 7.0), (math.Vec3 { x: 148.0, y: 0.0, z: -13.4 }, 4.8)]
 /// The trunk where the neighbours live, behind their porch.
-const HOME: math.Vec3 = math.Vec3 { x: 127.0, y: 0.0, z: -11.4 }
+const HOME: math.Vec3 = math.Vec3 { x: 174.0, y: 0.0, z: -13.0 }
 const HOME_WIDE: f32 = 7.6
-const ENTRANCE: math.Vec3 = math.Vec3 { x: 127.9, y: 6.0, z: -3.35 }
+const ENTRANCE: math.Vec3 = math.Vec3 { x: 175.0, y: 8.2, z: -4.9 }
 const TURNED: f32 = 1.5707964
 
 pub fn look(x: f32) -> engine.look.Look {
@@ -53,6 +55,8 @@ pub struct Kit {
     puff: u32
     ring: u32
     dot: u32
+    cap: u32
+    gear: Rigging
 }
 
 priv fn put(at: math.Vec3, yaw: f32, size: f32, tint: math.Vec3, group: u64) -> engine.render.Instance {
@@ -65,22 +69,26 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     let blocks = route().blocks
     let group: u64 = 40
     // Moss on rock, down into the haze.
-    for land in [(MEADOW, 0u64), (DITCH, 1), (STEP, 2), (BANK, 3), (EDGE, 4), (YARD, 5)] {
+    for land in [(MEADOW, 0u64), (DITCH, 1), (STEP, 2), (BANK, 3), (EDGE, 4), (YARD, 5), (GROVE, 6)] {
         let box = land.0.box()
         let deep = math.Aabb.new(v(box.min.x, box.max.y - ROOTS, box.min.z), box.max)
         ground[0].lay(deep, 1, 60 + land.1, true, 0.0, paint, group)?
-        group = sky_post.scenery.sow(mut ground, box, plants, 1, 80 + land.1 * 7, group + 2, blocks, land.0.wide > 3.0 && land.1 != 1) + 1
+        undergrowth(mut ground[0], land.0, plants, paint, 80 + land.1 * 7, land.1 != 1, blocks)
+        group += 3
     }
+    let caps: Vec<u32> = []
     for n in 0..2u64 {
         let cap = CAPS[n]
-        let mesh = engine.Host.upload(mushroom(math.Vec2.new((cap.to - cap.from) * 0.5, cap.wide), RED, CREAM, ROOTS, 3 + n))?
-        ground[0].add(mesh, put(v(middle(cap), cap.top, cap.z), 0.0, 1.0, math.Vec3.ONE, group), true)
+        caps.push(engine.Host.upload(mushroom(math.Vec2.new((cap.to - cap.from) * 0.5, cap.wide), RED, CREAM, ROOTS, 3 + n))?)
+        // The second one gives way, so it is drawn with everything that moves.
+        if n == 0 { ground[0].add(caps[0], put(v(middle(cap), cap.top, cap.z), 0.0, 1.0, math.Vec3.ONE, group), true) }
         let shelf = SHELVES[n]
         let bracket = engine.Host.upload(mushroom(math.Vec2.new((shelf.to - shelf.from) * 0.5, shelf.wide + 0.1), ORANGE, CREAM.lerp(ORANGE, 0.5), 0.0, 9 + n))?
         ground[0].add(bracket, put(v(middle(shelf), shelf.top, shelf.z), 0.0, 1.0, math.Vec3.ONE, group + 1), true)
         group += 2
     }
-    let long = LOG.to - LOG.from + 0.9
+    // Both its ends lie inside the banks, a finger above their moss.
+    let long = LOG.to - LOG.from - 0.1
     let fallen = engine.Host.upload(log(long, LOG.wide))?
     ground[0].add(fallen, put(v(middle(LOG), LOG.top, 0.0), 0.0, 1.0, math.Vec3.ONE, group).painted(paint.wood).made_of(engine.render.WORN, 0.0, 0.0), true)
     let porch = engine.Host.upload(mushroom(math.Vec2.new((PORCH.to - PORCH.from) * 0.5 + 0.2, PORCH.wide), ORANGE.lerp(BARK_LIGHT, 0.35), CREAM.lerp(ORANGE, 0.4), 0.0, 21))?
@@ -91,15 +99,26 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     for i in 0..2u64 { ground[0].add(mark, put(MARKS[i], 0.0, 0.62, sky_post.actor.coat(i), group + 3 + i), false) }
     let chute = engine.Host.upload(slide())?
     ground[0].add(chute, put(math.Vec3.ZERO, 0.0, 1.0, math.Vec3.ONE, group + 5), true)
-    let stand = engine.Host.upload(cup())?
-    ground[0].add(stand, put(v(TABLE.x, PORCH.top, TABLE.z), 0.0, 1.05, math.Vec3.ONE, group + 6), true)
+    let ledge = engine.Host.upload(mushroom(math.Vec2.new((LEDGE.to - LEDGE.from) * 0.5 + 0.1, LEDGE.wide), ORANGE, CREAM.lerp(ORANGE, 0.5), 0.0, 27))?
+    ground[0].add(ledge, put(v(middle(LEDGE), LEDGE.top, LEDGE.z), 0.0, 1.0, math.Vec3.ONE, group + 6), true)
     group += 7
+    for n in 0..HOSTS.len() {
+        let host = engine.Host.upload(trunk(HOSTS[n].1, -ROOTS, 46.0, 14 + n))?
+        ground[0].add(host, put(HOSTS[n].0, 0.7 * n.to_f32(), 1.0, math.Vec3.ONE, group).painted(paint.wood).made_of(engine.render.WORN, 0.0, 0.0), true)
+        group += 1
+    }
+    // What the webs hang in.
+    for line in [
+        [v(145.0, 12.0, -11.0), v(142.0, 13.6, -7.0), v(138.0, 13.4, -3.6), v(134.2, 12.8, -2.4)], [v(145.0, 2.6, -11.0), v(142.0, 4.0, -7.0), v(138.0, 5.0, -3.6), v(134.2, 5.6, -2.4)],
+        [v(150.6, 12.6, -11.0), v(153.4, 14.2, -6.6), v(158.2, 14.6, -3.0), v(162.0, 14.0, -1.6)], [v(150.6, 3.4, -11.0), v(153.4, 5.0, -6.6), v(158.2, 6.0, -3.0), v(161.4, 6.5, -1.6)],
+    ] {
+        ground[0].add(engine.Host.upload(bough(line, 0.52))?, put(math.Vec3.ZERO, 0.0, 1.0, math.Vec3.ONE, group), true)
+        group += 1
+    }
 
     // The neighbours' trunk, and the root that ends the way.
     let home = engine.Host.upload(trunk(HOME_WIDE, -ROOTS, 46.0, 4))?
     ground[0].add(home, put(HOME, 0.4, 1.0, math.Vec3.ONE, group).painted(paint.wood).made_of(engine.render.WORN, 0.0, 0.0), true)
-    let buttress = engine.Host.upload(trunk(4.4, -ROOTS, 46.0, 8))?
-    ground[0].add(buttress, put(v(TRUNK + 4.2, 0.0, 0.0), 1.0, 1.0, math.Vec3.ONE, group + 1).painted(paint.wood).made_of(engine.render.WORN, 0.0, 0.0), true)
     group += 2
     let pile = deep_forest(plants, paint, group)?
     let puff = engine.Host.upload(mushroom(math.Vec2.new((PUFF.to - PUFF.from) * 0.5, PUFF.wide), v(1.0, 0.86, 0.60), CREAM, ROOTS, 33))?
@@ -111,7 +130,33 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         door: engine.Host.upload(made.0)?, glass: engine.Host.upload(made.1)?,
         shell: engine.Host.upload(beetle_shell())?, leg: engine.Host.upload(beetle_leg())?,
         cone: engine.Host.upload(cone(CONE.extents().scale(0.5)))?, button: engine.Host.upload(button())?,
-        puff, ring: mark, dot: engine.Host.upload(dot.mesh)?,
+        puff, ring: mark, dot: engine.Host.upload(dot.mesh)?, cap: caps[1], gear: load_gear()?,
+    }
+}
+
+/// Grass, a few flowers and ferns on one piece of ground. Less than the islands have, because here
+/// a whole forest stands behind it.
+priv fn undergrowth(mut pile: sky_post.scenery.Pile, land: Perch, plants: sky_post.scenery.Plants, paint: sky_post.picture.Paint, seed: u64, has_way: bool, blocks: [sky_post.level.Block]) {
+    let turf = sky_post.terrain.palette(1).turf
+    let long = land.to - land.from
+    let count = (long * land.wide * 2.0 * 3.4).to_u64()
+    for n in 0..count {
+        let x = land.from + 0.2 + engine.shape.chance(seed * 7919 + n * 2) * (long - 0.4)
+        let side = engine.shape.chance(seed * 6007 + n * 3) * 2.0 - 1.0
+        let z = land.z + side * (land.wide - 0.15)
+        if sky_post.props.is_built_over(x, z, land.top, blocks) || (has_way && side.abs() * land.wide < 1.3) { continue }
+        let luck = engine.shape.chance(n * 11 + seed)
+        let is_edge = side.abs() * land.wide > land.wide - 0.9
+        let is_tall = side < 0.0 && is_edge && luck > 0.3
+        let size = 0.95 + luck * 0.6
+        let at = v(x, land.top - 0.03, z)
+        let blade = engine.render.Instance.at(at, math.Quat.from_rotation_y(luck * 6.28), math.Vec3.splat(size), turf, engine.render.NO_OUTLINE)
+        pile.add(if is_tall { plants.tall_tuft } else { plants.tuft }, blade.made_of(engine.render.BLADES, 1.0, x * 1.7 + z).painted(paint.blades), false)
+        if n % 9 != 0 { continue }
+        let picture = if n % 2 == 0 { paint.herbs[if luck > 0.5 { 0 } else { 1 }] } else { paint.flowers[[5u64, 3, 4, 0][(n / 9) % 4]] }
+        let back = v(x, land.top - 0.03, land.z - (land.wide - 0.3 - luck * 0.8))
+        if sky_post.props.is_built_over(back.x, back.z, land.top, blocks) { continue }
+        pile.add(plants.flower, engine.render.Instance.at(back, math.Quat.from_rotation_y((luck - 0.5) * 0.9), math.Vec3.splat(1.3 + luck), v(0.98, 1.0, 0.88), engine.render.NO_OUTLINE).made_of(engine.render.BLADES, 0.5, x).painted(picture), false)
     }
 }
 
@@ -131,7 +176,7 @@ priv fn deep_forest(plants: sky_post.scenery.Plants, paint: sky_post.picture.Pai
         for n in 0..count {
             let luck = engine.shape.chance(n * 37 + r * 101)
             let x = FROM + (n.to_f32() + 0.5 + (luck - 0.5) * 0.7) * row.1
-            let is_home = r < 2 && (x - HOME.x).abs() < HOME_WIDE + 6.0
+            let is_home = r < 2 && ((x - HOME.x).abs() < HOME_WIDE + 6.0 || is_by_host(x, 5.0))
             if is_home { continue }
             let girth = row.2 * (0.75 + 0.55 * engine.shape.chance(n * 11 + r))
             let z = row.0 + (luck - 0.5) * 3.0
@@ -162,7 +207,7 @@ priv fn deep_forest(plants: sky_post.scenery.Plants, paint: sky_post.picture.Pai
         let luck = engine.shape.chance(n * 91 + 5)
         let x = FROM + (n.to_f32() + luck) * 6.5
         let z = -8.6 - 3.4 * engine.shape.chance(n * 17)
-        if (x - HOME.x).abs() < HOME_WIDE + 2.0 { continue }
+        if (x - HOME.x).abs() < HOME_WIDE + 2.0 || is_by_host(x, 1.5) { continue }
         let y = path_height(x) - 3.4 - 2.4 * luck
         let wide = 2.7 + luck
         pile.lay(math.Aabb.new(v(x - wide, y - ROOTS, z - 2.2), v(x + wide, y, z + 1.6)), 1, 300 + n, true, 0.0, paint, group)?
@@ -183,6 +228,11 @@ priv fn deep_forest(plants: sky_post.scenery.Plants, paint: sky_post.picture.Pai
     pile
 }
 
+priv fn is_by_host(x: f32, room: f32) -> bool {
+    for host in HOSTS { if (x - host.0.x).abs() < host.1 + room { return true } }
+    false
+}
+
 pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, group: u64) -> u64 {
     let world = session.world
     let time = session.clock_seconds
@@ -196,8 +246,13 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     kit.draw_cone(mut scene, world.forest, next + 3)
     kit.draw_parcel(mut scene, world.forest.parcel, next + 4)
     kit.draw_puff(mut scene, world.forest.puff, time, next + 5)
+    let cap = CAPS[1]
+    let worry = (world.forest.tired.sunk / CAP_DEEP).clamp(0.0, 1.0)
+    let tilt = if world.forest.tired.is_tipped { 0.5 } else { 0.03 * worry * (time * 9.0).sin() }
+    scene.add(kit.cap, engine.render.Instance.at(v(middle(cap), world.forest.tired.top(), cap.z), math.Quat.from_rotation_z(-tilt), math.Vec3.ONE, math.Vec3.ONE, next + 6))
+    show_rigging(kit.gear, mut scene, world, kit.dot, time, next + 7)
     kit.draw_ways(mut scene, world, time)
-    next + 6
+    next + 11
 }
 
 priv fn Kit.draw_beetle(kit: Kit, mut scene: engine.render.Scene, beetle: Beetle, time: f32, group: u64) {
@@ -273,18 +328,40 @@ priv fn Kit.draw_ways(kit: Kit, mut scene: engine.render.Scene, world: sky_post.
     if is_across_track(world.crew) && !world.forest.has_parcel() {
         let place = crossing(world.crew, TRACK_WIDE) ?? math.Vec3.ZERO
         let from = v(place.x - BUTTON_RADIUS * 0.6, YARD.top + BUTTON_RADIUS, 0.0)
-        kit.draw_way(mut scene, sky_post.sling.traced(from, parcel_throw(world.crew, sling.load), BUTTON_RADIUS * 0.5, world.solids), CREAM, 1.0, time)
+        kit.draw_way(mut scene, sky_post.sling.traced(from, parcel_throw(world.crew, sling.load), BUTTON_RADIUS * 0.5, world.solids), CREAM, 1.0, SHORT_ARC, time)
         return
     }
     let is_across_log = world.forest.opened < 0.0 && crossing(world.crew, LOG.wide).is_some() && world.crew.bodies[0].center.x > LOG.from
     if is_across_log { return }
-    for i in 0..2u64 { kit.draw_way(mut scene, sky_post.sling.traced(world.crew.bodies[i].center, sling.aim(world.crew, i), HALF, world.solids), sky_post.actor.coat(i), 0.62, time) }
+    let points = arc_at(world)
+    for i in 0..2u64 {
+        let way = sky_post.sling.traced(world.crew.bodies[i].center, sling.aim(world.crew, i), HALF, world.solids)
+        if web_met(world.forest, world.crew.bodies[i].center, sling.aim(world.crew, i)) is .Some(place) {
+            kit.draw_way(mut scene, (way.0, .None), sky_post.actor.coat(i), 0.62, points, time)
+            // On a web the ring stands up.
+            let turn = math.Quat.from_rotation_y(WEB_TURN - TURNED * 0.5).mul(math.Quat.from_rotation_x(TURNED))
+            scene.add_unshaded(kit.ring, engine.render.Instance.at(place.add(v(0.0, 0.0, 0.12)), turn, v(0.62, 1.4, 0.62), sky_post.actor.coat(i), engine.render.NO_OUTLINE).glowing(0.45))
+            continue
+        }
+        kit.draw_way(mut scene, way, sky_post.actor.coat(i), 0.62, points, time)
+    }
 }
 
-priv fn Kit.draw_way(kit: Kit, mut scene: engine.render.Scene, way: (Vec<math.Vec3>, Option<math.Vec3>), color: math.Vec3, size: f32, time: f32) {
-    // Only as far down as somebody can see it matter.
+/// How much of the way of a throw shows: all of it at first, then only its start, and in the end none.
+const WHOLE_ARC: u64 = 24
+const SHORT_ARC: u64 = 6
+const ARC_SHORTENS: f32 = 64.0
+const ARC_ENDS: f32 = 160.0
+
+priv fn arc_at(world: sky_post.world.World) -> u64 {
+    let x = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+    if x < ARC_SHORTENS { WHOLE_ARC } else if x < ARC_ENDS { SHORT_ARC } else { 0 }
+}
+
+priv fn Kit.draw_way(kit: Kit, mut scene: engine.render.Scene, way: (Vec<math.Vec3>, Option<math.Vec3>), color: math.Vec3, size: f32, points: u64, time: f32) {
+    // Only as far as the map still helps, and as somebody can see it matter.
     for n in 1..way.0.len() {
-        if way.1.is_none() && n > 24 { break }
+        if n > points && (way.1.is_none() || points < WHOLE_ARC) { break }
         let fade = 1.0 - 0.45 * n.to_f32() / way.0.len().to_f32()
         scene.add_unshaded(kit.dot, engine.render.Instance.at(way.0[n], math.Quat.IDENTITY, math.Vec3.splat(0.11 * fade), color, engine.render.NO_OUTLINE).glowing(0.35))
     }
