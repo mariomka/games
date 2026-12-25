@@ -88,8 +88,10 @@ typedef struct Frame {
     blood_f32x4 grade_light;
     blood_f32x4 curtain;
     blood_f32x4 curtain_color;
+    blood_f32x4 lamps[8];
+    blood_f32x4 lamp_color;
 } Frame;
-_Static_assert(sizeof(Frame) == 560, "Frame: size");
+_Static_assert(sizeof(Frame) == 704, "Frame: size");
 _Static_assert(_Alignof(Frame) == 16, "Frame: align");
 _Static_assert(offsetof(Frame, view_projection) == 0, "Frame.view_projection: offset");
 _Static_assert(offsetof(Frame, sun_projection) == 64, "Frame.sun_projection: offset");
@@ -119,6 +121,8 @@ _Static_assert(offsetof(Frame, grade_dark) == 496, "Frame.grade_dark: offset");
 _Static_assert(offsetof(Frame, grade_light) == 512, "Frame.grade_light: offset");
 _Static_assert(offsetof(Frame, curtain) == 528, "Frame.curtain: offset");
 _Static_assert(offsetof(Frame, curtain_color) == 544, "Frame.curtain_color: offset");
+_Static_assert(offsetof(Frame, lamps) == 560, "Frame.lamps: offset");
+_Static_assert(offsetof(Frame, lamp_color) == 688, "Frame.lamp_color: offset");
 
 typedef struct Instance {
     blood_f32x4 placement;
