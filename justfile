@@ -36,5 +36,6 @@ run *args: build
 
 # Rewrite engine/mac/types.h after changing a struct shared with C
 types:
+    mkdir -p build
     blood run engine.gen.main > build/types.h
     mv build/types.h engine/mac/types.h

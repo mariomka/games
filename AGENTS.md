@@ -18,6 +18,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 
 ## Rules
 
+- Work directly on `main` and push after each green commit. No branches, no PRs, never force-push.
 - `engine/mac/host.m` is the only non-Blood code. It opens the window, draws buffers and reads devices. Decisions belong in Blood.
 - C and Metal struct layouts come from the Blood structs. After changing one that crosses over, run `just types`; a test fails if you forget.
 - `physics`, `camera`, `input`, `clock`, `mesh` and a game's world are pure, so test them without a window.
