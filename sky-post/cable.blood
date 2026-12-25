@@ -23,6 +23,9 @@ const CRUISE: f32 = 5.0
 const LEAN: f32 = 1.3
 const HEAVY: f32 = 1.6
 const PICK_UP: f32 = 4.5
+/// The same for a while after a bump, while they dangle and gather themselves.
+const DAZED_PICK_UP: f32 = 2.4
+const DAZED_SECONDS: f32 = 1.6
 
 /// Reaching the cable: this far below it with the waist, and this far to each side.
 const REACH_DOWN: f32 = 3.0
@@ -41,10 +44,11 @@ const SKATE: f32 = 0.38
 const RAMP: f32 = 0.75
 /// How fast it takes them up, in metres per second.
 const SKATE_SPEED: f32 = 7.0
-const RECOIL: f32 = 2.3
-/// Each bump helps the balance the right way this much, so nobody can stay stuck behind one.
-const HELP: f32 = 0.34
-const HELP_SECONDS: f32 = 2.6
+const RECOIL: f32 = 3.6
+/// The first bump is theirs to learn from. Each further one against the same obstacle helps the balance
+/// the right way this much more, so nobody can stay stuck behind it.
+const HELP: f32 = 0.5
+const HELP_SECONDS: f32 = 5.0
 
 /// Both holding jump this long let go.
 const LET_GO_SECONDS: f32 = 0.7
@@ -72,6 +76,8 @@ pub struct Obstacle {
     /// The carrier in its way.
     pub lane: u64
     pub top: f32
+    /// How often they have run into it.
+    pub misses: u64 = 0
 }
 
 @derive(Copy)
@@ -81,6 +87,7 @@ struct Flight { from: math.Vec3, to: math.Vec3, seconds: f32 = 0.0 }
 @derive(Copy, Eq)
 pub enum News {
     Nothing
+    /// Into this one of the obstacles.
     Bumped(u64)
     Leapt
     Caught
@@ -229,7 +236,8 @@ pub fn Ride.step(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], intents
     // It runs out gently where the next cable is a leap away.
     let goal = if cable.leads_on { wanted.min((left * 3.2).max(0.0)) } else { wanted }
     let before = ride.speed
-    ride.speed += (goal - ride.speed).clamp(-14.0 * dt, PICK_UP * dt)
+    let is_dazed = ride.since_bump < DAZED_SECONDS
+    ride.speed += (goal - ride.speed).clamp(-14.0 * dt, (if is_dazed { DAZED_PICK_UP } else { PICK_UP }) * dt)
     ride.at = (ride.at + ride.speed * dt).max(0.0)
     let news = ride.meet(cables, obstacles, dt)
     ride.swing((ride.speed - before) / dt, dt)
@@ -281,7 +289,8 @@ priv fn Obstacle.floor(obstacle: Obstacle, x: f32) -> Option<f32> {
 /// Skates over what is only just too high, and bounces softly off the rest.
 priv fn Ride.meet(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], dt: f32) -> News {
     let room = ride.room(cables).max(0.05)
-    for obstacle in obstacles {
+    for n in 0..obstacles.len() {
+        let obstacle = obstacles[n]
         let i = obstacle.lane
         let place = ride.places(cables)[i]
         let .Some(floor) = obstacle.floor(place.x) else { continue }
@@ -296,9 +305,9 @@ priv fn Ride.meet(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], dt: f3
         if ride.speed <= 0.0 { continue }
         ride.speed = -RECOIL
         ride.at = (ride.at - RECOIL * dt).max(0.0)
-        ride.help += up * HELP
+        ride.help = up * HELP * obstacle.misses.to_f32()
         ride.since_bump = 0.0
-        return .Bumped(i)
+        return .Bumped(n)
     }
     .Nothing
 }
@@ -318,17 +327,22 @@ priv fn Ride.fly(mut ride: Ride, cables: [Cable], old: Flight, dt: f32) -> News 
     .Caught
 }
 
-/// Which way the balance should go for what comes next, 1 or -1, once it is this many seconds away.
-/// 0 when nothing does.
-pub fn Ride.wanted(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f32) -> f32 {
-    if ride.is_flying() { return 0.0 }
+/// The next obstacle in anybody's way, once it is this many seconds away.
+pub fn Ride.ahead(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f32) -> Option<Obstacle> {
+    if ride.is_flying() { return .None }
     let hook = ride.hook(cables).x
     for obstacle in obstacles {
         let x = hook + AHEAD[obstacle.lane]
         let is_ahead = x - RADIUS < obstacle.to && obstacle.from - x < seconds * CRUISE
-        if is_ahead { return if obstacle.lane == 0 { -1.0 } else { 1.0 } }
+        if is_ahead { return .Some(obstacle) }
     }
-    0.0
+    .None
+}
+
+/// Which way the balance should go for what comes next, 1 or -1, or 0 when nothing does.
+pub fn Ride.wanted(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f32) -> f32 {
+    let .Some(obstacle) = ride.ahead(cables, obstacles, seconds) else { return 0.0 }
+    if obstacle.lane == 0 { -1.0 } else { 1.0 }
 }
 
 /// What the carrier in `seat` presses to send the balance that way.
