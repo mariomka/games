@@ -1,0 +1,233 @@
+/// The title menu, the pause and the pages behind them. Pure: buttons in, orders out.
+namespace sky_post.menu
+
+/// Steps of a volume, from silent to full.
+pub const LOUDEST: u64 = 10
+
+/// What is open.
+@derive(Copy, Eq)
+pub enum Place {
+    Closed
+    Title
+    Pause
+    Options
+    Controls
+    /// One letter at a time.
+    Letters
+    Album
+}
+
+@derive(Copy, Eq)
+pub enum Item {
+    Play
+    Continue
+    Resume
+    Options
+    Controls
+    Letters
+    Album
+    ToTitle
+    Quit
+    Music
+    Effects
+    FullScreen
+    Back
+}
+
+/// What the game must do.
+@derive(Copy, Eq)
+pub enum Order {
+    Play
+    Continue
+    Resume
+    ToTitle
+    Quit
+    FullScreen
+}
+
+@derive(Copy, Eq)
+pub struct Settings {
+    pub music: u64 = LOUDEST
+    pub effects: u64 = LOUDEST
+}
+
+/// The menu buttons of all players together, held or not.
+@derive(Copy, Eq)
+pub struct Buttons {
+    pub up: bool = false
+    pub down: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub accept: bool = false
+    pub back: bool = false
+    pub pause: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Menu {
+    pub place: Place = .Title
+    /// Where the pages lead back to.
+    pub root: Place = .Title
+    pub row: u64 = 0
+    /// The letter on show.
+    pub letter: u64 = 0
+    pub settings: Settings = Settings {}
+    /// Whether there is a game to go on with.
+    pub can_continue: bool = false
+    held: Buttons = Buttons {}
+}
+
+pub fn Menu.items(menu: Menu) -> Vec<Item> {
+    match menu.place {
+        .Title => if menu.can_continue { [.Continue, .Play, .Letters, .Album, .Options, .Controls, .Quit] } else { [.Play, .Options, .Controls, .Quit] }
+        .Pause => [.Resume, .Letters, .Album, .Options, .Controls, .ToTitle]
+        .Options => [.Music, .Effects, .FullScreen, .Back]
+        _ => []
+    }
+}
+
+pub fn Menu.is_open(menu: Menu) -> bool { menu.place != .Closed }
+
+pub fn Menu.open(mut menu: Menu, root: Place) {
+    menu.place = root
+    menu.root = root
+    menu.row = 0
+}
+
+/// The menu without what is pressed, so it changes only when it looks different.
+pub fn Menu.at_rest(menu: Menu) -> Menu { Menu { held: Buttons {}, ..menu } }
+
+/// Reads every keyboard half and controller as one.
+pub fn read(snapshot: engine.input.Snapshot) -> Buttons {
+    let buttons = Buttons {}
+    for keys in [engine.input.LEFT_HAND, engine.input.RIGHT_HAND] {
+        buttons.up = buttons.up || snapshot.is_down(keys.up)
+        buttons.down = buttons.down || snapshot.is_down(keys.down)
+        buttons.left = buttons.left || snapshot.is_down(keys.left)
+        buttons.right = buttons.right || snapshot.is_down(keys.right)
+        buttons.accept = buttons.accept || snapshot.is_down(keys.jump)
+    }
+    let is_escape = snapshot.is_down(engine.input.KEY_ESCAPE)
+    buttons.back = is_escape
+    buttons.pause = is_escape
+    for p in 0..snapshot.pad_count.to_u64() {
+        let pad = snapshot.pads[p]
+        buttons.up = buttons.up || pad.stick_y > 0.55
+        buttons.down = buttons.down || pad.stick_y < -0.55
+        buttons.left = buttons.left || pad.stick_x < -0.55
+        buttons.right = buttons.right || pad.stick_x > 0.55
+        buttons.accept = buttons.accept || (pad.buttons & engine.input.PAD_A) != 0
+        buttons.back = buttons.back || (pad.buttons & engine.input.PAD_B) != 0
+        buttons.pause = buttons.pause || (pad.buttons & engine.input.PAD_MENU) != 0
+    }
+    buttons
+}
+
+/// One frame of the menu. Only new presses count.
+pub fn Menu.update(mut menu: Menu, now: Buttons) -> Option<Order> {
+    let old = menu.held
+    menu.held = now
+    let accept = now.accept && !old.accept
+    let back = now.back && !old.back
+    let pause = now.pause && !old.pause
+    let left = now.left && !old.left
+    let right = now.right && !old.right
+    if menu.place == .Closed {
+        if pause { menu.open(.Pause) }
+        return .None
+    }
+    let is_leaving = menu.place == .Pause && (back || pause)
+    if is_leaving {
+        menu.place = .Closed
+        return .Some(.Resume)
+    }
+    let items = menu.items()
+    let is_leaving_title = menu.place == .Title && (back || pause)
+    if is_leaving_title {
+        let last = items.len() - 1
+        if menu.row == last { return .Some(.Quit) }
+        menu.row = last
+        return .None
+    }
+    let is_page = menu.place != .Title && menu.place != .Pause
+    if is_page && (back || pause) {
+        menu.leave()
+        return .None
+    }
+    if menu.place == .Letters {
+        let last = sky_post.level.AREAS - 1
+        if right || accept { menu.letter = if menu.letter == last { 0 } else { menu.letter + 1 } }
+        if left { menu.letter = if menu.letter == 0 { last } else { menu.letter - 1 } }
+        return .None
+    }
+    if items.len() == 0 {
+        if accept { menu.leave() }
+        return .None
+    }
+    if now.down && !old.down { menu.row = (menu.row + 1) % items.len() }
+    if now.up && !old.up { menu.row = (menu.row + items.len() - 1) % items.len() }
+    let item = items[menu.row]
+    match item {
+        .Music => menu.settings.music = turned(menu.settings.music, left, right || accept)
+        .Effects => menu.settings.effects = turned(menu.settings.effects, left, right || accept)
+        .FullScreen => if left || right || accept { return .Some(.FullScreen) }
+        _ => if accept { return menu.choose(item) }
+    }
+    .None
+}
+
+/// Goes back to the menu a page came from, on the row that led there.
+priv fn Menu.leave(mut menu: Menu) {
+    let wanted: Item = match menu.place {
+        .Options => .Options
+        .Controls => .Controls
+        .Letters => .Letters
+        _ => .Album
+    }
+    let root = menu.root
+    menu.open(root)
+    let items = menu.items()
+    for n in 0..items.len() { if items[n] == wanted { menu.row = n } }
+}
+
+priv fn Menu.choose(mut menu: Menu, item: Item) -> Option<Order> {
+    let page: Option<Place> = match item {
+        .Options => .Some(.Options)
+        .Controls => .Some(.Controls)
+        .Letters => .Some(.Letters)
+        .Album => .Some(.Album)
+        _ => .None
+    }
+    if page is .Some(place) {
+        menu.place = place
+        menu.row = 0
+        return .None
+    }
+    match item {
+        .Back => {
+            menu.leave()
+            .None
+        }
+        .ToTitle => .Some(.ToTitle)
+        .Quit => .Some(.Quit)
+        .Play => {
+            menu.place = .Closed
+            .Some(.Play)
+        }
+        .Continue => {
+            menu.place = .Closed
+            .Some(.Continue)
+        }
+        _ => {
+            menu.place = .Closed
+            .Some(.Resume)
+        }
+    }
+}
+
+/// Accepting turns a volume up, and from the top back to silence.
+priv fn turned(volume: u64, down: bool, up: bool) -> u64 {
+    if down { return if volume == 0 { 0 } else { volume - 1 } }
+    if up { return if volume == LOUDEST { 0 } else { volume + 1 } }
+    volume
+}

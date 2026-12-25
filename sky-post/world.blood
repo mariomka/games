@@ -25,7 +25,8 @@ const ENDING_SECONDS: f32 = 1.5
 pub struct World {
     pub crew: sky_post.crew.Crew
     pub reactions: sky_post.reactions.Reactions
-    /// What the carriers can touch now: the blocks, the crumbling slabs, the barges, the gate, the step.
+    /// What the carriers can touch now: the blocks, the crumbling slabs, the barges, the paddles and
+    /// the baskets, the leaves, the gate, the step.
     pub solids: Vec<math.Aabb>
     /// How far each lift has sunk, from 0 to 1.
     pub gate_open: f32
@@ -36,7 +37,7 @@ pub struct World {
     /// How long ago someone stepped on each crumbling slab, or 0.
     pub crumbled: Vec<f32>
     /// Which letters and stamps have been found.
-    pub letters: [bool; 5]
+    pub letters: [bool; 6]
     pub stamps: [bool; 10]
     /// The letter found last.
     pub reading: Option<u64>
@@ -49,9 +50,12 @@ pub struct World {
     /// What happened since the last `take_moments`.
     moments: Vec<sky_post.crew.Moment>
     jump_was_held: bool
-    /// Where the slabs and the barges start in `solids`.
+    pub machines: sky_post.machines.Machines
+    /// Where each kind starts in `solids`.
     pub first_slab: u64
     pub first_barge: u64
+    pub first_moving: u64
+    pub first_leaf: u64
 }
 
 pub fn World.new() -> World {
@@ -60,6 +64,12 @@ pub fn World.new() -> World {
     for slab in sky_post.level.crumbling() { solids.push(slab) }
     let first_barge = solids.len()
     for barge in sky_post.level.barges() { solids.push(barge.at(0.0)) }
+    let machines = sky_post.machines.Machines.new()
+    let first_moving = solids.len()
+    for solid in machines.moving(0.0) { solids.push(solid) }
+    let first_leaf = solids.len()
+    let leaves = sky_post.level.leaves()
+    for n in 0..leaves.len() { solids.push(machines.leaf(n, leaves[n])) }
     solids.push(sky_post.level.GATE.at(0.0))
     solids.push(sky_post.level.STEP.at(1.0))
     let crew = sky_post.crew.Crew.new(sky_post.level.checkpoints()[0].places)
@@ -75,8 +85,8 @@ pub fn World.new() -> World {
         pressed: [false, false, false],
         checkpoint: 0,
         crumbled: Vec.filled<f32>(first_barge - first_slab, 0.0),
-        letters: [false, false, false, false, false],
-        stamps: [false, false, false, false, false, false, false, false, false, false],
+        letters: [false; 6],
+        stamps: [false; 10],
         reading: .None,
         delivered: false,
         seconds: 0.0,
@@ -84,8 +94,11 @@ pub fn World.new() -> World {
         falls: 0,
         moments: [],
         jump_was_held: false,
+        machines,
         first_slab,
         first_barge,
+        first_moving,
+        first_leaf,
     }
 }
 
@@ -98,29 +111,70 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     world.seconds += DT
 
     let mine: [engine.input.Intent; 2] = if world.delivered { [engine.input.Intent {}, engine.input.Intent {}] } else { intents }
+    world.haul(mine)
     world.sail()
     world.blow()
     world.crumble()
+    world.machines.amuse(mut world.crew, DT, mut world.moments)
     world.crew.step(mine, world.solids, DT, mut world.moments)
     world.rescue()
     world.reach_checkpoint()
     world.move_lifts()
+    world.shine()
     world.gather()
     let gust = world.gust_strength()
     world.reactions.step(world.crew.bodies, world.seconds, gust)
 }
 
-/// Moves the barges, and with them whoever stands on one.
+/// Weighs who stands in the baskets.
+priv fn World.haul(mut world: World, intents: [engine.input.Intent; 2]) {
+    let riding: [[bool; 2]; 2] = [[false, false], [false, false]]
+    let heavy = riding
+    let first_basket = world.first_moving + sky_post.level.WHEELS.len() * sky_post.level.PADDLES
+    for p in 0..2u64 {
+        for side in 0..2u64 {
+            for i in 0..2u64 {
+                if !world.rides(i, world.solids[first_basket + p * 2 + side]) { continue }
+                riding[p][side] = true
+                heavy[p][side] = heavy[p][side] || world.crew.carriers[i].bracing
+            }
+        }
+    }
+    world.machines.haul(riding, heavy, DT)
+    // Let out the spare coil as the two decks separate. Otherwise the high
+    // basket's lip takes the whole free span before its rider can step ashore.
+    // The usual reel takes the spare back as the baskets come level again.
+    for intent in intents {
+        if intent.brace_held && intent.jump_held { return }
+    }
+    if world.crew.rope.length < sky_post.tuning.FULL_LENGTH { return }
+    for p in 0..sky_post.level.PULLEYS.len() {
+        let tilt = world.machines.tilts[p]
+        let low: u64 = if tilt > 0.0 { 0 } else { 1 }
+        if !riding[p][low] { continue }
+        let spare = (sky_post.level.PULLEYS[p].travel * tilt.abs()).min(sky_post.tuning.SPARE_LENGTH)
+        world.crew.rope.length = world.crew.rope.length.max(sky_post.tuning.FULL_LENGTH + spare)
+    }
+}
+
+/// Lamps, the rope's glow and the leaves they open.
+priv fn World.shine(mut world: World) {
+    world.machines.shine(world.crew, DT, mut world.moments)
+    let leaves = sky_post.level.leaves()
+    for n in 0..leaves.len() { world.solids[world.first_leaf + n] = world.machines.leaf(n, leaves[n]) }
+}
+
+/// Moves the barges, the paddles and the baskets, and with them whoever stands on one.
 priv fn World.sail(mut world: World) {
-    let barges = sky_post.level.barges()
     let carried: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
-    for n in 0..barges.len() {
+    let moving = [barge.at(world.seconds) for barge in sky_post.level.barges()]
+    for solid in world.machines.moving(world.seconds) { moving.push(solid) }
+    for n in 0..moving.len() {
         let index = world.first_barge + n
         let old = world.solids[index]
-        let new = barges[n].at(world.seconds)
-        world.solids[index] = new
+        world.solids[index] = moving[n]
         for i in 0..2u64 {
-            if world.rides(i, old) { carried[i] = new.min.sub(old.min) }
+            if world.rides(i, old) { carried[i] = moving[n].min.sub(old.min) }
         }
     }
     // Test both contacts before moving either carrier. On a descending deck even
@@ -128,7 +182,10 @@ priv fn World.sail(mut world: World) {
     for i in 0..2u64 {
         if world.stands_on_partner(i) { carried[i] = carried[1 - i] }
     }
-    for i in 0..2u64 { world.crew.bodies[i].center = world.crew.bodies[i].center.add(carried[i]) }
+    for i in 0..2u64 {
+        world.crew.bodies[i].center = world.crew.bodies[i].center.add(carried[i])
+        world.crew.deck_velocity[i] = carried[i].scale(1.0 / DT)
+    }
 }
 
 priv fn World.rides(world: World, i: u64, solid: math.Aabb) -> bool {
@@ -157,6 +214,12 @@ pub fn World.gust_warning(world: World) -> f32 {
 }
 
 priv fn World.gust_clock(world: World) -> f32 { (world.seconds / GUST_PERIOD).fract() * GUST_PERIOD }
+
+/// Where a carrier stands in the wind's way, if one does.
+pub fn World.windy_place(world: World) -> Option<math.Vec3> {
+    for body in world.crew.bodies { if gust_at(body.center.x).is_some() { return .Some(body.center) } }
+    .None
+}
 
 /// The gust a place lies in.
 pub fn gust_at(x: f32) -> Option<sky_post.level.Gust> {

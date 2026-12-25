@@ -9,7 +9,7 @@ pub const SOURCE: str = r"
 using namespace metal;
 
 constant uint FOLIAGE = 1, GRASS = 2, CLOUD = 3, WATER = 4, GLOSS = 5, GLOW = 6, FAR = 7, ROPE = 8, CARD = 9, BLADES = 10,
-              TURF = 11, PUFF = 12, CAST = 13;
+              TURF = 11, PUFF = 12, CAST = 13, WORN = 14;
 // Pictures with holes are drawn by their own pipeline, because holes slow everything else down.
 constant bool HOLES [[function_constant(0)]];
 constant float FAR_AWAY = 5000.0;
@@ -107,10 +107,7 @@ static float3 standing(Vertex v, Instance inst, constant Frame &frame) {
     return world;
 }
 
-vertex Varying scene_vertex(uint v [[vertex_id]], uint i [[instance_id]],
-                            constant Vertex *vertices [[buffer(0)]],
-                            constant Instance *instances [[buffer(1)]],
-                            constant Frame &frame [[buffer(2)]]) {
+static Varying varied(uint v, uint i, constant Vertex *vertices, constant Instance *instances, constant Frame &frame) {
     Instance inst = instances[i];
     Varying out;
     out.world = standing(vertices[v], inst, frame);
@@ -132,6 +129,30 @@ vertex Varying scene_vertex(uint v [[vertex_id]], uint i [[instance_id]],
     uint part = uint(inst.extra.x) == ROPE ? 0 : uint(vertices[v].normal.w);
     out.surface = group < 2 ? group : 2 + (group * 8 + part) % 1000;
     return out;
+}
+
+vertex Varying scene_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                            constant Vertex *vertices [[buffer(0)]],
+                            constant Instance *instances [[buffer(1)]],
+                            constant Frame &frame [[buffer(2)]]) {
+    return varied(v, i, vertices, instances, frame);
+}
+
+// The carriers behind a wall: only what lies well behind it, or soles would show through the ground.
+vertex Varying ghost_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                            constant Vertex *vertices [[buffer(0)]],
+                            constant Instance *instances [[buffer(1)]],
+                            constant Frame &frame [[buffer(2)]]) {
+    Varying out = varied(v, i, vertices, instances, frame);
+    float4 nearer = through(frame.view_projection, out.world + normalize(frame.eye.xyz - out.world) * 0.45);
+    out.clip.z = nearer.z / nearer.w * out.clip.w;
+    return out;
+}
+
+fragment float4 ghost_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
+    float stripe = fract((in.clip.x + in.clip.y) / (frame.viewport.y * 0.011));
+    if (stripe > 0.62) discard_fragment();
+    return float4(in.color * 0.95 + frame.rim.rgb * 0.22 + 0.10, 1.0);
 }
 
 struct Shade {
@@ -162,7 +183,7 @@ vertex float4 shade_vertex(uint v [[vertex_id]], uint i [[instance_id]],
 
 static float3 sky(float3 ray, constant Frame &frame) {
     float rise = ray.y + frame.sky_top.w;
-    float3 color = mix(frame.sky_horizon.rgb, frame.sky_top.rgb, smoothstep(0.0, 0.26, rise));
+    float3 color = mix(frame.sky_horizon.rgb, frame.sky_top.rgb, smoothstep(0.0, 0.21, rise));
     color = mix(color, frame.sky_low.rgb, smoothstep(0.0, -0.30, rise));
     float3 lifted = normalize(float3(ray.x, ray.y + frame.sky_top.w, ray.z));
     float toward = max(dot(lifted, frame.sun_seen.xyz), 0.0);
@@ -182,6 +203,26 @@ static float sunlit(float3 world, float3 normal, constant Frame &frame, depth2d<
         for (int x = -1; x <= 1; x++)
             sum += shade.sample_compare(compare, uv + float2(x, y) * texel * 1.1, at.z - 0.0006);
     return smoothstep(0.25, 0.75, sum / 9.0);
+}
+
+// Shadows of clouds that pass over the islands, 0 where one is.
+static float overcast(float3 world, constant Frame &frame) {
+    float2 at = (world.xz + frame.light.xz * world.y) * 0.085 - frame.wind.xy * frame.eye.w * 0.028;
+    float cover = noise(at) * 0.65 + noise(at * 2.3 + 7.0) * 0.35;
+    return 1.0 - smoothstep(0.60, 0.68, cover);
+}
+
+// The marks of a material as a light and dark over a colour, about 1 on average. It reads the place on
+// the mesh, so the marks ride along with a barge. Boards lie across the way, and so does their grain.
+static float3 worn(float3 at, float3 normal, uint paint, array<texture2d<float>, 29> paints) {
+    constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
+    float3 weight = pow(abs(normal), 6.0);
+    weight /= weight.x + weight.y + weight.z;
+    texture2d<float> image = paints[paint - 1];
+    float3 seen = image.sample(repeating, at.zx / 3.6).rgb * weight.y + image.sample(repeating, at.xy / 3.6).rgb * weight.z
+                + image.sample(repeating, at.zy / 3.6).rgb * weight.x;
+    float3 usual = image.sample(repeating, float2(0.5), level(12.0)).rgb;
+    return mix(float3(1.0), seen / max(usual, 0.05), 0.85);
 }
 
 static float3 painted(float3 world, float3 normal, uint paint, float3 color, array<texture2d<float>, 29> paints) {
@@ -206,23 +247,24 @@ static float falls(float3 local, float phase, float time, thread float3 &color, 
     float moved = pow(max(run + 2.0, 0.0), 0.8) * 1.7 - time * 3.4;
     // Folds of deeper and lighter water.
     float fold = noise(float2(u * 11.0 + phase + noise(float2(u * 3.0, moved * 0.3)) * 1.2, moved * 0.09));
-    color = mix(color * float3(0.72, 0.88, 0.97), color, smoothstep(0.34, 0.40, fold));
-    color = mix(color, color * float3(1.42, 1.15, 1.06), smoothstep(0.60, 0.66, fold));
-    // Torn bands of foam cross it at a slant, trail threads and break up.
-    float slant = moved * 0.42 - u * 3.4 - noise(float2(u * 5.0 + phase, moved * 0.2)) * 0.9;
+    color *= float3(1.70, 1.26, 1.14);
+    color = mix(color * float3(0.66, 0.86, 0.97), color, smoothstep(0.34, 0.40, fold));
+    color = mix(color, color * float3(1.55, 1.20, 1.08), smoothstep(0.60, 0.66, fold));
+    // Torn clumps of foam ride down with it, trail threads and break up.
+    float slant = moved * 0.36 - u * 0.5 - noise(float2(u * 7.0 + phase, moved * 0.10)) * 1.7;
     float across = fract(slant * 0.5);
-    float thread_length = 0.10 + 0.30 * noise(float2(u * 26.0 + phase, floor(slant * 0.5) * 3.7 + moved * 0.08));
+    float thread_length = 0.04 + 0.30 * noise(float2(u * 26.0 + phase, floor(slant * 0.5) * 3.7 + moved * 0.08));
     float broken = noise(float2(u * 6.0 - phase, moved * 0.35)) * 0.6 + noise(float2(u * 15.0, moved * 0.5)) * 0.4;
-    float foam = smoothstep(0.0, 0.03, across - (1.0 - thread_length)) * smoothstep(0.40, 0.46, broken);
+    float foam = smoothstep(0.0, 0.03, across - (1.0 - thread_length)) * smoothstep(0.47, 0.53, broken);
     // Fine bright threads between them.
-    foam = max(foam, 0.8 * smoothstep(0.70, 0.74, noise(float2(u * 36.0 + phase, moved * 0.22)) * 0.8 + broken * 0.25));
+    foam = max(foam, 0.8 * smoothstep(0.70, 0.74, noise(float2(u * 30.0 + phase, moved * 0.07)) * 0.82 + broken * 0.22));
     // Foam where it bends over the lip, dripping into the fall.
     float drip = noise(float2(u * 13.0 + phase, time * 0.9)) * 1.5 + noise(float2(u * 31.0, time * 1.6)) * 0.6;
     foam = max(foam, smoothstep(-0.05, 0.08, run - 0.12) * (1.0 - smoothstep(-0.05, 0.05, run - 0.35 - drip)));
     // And at the sides, wider further down.
     float torn = noise(float2(moved * 0.9, phase + sign(u) * 7.0)) * 0.6 + noise(float2(moved * 2.6, phase - sign(u) * 3.0)) * 0.4;
     float side = 0.5 - abs(u);
-    foam = max(foam, 1.0 - smoothstep(0.0, 0.015, side - 0.03 - torn * (0.09 + down * 0.10)));
+    foam = max(foam, 1.0 - smoothstep(0.0, 0.015, side - 0.03 - torn * (0.04 + down * 0.10)));
     // It breaks into spray before the clouds.
     float ragged = noise(float2(u * 8.0, moved * 0.8)) * 0.6 + noise(float2(u * 19.0, moved * 1.6)) * 0.4;
     foam = max(foam, smoothstep(0.0, 0.05, down - 0.72 + ragged * 0.45));
@@ -270,16 +312,22 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         kept = (1u << uint(solid * 4.0 + 0.5)) - 1u;
         if (kept == 0) discard_fragment();
         albedo *= seen.rgb / max(seen.a, 0.01);
+        // Little light reaches the foot of the grass, and the tips catch most of it.
+        if (in.material == BLADES) albedo *= mix(1.12, 0.74, smoothstep(0.35, 1.0, in.local.y));
     } else if (in.material == TURF) {
         albedo = painted(in.world, normal, in.paint, albedo, paints);
         // A trodden way wanders along the middle. `sky_post.terrain.way` is the same curve.
         float middle = sin(in.world.x * 0.31) * 0.75 + sin(in.world.x * 0.83 + 1.7) * 0.3;
         float ragged = (layered(in.world.xz * 1.6) - 0.47) * 1.5 + (noise(in.world.xz * 7.0) - 0.5) * 0.25;
         float off = abs(in.world.z - middle) + ragged;
-        float trodden = (1.0 - smoothstep(1.02, 1.10, off)) * step(0.9, normal.y) * in.length;
-        float3 dirt = painted(in.world, normal, in.paint + 1, float3(0.99, 1.0, 1.22), paints);
-        albedo = mix(albedo * (1.0 - 0.16 * (1.0 - smoothstep(1.10, 1.32, off)) * in.length), dirt, trodden);
-    } else if (in.paint > 0) albedo = painted(in.world, normal, in.paint, albedo, paints);
+        // Worn away in patches, with crumbs of earth in the grass and tufts in the earth.
+        float crumbs = (noise(in.world.xz * 19.0) - 0.5) * 0.34;
+        float trodden = (1.0 - smoothstep(0.90, 1.16, off + crumbs)) * step(0.9, normal.y) * in.length;
+        float3 dirt = painted(in.world, normal, in.paint + 1, float3(1.0, 1.07, 1.45), paints);
+        dirt *= 0.90 + 0.14 * smoothstep(0.9, 0.2, off);
+        albedo = mix(albedo * (1.0 - 0.13 * (1.0 - smoothstep(1.05, 1.55, off)) * in.length), dirt, trodden);
+    } else if (in.material == WORN) albedo *= worn(in.local, normal, in.paint, paints);
+    else if (in.paint > 0) albedo = painted(in.world, normal, in.paint, albedo, paints);
 
     if (in.material == ROPE) {
         float around = atan2(in.local.x, in.local.z) / 6.2832;
@@ -311,6 +359,11 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         tone = 0.86 + 0.14 * smoothstep(0.50, 0.60, facing);
     }
 
+    // Cloud shadows drift over everything that stands on the ground.
+    bool is_airborne = in.material == PUFF || in.material == CLOUD || in.material == GLOW || in.material == ROPE || is_water;
+    float open_sky = is_airborne ? 1.0 : overcast(in.world, frame);
+    lit *= mix(in.material == CAST ? 0.75 : 0.40, 1.0, open_sky);
+
     // The rope is what matters most, so it stays light in the shade.
     if (in.material == ROPE) lit = max(lit, 0.6);
     if (is_water) lit = max(lit, 0.8);
@@ -318,9 +371,26 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     // Shade is cooler and a little richer than light, never just darker.
     float up = normal.y * 0.5 + 0.5;
     float3 ambient = mix(frame.bounce.rgb, frame.shade.rgb, up);
+    // The bright clouds below light the cliffs.
+    bool is_cliff = in.paint > 0 && in.material == 0;
+    if (is_cliff) ambient *= mix(1.78, 1.42, up) * float3(1.00, 1.00, 0.90);
+    if (is_cliff) {
+        // Moss creeps over the ledges, and sun has bleached the corners that stick out.
+        float moss = smoothstep(0.35, 0.75, normal.y + (noise(in.world.xz * 2.3 + in.world.y) - 0.5) * 0.9);
+        albedo = mix(albedo, float3(0.55, 0.62, 0.30), moss * 0.75);
+        float dust = smoothstep(0.55, 0.75, layered(in.world.xy * 0.5 + in.world.z * 0.4));
+        albedo = mix(albedo, albedo * float3(1.12, 1.06, 0.98), dust);
+    }
     float grey = dot(albedo, float3(0.3, 0.59, 0.11));
-    float3 deep = max(mix(float3(grey), albedo, 1.18), 0.0) * ambient;
-    float3 bright = albedo * frame.sun_color.rgb * tone;
+    float3 deep = max(mix(float3(grey), albedo, is_cliff ? 0.78 : 1.18), 0.0) * ambient;
+    // The carriers never sink into the dark.
+    if (in.material == CAST) deep *= max(1.16, 0.72 / dot(ambient, float3(0.3, 0.59, 0.11)));
+    // Pale walls and coats keep their colour better than leaves do under a yellow sun.
+    float3 sunlight = frame.sun_color.rgb;
+    bool is_green = is_card || in.material == GRASS || in.material == FOLIAGE || in.material == TURF;
+    if (!is_green) sunlight = mix(float3(dot(sunlight, float3(0.33))), sunlight, 0.68);
+    if (in.material == CAST) sunlight *= max(1.0, 0.95 / dot(sunlight, float3(0.3, 0.59, 0.11)));
+    float3 bright = albedo * sunlight * tone;
     float3 color = mix(deep, bright, lit);
 
     // The picture has the light and shade of a cloud. The sky decides their colours.
@@ -330,7 +400,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     if (is_water) color = mix(color, mix(frame.cloud_shade.rgb, frame.cloud.rgb, foamy.y), foamy.x);
 
     float edge = 1.0 - max(dot(normal, view), 0.0);
-    bool has_rim = in.paint == 0 && !is_water && in.material != GRASS && in.material != FAR && normal.y < 0.8;
+    bool has_rim = (in.paint == 0 || in.material == WORN) && !is_water && in.material != GRASS && in.material != FAR && normal.y < 0.8;
     if (has_rim) {
         float rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + float3(0, 0.4, -0.7))));
         color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * (in.material == CAST ? 0.8 : 0.35) * (0.25 + albedo);
@@ -339,11 +409,34 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         float shine = pow(max(dot(normal, normalize(sun + view)), 0.0), 60.0);
         color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
     }
+    // Sun glints on falling water and on polished things wink on and off.
+    bool can_glint = is_water || in.material == GLOSS;
+    if (can_glint) {
+        float2 cell = is_water ? in.local.xz * float2(46.0, 5.0) + float2(0.0, in.local.y * 60.0 - time * 7.0) : (in.world.xy + in.world.z) * 9.0;
+        float2 inside = fract(cell) - 0.5;
+        float wink = pow(max(sin(time * 3.0 + hash(floor(cell)) * 40.0), 0.0), 18.0) * step(0.80, hash(floor(cell) + 3.0));
+        float star = max(0.0, 1.0 - length(inside * float2(2.2, 2.2))) * wink;
+        color += frame.sun_color.rgb * smoothstep(0.25, 0.7, star) * 0.9 * shadow * (1.0 - foamy.x);
+    }
     if (in.material == FOLIAGE || in.material == GRASS || in.material == CARD || in.material == BLADES) {
-        float glow = pow(max(dot(-view, sun), 0.0), 3.0);
-        color += albedo * frame.sun_color.rgb * glow * 0.35 * shadow;
+        // Leaves turned away from the sun let some of it through, yellower than it came.
+        float behind = is_card ? smoothstep(0.10, -0.55, facing) * smoothstep(0.0, 0.7, shadow + 0.25) : 0.0;
+        float glow = pow(max(dot(-view, sun), 0.0), 3.0) * 0.35 * shadow;
+        color += albedo * frame.sun_color.rgb * float3(1.05, 1.10, 0.55) * (glow + behind * 0.55) * open_sky;
     }
     if (in.material != PUFF && !is_water) color += albedo * in.glow;
+    float lamplight = 0.0;
+    for (int n = 0; n < 8; n++) {
+        float strength = frame.lamps[n].w;
+        if (strength <= 0.0) continue;
+        float3 way = frame.lamps[n].xyz - in.world;
+        float gap = length(way);
+        float near = saturate(1.0 - gap / frame.lamp_color.w);
+        float turned = is_card || in.material == PUFF ? 0.8 : 0.35 + 0.65 * smoothstep(-0.15, 0.45, dot(normal, way / max(gap, 0.01)));
+        lamplight += near * near * turned * strength;
+    }
+    // Many lamps together never blind: the sum levels off.
+    color += albedo * frame.lamp_color.rgb * (1.0 - exp(-lamplight * 1.3)) * 0.95;
 
     // Distance takes on the colour of the sky behind it. The deep below is a sea of mist.
     float3 air = sky(-view, frame);
@@ -351,7 +444,8 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     float mist = smoothstep(frame.fog.z, frame.fog.w, in.world.y);
     haze = 1.0 - (1.0 - min(haze, 0.93)) * (1.0 - mist);
     if (in.material == GLOW) haze *= 0.6;
-    if (in.material == PUFF) haze *= 0.45;
+    if (in.material == PUFF) haze *= 0.32;
+    if (in.material == FAR) haze *= 0.80;
     color = mix(color, air, haze);
 
     Painted out;
@@ -381,13 +475,13 @@ fragment Painted sky_fragment(Screen in [[stage_in]], constant Frame &frame [[bu
     float3 color = sky(ray, frame);
     float3 lifted = normalize(float3(ray.x, ray.y + frame.sky_top.w, ray.z));
     float disk = smoothstep(0.9984, 0.9988, dot(lifted, frame.sun_seen.xyz));
-    color += frame.sky_glow.rgb * disk * 2.2 * frame.sky_glow.w;
+    color += frame.sky_glow.rgb * disk * 1.7 * frame.sky_glow.w;
     // High thin clouds: long soft strokes that lie nearly level.
     float2 plane = float2(atan2(lifted.x, -lifted.z) * 2.2 + frame.eye.x * 0.0015 + frame.eye.w * 0.004, lifted.y * 15.0);
     plane.y += sin(plane.x * 1.3) * 0.7 + plane.x * 0.5;
     float stroke = noise(float2(plane.x * 1.1, plane.y)) * 0.7 + noise(float2(plane.x * 2.6 + 9.0, plane.y * 1.9 + 4.0)) * 0.3;
     float veil = smoothstep(0.04, 0.24, lifted.y);
-    color = mix(color, frame.cloud.rgb, smoothstep(0.46, 0.86, stroke) * 0.62 * veil);
+    color = mix(color, frame.cloud.rgb, smoothstep(0.52, 0.80, stroke) * 0.60 * veil);
     Painted out;
     out.color = float4(color, 1.0);
     out.shape = float4(0.0, 0.0, FAR_AWAY, 0.0);
@@ -517,6 +611,14 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
     float3 body = scene.read(uint2(source)).rgb;
     float3 ink = body * body * 0.30 * frame.ink.rgb + frame.ink.rgb * 0.045;
     color = mix(color, ink, line * frame.ink.w * (1.0 - 0.85 * saturate(far)));
+
+    // Shafts of light slant down behind the carriers, broader and softer far away.
+    float2 shaft_at = float2(in.uv.x * frame.viewport.x / frame.viewport.y, in.uv.y);
+    float2 slant = normalize(float2(-frame.light.x, frame.light.y));
+    float across = dot(shaft_at, float2(slant.y, -slant.x)) + frame.eye.x * 0.012;
+    float beam = noise(float2(across * 5.0, frame.eye.w * 0.05)) * 0.6 + noise(float2(across * 13.0, frame.eye.w * 0.09 + 5.0)) * 0.4;
+    float room = smoothstep(16.0, 42.0, closest) * smoothstep(1.0, 0.1, in.uv.y);
+    color += frame.sky_glow.rgb * smoothstep(0.48, 0.82, beam) * room * (0.05 + 0.18 * frame.sky_glow.w);
 
     color += bloom.sample(smooth, in.uv).rgb * frame.finish.y;
 

@@ -1,10 +1,12 @@
 namespace sky_post
 
-const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--visit X] [--size WIDTHxHEIGHT] [--frames N] [--mute]"
+const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--visit X] [--page NAME] [--size WIDTHxHEIGHT] [--frames N] [--mute]"
 const SCRIPT_FRAME: f64 = 1.0 / 60.0
 /// A film keeps every second frame.
 const FILM_EVERY: u64 = 2
 const VISIT_SECONDS: f32 = 2.4
+/// Long enough for the carriers to stand before a page covers them.
+const PAGE_SECONDS: f32 = 1.2
 
 struct Options {
     /// A bot plays both carriers.
@@ -15,6 +17,8 @@ struct Options {
     film: str = ""
     /// Start at the last checkpoint before this place, or at the title when negative.
     visit: f32 = -1000.0
+    /// Open this page of the menu, to look at it: title, pause, options, controls, letters or album.
+    page: str = ""
     /// Pixels drawn, whatever size the window has. 0 follows the window.
     size: engine.WindowSize = engine.WindowSize { width: 0, height: 0 }
     /// Stop after this many frames and print frame times, or 0 to run until closed.
@@ -45,6 +49,10 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
                 i += 1
                 options.visit = number(value(args, i)?)?.to_f32()
             }
+            "--page" => {
+                i += 1
+                options.page = value(args, i)?
+            }
             "--size" => {
                 i += 1
                 let parts = value(args, i)?.split("x")
@@ -71,7 +79,7 @@ priv fn value(args: [str], i: u64) -> str fails { BadUsage } {
 
 priv fn number(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage {} } }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { engine.MacHost, engine.Host.Mac } {
         try {
             play(parse(std.os.args())?)?
@@ -89,19 +97,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     }
 }
 
-priv fn play(options: Options) needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
+priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
     engine.Host.open("Correo del cielo", engine.WindowSize { width: 1600, height: 900 })?
     engine.Host.fix_size(options.size)
     let paint = sky_post.picture.load_paint()?
     let kit = sky_post.picture.load(paint)?
-    let letter = engine.Host.load_image("sky-post/art/letter.png")?
+    let art = sky_post.pages.load_art(paint.stamps)?
     let sounds = sky_post.sounds.load()
     let session = sky_post.session.Session.new(options.demo)
     let is_visiting = options.visit > -1000.0
-    if is_visiting { session.visit(options.visit) }
+    if is_visiting && options.demo { session.join(options.visit) } else if is_visiting { session.visit(options.visit) }
+    let is_scripted = options.shots.len() > 0 || options.film.len() > 0
+    // Only people keep their game: no bots, no visits.
+    let is_keeping = !options.demo && !is_visiting && !is_scripted
+    let home = std.sys.Env.var("HOME") ?? ""
+    if is_keeping { session.remember(sky_post.save.load(home)) }
+    let kept = session.progress
+    let page_is_due = options.page.len() > 0
     let scene = engine.render.Scene.new()
     let report = engine.report.Report.new()
-    let is_scripted = options.shots.len() > 0 || options.film.len() > 0
     let shots_taken: u64 = 0
     let filmed: u64 = 0
     let fullscreen_was_held = false
@@ -113,7 +127,8 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Stdio } fails { engi
         let measured = (start - last).to_f64() / 1_000_000_000.0
         last = start
         let snapshot = engine.Host.poll()
-        let wants_out = snapshot.close_requested != 0 || snapshot.is_down(engine.input.KEY_ESCAPE)
+        let is_escaping_demo = options.demo && snapshot.is_down(engine.input.KEY_ESCAPE)
+        let wants_out = snapshot.close_requested != 0 || is_escaping_demo
         if wants_out { break }
         let fullscreen_is_held = snapshot.is_down(engine.input.KEY_F)
         if fullscreen_is_held && !fullscreen_was_held { engine.Host.toggle_fullscreen() }
@@ -121,20 +136,34 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Stdio } fails { engi
 
         let polled = std.perf.now_ns()
         session.advance(snapshot, if is_scripted { SCRIPT_FRAME } else { measured })
+        if page_is_due && session.clock_seconds > PAGE_SECONDS {
+            session.show_page(options.page)
+            page_is_due = false
+        }
         sky_post.picture.draw(mut scene, session, kit)
         let game_ns = std.perf.now_ns() - polled
 
+        let wish = session.take_wish()
+        if wish == .Some(.Quit) { break }
+        if wish == .Some(.FullScreen) { engine.Host.toggle_fullscreen() }
+        let is_worth_keeping = is_keeping && session.progress != kept
+        if is_worth_keeping {
+            kept = session.progress
+            // A full disk must not stop the game.
+            sky_post.save.store(home, kept) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
+        }
+
         let moments = session.take_moments()
         if !options.mute {
-            sounds.play(moments)
+            sounds.play(moments, session.menu.settings.effects)
             sounds.tend(session, measured.to_f32().min(0.1))
         }
         let wanted = (sky_post.words.shown(session), snapshot.width, snapshot.height)
         let is_stale = written != .Some(wanted)
         if is_stale {
-            let is_new = written is .Some(old) && old.0.main != wanted.0.main
+            let is_new = written is .Some(old) && (old.0.main != wanted.0.main || old.0.menu.place != wanted.0.menu.place)
             if is_new { session.curtain.text = 0.0 }
-            engine.Host.write(sky_post.words.page(wanted.0, letter, paint.stamps, snapshot.width.to_f32(), snapshot.height.to_f32()))
+            engine.Host.write(sky_post.words.page(wanted.0, art, snapshot.width.to_f32(), snapshot.height.to_f32()))
             written = .Some(wanted)
         }
 
@@ -142,10 +171,10 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Stdio } fails { engi
         if options.film.len() > 0 {
             filmed += 1
             if filmed % FILM_EVERY == 0 { engine.Host.save_next("${options.film}/${100000 + filmed / FILM_EVERY}.png") }
-            is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > 6.0
+            is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > 12.0
         } else if is_visiting && is_scripted {
-            if session.stage_seconds > VISIT_SECONDS {
-                engine.Host.save_next("${options.shots}/visit-${options.visit.to_u64()}.png")
+            if session.clock_seconds > VISIT_SECONDS {
+                engine.Host.save_next("${options.shots}/visit-${options.visit.to_u64()}${options.page}.png")
                 is_over = true
             }
         } else if is_scripted && sky_post.shots.is_due(shots_taken, session) {
