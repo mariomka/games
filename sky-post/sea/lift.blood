@@ -1,0 +1,120 @@
+/// The lift: two baskets on one beam that runs down a rail. Lead sinks the side it stands on and lifts
+/// the other, so whoever changes in time takes each basket over the reefs that come up between them.
+namespace sky_post.sea.lift
+
+const HALF_BASKET: f32 = 1.3
+/// How far one basket stands behind the other.
+pub const APART: f32 = 5.6
+/// How far a basket goes down under lead, and the other one up.
+pub const SWING: f32 = 1.45
+const SPEED: f32 = 1.3
+/// It leaves this long after both are aboard.
+const LEAVES_AFTER: f32 = 0.7
+/// What a reef does to it.
+const BACK_SECONDS: f32 = 1.3
+const BACK_SPEED: f32 = 2.4
+/// The floor of a basket lower than this under the rail runs into a reef.
+const REEF_TOP: f32 = -0.45
+const REEF_WIDE: f32 = 0.30
+const RIM: f32 = 0.42
+
+/// One journey. The rear basket is perch `rear` and the front one the next.
+@derive(Copy)
+pub struct Leg {
+    pub rear: u64
+    pub way: f32
+    /// Reefs from below, which only a raised basket clears.
+    pub reefs: [f32; 4]
+    pub count: u64
+    /// Spines that hang from a chain, which only a bubble on a short rope clears.
+    pub chains: [f32; 2]
+    pub hung: u64
+}
+
+pub const LEGS: [Leg; 2] = [
+    Leg { rear: 20, way: 23.6, reefs: [226.6, 238.4, 0.0, 0.0], count: 2, chains: [0.0, 0.0], hung: 0 },
+    Leg { rear: 23, way: 39.6, reefs: [271.0, 283.0, 295.0, 0.0], count: 3, chains: [277.4, 289.4], hung: 2 },
+]
+/// How high over the rail the chained spines hang.
+pub const CHAIN_HEIGHT: f32 = 4.3
+
+@derive(Copy)
+pub struct Ride {
+    /// How far it has gone.
+    pub gone: f32 = 0.0
+    /// From -1, the rear one low, to 1, the front one low.
+    pub tilt: f32 = 0.0
+    speed: f32 = 0.0
+    turn: f32 = 0.0
+    aboard: f32 = 0.0
+    pub back: f32 = 0.0
+    pub is_going: bool = false
+}
+
+/// The height of the rail: level with the platform it leaves at one end and with the next at the other.
+pub fn rail(leg: u64, x: f32) -> f32 {
+    let from = sky_post.sea.reef.PERCHES[LEGS[leg].rear]
+    let next = sky_post.sea.reef.PERCHES[LEGS[leg].rear + 2]
+    let start = from.stand
+    let end = start + APART + LEGS[leg].way
+    from.top.lerp(next.top, ((x - start) / (end - start)).clamp(0.0, 1.0))
+}
+
+/// A basket now, `side` 0 for the rear one.
+pub fn Ride.basket(ride: Ride, leg: u64, side: u64) -> sky_post.sea.reef.Perch {
+    let n = LEGS[leg].rear + side
+    let home = sky_post.sea.reef.PERCHES[n]
+    let x = home.stand + ride.gone
+    let sign: f32 = if side == 0 { 1.0 } else { -1.0 }
+    sky_post.sea.reef.Perch { from: x - HALF_BASKET, to: x + HALF_BASKET, top: rail(leg, x) + SWING * sign * ride.tilt, stand: x, land: x, make: .Basket }
+}
+
+/// The floor and the two rims of a basket.
+pub fn solids(basket: sky_post.sea.reef.Perch) -> [math.Aabb; 3] {
+    let floor = math.Aabb.new(math.Vec3.new(basket.from, basket.top - 0.35, -1.7), math.Vec3.new(basket.to, basket.top, 1.7))
+    let left = math.Aabb.new(math.Vec3.new(basket.from - 0.04, basket.top, -1.7), math.Vec3.new(basket.from + 0.08, basket.top + RIM, 1.7))
+    let right = math.Aabb.new(math.Vec3.new(basket.to - 0.08, basket.top, -1.7), math.Vec3.new(basket.to + 0.04, basket.top + RIM, 1.7))
+    [floor, left, right]
+}
+
+/// The rims are down while it stands at a platform.
+pub fn Ride.is_docked(ride: Ride, leg: u64) -> bool { ride.gone <= 0.0 && !ride.is_going || ride.gone >= LEGS[leg].way }
+
+/// One step. `heavy` is the side the boots stand on, and `is_ready` whether the bubble is over the other.
+/// Returns whether it has just run into a reef.
+pub fn Ride.step(mut ride: Ride, leg: u64, heavy: Option<u64>, is_ready: bool, dt: f32) -> bool {
+    let way = LEGS[leg].way
+    let is_there = ride.gone >= way
+    ride.aboard = if heavy.is_some() && is_ready { ride.aboard + dt } else { 0.0 }
+    if !ride.is_going && !is_there && ride.aboard > LEAVES_AFTER { ride.is_going = true }
+    let is_level = !ride.is_going || is_there
+    let goal: f32 = if is_level { 0.0 } else if heavy is .Some(side) { if side == 0 { -1.0 } else { 1.0 } } else { 0.0 }
+    // A spring without a bounce. Half a turn takes about a second.
+    ride.turn += ((goal - ride.tilt) * 22.0 - ride.turn * 9.0) * dt
+    ride.tilt = (ride.tilt + ride.turn * dt).clamp(-1.0, 1.0)
+    if !ride.is_going || is_there { return false }
+    ride.back = (ride.back - dt).max(0.0)
+    let wanted = if ride.back > 0.0 { -BACK_SPEED } else { SPEED }
+    ride.speed += (wanted - ride.speed) * (1.0 - (-4.0 * dt).exp())
+    ride.gone = (ride.gone + ride.speed * dt).clamp(0.0, way)
+    if ride.back > 0.0 { return false }
+    for side in 0..2u64 {
+        let basket = ride.basket(leg, side)
+        for n in 0..LEGS[leg].count {
+            let reef = LEGS[leg].reefs[n]
+            let is_at = (basket.stand - reef).abs() < HALF_BASKET + REEF_WIDE
+            if is_at && basket.top < rail(leg, reef) + REEF_TOP {
+                ride.back = BACK_SECONDS
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The next reef that has not passed the rear basket yet.
+pub fn Ride.next_reef(ride: Ride, leg: u64) -> Option<f32> {
+    let rear = ride.basket(leg, 0).stand
+    for n in 0..LEGS[leg].count { if LEGS[leg].reefs[n] > rear - HALF_BASKET - REEF_WIDE { return .Some(LEGS[leg].reefs[n]) } }
+    .None
+}

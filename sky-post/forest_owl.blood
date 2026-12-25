@@ -1,0 +1,117 @@
+/// The owl of the last bough. It sweeps the bough from end to end, and only a very tight rope brings
+/// it down. While it lies there seeing stars, its back is a way home.
+namespace sky_post.forest
+
+pub const OWL_LEFT: f32 = 447.0
+pub const OWL_RIGHT: f32 = 481.0
+const OWL_SPEED: f32 = 11.0
+const OWL_WAITS: f32 = 1.7
+/// Below this the rope only takes them for a ride, and below the other one it does not notice.
+pub const FELLS: f32 = 0.62
+pub const OWL_HALF: math.Vec3 = math.Vec3 { x: 1.6, y: 0.8, z: 1.5 }
+/// How long it sees stars.
+pub const OWL_LIES: f32 = 17.0
+/// It says so before it gets up.
+pub const OWL_STIRS: f32 = 4.0
+
+@derive(Copy, Eq)
+pub enum Wing {
+    Perched(f32)
+    Sweeping
+    /// Upwards speed of somebody who has just met a rope.
+    Falling(f32)
+    Lying(f32)
+    Carrying
+}
+
+@derive(Copy)
+pub struct Owl {
+    pub at: math.Vec3 = math.Vec3 { x: OWL_RIGHT, y: 16.4, z: 0.0 }
+    pub heading: f32 = -1.0
+    pub wing: Wing = .Perched(OWL_WAITS)
+    pub turned: f32 = 0.0
+}
+
+/// How high its middle is as it sweeps past.
+pub fn sweep_height(x: f32) -> f32 {
+    let from_end = (x - OWL_LEFT).min(OWL_RIGHT - x)
+    let up = (1.0 - from_end / 9.0).clamp(0.0, 1.0)
+    BOUGH.top + 1.15 + 5.9 * up * up
+}
+
+priv fn hunt(mut world: sky_post.world.World, mut state: State) {
+    let owl = state.owl
+    let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+    let is_visited = first > LEDGES[1].from - 4.0 && first < HOMELAND.from
+    // Once they have been at its side it goes on seeing stars, however often they fall off.
+    let is_felled_for_good = world.route.checkpoints[world.checkpoint].from > BOUGH.from && first < HOMELAND.from
+    let is_up = owl.wing is .Perched(_) | .Sweeping
+    if is_felled_for_good && is_up {
+        owl = Owl { at: v(RIDES[FLIGHT_HOME].from, ROOST.top + OWL_HALF.y, 0.0), wing: .Lying(OWL_LIES) }
+        state.rides[FLIGHT_HOME] = Riding { at: RIDES[FLIGHT_HOME].from, stage: .Waiting }
+    }
+    match owl.wing {
+        .Perched(left) => {
+            if is_visited { owl.wing = if left > DT { .Perched(left - DT) } else { .Sweeping } }
+            if is_visited && left > 0.8 && left - DT <= 0.8 { say(mut world, .Hooted(owl.at)) }
+        }
+        .Sweeping => {
+            let front = owl.at.x + owl.heading * OWL_HALF.x
+            let x = owl.at.x + owl.heading * OWL_SPEED * DT
+            owl.at = v(x, sweep_height(x), 0.0)
+            if passes(world.crew, front, front + owl.heading * OWL_SPEED * DT) is .Some(place) && (place.y - owl.at.y).abs() < 1.8 {
+                let load = if state.sling.is_set { state.sling.load } else { 0.0 }
+                let is_felled = load >= FELLS && owl.heading > 0.0
+                if is_felled {
+                    owl.wing = .Falling(7.0)
+                    state.sling.spend(mut world.crew)
+                    say(mut world, .Tripped(owl.at))
+                } else if load > DRAGS {
+                    state.sling.spend(mut world.crew)
+                    for i in 0..2u64 { strike(mut world, mut state, i, v(owl.heading * 7.0, 6.0, if world.crew.bodies[i].center.z > 0.0 { -1.5 } else { 1.5 })) }
+                }
+            }
+            if owl.wing == .Sweeping { bowl_over(mut world, mut state, owl) }
+            let is_at_end = (owl.heading > 0.0 && x >= OWL_RIGHT) || (owl.heading < 0.0 && x <= OWL_LEFT)
+            if is_at_end && owl.wing == .Sweeping {
+                owl.heading = -owl.heading
+                owl.wing = .Perched(OWL_WAITS)
+            }
+        }
+        .Falling(rise) => {
+            let to = RIDES[FLIGHT_HOME].from
+            owl.at = v((owl.at.x + 13.0 * DT).min(to), owl.at.y + rise * DT, 0.0)
+            owl.turned += 7.0 * DT
+            owl.wing = .Falling(rise - 20.0 * DT)
+            let is_down = rise < 0.0 && owl.at.y <= ROOST.top + OWL_HALF.y
+            if is_down {
+                owl.at = v(to, ROOST.top + OWL_HALF.y, 0.0)
+                owl.turned = 0.0
+                owl.wing = .Lying(OWL_LIES)
+                state.rides[FLIGHT_HOME] = Riding { at: to, stage: .Waiting }
+                say(mut world, .Unblocked(owl.at))
+            }
+        }
+        .Lying(left) => {
+            owl.wing = .Lying(left - DT)
+            if state.rides[FLIGHT_HOME].stage is .Moving(_) { owl.wing = .Carrying } else if left <= DT {
+                for i in 0..2u64 { if state.is_above(world, FLIGHT_HOME, i) { strike(mut world, mut state, i, v(-6.0, 5.0, 0.0)) } }
+                state.rides[FLIGHT_HOME].stage = .Away
+                owl = Owl { heading: 1.0, at: v(OWL_RIGHT - 0.1, ROOST.top + 5.0, 0.0), wing: .Sweeping }
+            }
+        }
+        .Carrying => {
+            if state.rides[FLIGHT_HOME].stage is .Away { owl = Owl {} }
+        }
+    }
+    state.owl = owl
+}
+
+priv fn bowl_over(mut world: sky_post.world.World, mut state: State, owl: Owl) {
+    for i in 0..2u64 {
+        let to = world.crew.bodies[i].center.sub(owl.at)
+        let is_hit = to.x.abs() < OWL_HALF.x + 0.3 && to.z.abs() < OWL_HALF.z + 0.2 && to.y.abs() < OWL_HALF.y + HALF - 0.1
+        if !is_hit || state.dazed[i] > 0.0 || state.sling.flight is .Some(_) { continue }
+        strike(mut world, mut state, i, v(owl.heading * 6.0, 6.0, if to.z >= 0.0 { 5.5 } else { -5.5 }))
+    }
+}

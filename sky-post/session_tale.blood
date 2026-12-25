@@ -21,7 +21,7 @@ const DOT_SECONDS: f32 = 0.16
 /// What comes after a tale.
 @derive(Copy, Eq)
 pub enum Then {
-    /// On to the map it leads to.
+    /// On to whatever it leads to.
     GoOn
     /// Back to the page it was chosen on.
     Return
@@ -40,7 +40,7 @@ pub struct Telling {
     is_armed: bool = false
     bot: sky_post.bot.Bot = sky_post.bot.Bot {}
     /// The ground at the spot of this scene.
-    foot: math.Vec3 = math.Vec3.ZERO
+    pub foot: math.Vec3 = math.Vec3.ZERO
     /// Where the camera stood when the tale began in the middle of play.
     before: Option<(engine.camera.Shot, engine.camera.Rig)> = .None
 }
@@ -102,18 +102,21 @@ priv fn Session.open_scene(mut session: Session) {
     let scene = telling.scene()
     let map = scene.spot.map()
     let is_end = scene.spot is .End(_)
+    let was_on_islands = session.world.route.map == .Islands
     let is_there = session.world.route.map == map && session.world.delivered == is_end
     // After a map they simply go on standing where they finished it.
     let goes_on = is_there && is_end && telling.before.is_some()
     // The first steps are taken in a world where no scene has touched anything.
     let is_used = scene.spot is .Start(_) && telling.n > 0
     if !is_there || is_used { session.go_to(map) }
-    if !is_there { session.curtain.closed = if telling.n == 0 && map == .Islands && !is_end { session.curtain.closed } else { 1.0 } }
+    if !is_there { session.curtain.closed = if telling.n == 0 && was_on_islands && map == .Islands && !is_end { session.curtain.closed } else { 1.0 } }
     if is_end && !is_there {
         session.world.checkpoint = session.world.route.checkpoints.len() - 1
         session.world.delivered = true
         session.world.letters = [true; 6]
     }
+    session.world.is_calm = telling.tale == .Gift
+    if session.world.is_calm { session.world.stamps = [true; 10] }
     telling.foot = session.foot_of(scene.spot)
     telling.bot = sky_post.bot.Bot {}
     if scene.spot is .Islands(x, _) {
@@ -195,17 +198,27 @@ fn Session.end_tale(mut session: Session, is_told: bool) {
         for n in 0..session.menu.items().len() { if session.menu.items()[n] == .Tale { session.menu.row = n } }
         return
     }
-    let .Some(map) = sky_post.tale.leads_to(telling.tale) else {
-        session.open_title()
-        return
+    session.follow(sky_post.tale.leads_to(telling.tale, session.season), is_told)
+}
+
+/// Goes on to a tale nobody has seen yet, to a map, or back to the title. `is_there` when both
+/// already stand where the next map begins.
+priv fn Session.follow(mut session: Session, next: sky_post.tale.Next, is_there: bool) {
+    match next {
+        .Title => session.open_title()
+        .Map(map) => session.arrive_at(map, is_there)
+        .Tale(tale) => {
+            let is_new = !session.story.seen[sky_post.tale.number(tale)]
+            if is_new { session.tell(tale, .GoOn) } else { session.follow(sky_post.tale.leads_to(tale, session.season), false) }
+        }
     }
-    session.arrive_at(map, is_told)
 }
 
 /// The first steps of a map in the story. `is_there` when both already stand in it and are in the picture.
 priv fn Session.arrive_at(mut session: Session, map: sky_post.maps.Map, is_there: bool) {
     let hero: Option<u64> = if session.solo is .Some(solo) { .Some(solo.hero) } else { .None }
-    if map != .Islands { session.story = sky_post.save.Story { map, has_begun: true, ..session.story } }
+    let is_kept = map != .Islands && sky_post.maps.is_in_story(map, session.season)
+    if is_kept { session.story = sky_post.save.Story { map, has_begun: true, ..session.story } }
     if !is_there {
         session.go_to(map)
         session.curtain.closed = 1.0
@@ -233,17 +246,17 @@ priv fn Session.begin_run(mut session: Session, hero: Option<u64>) {
     session.progress = sky_post.save.Progress { place: 0, run_letters: [false; 6], run_stamps: [false; 10], hero, ..session.progress }
 }
 
-/// Goes on after the end of a map: a tale nobody has seen yet, then the next map, or the title.
-fn Session.move_on(mut session: Session) {
-    let .Some(tale) = sky_post.tale.after(session.world.route.map) else {
-        session.open_title()
-        return
-    }
-    if !session.story.seen[sky_post.tale.number(tale)] {
-        session.tell(tale, .GoOn)
-        return
-    }
-    if sky_post.tale.leads_to(tale) is .Some(map) { session.arrive_at(map, false) } else { session.open_title() }
+/// Goes on after the end of a map.
+fn Session.move_on(mut session: Session) { session.follow(sky_post.tale.after(session.world.route.map, session.season), false) }
+
+/// What stands around them in the scene on show and in no map.
+pub fn Session.props(session: Session) -> sky_post.tale.Props {
+    if session.telling is .Some(telling) { telling.scene().props } else { .Nothing }
+}
+
+/// The second season begins before the sun is up.
+pub fn Session.is_at_dawn(session: Session) -> bool {
+    if session.telling is .Some(telling) { telling.tale == .Parcels && session.world.route.map == .Islands } else { false }
 }
 
 /// How much the world dims behind what lies over it.

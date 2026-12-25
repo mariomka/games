@@ -47,6 +47,8 @@ pub struct Gear {
     /// After a change someone has to let go before the next one.
     is_spent: bool = false
     stroke: f32 = 0.0
+    /// How fast the boots came down in this step, if they did.
+    pub fell: f32 = 0.0
 }
 
 pub fn Gear.floater(gear: Gear) -> u64 { 1 - gear.lead }
@@ -77,7 +79,8 @@ pub fn Gear.trade(mut gear: Gear, intents: [engine.input.Intent; 2], dt: f32) ->
     true
 }
 
-pub fn step(mut crew: sky_post.crew.Crew, mut gear: Gear, intents: [engine.input.Intent; 2], solids: [math.Aabb], dt: f32, mut moments: Vec<sky_post.crew.Moment>) {
+/// One step of both. `flow` is how the water moves where the bubble is.
+pub fn step(mut crew: sky_post.crew.Crew, mut gear: Gear, intents: [engine.input.Intent; 2], solids: [math.Aabb], flow: f32, dt: f32, mut moments: Vec<sky_post.crew.Moment>) {
     let follow_dt = dt / 3.0
     crew.rope.ease(dt)
     crew.rope.follow(crew.bodies[0].center, crew.bodies[1].center, solids, .None, follow_dt)
@@ -92,7 +95,7 @@ pub fn step(mut crew: sky_post.crew.Crew, mut gear: Gear, intents: [engine.input
         crew.carriers[i].vault_left = 0.0
     }
     walk(mut crew, low, intents[low], dt, mut moments)
-    float(mut crew, mut gear, high, intents[high], dt)
+    float(mut crew, mut gear, high, intents[high], flow, dt)
     reel(mut crew, low, intents, dt)
     let is_walking = crew.bodies[low].grounded && crew.bodies[low].velocity.y <= 0.0
     crew.rope.pull(mut crew.bodies, dt)
@@ -109,7 +112,9 @@ pub fn step(mut crew: sky_post.crew.Crew, mut gear: Gear, intents: [engine.input
     for body in mut crew.bodies { body = in_the_lane(body) }
     apart(mut crew.bodies, before, solids, crew.props, high, dt)
     crew.rope.follow(crew.bodies[0].center, crew.bodies[1].center, solids, .None, follow_dt)
-    let has_landed = crew.bodies[low].grounded && !before[low].grounded && falling[low] > sky_post.tuning.LOUD_LANDING
+    let is_down = crew.bodies[low].grounded && !before[low].grounded
+    gear.fell = if is_down { falling[low].max(0.0) } else { 0.0 }
+    let has_landed = is_down && falling[low] > sky_post.tuning.LOUD_LANDING
     if has_landed {
         crew.carriers[low].landing = 1.0
         moments.push(.Landed(low))
@@ -151,11 +156,11 @@ priv fn walk(mut crew: sky_post.crew.Crew, i: u64, intent: engine.input.Intent, 
     crew.carriers[i] = carrier
 }
 
-priv fn float(mut crew: sky_post.crew.Crew, mut gear: Gear, i: u64, intent: engine.input.Intent, dt: f32) {
+priv fn float(mut crew: sky_post.crew.Crew, mut gear: Gear, i: u64, intent: engine.input.Intent, flow: f32, dt: f32) {
     let body = crew.bodies[i]
     let current = math.Vec2.new(body.velocity.x, body.velocity.z)
-    let change = intent.run.scale(FLOAT_RUN).sub(current)
-    let limit = (if intent.run == math.Vec2.ZERO { FLOAT_REST } else if crew.bodies[1 - i].grounded { FLOAT_ACCEL } else { FLOAT_LOOSE_ACCEL }) * dt
+    let change = intent.run.scale(FLOAT_RUN).add(math.Vec2.new(flow, 0.0)).sub(current)
+    let limit = (if intent.run == math.Vec2.ZERO && flow == 0.0 { FLOAT_REST } else if crew.bodies[1 - i].grounded { FLOAT_ACCEL } else { FLOAT_LOOSE_ACCEL }) * dt
     let size = change.length()
     let run = if size > limit { current.add(change.scale(limit / size)) } else { current.add(change) }
     gear.stroke = (gear.stroke - dt).max(0.0)

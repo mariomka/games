@@ -7,6 +7,12 @@ const EARSHOT: f32 = 26.0
 const BOLT: f32 = 1.05
 const TUMBLE: f32 = 0.75
 const SIZZLE: f32 = 0.25
+/// How far a propeller turns from one blade to the next, in seconds at full speed.
+const BLADE: f32 = 0.27
+/// Air that blows on and on is heard this long. After that only while it carries somebody.
+const NOTICED: f32 = 2.6
+const FORGOTTEN: f32 = 1.4
+const LAMP_KEYS: [u32; 5] = [69, 74, 76, 78, 81]
 
 struct ShipClips {
     thunder: u64
@@ -17,8 +23,20 @@ struct ShipClips {
     tumble: u64
     split: u64
     sizzles: [u64; 2]
+    blade: u64
+    clutch: u64
+    whirl: u64
+    cough: u64
+    engine: u64
+    conduct: u64
+    wick: u64
+    moor: u64
     /// Who was still in the air after a strike a moment ago.
     flying: [bool; 2] = [false; 2]
+    /// How fast each propeller turned then, which of its blades went by, and for how long it has blown alike.
+    fans: [f32; 6] = [0.0; 6]
+    blades: [u64; 6] = [0; 6]
+    steady: [f32; 6] = [0.0; 6]
 }
 
 pub fn ShipClips.new(mut mixer: engine.mixer.Mixer) -> ShipClips {
@@ -27,11 +45,14 @@ pub fn ShipClips.new(mut mixer: engine.mixer.Mixer) -> ShipClips {
         hum: mixer.add(sky_post.foley.hum()), rain: mixer.add(sky_post.foley.rain()),
         bolt: mixer.add(sky_post.foley.bolt()), tumble: mixer.add(sky_post.foley.tumble()), split: mixer.add(sky_post.foley.split()),
         sizzles: [mixer.add(sky_post.foley.sizzle(0)), mixer.add(sky_post.foley.sizzle(1))],
+        blade: mixer.add(sky_post.foley.blade()), clutch: mixer.add(sky_post.foley.clutch()), whirl: mixer.add(sky_post.foley.whirl()),
+        cough: mixer.add(sky_post.foley.cough()), engine: mixer.add(sky_post.foley.engine()), conduct: mixer.add(sky_post.foley.conduct()),
+        wick: mixer.add(sky_post.foley.wick()), moor: mixer.add(sky_post.foley.moor()),
     }
 }
 
 /// Rain as the storm comes near, and a hum while current runs.
-pub fn Sounds.ship(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+pub fn Sounds.ship(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {
     let is_aboard = session.world.route.map == .Storm
     let storm = session.world.storm.ship
     let rain: f32 = if is_aboard { 0.15 * sky_post.storm.stage.storminess(session.shot.target.x) } else { 0.0 }
@@ -40,6 +61,48 @@ pub fn Sounds.ship(mut sounds: Sounds, session: sky_post.session.Session, playin
     let push = (storm.crane_speed[0].abs() + storm.crane_speed[1].abs() + storm.cart_speed) * 0.12
     sounds.mixer.loop_sound(sounds.cues.ship.hum, engine.mixer.Play { gain: flow * 0.17, rate: 1.0 + push * 0.5 })
     for i in 0..2u64 { sounds.singed(session, i, is_aboard && playing) }
+    sounds.propellers(session, is_aboard && playing, dt)
+}
+
+/// Whether somebody floats in the air of this propeller.
+priv fn carries(world: sky_post.world.World, fan: sky_post.storm.fans.Fan) -> bool {
+    for body in world.crew.bodies {
+        let is_in_it = fan.is_over(body.center) && !body.grounded && body.center.y > fan.low && body.center.y < fan.high + 2.5
+        if is_in_it { return true }
+    }
+    false
+}
+
+/// Each blade is a push of air by itself, so how fast they follow each other tells how strong it blows.
+priv fn Sounds.propellers(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {
+    let storm = session.world.storm.ship
+    let ear = session.shot.target
+    for n in 0..storm.fans.len() {
+        let fan = sky_post.storm.fans.FANS[n]
+        let power = storm.fans[n]
+        let before = sounds.cues.ship.fans[n]
+        let blade = (storm.turned[n] / BLADE).to_u64()
+        let has_passed = blade != sounds.cues.ship.blades[n]
+        sounds.cues.ship.fans[n] = power
+        sounds.cues.ship.blades[n] = blade
+        if !playing { continue }
+        let place = math.Vec3.new(fan.x, ear.y.clamp(fan.low, fan.high), fan.z)
+        let near = nearness(session, place)
+        let position = pan(session, place)
+        let is_news = power != before || near == 0.0 || carries(session.world, fan)
+        let steady = if is_news { 0.0 } else { sounds.cues.ship.steady[n] + dt }
+        sounds.cues.ship.steady[n] = steady
+        let is_engine = n == sky_post.storm.fans.ENGINE
+        // A stop further on finds it running already.
+        let starts = before == 0.0 && power > 0.0 && power < 0.5
+        if starts && is_engine { sounds.effect(sounds.cues.ship.cough, 0.72, position, 1.0) }
+        if starts && !is_engine && near > 0.0 { sounds.effect(sounds.cues.ship.clutch, 0.40 * near, position, 1.0) }
+        let attention = (1.0 - (steady - NOTICED) / FORGOTTEN).clamp(0.0, 1.0)
+        let gain = 0.52 * near * attention * power
+        if !has_passed || gain < 0.01 { continue }
+        let size: f32 = if is_engine { 0.80 } else { 1.0 }
+        sounds.effect(sounds.cues.ship.blade, gain, position, size * (0.74 + 0.34 * power))
+    }
 }
 
 /// Whoever was struck comes down on the boards, and their hair sizzles as long as it smokes.
@@ -91,23 +154,38 @@ pub fn Sounds.stormed(mut sounds: Sounds, session: sky_post.session.Session, new
             sounds.effect(sounds.cues.ship.bolt, BOLT, pan(session, world.crew.bodies[i].center), 1.0)
         }
         .Caught => {
-            sounds.thunder(0.0, middle)
-            sounds.chime(.Bell, 81, 0.28, middle, 0.10)
-            sounds.chime(.Bell, 86, 0.22, middle, 0.24)
+            sounds.mixer.duck_for(0.45)
+            sounds.effect(sounds.cues.ship.conduct, 0.62, middle, 1.0)
+            sounds.chime(.Bell, 81, 0.24, middle, 0.46)
+            sounds.chime(.Bell, 86, 0.20, middle, 0.60)
         }
         .Spun => {
-            sounds.effect(sounds.cues.gate, 0.40, middle, 1.2)
-            sounds.chime(.Bell, 78, 0.24, middle, 0.05)
+            let x = world.crew.bodies[0].center.x
+            let is_engine = (x - sky_post.storm.fans.FANS[sky_post.storm.fans.ENGINE].x).abs() < (x - sky_post.storm.fans.FANS[sky_post.storm.fans.CHARGED].x).abs()
+            if !is_engine {
+                sounds.effect(sounds.cues.ship.whirl, 0.56, middle, 1.0)
+                sounds.chime(.Mallet, 81, 0.18, middle, 0.50)
+                return
+            }
+            sounds.mixer.duck_for(1.2)
+            sounds.effect(sounds.cues.ship.engine, 1.0, middle, 1.0)
+            for one in [(50u32, 0.30f32, 0.45f32), (57, 0.26, 0.62), (62, 0.24, 0.79), (69, 0.22, 0.96)] { sounds.chime(.Guitar, one.0, one.1, middle, one.2) }
+            sounds.chime(.Bell, 74, 0.26, middle, 1.13)
+            sounds.chime(.Bell, 81, 0.24, middle, 1.30)
         }
         .Lit(n) => {
-            sounds.chime(.Bell, 71 + n.to_u32() * 3, 0.26, middle, 0.02)
-            sounds.chime(.Mallet, 83 + n.to_u32() * 3, 0.18, middle, 0.12)
+            let at = sky_post.storm.ship.lantern(n, world.seconds)
+            let position = pan(session, at)
+            sounds.effect(sounds.cues.ship.wick, 0.52, position, 1.0)
+            sounds.chime(.Bell, LAMP_KEYS[std.num.min(n, LAMP_KEYS.len() - 1)], 0.30, position, 0.07)
         }
         .Moored => {
-            sounds.effect(sounds.cues.timber, 0.50, middle, 0.7)
-            sounds.chime(.Bell, 74, 0.28, middle, 0.10)
-            sounds.chime(.Bell, 81, 0.26, middle, 0.30)
-            sounds.chime(.Bell, 86, 0.24, middle, 0.50)
+            sounds.mixer.duck_for(0.6)
+            sounds.effect(sounds.cues.ship.moor, 0.80, middle, 1.0)
+            sounds.chime(.Guitar, 50, 0.24, middle, 0.10)
+            sounds.chime(.Bell, 74, 0.28, middle, 0.34)
+            sounds.chime(.Bell, 81, 0.26, middle, 0.58)
+            sounds.chime(.Bell, 86, 0.24, middle, 0.82)
         }
     }
 }
