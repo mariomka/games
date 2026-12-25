@@ -63,6 +63,28 @@ const PARCEL_REACH: f32 = 1.5
 
 pub fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
 
+// The lanterns.
+
+pub const FLOWERS: u64 = 5
+/// How long one burns, and how long before the end its flowers begin to close.
+pub const BURN_SECONDS: f32 = 16.0
+pub const WANING_SECONDS: f32 = 3.0
+/// How close a body has to come, from its middle.
+const TOUCH: f32 = 1.6
+const RECORD_REACH: f32 = 1.3
+const RINGS_AGAIN: f32 = 1.0
+
+/// What only happens up here.
+@derive(Copy, Eq)
+pub enum News {
+    /// A lantern lights up there.
+    Lit(math.Vec3)
+    /// One goes out.
+    Faded(math.Vec3)
+    /// The bell of the high jump.
+    Chimed(math.Vec3)
+}
+
 // What it remembers.
 
 /// What this map remembers in `World.moon`.
@@ -83,6 +105,12 @@ pub struct State {
     /// How long each crust has been stepped on, or 0.
     pub crusts: [f32; 2] = [0.0; 2]
     first_crust: u64 = 0
+    /// How long each lantern still burns.
+    pub lanterns: [f32; 3] = [0.0; 3]
+    /// How long each has been lit without a break.
+    pub lit: [f32; 3] = [0.0; 3]
+    /// Time since the bell of the high jump rang.
+    pub since_bell: f32 = 100.0
     /// Which hooks each has used in this flight, a bit each, and the last one that swung somebody.
     hooked: [u64; 2] = [0; 2]
     pub hook: u64 = 0
@@ -99,6 +127,7 @@ pub struct State {
 pub fn start(mut world: sky_post.world.World) {
     world.moon = State { first_crust: world.solids.len() }
     for n in 0..CRUSTS { world.solids.push(crust(n).shell()) }
+    for n in 0..FLOWERS { world.solids.push(away(flower(n).shell())) }
 }
 
 /// Whether the weight of the parcel holds a carrier down now.
@@ -125,6 +154,7 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
         world.moon.was_pulling[i] = is_pulling
     }
     for n in 0..CRUSTS { age_crust(mut world, n) }
+    burn(mut world)
 }
 
 /// Nothing holds the rope back while they fly.
@@ -267,7 +297,41 @@ priv fn age_crust(mut world: sky_post.world.World, n: u64) {
     if is_back { age = 0.0 }
     world.moon.crusts[n] = age
     let is_away = age >= CRUST_SECONDS
-    world.solids[world.moon.first_crust + n] = if is_away { sky_post.level.moved(shell, v(0.0, -GONE_DEPTH, 0.0)) } else { shell }
+    world.solids[world.moon.first_crust + n] = if is_away { away(shell) } else { shell }
+}
+
+priv fn away(solid: math.Aabb) -> math.Aabb { sky_post.level.moved(solid, v(0.0, -GONE_DEPTH, 0.0)) }
+
+// The lanterns and the flowers.
+
+/// How long a flower stays open from now on.
+pub fn State.opens_for(state: State, n: u64) -> f32 { state.lanterns[lantern_of(n)] }
+
+/// How long a flower has been open without a break.
+pub fn State.lit_for(state: State, n: u64) -> f32 { state.lit[lantern_of(n)] }
+
+priv fn burn(mut world: sky_post.world.World) {
+    let bodies = world.crew.bodies
+    for n in 0..LANTERNS.len() {
+        let at = LANTERNS[n].at
+        let was = world.moon.lanterns[n]
+        let is_touched = bodies[0].center.distance(at) < TOUCH || bodies[1].center.distance(at) < TOUCH
+        let now = if is_touched { BURN_SECONDS } else { (was - DT).max(0.0) }
+        if is_touched && was < BURN_SECONDS - 1.0 { world.tell(.Lunar(.Lit(at))) }
+        if was > 0.0 && now == 0.0 { world.tell(.Lunar(.Faded(at))) }
+        world.moon.lanterns[n] = now
+        world.moon.lit[n] = if now > 0.0 { world.moon.lit[n] + DT } else { 0.0 }
+    }
+    for n in 0..FLOWERS {
+        let shell = flower(n).shell()
+        world.solids[world.moon.first_crust + CRUSTS + n] = if world.moon.opens_for(n) > 0.0 { shell } else { away(shell) }
+    }
+    world.moon.since_bell += DT
+    let reaches_bell = bodies[0].center.distance(RECORD) < RECORD_REACH || bodies[1].center.distance(RECORD) < RECORD_REACH
+    if reaches_bell {
+        if world.moon.since_bell > RINGS_AGAIN { world.tell(.Lunar(.Chimed(RECORD))) }
+        world.moon.since_bell = 0.0
+    }
 }
 
 // After they have moved.
