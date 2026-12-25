@@ -1,0 +1,202 @@
+/// The trams of line 7, the night market and the clock tower, played by hand.
+namespace sky_post.roofs
+
+const STILL: engine.input.Intent = engine.input.Intent {}
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+
+priv fn placed(first: math.Vec3, second: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Roofs)
+    for n in 0..world.route.checkpoints.len() { if world.route.checkpoints[n].from < first.x.min(second.x) { world.checkpoint = n } }
+    world.crew.place(0, first.add(v(0.0, 0.87, 0.0)))
+    world.crew.place(1, second.add(v(0.0, 0.87, 0.0)))
+    world
+}
+
+priv fn kept_at(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) {
+    for _ in 0..(seconds * 120.0).to_u64() { world.step(intents) }
+}
+
+priv fn aboard(t: u64, k: u64) -> sky_post.world.World {
+    let at = v(TRAINS[t].car_x(k, 0.0), TRAINS[t].top, 0.0)
+    placed(at.add(v(1.0, 0.0, 0.9)), at.add(v(-1.0, 0.0, -0.9)))
+}
+
+test "a tram leaves once both are on it and one plants" {
+    let world = aboard(0, 0)
+    kept_at(mut world, [STILL, STILL], 2.0)
+    assert world.roofs.trams.services[0].stage == .Waiting
+    kept_at(mut world, [STILL, PLANT], 2.0)
+    assert world.roofs.trams.services[0].stage == .Going
+    assert world.crew.bodies[0].center.x > TRAINS[0].home + 3.0
+    let left_behind = placed(v(TRAINS[0].home, TRAINS[0].top, 0.0), v(592.0, ROOFS[18].top, 0.0))
+    kept_at(mut left_behind, [PLANT, PLANT], 2.0)
+    assert left_behind.roofs.trams.services[0].stage == .Waiting
+}
+
+test "bunting catches whoever stands on a carriage" {
+    let world = aboard(0, 0)
+    let was_caught = false
+    for _ in 0..(6.0f32 * 120.0).to_u64() {
+        world.step([PLANT, PLANT])
+        for moment in world.take_moments() { if moment is .Bumped(_) { was_caught = true } }
+    }
+    assert was_caught
+}
+
+test "an arm reaches over one side only, and bunting lets whoever jumps pass" {
+    let body = world_body(v(SNAGS[1].1, street_at(SNAGS[1].1), 0.9))
+    assert is_caught(body, SNAGS[1])
+    assert !is_caught(world_body(v(SNAGS[1].1, street_at(SNAGS[1].1), -0.9)), SNAGS[1])
+    assert is_caught(world_body(v(SNAGS[0].1, street_at(SNAGS[0].1), 0.0)), SNAGS[0])
+    assert !is_caught(world_body(v(SNAGS[0].1, street_at(SNAGS[0].1) + 1.0, 0.0)), SNAGS[0])
+}
+
+priv fn world_body(at: math.Vec3) -> engine.physics.Body { placed(at, at).crew.bodies[0] }
+
+test "the last carriage comes loose, rolls home, and the train comes back for them" {
+    let world = aboard(1, 0)
+    kept_at(mut world, [PLANT, STILL], TRAINS[1].cuts[0] + 1.0)
+    let cars = world.roofs.trams.services[1].cars
+    assert cars[0].is_loose && !cars[2].is_loose
+    for _ in 0..7200u64 {
+        if world.roofs.trams.services[1].stage == .Waiting { break }
+        world.step([STILL, STILL])
+    }
+    assert world.roofs.trams.services[1].stage == .Waiting
+    assert world.falls == 0
+    assert (world.crew.bodies[0].center.x - TRAINS[1].home).abs() < CAR_HALF + 1.0
+}
+
+test "a lantern is in the way of the side it hangs on and of nobody in between" {
+    let lantern = LANTERNS[0]
+    assert lantern.obstacle(lantern.period * 0.25).lane == FRONT && lantern.obstacle(lantern.period * 0.25).top > 0.0
+    assert lantern.obstacle(lantern.period * 0.75).lane == BACK
+    assert lantern.obstacle(0.0).top == AWAY
+}
+
+/// The highest feet of Pía over the first cover, and whether she is still up there after `seconds`.
+priv fn on_cover(intent: engine.input.Intent, seconds: f32, misses: u64) -> (f32, f32) {
+    let cover = STALLS[0]
+    let world = placed(v(cover.x, cover.top + 0.3, COVER_Z), v(907.0, ROOFS[COVERS_END - 1].top, 1.0))
+    world.roofs.market.misses = misses
+    let highest: f32 = 0.0
+    for _ in 0..(seconds * 120.0).to_u64() {
+        world.step([intent, PLANT])
+        highest = highest.max(feet(world.crew.bodies[0]))
+    }
+    (highest - cover.top, feet(world.crew.bodies[0]) - cover.top)
+}
+
+test "a cover throws once and tears" {
+    assert on_cover(STILL, 0.5, 0).0 > 2.0
+    assert on_cover(STILL, 1.5, 0).1 < -1.0
+}
+
+test "planted on a cover one stays a moment, not for long" {
+    assert on_cover(PLANT, 0.4, 0).1 > -0.1
+    assert on_cover(PLANT, 1.2, 0).1 < -0.5
+}
+
+test "after a few misses the stallkeepers hang up cloth that holds" {
+    let cover = STALLS[0]
+    let world = placed(v(cover.x, cover.top + 0.3, COVER_Z), v(907.0, ROOFS[COVERS_END - 1].top, 1.0))
+    world.roofs.market.misses = MISSES_TO_MEND
+    let bounces: u64 = 0
+    for _ in 0..480u64 {
+        world.step([STILL, PLANT])
+        for moment in world.take_moments() { if moment == .Bounced(0) { bounces += 1 } }
+    }
+    assert bounces >= 3
+}
+
+/// How far up the first hoist takes them when they swap sides this often, or never.
+priv fn hoisted(swap: Option<f32>, seconds: f32) -> f32 {
+    let floor = FLOORS[0]
+    let world = placed(v(1048.4, floor.top, 0.8), v(1047.4, floor.top, -0.8))
+    let highest: f32 = 0.0
+    for n in 0..(seconds * 120.0).to_u64() {
+        let turn = if swap is .Some(period) { (n.to_f32() / 120.0 / period).to_u64() % 2 } else { 0 }
+        let climbing = engine.input.Intent { jump_held: true }
+        let intents = if world.roofs.ride.is_none() { [engine.input.Intent { run: math.Vec2.new(0.4, 0.0), jump_held: n % 60 < 30 }, STILL] } else if turn == 0 { [climbing, PLANT] } else { [PLANT, climbing] }
+        world.step(intents)
+        if world.crew.bodies[0].grounded && world.crew.bodies[1].grounded { highest = highest.max(feet(world.crew.bodies[0]).min(feet(world.crew.bodies[1]))) }
+    }
+    highest
+}
+
+test "a hoist goes up only while they swap who climbs" {
+    assert hoisted(.Some(0.8), 16.0) > FLOORS[1].top - 0.2
+    assert hoisted(.None, 16.0) < FLOORS[0].top + 0.5
+}
+
+test "a pendulum throws off whoever stands in its way and spares whoever plants" {
+    for is_planted in [true, false] {
+        let at = v(PENDULUMS[0].x, GALLERY.top, 0.0)
+        let world = placed(at, v(1058.0, GALLERY.top, 0.0))
+        // It starts out at the far end of its swing.
+        world.seconds = PENDULUMS[0].period * 0.25
+        let was_hit = false
+        for _ in 0..480u64 {
+            world.step([if is_planted { PLANT } else { STILL }, PLANT])
+            for moment in world.take_moments() { if moment == .Bumped(0) { was_hit = true } }
+        }
+        assert was_hit != is_planted
+    }
+}
+
+test "the cranks carry whoever stands on their step all the way round" {
+    for crank in CRANKS {
+        let step = crank.box(0.0)
+        let at = v(step.center().x, step.max.y + 0.05, 0.0)
+        let world = placed(at.add(v(0.5, 0.0, 0.7)), at.add(v(-0.5, 0.0, -0.7)))
+        kept_at(mut world, [STILL, STILL], crank.period * 1.5)
+        let now = crank.box(world.seconds)
+        for body in world.crew.bodies { assert (feet(body) - now.max.y).abs() < 0.25 }
+        assert world.falls == 0
+    }
+}
+
+test "a worn board breaks under a foot and comes back" {
+    let board = worn_board(1)
+    let world = placed(v(board.center().x, board.max.y, 0.0), v(1106.0, FLOORS[3].top, 0.0))
+    kept_at(mut world, [STILL, PLANT], 0.3)
+    assert world.crew.bodies[0].grounded
+    kept_at(mut world, [STILL, PLANT], 1.0)
+    assert feet(world.crew.bodies[0]) < board.max.y - 0.5
+    let first = world.roofs.clockwork.first_solid + CRANKS.len() + 1
+    assert world.solids[first] != board
+    // Pulled up again they wait on the floor before it.
+    let later = placed(v(1105.0, FLOORS[3].top, 0.8), v(1106.0, FLOORS[3].top, 0.0))
+    later.roofs.clockwork.stepped[1] = BOARD_SECONDS + 0.1
+    kept_at(mut later, [STILL, STILL], BOARD_BACK + 0.5)
+    assert later.solids[later.roofs.clockwork.first_solid + CRANKS.len() + 1] == board
+}
+
+test "the stamp over the bell takes a jump from the other one's head" {
+    let stamp = stamps()[9]
+    let world = placed(v(stamp.x, FLOORS[5].top, stamp.z), v(1131.0, FLOORS[5].top, 0.0))
+    for n in 0..2 * 120u64 { world.step([engine.input.Intent { jump_held: n % 100 > 40 }, STILL]) }
+    assert !world.stamps[9]
+    let two = placed(v(stamp.x, FLOORS[5].top + 1.75, stamp.z), v(stamp.x, FLOORS[5].top, stamp.z))
+    for n in 0..2 * 120u64 { two.step([engine.input.Intent { jump_held: n % 100 > 40 }, PLANT]) }
+    assert two.stamps[9]
+}
+
+test "one jump from a carriage under way reaches the stamp over the viaduct" {
+    let stamp = stamps()[5]
+    assert stamp.y - (street_at(stamp.x) + 0.87) < 2.1 + 0.9 && stamp.y - (street_at(stamp.x) + 0.87) > 1.2
+    for snag in SNAGS { assert (snag.1 - stamp.x).abs() > 3.0 }
+}
+
+test "every floor of the attic is level around the end, and the desk leaves room for two" {
+    let end = route().finish.place
+    for side in [-1.5f32, 0.0, 1.5] {
+        let feet = v(end.x + side, FLOORS[ATTIC].top + 0.5, end.z)
+        for box in furniture() { assert feet.x < box.min.x - 0.35 || feet.x > box.max.x + 0.35 || feet.z > box.max.z + 0.35 }
+        assert feet.x > FLOORS[ATTIC].from + 0.5 && feet.x < FLOORS[ATTIC].to - 0.5
+    }
+}
+
+test "whoever dangles before the end of the stalls fits up past the last cover, new or old" {
+    for is_new in [false, true] { for cover in STALLS { assert cover.box(is_new).max.x < ROOFS[COVERS_END].from - 0.9 } }
+}
