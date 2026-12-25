@@ -414,9 +414,9 @@ typedef enum { SHADES, HOLED_SHADES, SOLIDS, GHOSTS, HOLED } Kind;
 static BOOL isKind(const Draw *draw, Kind kind) {
     switch (kind) {
     case SHADES:
-        return draw->shades && !draw->holes;
+        return draw->shades && draw->holes != 1;
     case HOLED_SHADES:
-        return draw->shades && draw->holes;
+        return draw->shades && draw->holes == 1;
     case SOLIDS:
         return !draw->holes && !draw->ghosts;
     case GHOSTS:

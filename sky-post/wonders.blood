@@ -21,8 +21,22 @@ pub struct Detail {
     far: u32
 }
 
-pub fn Detail.at(detail: Detail, eye: f32, x: f32) -> u32 {
-    if (eye - x).abs() > 15.0 { detail.far } else { detail.near }
+/// Up to `FINE_TO` along the way everything has all its detail, and from `PLAIN_FROM` on the least.
+const FINE_TO: f32 = 14.0
+const PLAIN_FROM: f32 = 18.0
+
+/// How much of the detailed version shows at `x`, from 0 to 1.
+pub fn fineness(eye: f32, x: f32) -> f32 { ((PLAIN_FROM - (eye - x).abs()) / (PLAIN_FROM - FINE_TO)).clamp(0.0, 1.0) }
+
+pub fn Detail.show(detail: Detail, mut scene: engine.render.Scene, eye: f32, x: f32, instance: engine.render.Instance, has_shadow: bool = true) {
+    let fine = engine.render.Version { mesh: detail.near, instance }
+    scene.add_between(fine, engine.render.Version { mesh: detail.far, instance }, fineness(eye, x), has_shadow)
+}
+
+/// Close up the boards show their grain, which rides along with them.
+pub fn Detail.show_worn(detail: Detail, mut scene: engine.render.Scene, eye: f32, x: f32, instance: engine.render.Instance, wood: u32) {
+    let fine = engine.render.Version { mesh: detail.near, instance: instance.painted(wood).made_of(engine.render.WORN, 0.0, 0.0) }
+    scene.add_between(fine, engine.render.Version { mesh: detail.far, instance }, fineness(eye, x))
 }
 
 pub struct Kit {
@@ -119,13 +133,15 @@ priv fn Hand.put(hand: Hand, mut scene: engine.render.Scene, mesh: u32, at: math
     scene.add(mesh, engine.render.Instance.at(at, turn, size, color, hand.group).glowing(glow))
 }
 
+/// The same with as much detail as its place along the way asks for.
+priv fn Hand.fit(hand: Hand, mut scene: engine.render.Scene, detail: Detail, x: f32, at: math.Vec3, turn: math.Quat, size: math.Vec3, color: math.Vec3, glow: f32) {
+    detail.show(mut scene, hand.x, x, engine.render.Instance.at(at, turn, size, color, hand.group).glowing(glow))
+}
+
 /// Sample wear in local space so the grain rides the deck. Far meshes keep
 /// their colour alone. The ring and tread must switch together.
 priv fn timber(mut hand: Hand, mut scene: engine.render.Scene, mesh: Detail, at: math.Vec3, turn: math.Quat, wood: u32, hub: Option<f32> = .None) {
-    let pick = mesh.at(hand.x, hub ?? at.x)
-    let home = engine.render.Instance.at(at, turn, WHITE, WHITE, hand.group)
-    let place = if pick == mesh.near { home.painted(wood).made_of(engine.render.WORN, 0.0, 0.0) } else { home }
-    scene.add(pick, place)
+    mesh.show_worn(mut scene, hand.x, hub ?? at.x, engine.render.Instance.at(at, turn, WHITE, WHITE, hand.group), wood)
     hand.next()
 }
 
@@ -199,18 +215,17 @@ priv fn Hand.wheels(mut hand: Hand, mut scene: engine.render.Scene, world: sky_p
             timber(mut hand, mut scene, kit.arm, back, math.Quat.from_rotation_z(angle), kit.wood)
             timber(mut hand, mut scene, kit.deck, top, math.Quat.IDENTITY, kit.wood, .Some(wheel.hub.x))
         }
-        hand.put(mut scene, kit.hub.at(hand.x, wheel.hub.x), back, math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+        hand.fit(mut scene, kit.hub, wheel.hub.x, back, math.Quat.IDENTITY, WHITE, WHITE, 0.0)
         hand.next()
     }
 }
 
 priv fn Hand.ballast(mut hand: Hand, mut scene: engine.render.Scene, kit: Kit, at: math.Vec3, tilt: f32) {
     let load = counterweight(at, tilt)
-    let drum = kit.sheave.at(hand.x, at.x)
-    hand.put(mut scene, drum, at, math.Quat.from_rotation_z(-tilt * 5.0), math.Vec3.splat(0.455), WHITE, 0.0)
+    hand.fit(mut scene, kit.sheave, at.x, at, math.Quat.from_rotation_z(-tilt * 5.0), math.Vec3.splat(0.455), WHITE, 0.0)
     hand.next()
     hand.string(mut scene, kit, at, load, v(0.96, 0.84, 0.60))
-    hand.put(mut scene, kit.life.ballast.at(hand.x, at.x), load, math.Quat.IDENTITY, math.Vec3.splat(0.641), WHITE, 0.0)
+    hand.fit(mut scene, kit.life.ballast, at.x, load, math.Quat.IDENTITY, math.Vec3.splat(0.641), WHITE, 0.0)
     hand.next()
 }
 
@@ -232,7 +247,7 @@ priv fn Hand.pulleys(mut hand: Hand, mut scene: engine.render.Scene, world: sky_
             timber(mut hand, mut scene, kit.basket, at, math.Quat.IDENTITY, kit.wood)
             let turn = math.Quat.from_rotation_z(world.machines.tilts[p] * pulley.travel / 0.4)
             let wheel = v(if side == 0 { left } else { right }, high, HANGER_Z)
-            hand.put(mut scene, kit.sheave.at(hand.x, wheel.x), wheel, turn, WHITE, WHITE, 0.0)
+            hand.fit(mut scene, kit.sheave, wheel.x, wheel, turn, WHITE, WHITE, 0.0)
             hand.next()
             let ring = at.add(v(0.0, 2.3, HANGER_Z))
             hand.string(mut scene, kit, ring, wheel, color)
@@ -263,13 +278,13 @@ priv fn Hand.lamps(mut hand: Hand, mut scene: engine.render.Scene, world: sky_po
         let at = flame(world, n)
         let strength = world.machines.burning[n].min(1.0)
         let flicker = 1.0 + (hand.time * 7.0 + n.to_f32() * 2.0).sin() * 0.04
-        hand.put(mut scene, kit.lantern.at(hand.x, lamp.flame.x), at, sway, math.Vec3.splat(size), WHITE, strength * 0.25)
+        hand.fit(mut scene, kit.lantern, lamp.flame.x, at, sway, math.Vec3.splat(size), WHITE, strength * 0.25)
         hand.next()
         let glass = v(0.24, 0.30, 0.44).lerp(LIGHT, strength)
-        hand.put(mut scene, kit.globe.at(hand.x, lamp.flame.x), at, sway, math.Vec3.splat(size), glass, strength * 1.5 * flicker)
+        hand.fit(mut scene, kit.globe, lamp.flame.x, at, sway, math.Vec3.splat(size), glass, strength * 1.5 * flicker)
         hand.next()
         if sky_post.props.stands(lamp) {
-            hand.put(mut scene, kit.post.at(hand.x, lamp.flame.x), lamp.flame.sub(v(0.0, sky_post.props.LAMP_TALL, 0.0)), math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+            hand.fit(mut scene, kit.post, lamp.flame.x, lamp.flame.sub(v(0.0, sky_post.props.LAMP_TALL, 0.0)), math.Quat.IDENTITY, WHITE, WHITE, 0.0)
         } else {
             hand.string(mut scene, kit, lamp.flame.add(v(0.0, 0.5 * size, 0.0)), lamp.flame.add(v(0.0, 14.0, -1.5)), IRON.lerp(WHITE, 0.4))
         }
@@ -281,7 +296,7 @@ priv fn Hand.lamps(mut hand: Hand, mut scene: engine.render.Scene, world: sky_po
             let age = (hand.time * 0.32 + m.to_f32() / 7.0).fract()
             let angle = m.to_f32() * 2.4 + hand.time * 0.5
             let mote = at.add(v(angle.cos() * (0.3 + age * 0.7), age * 1.7 - 0.2, angle.sin() * 0.4).scale(size))
-            scene.add_unshaded(kit.globe.at(hand.x, lamp.flame.x), engine.render.Instance.at(mote, math.Quat.IDENTITY, math.Vec3.splat(0.20 * (1.0 - age) * strength + 0.001), LIGHT, plain).made_of(engine.render.GLOW, 0.0, 0.0).glowing(1.3))
+            kit.globe.show(mut scene, hand.x, lamp.flame.x, engine.render.Instance.at(mote, math.Quat.IDENTITY, math.Vec3.splat(0.20 * (1.0 - age) * strength + 0.001), LIGHT, plain).made_of(engine.render.GLOW, 0.0, 0.0).glowing(1.3), false)
         }
     }
     for flower in kit.flowers {
@@ -291,8 +306,8 @@ priv fn Hand.lamps(mut hand: Hand, mut scene: engine.render.Scene, world: sky_po
         let turn = math.Quat.from_rotation_y(flower.yaw)
         let size = math.Vec3.splat(flower.size * (0.9 + woken * 0.35))
         let plant = kit.plants[(flower.at.x * 17.0).to_u64() % 3]
-        scene.add_unshaded(plant.0.at(hand.x, flower.at.x), engine.render.Instance.at(flower.at, turn, size, WHITE, hand.group))
-        scene.add_unshaded(plant.1.at(hand.x, flower.at.x), engine.render.Instance.at(flower.at, turn, size, WHITE, hand.group).glowing(0.12 + woken * (0.42 + pulse * 0.16)))
+        plant.0.show(mut scene, hand.x, flower.at.x, engine.render.Instance.at(flower.at, turn, size, WHITE, hand.group), false)
+        plant.1.show(mut scene, hand.x, flower.at.x, engine.render.Instance.at(flower.at, turn, size, WHITE, hand.group).glowing(0.12 + woken * (0.42 + pulse * 0.16)), false)
     }
     hand.next()
     let leaves = sky_post.level.leaves()
@@ -307,7 +322,7 @@ priv fn Hand.lamps(mut hand: Hand, mut scene: engine.render.Scene, world: sky_po
         let size = v(grown, 1.0, grown)
         let color = v(0.42, 0.52, 0.70).lerp(v(0.72, 0.80, 0.84), open)
         let tilt = math.Quat.from_rotation_z((1.0 - open) * 0.9)
-        hand.put(mut scene, kit.leaf.at(hand.x, at.x), at, tilt, size, color, open * 0.10)
+        hand.fit(mut scene, kit.leaf, at.x, at, tilt, size, color, open * 0.10)
         let shade = v(0.50, 0.56, 0.72).lerp(v(0.92, 0.98, 1.0), open)
         let skin = engine.render.Instance.at(at.add(tilt.mul_vec3(v(0.0, 0.055, 0.0))), tilt, size, shade, hand.group)
         scene.add_unshaded(kit.blade, skin.made_of(engine.render.CARD, 0.0, 0.0).glowing(open * 0.22).painted(kit.veins))
@@ -321,7 +336,7 @@ priv fn Hand.toys(mut hand: Hand, mut scene: engine.render.Scene, world: sky_pos
         let at = sky_post.level.BELLS[n]
         if !hand.sees(at.x) { continue }
         let swing = world.reactions.bells[n].angle
-        hand.put(mut scene, kit.bell.at(hand.x, at.x), at.add(v(0.0, 0.34, 0.0)), math.Quat.from_rotation_z(swing), WHITE, WHITE, 0.05)
+        hand.fit(mut scene, kit.bell, at.x, at.add(v(0.0, 0.34, 0.0)), math.Quat.from_rotation_z(swing), WHITE, WHITE, 0.05)
         hand.next()
         let ground = sky_post.props.ground_height(at.x, sky_post.level.blocks())
         // The tall ones hang over a pipe, so the pole has to stand clear of its mouth.
@@ -337,7 +352,7 @@ priv fn Hand.toys(mut hand: Hand, mut scene: engine.render.Scene, world: sky_pos
         let at = sky_post.level.PIPES[n]
         if !hand.sees(at.x) { continue }
         let jolt = (1.0 - world.machines.puffed[n] * 3.0).max(0.0)
-        hand.put(mut scene, kit.pipe.at(hand.x, at.x), at, flat, v(1.0 + jolt * 0.12, 1.0 + jolt * 0.5, 1.0 + jolt * 0.12), WHITE, 0.0)
+        hand.fit(mut scene, kit.pipe, at.x, at, flat, v(1.0 + jolt * 0.12, 1.0 + jolt * 0.5, 1.0 + jolt * 0.12), WHITE, 0.0)
         hand.next()
     }
     for sock in sky_post.level.WINDSOCKS {
@@ -349,7 +364,7 @@ priv fn Hand.toys(mut hand: Hand, mut scene: engine.render.Scene, world: sky_pos
         let strength = (world.gust_warning() * 0.45 + world.gust_strength() * 0.55).clamp(0.0, 1.0)
         let droop = 1.35 - strength * 1.25 + (hand.time * (4.0 + strength * 9.0)).sin() * 0.06
         let heading = math.Quat.from_rotation_y((-push.z).atan2(push.x))
-        hand.put(mut scene, kit.sock.at(hand.x, sock.x), sock.add(v(0.0, 3.3, 0.5)), heading.mul(math.Quat.from_rotation_z(-droop)), WHITE, WHITE, 0.0)
+        hand.fit(mut scene, kit.sock, sock.x, sock.add(v(0.0, 3.3, 0.5)), heading.mul(math.Quat.from_rotation_z(-droop)), WHITE, WHITE, 0.0)
         hand.next()
     }
     for n in 0..sky_post.level.FLOCKS.len() {
