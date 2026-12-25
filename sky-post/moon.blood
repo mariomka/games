@@ -1,0 +1,375 @@
+/// The moon, a stretch on trial for the second season. There is little weight up here, and one pull on
+/// the rope throws both on. `moon_hands` plays it for the bot and the companion, `moon_words` says
+/// what it says and `moon_scenery` how it looks.
+namespace sky_post.moon
+
+const DT: f32 = sky_post.world.DT
+const HALF: f32 = 0.85
+
+// What weighs what.
+
+const GRAVITY: f32 = 8.0
+/// Little weight, long jumps, and a flight that is hard to change with the legs alone.
+const LIGHT: engine.physics.Tuning = engine.physics.Tuning { gravity: GRAVITY, jump_speed: 7.6, air_accel: 11.0, air_brake: 1.5, ..sky_post.crew.TUNING }
+/// Whoever has the parcel weighs all of it while they stand.
+const LADEN: engine.physics.Tuning = engine.physics.Tuning { run_speed: 3.5, jump_speed: 4.8, ..LIGHT }
+
+// The pull.
+
+/// How much rope runs out between two who fly.
+const FREE_ROPE: f32 = 12.0
+/// Someone this far below a partner who stands gets no more of it.
+const TOO_LOW: f32 = 1.5
+/// A press this soon after leaving the ground is still about the jump.
+const ALOFT_SECONDS: f32 = 0.15
+/// The same just before coming down.
+const LANDING_ROOM: f32 = 0.5
+/// How fast a full pull brings each towards the other, and how fast it sends both up.
+const PULL_SPEED: f32 = 5.5
+const PULL_LIFT: f32 = 6.2
+/// A pull does nothing with the rope this short, and all it can with `STRETCHED` metres more.
+const SHORT: f32 = 1.5
+const STRETCHED: f32 = 3.0
+/// The parcel at one end makes a good whip of a shorter rope.
+const SHORT_WITH_PARCEL: f32 = 0.6
+/// The flight in to whoever is planted: the least and the most it goes up, how far above their feet
+/// it passes and how fast it may go. It ends a little short, because the flight slows down.
+const HAUL_LIFTS: (f32, f32) = (3.4, 8.6)
+const HAUL_CLEARANCE: f32 = 1.1
+const HAUL_SPEED: f32 = 10.0
+/// Whoever hauls needs this long for the next one.
+const HAUL_REST: f32 = 1.1
+
+// Where everything is.
+
+/// A rock to stand on: from where to where, how high and how wide.
+@derive(Copy)
+pub struct Rock {
+    pub from: f32
+    pub to: f32
+    pub top: f32
+    pub wide: f32
+}
+
+pub const ROCKS: [Rock; 9] = [
+    Rock { from: -14.0, to: 10.0, top: 0.0, wide: 4.6 },
+    Rock { from: 25.0, to: 37.0, top: 0.0, wide: 4.2 },
+    Rock { from: 50.0, to: 58.0, top: 0.6, wide: 3.4 },
+    Rock { from: 72.0, to: 80.0, top: -0.4, wide: 3.4 },
+    Rock { from: 85.0, to: 97.0, top: 4.6, wide: 4.0 },
+    Rock { from: 97.0, to: 107.0, top: 7.8, wide: 4.0 },
+    Rock { from: 116.0, to: 124.0, top: 7.8, wide: 3.4 },
+    Rock { from: 133.5, to: 144.0, top: 9.2, wide: 3.8 },
+    Rock { from: 188.0, to: 212.0, top: 8.0, wide: 5.0 },
+]
+/// How deep the rocks go. Nobody sees where they end.
+const ROOTS: f32 = 44.0
+
+/// The crater between the first two rocks. It has steps back up on the near side only.
+pub const CRATER: Rock = Rock { from: 10.0, to: 25.0, top: -4.9, wide: 4.4 }
+pub const STEPS: [Rock; 3] = [
+    Rock { from: 10.0, to: 11.6, top: -1.4, wide: 1.7 },
+    Rock { from: 11.6, to: 13.2, top: -2.6, wide: 1.7 },
+    Rock { from: 13.2, to: 14.8, top: -3.8, wide: 1.7 },
+]
+/// The rim behind the crater, so that nobody walks round the lesson.
+pub const RIM: math.Aabb = math.Aabb { min: math.Vec3 { x: 10.0, y: -44.0, z: -8.0 }, max: math.Vec3 { x: 25.0, y: -2.4, z: -4.4 } }
+
+/// Hollow crust over nothing. It does not wait for anybody.
+pub const CRUSTS: [Rock; 2] = [Rock { from: 157.0, to: 165.0, top: 9.0, wide: 3.0 }, Rock { from: 173.0, to: 180.5, top: 8.6, wide: 3.0 }]
+const CRUST_THICK: f32 = 0.7
+/// How long it bears someone, when it cracks for the second time, and how long it stays away.
+pub const CRUST_SECONDS: f32 = 2.9
+const SECOND_CRACK: f32 = 1.7
+const CRUST_GONE: f32 = 3.0
+const GONE_DEPTH: f32 = 400.0
+
+/// Where the parcel waits, and how close somebody has to come.
+pub const PARCEL: math.Vec3 = math.Vec3 { x: 91.0, y: 4.6, z: 0.0 }
+const PARCEL_REACH: f32 = 1.5
+pub const END: math.Vec3 = math.Vec3 { x: 203.0, y: 8.0, z: 0.0 }
+/// Drawn advice before the crater, without a word.
+pub const BOARD: math.Vec3 = math.Vec3 { x: 6.6, y: 0.0, z: -3.0 }
+
+pub fn Rock.box(rock: Rock) -> math.Aabb { math.Aabb { min: v(rock.from, rock.top - ROOTS, -rock.wide), max: v(rock.to, rock.top, rock.wide) } }
+
+pub fn crust_box(n: u64) -> math.Aabb {
+    let crust = CRUSTS[n]
+    math.Aabb { min: v(crust.from, crust.top - CRUST_THICK, -crust.wide), max: v(crust.to, crust.top, crust.wide) }
+}
+
+pub fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
+
+priv fn checkpoint(x: f32, top: f32) -> sky_post.level.Checkpoint {
+    sky_post.level.Checkpoint { from: x, places: [v(x + 1.6, top + 0.87, 0.8), v(x + 0.6, top + 0.87, -0.8)] }
+}
+
+pub fn route() -> sky_post.maps.Route {
+    let blocks: Vec<sky_post.level.Block> = [sky_post.level.Block { solid: rock.box(), ground: .Stone } for rock in ROCKS]
+    blocks.push(sky_post.level.Block { solid: CRATER.box(), ground: .Stone })
+    for step in STEPS { blocks.push(sky_post.level.Block { solid: step.box(), ground: .Stone }) }
+    blocks.push(sky_post.level.Block { solid: RIM, ground: .Stone })
+    sky_post.maps.Route {
+        map: .Moon,
+        blocks,
+        props: sky_post.moon_scenery.belongings(),
+        checkpoints: [
+            checkpoint(-1.6, 0.0), checkpoint(26.0, 0.0), checkpoint(50.8, 0.6), checkpoint(72.8, -0.4), checkpoint(86.4, 4.6),
+            checkpoint(98.4, 7.8), checkpoint(116.8, 7.8), checkpoint(135.0, 9.2), checkpoint(189.4, 8.0),
+        ],
+        borders: [-100.0],
+        letters: [],
+        stamps: [],
+        gusts: [],
+        fall_depth: 11.0,
+        finish: sky_post.maps.Finish { place: END.add(v(0.0, HALF, 0.0)), reach: 3.0, needs_letter: false },
+    }
+}
+
+/// How high the way runs at `x`.
+pub fn path_height(x: f32) -> f32 {
+    let last = ROCKS[0]
+    for n in 1..ROCKS.len() {
+        let next = ROCKS[n]
+        if x < next.from {
+            let part = ((x - last.to) / (next.from - last.to).max(0.1)).clamp(0.0, 1.0)
+            return last.top + (next.top - last.top) * part
+        }
+        last = next
+    }
+    last.top
+}
+
+// What it remembers.
+
+/// What this map remembers in `World.moon`.
+@derive(Copy)
+pub struct State {
+    /// Who has the parcel, once somebody has.
+    pub holder: Option<u64> = .None
+    /// Where it is now. It follows its holder and slides along the rope to a new one.
+    pub parcel: math.Vec3 = PARCEL
+    /// How long each has been in the air, and whether the pull of this flight is gone.
+    pub aloft: [f32; 2] = [0.0; 2]
+    pub is_spent: [bool; 2] = [false; 2]
+    was_pulling: [bool; 2] = [false; 2]
+    resting: [f32; 2] = [0.0; 2]
+    /// Time since the last pull that did something, and how many there were.
+    pub since_pull: f32 = 100.0
+    pub pulls: u64 = 0
+    /// How long each crust has been stepped on, or 0.
+    pub crusts: [f32; 2] = [0.0; 2]
+    first_crust: u64 = 0
+    /// Which of the stops each stood on last, and how long one has been down in the crater while the
+    /// other waits beyond it.
+    pub stood: [u64; 2] = [0; 2]
+    pub apart: f32 = 0.0
+    /// The stop of the one behind, and how long they have been there.
+    waited_at: u64 = 0
+    pub waited: f32 = 0.0
+}
+
+pub fn start(mut world: sky_post.world.World) {
+    world.moon = State { first_crust: world.solids.len() }
+    for n in 0..CRUSTS.len() { world.solids.push(crust_box(n)) }
+}
+
+/// Whether the weight of the parcel holds a carrier down now.
+pub fn State.is_laden(state: State, i: u64) -> bool { state.holder == .Some(i) && state.aloft[i] < ALOFT_SECONDS }
+
+pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    let state = world.moon
+    for i in 0..2u64 {
+        if world.crew.bodies[i].grounded {
+            state.aloft[i] = 0.0
+            state.is_spent[i] = false
+        } else { state.aloft[i] += DT }
+        state.resting[i] = (state.resting[i] - DT).max(0.0)
+        world.crew.legs[i] = if state.is_laden(i) { LADEN } else { LIGHT }
+    }
+    state.since_pull += DT
+    world.moon = state
+    run_out(mut world.crew)
+    for i in 0..2u64 {
+        let is_pulling = intents[i].reels()
+        if is_pulling && !world.moon.was_pulling[i] { pull(mut world, i, intents[i].brace_held) }
+        world.moon.was_pulling[i] = is_pulling
+    }
+    for n in 0..CRUSTS.len() { age_crust(mut world, n) }
+}
+
+/// Nothing holds the rope back while they fly.
+priv fn run_out(mut crew: sky_post.crew.Crew) {
+    let is_held = crew.carriers[0].bracing || crew.carriers[1].bracing
+    if is_held { return }
+    let is_running = false
+    for i in 0..2u64 {
+        let me = crew.bodies[i]
+        let you = crew.bodies[1 - i]
+        let is_lost = you.grounded && me.center.y < you.center.y - TOO_LOW
+        if !me.grounded && !is_lost { is_running = true }
+    }
+    if is_running { crew.rope.length = crew.rope.length.max(FREE_ROPE) }
+}
+
+/// Which way the rope leads from a carrier.
+priv fn along(crew: sky_post.crew.Crew, i: u64) -> math.Vec3 { crew.rope.pivots(crew.bodies[0].center, crew.bodies[1].center)[i].sub(crew.bodies[i].center).normalize_or_zero() }
+
+/// How much of a full pull the rope gives now.
+pub fn strength(world: sky_post.world.World) -> f32 {
+    let bodies = world.crew.bodies
+    let short = if world.moon.holder.is_some() { SHORT_WITH_PARCEL } else { SHORT }
+    ((world.crew.rope.span(bodies[0].center, bodies[1].center) - short) / STRETCHED).clamp(0.0, 1.0)
+}
+
+priv fn pull(mut world: sky_post.world.World, i: u64, braces: bool) {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let is_planted = me.grounded && braces
+    if is_planted {
+        let may_haul = world.moon.aloft[1 - i] > ALOFT_SECONDS && world.moon.resting[i] == 0.0
+        if may_haul {
+            world.moon.resting[i] = HAUL_REST
+            haul(mut world, 1 - i, you, me)
+            pulled(mut world, i)
+        }
+        return
+    }
+    let may_pull = world.moon.aloft[i] > ALOFT_SECONDS && !world.moon.is_spent[i] && !is_landing(world, i)
+    let strength = strength(world)
+    if !may_pull || strength == 0.0 { return }
+    world.moon.is_spent[i] = true
+    let is_anchored = you.grounded && (you.pinned || world.moon.is_laden(1 - i))
+    if is_anchored { haul(mut world, i, me, you) } else {
+        world.moon.is_spent[1 - i] = true
+        let ways = [along(world.crew, 0), along(world.crew, 1)]
+        for k in 0..2u64 {
+            let old = world.crew.bodies[k].velocity
+            let lift = old.y + (PULL_LIFT - old.y).max(0.0) * strength
+            world.crew.throw(k, v(old.x + ways[k].x * PULL_SPEED * strength, lift, old.z + ways[k].z * PULL_SPEED * strength))
+        }
+    }
+    pulled(mut world, i)
+}
+
+/// Someone about to touch down presses for the next jump.
+priv fn is_landing(world: sky_post.world.World, i: u64) -> bool {
+    let body = world.crew.bodies[i]
+    if body.velocity.y > 0.0 { return false }
+    if engine.physics.ground_below(body.center, world.solids, sky_post.crew.TUNING) is .Some(floor) { feet(body) - floor < LANDING_ROOM } else { false }
+}
+
+/// Throws a carrier in an arc that ends at the feet of the other.
+priv fn haul(mut world: sky_post.world.World, i: u64, from: engine.physics.Body, to: engine.physics.Body) {
+    let way = to.center.sub(from.center)
+    let (least, most) = HAUL_LIFTS
+    let lift = (2.0 * GRAVITY * (way.y + HAUL_CLEARANCE).max(0.0)).sqrt().clamp(least, most)
+    let seconds = (lift + (lift * lift - 2.0 * GRAVITY * way.y).max(0.0).sqrt()) / GRAVITY
+    let flat = v(way.x, 0.0, way.z)
+    let speed = (flat.length() / seconds).min(HAUL_SPEED)
+    let thrown = flat.normalize_or_zero().scale(speed)
+    world.crew.throw(i, v(thrown.x, lift, thrown.z))
+}
+
+/// The parcel goes to whoever pulls, whichever end it hung from.
+priv fn pulled(mut world: sky_post.world.World, i: u64) {
+    if world.moon.holder.is_some() { world.moon.holder = .Some(i) }
+    world.moon.since_pull = 0.0
+    world.moon.pulls += 1
+    world.tell(.Tugged(i))
+}
+
+// The crust.
+
+pub fn State.crust_left(state: State, n: u64) -> f32 { (1.0 - state.crusts[n] / CRUST_SECONDS).max(0.0) }
+
+priv fn is_on(body: engine.physics.Body, rock: Rock) -> bool {
+    body.grounded && (feet(body) - rock.top).abs() < 0.15 && body.center.x > rock.from - 0.4 && body.center.x < rock.to + 0.4
+}
+
+priv fn age_crust(mut world: sky_post.world.World, n: u64) {
+    let crust = CRUSTS[n]
+    let old = world.moon.crusts[n]
+    let is_touched = is_on(world.crew.bodies[0], crust) || is_on(world.crew.bodies[1], crust)
+    let age = if old > 0.0 || is_touched { old + DT } else { 0.0 }
+    let middle = v((crust.from + crust.to) * 0.5, crust.top, 0.0)
+    let cracks = (old == 0.0 && age > 0.0) || (old < SECOND_CRACK && age >= SECOND_CRACK)
+    if cracks { world.tell(.Cracked(middle)) }
+    if old < CRUST_SECONDS && age >= CRUST_SECONDS { world.tell(.Shattered(middle)) }
+    let is_back = age > CRUST_SECONDS + CRUST_GONE && world.is_clear(crust_box(n))
+    if is_back { age = 0.0 }
+    world.moon.crusts[n] = age
+    let is_away = age >= CRUST_SECONDS
+    world.solids[world.moon.first_crust + n] = if is_away { sky_post.level.moved(crust_box(n), v(0.0, -GONE_DEPTH, 0.0)) } else { crust_box(n) }
+}
+
+// After they have moved.
+
+/// How fast the parcel follows.
+const FOLLOWS: f32 = 9.0
+/// Above the head of someone who flies it pulls at its string. On the ground it sits on their back.
+const FLOATS: f32 = 1.75
+
+pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
+    if world.moon.holder.is_none() { find_parcel(mut world) }
+    if world.moon.holder is .Some(i) {
+        let body = world.crew.bodies[i]
+        let is_laden = world.moon.is_laden(i)
+        let target = body.center.add(if is_laden { v(-body.yaw.sin() * 0.5, 0.15, -body.yaw.cos() * 0.5) } else { v(0.0, FLOATS, 0.0) })
+        let gap = target.sub(world.moon.parcel)
+        // Whoever comes back at a checkpoint has it with them.
+        world.moon.parcel = if gap.length() > 14.0 { target } else { world.moon.parcel.add(gap.scale((FOLLOWS * DT).min(1.0))) }
+    }
+    for i in 0..2u64 { if world.crew.bodies[i].grounded { world.moon.stood[i] = stop_of(world.crew.bodies[i]) } }
+    let is_apart = (is_in_crater(world.crew.bodies[0]) && world.moon.stood[1] == 1) || (is_in_crater(world.crew.bodies[1]) && world.moon.stood[0] == 1)
+    world.moon.apart = if is_apart { world.moon.apart + DT } else { 0.0 }
+    let behind = std.num.min(world.moon.stood[0], world.moon.stood[1])
+    if behind != world.moon.waited_at { world.moon.waited = 0.0 }
+    world.moon.waited_at = behind
+    world.moon.waited += DT
+}
+
+priv fn find_parcel(mut world: sky_post.world.World) {
+    for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        let is_there = (body.center.x - PARCEL.x).abs() < PARCEL_REACH && feet(body) < PARCEL.y + 2.0
+        // Whoever starts further on has brought it along.
+        let is_beyond = body.center.x > PARCEL.x + PARCEL_REACH
+        if !is_there && !is_beyond { continue }
+        world.moon.holder = .Some(if is_there { i } else { 1 })
+        if is_there { world.tell(.PickedUp) }
+        return
+    }
+}
+
+/// Every place to stand on the way, in its order: the rocks, with the crusts before the last one.
+pub const STOPS: u64 = 11
+pub fn stop(n: u64) -> Rock { if n < 8 { ROCKS[n] } else if n < 10 { CRUSTS[n - 8] } else { ROCKS[8] } }
+
+pub fn is_crust(n: u64) -> bool { n == 8 || n == 9 }
+
+/// The last stop that begins before `x`.
+pub fn stop_at(x: f32) -> u64 {
+    let found: u64 = 0
+    for n in 1..STOPS { if x > stop(n).from - 0.5 { found = n } }
+    found
+}
+
+/// The stop a body stands on. The crater belongs to the first one.
+pub fn stop_of(body: engine.physics.Body) -> u64 {
+    if is_in_crater(body) { return 0 }
+    let n = stop_at(body.center.x)
+    // Whoever leans against a wall has not climbed it.
+    if n > 0 && feet(body) < stop(n).top - 1.0 { n - 1 } else { n }
+}
+
+pub fn is_in_crater(body: engine.physics.Body) -> bool { body.center.x > CRATER.from && body.center.x < CRATER.to && feet(body) < -1.0 }
+
+/// How brightly the rope shines: all of it after a pull, and a little while one is worth it.
+pub fn rope_glow(world: sky_post.world.World) -> f32 {
+    let flash = (1.0 - world.moon.since_pull / 0.45).max(0.0)
+    let is_ready = world.moon.aloft[0] > ALOFT_SECONDS && world.moon.aloft[1] > ALOFT_SECONDS && !world.moon.is_spent[0] && !world.moon.is_spent[1]
+    flash.max(if is_ready { strength(world) * 0.45 } else { 0.0 })
+}
