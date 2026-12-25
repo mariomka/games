@@ -1,0 +1,214 @@
+/// Upright wooden parcels. A sweep on each axis stops even a fast fall at a
+/// thin lid. Settle the lowest box first, independent of the order of delivery.
+namespace sky_post.cargo
+
+const DT: f32 = sky_post.world.DT
+const HALF: f32 = sky_post.tuning.BOX_HALF
+const HIGH: f32 = sky_post.tuning.BOX_HEIGHT
+const EPS: f32 = 0.0001
+
+@derive(Copy)
+pub struct Crate {
+    pub foot: math.Vec3
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub grounded: bool = false
+}
+
+pub struct Cargo {
+    pub boxes: Vec<Crate>
+    home: Vec<math.Vec3>
+    order: Vec<u64>
+    old: Vec<math.Vec3>
+    first: u64
+    resting: bool = false
+}
+
+pub fn parcels() -> [Crate; 4] {
+    let stack = math.Vec3.new(100.2, 1.8, 2.75)
+    [
+        Crate { foot: stack },
+        Crate { foot: stack.add(math.Vec3.Y.scale(HIGH)) },
+        Crate { foot: math.Vec3.new(102.6, 1.8, 2.75) },
+        Crate { foot: math.Vec3.new(153.0, 4.2, 2.85) },
+    ]
+}
+
+pub fn Crate.solid(box: Crate) -> math.Aabb {
+    math.Aabb.new(box.foot.sub(math.Vec3.new(HALF, 0.0, HALF)), box.foot.add(math.Vec3.new(HALF, HIGH, HALF)))
+}
+
+/// Keep the boxes in the body-only part of collision. Rope can trail over
+/// parcels without hauling them or building a knot around a moving stack.
+pub fn Cargo.new(mut crew: sky_post.crew.Crew, boxes: [Crate]) -> Cargo {
+    let first = crew.props.len()
+    for box in boxes { crew.props.push(box.solid()) }
+    Cargo {
+        first,
+        boxes: [box for box in boxes],
+        home: [box.foot for box in boxes],
+        old: [box.foot for box in boxes],
+        order: [i for i in 0..boxes.len()],
+    }
+}
+
+priv fn Cargo.bottom_first(mut cargo: Cargo) {
+    for i in 0..cargo.boxes.len() {
+        cargo.old[i] = cargo.boxes[i].foot
+        let next = cargo.order[i]
+        let j = i
+        while j > 0 && cargo.boxes[cargo.order[j - 1]].foot.y > cargo.boxes[next].foot.y {
+            cargo.order[j] = cargo.order[j - 1]
+            j -= 1
+        }
+        cargo.order[j] = next
+    }
+}
+
+priv fn atop(foot: math.Vec3, base: math.Vec3, reach: f32) -> bool {
+    (foot.y - base.y - HIGH).abs() < EPS && (foot.x - base.x).abs() < reach && (foot.z - base.z).abs() < reach
+}
+
+priv fn Cargo.carried(cargo: Cargo, i: u64) -> math.Vec3 {
+    for j in 0..cargo.old.len() {
+        if i != j && atop(cargo.old[i], cargo.old[j], 2.0 * HALF - EPS) {
+            return cargo.boxes[j].foot.sub(cargo.old[j])
+        }
+    }
+    math.Vec3.ZERO
+}
+
+priv fn thrust(box: Crate, body: engine.physics.Body, intent: engine.input.Intent) -> math.Vec3 {
+    let feet = body.center.y - sky_post.tuning.CARRIER.half_height()
+    if !body.grounded || intent.brace_held || (feet - box.foot.y).abs() > sky_post.tuning.STEP_HEIGHT { return math.Vec3.ZERO }
+    let bounds = box.solid()
+    let gap = body.center.clamp(bounds.min, bounds.max).sub(body.center)
+    let side = math.Vec3.new(gap.x, 0.0, gap.z)
+    if side.length() > sky_post.tuning.CARRIER.radius + sky_post.tuning.BOX_CONTACT { return math.Vec3.ZERO }
+    let normal = side.normalize_or_zero()
+    let push = math.Vec3.new(intent.run.x, 0.0, intent.run.y).dot(normal)
+    normal.scale(push.clamp(0.0, 1.0))
+}
+
+priv fn lane(v: math.Vec3, axis: u64) -> f32 {
+    match axis { 0 => v.x, 1 => v.y, _ => v.z }
+}
+
+/// Only planes ahead block a sweep. A shared face along the other two axes
+/// counts as support, so a box on a lid is free to slide along it.
+priv fn stopped(box: math.Aabb, wall: math.Aabb, axis: u64, travel: f32) -> f32 {
+    if axis != 0 && (box.max.x <= wall.min.x + EPS || box.min.x >= wall.max.x - EPS) { return travel }
+    if axis != 1 && (box.max.y <= wall.min.y + EPS || box.min.y >= wall.max.y - EPS) { return travel }
+    if axis != 2 && (box.max.z <= wall.min.z + EPS || box.min.z >= wall.max.z - EPS) { return travel }
+    if travel > 0.0 {
+        let gap = lane(wall.min, axis) - lane(box.max, axis)
+        if gap >= -EPS { return travel.min(gap.max(0.0)) }
+    } else {
+        let gap = lane(wall.max, axis) - lane(box.min, axis)
+        if gap <= EPS { return travel.max(gap.min(0.0)) }
+    }
+    travel
+}
+
+priv fn bounds(body: engine.physics.Body) -> math.Aabb {
+    let size = sky_post.tuning.CARRIER
+    let half = math.Vec3.new(size.radius, size.half_height(), size.radius)
+    math.Aabb.new(body.center.sub(half), body.center.add(half))
+}
+
+priv fn sweep(mut box: Crate, own: u64, axis: u64, by: f32, solids: [math.Aabb], crew: sky_post.crew.Crew) {
+    if by == 0.0 { return }
+    let shape = box.solid()
+    let travel = by
+    for wall in solids {
+        travel = stopped(shape, wall, axis, travel)
+        if travel == 0.0 { break }
+    }
+    if travel != 0.0 {
+        for n in 0..crew.props.len() {
+            if n != own { travel = stopped(shape, crew.props[n], axis, travel) }
+            if travel == 0.0 { break }
+        }
+        for body in crew.bodies { travel = stopped(shape, bounds(body), axis, travel) }
+    }
+    let direction = match axis { 0 => math.Vec3.X, 1 => math.Vec3.Y, _ => math.Vec3.Z }
+    box.foot = box.foot.add(direction.scale(travel))
+    if travel != by {
+        box.velocity = box.velocity.sub(direction.scale(lane(box.velocity, axis)))
+        if axis == 1 && by < 0.0 { box.grounded = true }
+    }
+}
+
+priv fn Crate.advanced(box: Crate, push: math.Vec3) -> Crate {
+    let speed = math.Vec3.new(box.velocity.x, 0.0, box.velocity.z)
+    if box.grounded {
+        let target = push.normalize_or_zero().scale(push.length().min(1.0) * sky_post.tuning.BOX_SPEED)
+        let change = target.sub(speed)
+        let acceleration = if push == math.Vec3.ZERO { sky_post.tuning.BOX_COAST } else { sky_post.tuning.BOX_PUSH }
+        let amount = acceleration * DT
+        speed = if change.length() <= amount { target } else { speed.add(change.normalize_or_zero().scale(amount)) }
+    }
+    let fall = box.velocity.y - sky_post.tuning.CARRIER.gravity * DT
+    Crate { velocity: math.Vec3 { y: fall, ..speed }, grounded: false, ..box }
+}
+
+priv fn Cargo.near(cargo: Cargo, bodies: [engine.physics.Body; 2]) -> bool {
+    for box in cargo.boxes {
+        for body in bodies {
+            if (box.foot.x - body.center.x).abs() < 1.2 && (box.foot.z - body.center.z).abs() < 1.2 { return true }
+        }
+    }
+    false
+}
+
+priv fn clear_home(home: Crate, crew: sky_post.crew.Crew, first: u64) -> bool {
+    let shape = home.solid()
+    for body in crew.bodies { if bounds(body).intersects(shape) { return false } }
+    for n in first..crew.props.len() {
+        let other = crew.props[n]
+        if shape.max.y > other.min.y + EPS && shape.min.y < other.max.y - EPS && shape.intersects(other) { return false }
+    }
+    true
+}
+
+pub fn Cargo.step(mut cargo: Cargo, mut crew: sky_post.crew.Crew, solids: [math.Aabb], intents: [engine.input.Intent; 2]) {
+    if cargo.resting && !cargo.near(crew.bodies) { return }
+    cargo.bottom_first()
+    cargo.resting = true
+    for i in cargo.order {
+        let own = cargo.first + i
+        let old = cargo.boxes[i]
+        let home = Crate { foot: cargo.home[i] }
+        if old.foot.y < home.foot.y - sky_post.tuning.BOX_RETURN {
+            if clear_home(home, crew, cargo.first) {
+                cargo.boxes[i] = home
+                crew.props[own] = home.solid()
+            }
+            cargo.resting = false
+            continue
+        }
+        let push = thrust(old, crew.bodies[0], intents[0]).add(thrust(old, crew.bodies[1], intents[1]))
+        let box = old.advanced(push)
+        let carried = cargo.carried(i)
+        let by = box.velocity.scale(DT)
+        sweep(mut box, own, 0, by.x + carried.x, solids, crew)
+        sweep(mut box, own, 2, by.z + carried.z, solids, crew)
+        let drop = if carried.y < 0.0 { by.y.min(carried.y) } else { by.y + carried.y }
+        sweep(mut box, own, 1, drop, solids, crew)
+        cargo.boxes[i] = box
+        crew.props[own] = box.solid()
+        cargo.resting = cargo.resting && box.grounded && box.velocity == math.Vec3.ZERO && box.foot.distance(home.foot) < EPS
+    }
+    let carried: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    for i in 0..2u64 {
+        let body = crew.bodies[i]
+        if !body.grounded { continue }
+        let feet = body.center.sub(math.Vec3.Y.scale(sky_post.tuning.CARRIER.half_height()))
+        for n in 0..cargo.old.len() {
+            if atop(feet, cargo.old[n], HALF) { carried[i] = cargo.boxes[n].foot.sub(cargo.old[n]) }
+        }
+    }
+    for i in 0..2u64 {
+        if sky_post.partner.on_shoulders(crew.bodies[i], crew.bodies[1 - i]) { carried[i] = carried[1 - i] }
+    }
+    for i in 0..2u64 { crew.bodies[i].center = crew.bodies[i].center.add(carried[i]) }
+}
