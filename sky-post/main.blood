@@ -1,6 +1,6 @@
 namespace sky_post
 
-const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--reel DIR] [--visit X] [--solo pia|olmo] [--checkpoints] [--map NAME] [--stretches] [--page NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
+const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--reel DIR] [--visit X] [--solo pia|olmo] [--checkpoints] [--map NAME] [--stretches] [--page NAME] [--tale NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
 const SCRIPT_FRAME: f64 = 1.0 / 60.0
 /// A film keeps every second frame.
 const FILM_EVERY: u64 = 2
@@ -9,6 +9,10 @@ const FRAME_SAMPLES: u64 = 735
 const VISIT_SECONDS: f32 = 2.4
 /// Long enough for the carriers to stand before a page covers them.
 const PAGE_SECONDS: f32 = 1.2
+/// How much of the game a film of a scene shows after it.
+const TALE_TAIL_SECONDS: f32 = 3.0
+/// The moment of each scene worth a picture, as a part of its length.
+const TALE_SHOT: f32 = 0.80
 
 struct Options {
     /// A bot plays both carriers.
@@ -30,6 +34,8 @@ struct Options {
     stretches: bool = false
     /// Open this page of the menu, to look at it: title, pause, options, solo, controls, letters, album or maps.
     page: str = ""
+    /// Tell this scene of the story first: intro, winter, storm, roofs or ending.
+    tale: Option<sky_post.tale.Tale> = .None
     /// Pixels drawn, whatever size the window has. 0 follows the window.
     size: engine.WindowSize = engine.WindowSize { width: 0, height: 0 }
     /// Stop after this many frames and print frame times, or 0 to run until closed.
@@ -86,6 +92,11 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
                 i += 1
                 options.page = value(args, i)?
             }
+            "--tale" => {
+                i += 1
+                let .Some(tale) = sky_post.tale.named(value(args, i)?) else { fail BadUsage {} }
+                options.tale = .Some(tale)
+            }
             "--size" => {
                 i += 1
                 let parts = value(args, i)?.split("x")
@@ -102,9 +113,9 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
     }
     let is_visiting = options.visit > -1000.0
     // The demo that takes pictures by itself knows only the islands.
-    let is_lost = options.shots.len() > 0 && !is_visiting && (options.map != .Islands || options.stretches)
+    let is_lost = options.shots.len() > 0 && !is_visiting && options.tale.is_none() && (options.map != .Islands || options.stretches)
     if is_lost { fail BadUsage {} }
-    if options.shots.len() > 0 && !is_visiting { options.demo = true }
+    if options.shots.len() > 0 && !is_visiting && options.tale.is_none() { options.demo = true }
     options
 }
 
@@ -160,21 +171,23 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         if options.demo { session.show_solo(hero) }
     } else if is_visiting && options.demo { session.join(options.visit) } else if is_visiting { session.visit(options.visit) }
     // Only people keep their game: no bots, no visits.
-    let is_keeping = !options.demo && !is_visiting && !is_scripted && !options.checkpoints && options.hero.is_none()
+    let is_keeping = !options.demo && !is_visiting && !is_scripted && !options.checkpoints && options.hero.is_none() && options.tale.is_none()
     let home = std.sys.Env.var("HOME") ?? ""
     if is_keeping {
         for n in 0..sky_post.maps.STORY.len() { session.shelf[n] = sky_post.save.load(home, sky_post.maps.STORY[n]) }
+        session.story = sky_post.save.load_story(home)
         session.remember(session.shelf[0])
         if is_away { session.progress = session.shelf[sky_post.maps.chapter(options.map)] }
     }
+    if options.tale is .Some(tale) { session.tell(tale, .GoOn) }
     if options.stretches {
         // The new maps come after the first one.
         session.menu.map = 1
         session.choose_map()
     }
     if options.checkpoints { session.test_places() }
-    let kept = session.progress
-    let kept_map = session.world.route.map
+    let kept = session.shelf
+    let kept_story = session.story
     if options.meter { session.menu.settings.meter = true }
     let page_is_due = options.page.len() > 0
     let scene = engine.render.Scene.new()
@@ -215,22 +228,16 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         let wish = session.take_wish()
         if wish == .Some(.Quit) { break }
         if wish == .Some(.FullScreen) { engine.Host.toggle_fullscreen() }
-        let map = session.world.route.map
-        if map != kept_map {
-            kept_map = map
-            kept = session.progress
-        }
-        let is_worth_keeping = is_keeping && session.progress != kept
-        if is_worth_keeping {
-            let has_new_settings = session.progress.settings != kept.settings
-            kept = session.progress
+        if is_keeping {
+            let shelf = session.kept()
             // A full disk must not stop the game.
-            sky_post.save.store(home, map, kept) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
-            // The next start reads the settings from the first map.
-            if has_new_settings && map != .Islands {
-                let first = sky_post.save.Progress { settings: kept.settings, ..session.shelf[0] }
-                sky_post.save.store(home, .Islands, first) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
+            for n in 0..shelf.len() {
+                if shelf[n] == kept[n] { continue }
+                sky_post.save.store(home, sky_post.maps.STORY[n], shelf[n]) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
             }
+            if session.story != kept_story { sky_post.save.store_story(home, session.story) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") } }
+            kept = shelf
+            kept_story = session.story
         }
 
         let moments = session.take_moments()
@@ -248,7 +255,8 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         let is_stale = written != .Some(wanted)
         if is_stale {
             let is_new = written is .Some(old) && (old.0.main != wanted.0.main || old.0.menu.place != wanted.0.menu.place)
-            if is_new { session.curtain.text = 0.0 }
+            let is_another_page = is_new && wanted.0.main != .Tale
+            if is_another_page { session.curtain.text = 0.0 }
             engine.Host.write(sky_post.words.page(wanted.0, art, snapshot.width.to_f32(), snapshot.height.to_f32()))
             written = .Some(wanted)
         }
@@ -256,8 +264,22 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         let is_over = false
         if options.film.len() > 0 {
             filmed += 1
-            if filmed % FILM_EVERY == 0 { engine.Host.save_next("${options.film}/${100000 + filmed / FILM_EVERY}.png") }
-            is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > 12.0
+            if options.tale.is_some() {
+                // Bare pictures for an encoder at the other end of a pipe, which leaves nothing on the disk.
+                engine.Host.save_next("${options.film}/film.bgra")
+            } else if filmed % FILM_EVERY == 0 { engine.Host.save_next("${options.film}/${100000 + filmed / FILM_EVERY}.png") }
+            is_over = if options.tale.is_some() {
+                session.telling.is_none() && (session.stage == .Title || session.stage == .Playing) && session.stage_seconds > TALE_TAIL_SECONDS
+            } else { session.world.delivered && session.world.seconds - session.world.letter_seconds > 12.0 }
+        } else if options.tale.is_some() && is_scripted {
+            is_over = session.telling.is_none()
+            if session.telling is .Some(telling) {
+                let is_due = telling.n == shots_taken && telling.seconds > telling.scene().seconds * TALE_SHOT
+                if is_due {
+                    engine.Host.save_next("${options.shots}/tale-${sky_post.tale.name(telling.tale)}-${telling.n + 1}.png")
+                    shots_taken += 1
+                }
+            }
         } else if is_visiting && is_scripted {
             if session.clock_seconds > VISIT_SECONDS {
                 engine.Host.save_next("${options.shots}/visit-${options.visit.to_u64()}${options.page}.png")
