@@ -5,8 +5,8 @@ namespace sky_post.bends
 
 /// Bends sit this far off the edge, and a string this close to a box bends round it. The second is
 /// smaller, so a string that has just come free does not catch again.
-const SKIN: f32 = 0.06
-const TOUCH: f32 = 0.05
+const SKIN: f32 = sky_post.tuning.BEND_SKIN
+const TOUCH: f32 = sky_post.tuning.BEND_TOUCH
 const MAX_BENDS: u64 = 6
 const ROUNDS: u64 = 12
 const SLIDES: u64 = 8
@@ -27,6 +27,7 @@ pub struct Edge {
 pub struct Bend {
     pub edge: Edge
     pub point: math.Vec3
+    origin: math.Vec3
     /// Where along its edge it was when this step began. It can only slide so far from there.
     start: f32
 }
@@ -54,11 +55,25 @@ priv fn Trail.carried(trail: Trail, ideal: f32, point: math.Vec3, axis: u64) -> 
     ideal
 }
 
-priv fn Bend.on(edge: Edge, point: math.Vec3) -> Bend { Bend { edge, point, start: lane(point, edge.axis) } }
+priv fn Bend.on(edge: Edge, point: math.Vec3, solid: math.Aabb) -> Bend {
+    Bend { edge, point, origin: solid.min, start: lane(point, edge.axis) }
+}
 
 /// Bends for a string from `a` to `b`, given the bends it had a moment ago.
 pub fn follow(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aabb], slide: Slide) {
-    for bend in mut bends { bend.start = lane(bend.point, bend.edge.axis) }
+    // Friction limits sliding relative to the edge, not its motion through the world.
+    let kept: u64 = 0
+    for i in 0..bends.len() {
+        let bend = bends[i]
+        if bend.edge.solid >= solids.len() { continue }
+        let origin = solids[bend.edge.solid].min
+        let by = origin.sub(bend.origin)
+        if by.length() > sky_post.tuning.MAX_EDGE_TRAVEL { continue }
+        let point = bend.point.add(by)
+        bends[kept] = Bend { origin, point, start: lane(point, bend.edge.axis), ..bend }
+        kept += 1
+    }
+    bends.truncate(kept)
     if is_solved(mut bends, a, b, solids, slide) { return }
     // Too much happened at once to follow, such as a carrier placed somewhere else.
     bends = []
@@ -69,7 +84,8 @@ pub fn follow(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aa
 priv fn is_solved(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aabb], slide: Slide) -> bool {
     for _ in 0..ROUNDS {
         settle(mut bends, a, b, solids, slide)
-        let has_changed = release(mut bends, a, b, solids) || turn(mut bends, a, b, solids) || catch_on(mut bends, a, b, solids)
+        let has_changed = round_tip(mut bends, a, b, solids) || release(mut bends, a, b, solids)
+            || turn(mut bends, a, b, solids) || catch_on(mut bends, a, b, solids)
         if !has_changed { return true }
     }
     false
@@ -79,6 +95,7 @@ priv fn is_solved(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [mat
 priv fn settle(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aabb], slide: Slide) {
     if bends.len() == 0 { return }
     for _ in 0..SLIDES {
+        let stable = true
         for i in 0..bends.len() {
             let bend = bends[i]
             let from = before(bends, a, i)
@@ -89,9 +106,31 @@ priv fn settle(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.A
                 .Some(trail) => trail.carried(ideal, if trail.end == 0 { from } else { to }, bend.edge.axis)
             }
             let along = wanted.clamp(bend.start - slide.reach, bend.start + slide.reach)
-            bends[i] = Bend { point: bend.edge.at(along, solids[bend.edge.solid]), ..bend }
+            let point = bend.exposed(along, solids)
+            stable = stable && point.distance(bend.point) < 0.00001
+            bends[i] = Bend { point, ..bend }
         }
+        if stable || bends.len() == 1 { return }
     }
+}
+
+/// Part of a wall's edge can be buried in the floor. Stop at that junction
+/// instead of sliding a contact into a solid and losing both adjacent legs.
+priv fn Bend.exposed(bend: Bend, along: f32, solids: [math.Aabb]) -> math.Vec3 {
+    let edge = bend.edge
+    let solid = solids[edge.solid]
+    let point = edge.at(along, solid)
+    for n in 0..solids.len() {
+        if n == edge.solid || !grown(solids[n], TOUCH).contains(point) { continue }
+        let low = lane(solids[n].min, edge.axis) - SKIN
+        let high = lane(solids[n].max, edge.axis) + SKIN
+        let can_go_low = low >= lane(solid.min, edge.axis) - SKIN
+        let can_go_high = high <= lane(solid.max, edge.axis) + SKIN
+        if !can_go_high && !can_go_low { continue }
+        let below = can_go_low && (!can_go_high || bend.start - low < high - bend.start)
+        point = edge.at(if below { low } else { high }, solid)
+    }
+    point
 }
 
 priv fn before(bends: Vec<Bend>, a: math.Vec3, i: u64) -> math.Vec3 { if i == 0 { a } else { bends[i - 1].point } }
@@ -101,8 +140,15 @@ priv fn after(bends: Vec<Bend>, b: math.Vec3, i: u64) -> math.Vec3 { if i + 1 ==
 /// Drops one bend the string no longer presses on.
 priv fn release(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> bool {
     for i in 0..bends.len() {
-        let from = before(bends, a, i)
-        let to = after(bends, b, i)
+        // A wall and the floor beneath it can hold the very same point. Test the
+        // legs either side of the junction. The zero-length leg between the two
+        // would otherwise release and recatch an edge until the solver starts over.
+        let first = i
+        let last = i
+        while first > 0 && junction(bends[first], bends[first - 1]) { first -= 1 }
+        while last + 1 < bends.len() && junction(bends[last], bends[last + 1]) { last += 1 }
+        let from = before(bends, a, first)
+        let to = after(bends, b, last)
         let edge = bends[i].edge
         let solid = solids[edge.solid]
         let is_pressed = edge.presses(from, to, solid)
@@ -111,6 +157,38 @@ priv fn release(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.
             bends = [bends[n] for n in 0..bends.len() if n != i]
             return true
         }
+    }
+    false
+}
+
+priv fn junction(a: Bend, b: Bend) -> bool {
+    a.edge.solid != b.edge.solid && a.edge.axis != b.edge.axis && a.point.distance(b.point) < 0.001
+}
+
+/// When the two contacts on adjacent edges converge on the same vertex, the
+/// strand runs on to the third edge. Releasing either one first can send the
+/// solver to the far side of the entire box.
+priv fn round_tip(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> bool {
+    for i in 1..bends.len() {
+        let left = bends[i - 1]
+        let right = bends[i]
+        let same_box = left.edge.solid == right.edge.solid && left.edge.axis != right.edge.axis
+        if !same_box || left.point.distance(right.point) > SKIN - TOUCH { continue }
+        let solid = solids[left.edge.solid]
+        let axis = 3 - left.edge.axis - right.edge.axis
+        let corner = left.point.lerp(right.point, 0.5)
+        let offset = corner.sub(solid.center())
+        let next = Edge {
+            solid: left.edge.solid, axis,
+            first_high: lane(offset, (axis + 1) % 3) > 0.0,
+            second_high: lane(offset, (axis + 2) % 3) > 0.0,
+        }
+        let from = before(bends, a, i - 1)
+        let to = after(bends, b, i)
+        if !next.presses(from, to, solid) || !next.fits(from, to, solid) || next.is_covered(corner, solids) { continue }
+        bends[i - 1] = Bend.on(next, next.at(lane(corner, axis), solid), solid)
+        let _ = bends.try_remove(i)
+        return true
     }
     false
 }
@@ -134,7 +212,7 @@ priv fn turn(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aab
         ]
         for next in turned {
             if next.fits(from, to, solid) && next.presses(from, to, solid) && !next.is_covered(bends[i].point, solids) {
-                bends[i] = Bend.on(next, bends[i].point)
+                bends[i] = Bend.on(next, bends[i].point, solid)
                 return true
             }
         }
@@ -150,7 +228,7 @@ priv fn continued(bend: Bend, solids: [math.Aabb]) -> Option<Bend> {
         let is_same_line = next.at(lane(bend.point, next.axis), solids[s]).distance(bend.point) < 0.001
         let middle = lane(solids[s].center(), next.axis)
         let goes_on = (middle > lane(bend.point, next.axis)) == (lane(solids[bend.edge.solid].center(), next.axis) < lane(bend.point, next.axis))
-        if is_same_line && goes_on { return .Some(Bend.on(next, bend.point)) }
+        if is_same_line && goes_on { return .Some(Bend.on(next, bend.point, solids[s])) }
     }
     .None
 }
@@ -190,11 +268,11 @@ priv fn shortest(s: u64, from: math.Vec3, to: math.Vec3, solids: [math.Aabb]) ->
             if edge.is_covered(point, solids) { cost += PENALTY }
             if cost < best_cost {
                 best_cost = cost
-                best = .Some(Bend.on(edge, point))
+                best = .Some(Bend.on(edge, point, solids[s]))
             }
         }
     }
-    best ?? Bend.on(Edge { solid: s, axis: 0, first_high: true, second_high: true }, from)
+    best ?? Bend.on(Edge { solid: s, axis: 0, first_high: true, second_high: true }, from, solids[s])
 }
 
 /// Where along the edge's axis the string would cross it if the edge never ended: unfold the two
@@ -281,6 +359,115 @@ priv fn Bend.is_past_end(bend: Bend, from: math.Vec3, to: math.Vec3, solid: math
 
 priv fn grown(solid: math.Aabb, by: f32) -> math.Aabb {
     math.Aabb.new(solid.min.sub(math.Vec3.splat(by)), solid.max.add(math.Vec3.splat(by)))
+}
+
+/// Keep a sliding sample on the same side as the strand that supports it. Projecting
+/// from the middle of a wall to whichever face is nearest can flip a whole loop across it.
+pub fn slid(place: math.Vec3, offset: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
+    if offset.length_sq() < 0.000001 { return place }
+    let end = place.add(offset)
+    for solid in solids {
+        let box = grown(solid, TOUCH)
+        if !engine.physics.crosses(place, end, box) { continue }
+        let fraction: f32 = 0.0
+        let delta = end.sub(place)
+        for axis in 0..3u64 {
+            let start = lane(place, axis)
+            let by = lane(delta, axis)
+            if by.abs() < 0.00001 { continue }
+            let face = lane(if by > 0.0 { box.min } else { box.max }, axis)
+            fraction = fraction.max((face - start) / by)
+        }
+        end = place.add(delta.scale(fraction))
+    }
+    end
+}
+
+/// Sag and the motion left over from a slip can put two clear samples on opposite
+/// sides of a lip. Route that short piece round the lip too. These extra bends carry
+/// no load and disappear as soon as the slack lifts clear.
+pub fn cleared(move points: Vec<math.Vec3>, solids: [math.Aabb]) -> Vec<math.Vec3> {
+    let bounds = math.Aabb.EMPTY
+    for point in points { bounds = bounds.expand(point) }
+    let near = grown(bounds, SKIN)
+    let boxes = [solid for solid in solids if near.intersects(solid)]
+    if boxes.len() == 0 { return points }
+    let out = Vec.with_capacity<math.Vec3>(points.len())
+    let bends: Vec<Bend> = []
+    for n in 0..points.len() {
+        let point = points[n]
+        let tied = n == 0 || n + 1 == points.len()
+        if !tied {
+            for solid in boxes {
+                let box = grown(solid, SKIN)
+                if box.contains(point) { point = outside(point, box) }
+            }
+        }
+        if n > 0 {
+            let last = out[out.len() - 1]
+            for solid in boxes {
+                let touched = grown(solid, TOUCH)
+                if !engine.physics.crosses(last, point, touched) { continue }
+                if clear_tip(last, point, boxes) is .Some(tip) {
+                    out.push(tip)
+                } else {
+                    bends.clear()
+                    follow(mut bends, last, point, boxes, Slide { reach: last.distance(point) })
+                    for bend in bends { out.push(bend.point) }
+                }
+                break
+            }
+        }
+        out.push(point)
+    }
+    out
+}
+
+/// At a seam an edge may be covered on one side but still reachable from both
+/// samples. Check the actual two short spans before taking a longer way round.
+priv fn clear_tip(from: math.Vec3, to: math.Vec3, boxes: [math.Aabb]) -> Option<math.Vec3> {
+    let best: Option<math.Vec3> = .None
+    let shortest = std.f32.INFINITY
+    for s in 0..boxes.len() {
+        let box = boxes[s]
+        if !engine.physics.crosses(from, to, grown(box, TOUCH)) { continue }
+        for axis in 0..3u64 {
+            for side in 0..4u64 {
+                let edge = Edge { solid: s, axis, first_high: side % 2 == 1, second_high: side >= 2 }
+                let point = edge.at(edge.ideal(from, to, box), box)
+                let cost = from.distance(point) + point.distance(to)
+                if cost >= shortest { continue }
+                let blocked = for other in boxes {
+                    let touched = grown(other, TOUCH)
+                    if engine.physics.crosses(from, point, touched) || engine.physics.crosses(point, to, touched) {
+                        break true
+                    }
+                } else { false }
+                if !blocked {
+                    shortest = cost
+                    best = .Some(point)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn outside(point: math.Vec3, box: math.Aabb) -> math.Vec3 {
+    let nearest = box.max.y - point.y
+    let best = math.Vec3 { y: box.max.y, ..point }
+    for candidate in [
+        math.Vec3 { y: box.min.y, ..point }, math.Vec3 { x: box.min.x, ..point },
+        math.Vec3 { x: box.max.x, ..point }, math.Vec3 { z: box.min.z, ..point },
+        math.Vec3 { z: box.max.z, ..point },
+    ] {
+        let distance = candidate.distance(point)
+        if distance < nearest {
+            best = candidate
+            nearest = distance
+        }
+    }
+    best
 }
 
 priv fn lane(v: math.Vec3, axis: u64) -> f32 {

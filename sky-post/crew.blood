@@ -44,6 +44,8 @@ pub struct Carrier {
     pub landing: f32 = 0.0
     /// Took this jump from a braced partner's shoulders.
     pub boosted: bool = false
+    turning: f32 = 0.0
+    heading: math.Vec3 = math.Vec3.ZERO
     hung: f32 = 0.0
     vault_left: f32 = 0.0
     vault_toward: math.Vec2 = math.Vec2.ZERO
@@ -93,10 +95,8 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     for i in 0..2u64 { crew.brace(i, intents[i], intents[1 - i], mut moments) }
     for i in 0..2u64 { crew.hold(i, intents[i], is_taut, dt) }
     for i in 0..2u64 { crew.hang(i, intents[i], is_taut, solids, dt) }
-    if has_snapped {
-        moments.push(.Snapped)
-        for i in 0..2u64 { crew.swing_out(i) }
-    }
+    if has_snapped { moments.push(.Snapped) }
+    for i in 0..2u64 { crew.swing_out(i, has_snapped, dt) }
     crew.reel(intents, solids, dt)
 
     let push = sky_post.partner.contact(crew.bodies, intents)
@@ -286,15 +286,27 @@ priv fn Crew.pay_out(mut crew: Crew, i: u64, span: f32, solids: [math.Aabb]) {
 /// The rope has just caught a carrier in the air. Bends all their speed along the arc: losing the
 /// part that points down the rope would stop most leaps dead under the anchor. The arc follows where
 /// the carrier was heading, so an anchor who stands to one side does not whip them sideways.
-priv fn Crew.swing_out(mut crew: Crew, i: u64) {
-    if !crew.carriers[i].hanging { return }
+priv fn Crew.swing_out(mut crew: Crew, i: u64, has_snapped: bool, dt: f32) {
+    if !crew.carriers[i].hanging {
+        crew.carriers[i].turning = 0.0
+        return
+    }
     let velocity = crew.bodies[i].velocity
     let outward = crew.bodies[i].center.sub(crew.pivot(i)).normalize_or_zero()
-    let away = velocity.dot(outward)
-    let heading = math.Vec3.new(velocity.x, 0.0, velocity.z)
-    let along = heading.sub(outward.scale(heading.dot(outward))).normalize_or_zero()
-    let is_swinging = away > 0.0 && heading.length() > sky_post.tuning.SWING_SPEED
-    if is_swinging { crew.bodies[i].velocity = along.scale(velocity.length()) }
+    if has_snapped {
+        let run = math.Vec3.new(velocity.x, 0.0, velocity.z)
+        let is_swinging = velocity.dot(outward) > 0.0 && run.length() > sky_post.tuning.SWING_SPEED
+        if !is_swinging { return }
+        crew.carriers[i].heading = run.sub(outward.scale(run.dot(outward))).normalize_or_zero()
+        crew.carriers[i].turning = sky_post.tuning.CATCH_TURN
+    }
+    let remaining = crew.carriers[i].turning
+    if remaining <= 0.0 { return }
+    let along = crew.carriers[i].heading
+    let fraction = (dt / remaining).min(1.0)
+    let turned = velocity.normalize_or_zero().lerp(along, fraction).normalize_or_zero()
+    crew.bodies[i].velocity = turned.scale(velocity.length())
+    crew.carriers[i].turning = (remaining - dt).max(0.0)
 }
 
 priv fn Crew.is_catching(crew: Crew, i: u64) -> bool {
