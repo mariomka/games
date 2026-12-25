@@ -11,11 +11,16 @@ const CATCH_SPEED: f32 = 6.0
 /// Rope between them that still lets one take the other along.
 const TOGETHER: f32 = 10.0
 
+/// From the top of a hoist over to the floor beside it.
+const HOP_OFF: math.Vec3 = math.Vec3 { x: 2.4, y: 0.0, z: 0.0 }
+
 /// What this map remembers in `World.roofs`.
 pub struct State {
     pub ride: Option<sky_post.cable.Ride> = .None
     obstacles: Vec<sky_post.cable.Obstacle> = []
     rest: f32 = 0.0
+    /// Knocked off a cable, they have to land before the rope takes hold of one again.
+    is_dropped: bool = false
     /// Time since each awning threw someone.
     pub bounced: [f32; 2] = [100.0; 2]
     /// How often they ran into something, and into washing.
@@ -30,6 +35,9 @@ pub struct State {
     pub shutter: f32 = 0.0
     /// Whether it hangs to one side to let someone through.
     pub is_tipped: bool = false
+    pub trams: Trams = Trams {}
+    pub market: Market = Market {}
+    pub clockwork: Clockwork = Clockwork {}
     tray_solid: u64 = 0
     shutter_solid: u64 = 0
 }
@@ -38,7 +46,13 @@ pub fn start(mut world: sky_post.world.World) {
     let first = world.solids.len()
     world.solids.push(tray_box(0.0))
     world.solids.push(shutter_box(0.0))
-    world.roofs = State { obstacles: [obstacle(hurdle) for hurdle in HURDLES], tray_solid: first, shutter_solid: first + 1 }
+    let obstacles = [obstacle(hurdle) for hurdle in HURDLES]
+    for n in 0..ONCOMING { obstacles.push(pole(n, 0.0)) }
+    for lantern in LANTERNS { obstacles.push(lantern.obstacle(0.0)) }
+    world.roofs = State { obstacles, tray_solid: first, shutter_solid: first + 1 }
+    start_trams(mut world)
+    start_market(mut world)
+    start_clockwork(mut world)
 }
 
 // What moves them.
@@ -50,6 +64,10 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
     wait(mut world)
     move_tray(mut world)
     open_shutter(mut world)
+    move_trams(mut world)
+    swing_lanterns(mut world)
+    mend_covers(mut world)
+    turn_clockwork(mut world)
     // Someone was put back at a checkpoint.
     if !world.crew.is_carried { world.roofs.ride = .None }
     if world.roofs.ride.is_none() { catch_cable(mut world) }
@@ -70,11 +88,17 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
             world.roofs.bumps += 1
             world.roofs.obstacles[n].misses += 1
             world.tell(.Bumped(world.roofs.obstacles[n].lane))
+            if world.roofs.obstacles[n].comes > 0.0 { knock_off(mut world) }
         }
         .Brushed(_) => world.roofs.brushes += 1
+        .Notched => {
+            world.roofs.clockwork.notches += 1
+            world.roofs.clockwork.since_notch = 0.0
+            world.tell(.Hooked)
+        }
         .Leapt => world.tell(.Unhooked)
         .Caught => world.tell(.Hooked)
-        .Arrived => get_off(mut world, v(ride.speed.min(5.0), 0.0, 0.0))
+        .Arrived => get_off(mut world, if CABLES[ride.cable].is_hoist() { HOP_OFF } else { v(ride.speed.min(5.0), 0.0, 0.0) })
         .LetGo => get_off(mut world, v(ride.speed + 1.0, 4.0, 0.0))
     }
 }
@@ -90,7 +114,8 @@ priv fn get_off(mut world: sky_post.world.World, velocity: math.Vec3) {
 /// stands planted.
 priv fn catch_cable(mut world: sky_post.world.World) {
     let bodies = world.crew.bodies
-    if world.roofs.rest > 0.0 || world.delivered || bodies[0].center.distance(bodies[1].center) > TOGETHER { return }
+    if bodies[0].grounded || bodies[1].grounded { world.roofs.is_dropped = false }
+    if world.roofs.is_dropped || world.roofs.rest > 0.0 || world.delivered || bodies[0].center.distance(bodies[1].center) > TOGETHER { return }
     for i in 0..2u64 {
         let may_catch = !bodies[i].grounded && bodies[i].velocity.y < CATCH_SPEED && !world.crew.carriers[1 - i].bracing
         if !may_catch { continue }
@@ -115,13 +140,19 @@ priv fn linger(mut world: sky_post.world.World) {
 
 pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
     if world.crew.is_carried { return }
+    catch_snags(mut world)
+    sweep_gallery(mut world)
+    spring_covers(mut world, intents)
     for i in 0..2u64 { if !bounce(mut world, i, intents) { lift(mut world, i, intents[i]) } }
 }
 
 // What the soles touch.
 
+priv fn is_level_with(feet: math.Vec3, from: f32, to: f32, top: f32) -> bool { feet.x > from && feet.x < to && (feet.y - top).abs() < 0.12 }
+
 pub fn is_canvas(feet: math.Vec3) -> bool {
-    for awning in AWNINGS { if feet.x > awning.from && feet.x < awning.to && (feet.y - awning.top).abs() < 0.12 { return true } }
+    for awning in AWNINGS { if is_level_with(feet, awning.from, awning.to, awning.top) { return true } }
+    for cover in STALLS { if is_level_with(feet, cover.x - COVER_HALF, cover.x + COVER_HALF, cover.top) { return true } }
     false
 }
 
@@ -130,5 +161,8 @@ pub fn is_metal(feet: math.Vec3) -> bool {
     false
 }
 
-/// The tray is made of boards.
-pub fn is_wood(feet: math.Vec3) -> bool { feet.x > TRAY.from && feet.x < TRAY.to && (feet.y - TRAY.top).abs() < 0.12 }
+/// The tray, the roofs of the carriages and every floor of the tower are made of boards.
+pub fn is_wood(feet: math.Vec3) -> bool {
+    let is_on_street = for stop in STOPS { if feet.x > ROOFS[stop.0].to && feet.x < ROOFS[stop.1].from { break true } } else { false }
+    is_on_street || feet.x > FLOORS[0].from || is_level_with(feet, TRAY.from, TRAY.to, TRAY.top)
+}

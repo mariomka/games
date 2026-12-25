@@ -1,0 +1,124 @@
+/// Giant snowballs that come down a lane one after the other. Where each of them is depends only on
+/// the clock, so people can learn it and nobody is hit without a warning. Pure.
+///
+/// A ball throws whoever stands in its way. Two who plant their feet on both sides of a lane, with
+/// the rope across, stop it: it digs in and stays as a step.
+namespace sky_post.avalanche
+
+/// At most this many balls of one lane are on their way at once.
+pub const BALLS: u64 = 3
+/// Someone whose chest is this near its surface is hit, in metres along the ground.
+const SHOULDER: f32 = 0.32
+/// It passes over nobody, but whoever stands this far above its middle is clear of it.
+const CLEAR_ABOVE: f32 = 0.95
+/// The rope has to be at least this far out between the two who stop it.
+const LEAST_SPAN: f32 = 3.0
+/// The highest the rope may be above the ground of the lane at its ends.
+const ROPE_LEVEL: f32 = 1.6
+
+/// Where the balls of a lane touch the ground, from where they come from to where they fall into the clouds.
+@derive(Copy)
+pub struct Lane {
+    pub path: [math.Vec3; 12]
+    pub radius: f32
+    pub speed: f32
+    /// Seconds from one ball to the next, and how much of that this lane is ahead.
+    pub period: f32
+    pub ahead: f32 = 0.0
+    /// Between these places of the path, counted from 0, people can meet it.
+    pub from: u64
+    pub to: u64
+    /// Whether a ball that was stopped stays for good.
+    pub is_step: bool = false
+}
+
+/// A ball that was stopped: where it touches the ground.
+@derive(Copy)
+pub struct Caught {
+    pub at: math.Vec3
+    pub since: f32
+}
+
+priv fn Lane.leg(lane: Lane, n: u64) -> f32 { lane.path[n].distance(lane.path[n + 1]) }
+
+pub fn Lane.length(lane: Lane) -> f32 {
+    let long: f32 = 0.0
+    for n in 0..lane.path.len() - 1 { long += lane.leg(n) }
+    long
+}
+
+/// The place of the lane this many metres after its start.
+pub fn Lane.at(lane: Lane, metres: f32) -> math.Vec3 {
+    let left = metres.max(0.0)
+    for n in 0..lane.path.len() - 1 {
+        let leg = lane.leg(n)
+        if left <= leg && leg > 0.0 { return lane.path[n].lerp(lane.path[n + 1], left / leg) }
+        left -= leg
+    }
+    lane.path[lane.path.len() - 1]
+}
+
+/// How far each ball on its way has rolled. The last one that set out is number 0.
+pub fn Lane.rolled(lane: Lane, n: u64, seconds: f32) -> f32 { ((seconds / lane.period + lane.ahead).fract() + n.to_f32()) * lane.period * lane.speed }
+
+/// Where a ball touches the ground, while it is there.
+pub fn Lane.ball(lane: Lane, n: u64, seconds: f32) -> Option<math.Vec3> {
+    let rolled = lane.rolled(n, seconds)
+    if rolled > lane.length() { return .None }
+    .Some(lane.at(rolled))
+}
+
+/// Whether someone whose middle is at `center` is hit by a ball that touches the ground at `foot`.
+pub fn Lane.hits(lane: Lane, foot: math.Vec3, center: math.Vec3) -> bool {
+    let middle = foot.y + lane.radius
+    let height = (center.y - middle).abs()
+    if height > lane.radius + CLEAR_ABOVE - 0.2 { return false }
+    // Rounder towards its top and its foot.
+    let wide = (lane.radius * lane.radius - (height * 0.6) * (height * 0.6)).max(0.0).sqrt()
+    math.Vec2.new(center.x - foot.x, center.z - foot.z).length() < wide + SHOULDER
+}
+
+/// Whether any ball of the lane is where someone stands, at this moment.
+pub fn Lane.hits_at(lane: Lane, center: math.Vec3, seconds: f32) -> bool {
+    for k in 0..BALLS { if lane.ball(k, seconds) is .Some(foot) && lane.hits(foot, center) { return true } }
+    false
+}
+
+/// Whether someone who stays at `center` is hit within the next seconds.
+pub fn Lane.will_hit(lane: Lane, center: math.Vec3, seconds: f32, within: f32) -> bool {
+    let steps = (within / 0.08).to_u64() + 1
+    for n in 0..steps { if lane.hits_at(center, seconds + n.to_f32() * 0.08) { return true } }
+    false
+}
+
+/// Which way a ball rolls now, along the ground.
+pub fn Lane.way(lane: Lane, n: u64, seconds: f32) -> math.Vec2 {
+    let rolled = lane.rolled(n, seconds)
+    let step = lane.at(rolled + 0.3).sub(lane.at(rolled))
+    math.Vec2.new(step.x, step.z).normalize_or_zero()
+}
+
+/// Where two people stop the ball at `foot`, if their rope is across its way now.
+pub fn Lane.stop(lane: Lane, foot: math.Vec3, way: math.Vec2, hands: [math.Vec3; 2]) -> Option<math.Vec3> {
+    for hand in hands { if (hand.y - foot.y - 0.85).abs() > ROPE_LEVEL { return .None } }
+    let from = math.Vec2.new(hands[0].x - foot.x, hands[0].z - foot.z)
+    let to = math.Vec2.new(hands[1].x - foot.x, hands[1].z - foot.z)
+    if from.sub(to).length() < LEAST_SPAN { return .None }
+    let across = math.Vec2.new(-way.y, way.x)
+    let a = from.dot(across)
+    let b = to.dot(across)
+    let are_beside = a.min(b) < -lane.radius * 0.8 && a.max(b) > lane.radius * 0.8
+    if !are_beside { return .None }
+    // Where the rope crosses the line the ball rolls along.
+    let t = a / (a - b)
+    let ahead = from.dot(way) * (1.0 - t) + to.dot(way) * t
+    if ahead > lane.radius || ahead < -0.3 { return .None }
+    .Some(foot.add(math.Vec3.new(way.x, 0.0, way.y).scale(ahead - lane.radius)))
+}
+
+/// The box to stand on that a stopped ball leaves.
+pub fn Lane.step(lane: Lane, caught: Caught) -> math.Aabb {
+    let half = lane.radius * 0.82
+    let top = caught.at.y + lane.radius * 1.9
+    math.Aabb { min: math.Vec3.new(caught.at.x - half, caught.at.y - 0.3, caught.at.z - half), max: math.Vec3.new(caught.at.x + half, top, caught.at.z + half) }
+}

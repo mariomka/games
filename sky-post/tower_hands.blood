@@ -1,0 +1,150 @@
+/// Who plays the market and the clock tower when nobody holds a device.
+namespace sky_post.roofs
+
+/// They cross under a pendulum only when it stays this far away for as long as that takes.
+const BOB_ROOM: f32 = 1.75
+const SWEEP_LOOKS: u64 = 12
+const STRIDE: f32 = 5.6
+/// A step on a crank may be this much higher than where they stand, or this much lower.
+const REACH_UP: f32 = 1.75
+const REACH_LOW: f32 = 3.0
+
+/// From where to where they have to keep going without the ground they know.
+const BUSY: [(f32, f32); 4] = [(908.0, 937.6), (1061.0, 1081.0), (1088.0, 1102.2), (1109.0, 1119.0)]
+const AT_COVERS: u64 = 0
+const AT_GALLERY: u64 = 1
+const AT_CRANKS: u64 = 2
+
+priv fn busy_place(x: f32) -> Option<u64> {
+    for n in 0..BUSY.len() { if x > BUSY[n].0 - 2.6 && x < BUSY[n].1 + 0.8 { return .Some(n) } }
+    .None
+}
+
+/// What someone presses where the floor tears, turns, breaks or is swept, or nothing elsewhere.
+priv fn on_busy_floor(world: sky_post.world.World, i: u64, half: Half, leads: bool) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let .Some(place) = busy_place(me.center.x) else { return .None }
+    let from = BUSY[place].0
+    let to = BUSY[place].1
+    let is_before = me.center.x < from
+    let am_out = !is_before && me.center.x < to
+    let ahead: f32 = if half == .First { 0.0 } else { -1.1 }
+    let is_hanging = !me.grounded && world.crew.carriers[i].hanging
+    if is_hanging { return .Some(engine.input.Intent { run: sky_post.bot.steer(me, you.center.x, you.center.z), jump_held: true }) }
+    let is_other_below = !you.grounded && world.crew.carriers[1 - i].hanging && feet(you) < feet(me) - 1.0
+    if me.grounded && is_other_below { return .Some(engine.input.Intent { brace_held: true, jump_held: true }) }
+    // They set out together. The companion waits for the person to go.
+    let is_other_ready = you.center.x > from - 3.6
+    let may_go = am_out || (if leads { is_other_ready } else { you.center.x > from - 0.2 })
+    if me.center.x >= to { return .None }
+    let z: f32 = if place == AT_COVERS { if i == FRONT { COVER_Z } else { -COVER_Z } } else { ahead * -0.5 }
+    if !may_go { return .Some(run(world, i, from - 1.2 + ahead, z)) }
+    .Some(match place {
+        AT_COVERS => over_covers(world, i, z)
+        AT_GALLERY => along_gallery(world, i)
+        AT_CRANKS => up_cranks(world, i, z)
+        _ => run(world, i, to + 3.0 + ahead, z)
+    })
+}
+
+/// From cover to cover, each on their own side, and never back onto one that has torn.
+priv fn over_covers(world: sky_post.world.World, i: u64, z: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let end = ROOFS[COVERS_END].from + 2.0
+    // On the way up they already look at the one after.
+    let is_leaving = me.velocity.y > 0.0 && me.center.x > STALLS_FROM + 0.8
+    let next = for n in 0..STALLS.len() {
+        let is_mine = STALLS[n].lane == i && STALLS[n].x > me.center.x + (if is_leaving { 1.4 } else { -0.9 })
+        if is_mine && world.roofs.market.torn[n] == 0.0 { break STALLS[n].x }
+    } else { end }
+    let is_on_roof = me.grounded && me.center.x < STALLS_FROM + 0.4
+    // Somebody has just torn them, so they wait on the roof.
+    if is_on_roof && !are_whole(world, i) { return run(world, i, STALLS_FROM - 1.2, z) }
+    let way = next - me.center.x
+    engine.input.Intent { run: math.Vec2.new((way * 1.6).clamp(-1.0, 1.0), (z - me.center.z).clamp(-1.0, 1.0)), jump_held: if me.grounded { me.center.x > STALLS_FROM - 0.9 } else { me.velocity.y > 0.0 } }
+}
+
+const COVERS_END: u64 = 23
+
+priv fn are_whole(world: sky_post.world.World, lane: u64) -> bool {
+    for n in 0..STALLS.len() { if STALLS[n].lane == lane && world.roofs.market.torn[n] != 0.0 { return false } }
+    true
+}
+
+/// Whether a pendulum passes someone who goes on from here at a run.
+priv fn is_swept(world: sky_post.world.World, body: engine.physics.Body, pendulum: Pendulum) -> bool {
+    let first = ((pendulum.x - 1.6 - body.center.x) / STRIDE).max(0.0)
+    let last = ((pendulum.x + 1.6 - body.center.x) / STRIDE).max(0.0)
+    for n in 0..SWEEP_LOOKS {
+        let after = first + (last - first) * n.to_f32() / (SWEEP_LOOKS - 1).to_f32()
+        if pendulum.bob(world.seconds + after).z.abs() < BOB_ROOM + 0.5 { return true }
+    }
+    false
+}
+
+priv fn along_gallery(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let goal = GALLERY.to + (if i == FRONT { 3.0 } else { 1.8 })
+    for pendulum in PENDULUMS {
+        let left = pendulum.x - me.center.x
+        let is_next = left > 1.3 && left < 3.6
+        if is_next && is_swept(world, me, pendulum) { return run(world, i, pendulum.x - 2.3 - (if i == FRONT { 0.0 } else { 0.9 }), 0.0) }
+    }
+    run(world, i, goal, 0.0)
+}
+
+/// From step to step as each comes by.
+priv fn up_cranks(world: sky_post.world.World, i: u64, z: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let first = world.roofs.clockwork.first_solid
+    // The one after where they are now.
+    let next: u64 = 0
+    for n in 0..CRANKS.len() { if me.center.x > CRANKS[n].hub.x - 2.0 { next = n + 1 } }
+    let goal_x: f32 = if next < CRANKS.len() { world.solids[first + next].center().x } else { FLOORS[3].from + 1.6 }
+    let goal_top = if next < CRANKS.len() { world.solids[first + next].max.y } else { FLOORS[3].top }
+    if !me.grounded {
+        // Over to where it was going, or back down on the step below.
+        let is_low = feet(me) < goal_top - 0.2 && me.velocity.y < 0.0
+        let back = if next > 0 { world.solids[first + next - 1].center().x } else { BUSY[AT_CRANKS].0 - 1.4 }
+        return engine.input.Intent { run: sky_post.bot.steer(me, if is_low { back } else { goal_x }, z), jump_held: me.velocity.y > 0.0 }
+    }
+    let rise = goal_top - feet(me)
+    let is_reachable = rise < REACH_UP && rise > -REACH_LOW
+    let edge = if next > 0 { world.solids[first + next - 1].max.x - 0.5 } else { BUSY[AT_CRANKS].0 - 0.5 }
+    if !is_reachable { return run(world, i, edge - 0.5, z) }
+    let is_at_edge = me.center.x > edge - 0.3
+    engine.input.Intent { run: sky_post.bot.steer(me, goal_x, z), jump_held: is_at_edge }
+}
+
+/// How they lean on a cable so as not to reach the next lantern while it changes sides: 1 to go
+/// faster, -1 to go slower.
+priv fn timing(world: sky_post.world.World, ride: sky_post.cable.Ride) -> f32 {
+    if ride.is_flying() { return 0.0 }
+    let x = ride.hook(CABLES).x
+    for lantern in LANTERNS {
+        let left = lantern.x - x
+        let is_next = left > 0.6 && left < LOOK_AHEAD
+        if !is_next { continue }
+        for lean in [0.0f32, 1.0, -1.0] {
+            let when = world.seconds + ride.seconds_to(left - 1.6) * CRUISE / (CRUISE + LEAN * lean)
+            if keeps_side(lantern, when, when + 2.6 / CRUISE) { return lean }
+        }
+    }
+    0.0
+}
+
+const LOOK_AHEAD: f32 = 9.5
+/// Metres per second on a cable, and what leaning changes.
+const CRUISE: f32 = 5.0
+const LEAN: f32 = 1.3
+
+priv fn keeps_side(lantern: Lantern, from: f32, to: f32) -> bool {
+    let side = lantern.sway((from + to) * 0.5)
+    for n in 0..9u64 {
+        let sway = lantern.sway(from + (to - from) * n.to_f32() / 8.0)
+        let is_across = sway * side < 0.0 && sway.abs() > LANTERN_GAP
+        if is_across { return false }
+    }
+    true
+}
