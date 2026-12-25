@@ -35,6 +35,17 @@ pub enum Moment {
     Heard(u64)
 }
 
+/// What holds a carrier for one step, set from outside before `Crew.step`.
+@derive(Copy, Eq)
+pub enum Grip {
+    Firm
+    Ice
+    /// Something else sets their velocity. Neither gravity, their legs nor the rope change it.
+    Carried
+    /// In flight along an arc that nobody steers.
+    Thrown
+}
+
 @derive(Copy, Eq)
 enum Jump {
     None
@@ -83,6 +94,7 @@ pub struct Crew {
     pub deck_velocity: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
     pub carriers: [Carrier; 2]
     pub rope: sky_post.rope.Rope
+    pub grips: [Grip; 2] = [.Firm, .Firm]
     /// Lamps, rocks and the like: they stop bodies, but the rope passes them.
     pub props: Vec<math.Aabb>
     was_taut: bool
@@ -97,6 +109,7 @@ pub fn Crew.new(places: [math.Vec3; 2]) -> Crew {
 pub fn Crew.place(mut crew: Crew, player: u64, center: math.Vec3) {
     crew.bodies[player] = standing(center)
     crew.deck_velocity[player] = math.Vec3.ZERO
+    crew.grips[player] = .Firm
     crew.carriers[player] = Carrier {}
     crew.rope = sky_post.rope.Rope {}
     crew.was_taut = false
@@ -127,7 +140,7 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     for i in 0..2u64 { crew.hang(i, intents[i], is_taut, solids, dt) }
     if has_snapped { moments.push(.Snapped) }
     for i in 0..2u64 { crew.swing_out(i, has_snapped, dt) }
-    crew.reel(intents, solids, dt)
+    if !crew.is_guided(0) && !crew.is_guided(1) { crew.reel(intents, solids, dt) }
 
     let push = sky_post.partner.contact(crew.bodies, intents)
     for i in 0..2u64 {
@@ -185,6 +198,9 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     crew.rope.settle(crew.bodies[0].center, crew.bodies[1].center, solids, dt)
 }
 
+/// Whether something other than their legs and the rope moves a carrier.
+pub fn Crew.is_guided(crew: Crew, i: u64) -> bool { crew.grips[i] == .Carried || crew.grips[i] == .Thrown }
+
 priv fn Crew.follow(mut crew: Crew, solids: [math.Aabb], dt: f32) {
     let leaper: Option<sky_post.bends.Trail> = .None
     for i in 0..2u64 {
@@ -218,7 +234,7 @@ priv fn Crew.hold(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: 
     let carrier = crew.carriers[i]
     if carrier.bracing { return }
     let is_standing = crew.bodies[i].grounded && intent.run == math.Vec2.ZERO && !intent.jump_held
-    let is_still = is_standing && crew.bodies[i].velocity.length() < sky_post.tuning.STILL_SPEED
+    let is_still = is_standing && crew.grips[i] == .Firm && crew.bodies[i].velocity.length() < sky_post.tuning.STILL_SPEED
     let partner_holds = crew.bodies[1 - i].pinned
     let is_strained = is_taut && is_still && !partner_holds
     carrier.strained = if is_strained { carrier.strained + dt } else { (carrier.strained - dt).max(0.0) }
@@ -254,6 +270,11 @@ priv fn Crew.fling(mut crew: Crew, i: u64, intent: engine.input.Intent) {
 }
 
 priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, solids: [math.Aabb], dt: f32) {
+    if crew.is_guided(i) {
+        crew.carriers[i].hanging = false
+        crew.carriers[i].climbing = false
+        return
+    }
     let body = crew.bodies[i]
     let carrier = crew.carriers[i]
     let partner_braces = crew.carriers[1 - i].bracing
@@ -397,6 +418,13 @@ priv fn Carrier.takes_off(mut carrier: Carrier, body: engine.physics.Body, inten
 }
 
 priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, is_pushed: bool, dt: f32, mut moments: Vec<Moment>) {
+    if crew.is_guided(i) {
+        let fall = if crew.grips[i] == .Thrown { TUNING.gravity * dt } else { 0.0 }
+        crew.bodies[i].velocity.y -= fall
+        crew.bodies[i].yaw = crew.bodies[i].velocity.x.atan2(crew.bodies[i].velocity.z)
+        crew.deck_velocity[i] = math.Vec3.ZERO
+        return
+    }
     let body = crew.bodies[i]
     let carrier = crew.carriers[i]
     let jumps = carrier.takes_off(body, intent, dt)
@@ -439,6 +467,12 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     let is_towing = is_taut && body.grounded && crew.bodies[1 - i].grounded && !crew.carriers[1 - i].bracing
     if is_towing && math.Vec3.new(run.x, 0.0, run.y).dot(crew.pivot(i).sub(body.center)) < 0.0 {
         tuning.run_speed = sky_post.tuning.TOW_SPEED
+    }
+    let is_sliding = crew.grips[i] == .Ice && body.grounded
+    if is_sliding {
+        let hold = if is_idle { sky_post.tuning.ICE_STOP } else if turns { sky_post.tuning.ICE_TURN } else { sky_post.tuning.ICE_PUSH }
+        tuning.ground_accel = tuning.ground_accel.min(hold)
+        if !is_towing { tuning.run_speed = sky_post.tuning.ICE_RUN }
     }
     let is_dangling = is_taut && !body.grounded && !is_vaulting
     if is_dangling {

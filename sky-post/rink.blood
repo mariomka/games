@@ -1,0 +1,251 @@
+/// Ice, and the one trick on it: whoever plants their feet swings the partner round on the rope, and
+/// lets go to launch them. Pure.
+///
+/// The turn is steered instead of left to the rope, so it is always the same circle, and a release
+/// that comes a little early or late still flies to the landing place. A bad one only slides.
+namespace sky_post.rink
+
+/// The circle the partner ends up on, in metres and metres per second.
+pub const RADIUS: f32 = 3.4
+pub const TOP_SPEED: f32 = 11.5
+/// Fast enough to be launched. The picture and the sounds say so.
+pub const READY_SPEED: f32 = 7.5
+const START_SPEED: f32 = 3.0
+/// Below this a turn has died down.
+const LAZY_SPEED: f32 = 1.2
+/// Speed gained each second by running, and lost by not running.
+const GAIN: f32 = 5.5
+const LOSS: f32 = 2.5
+/// How fast the circle takes its size, in metres per second.
+const CLOSING: f32 = 5.0
+/// At full speed the feet leave the ice by this much.
+const LIFT: f32 = 0.9
+/// Plants this long before a turn starts, so stopping beside someone does not catch them.
+const PLANTED_SECONDS: f32 = 0.12
+const NEAREST: f32 = 1.1
+const FURTHEST: f32 = 8.2
+/// A release this many radians before the right moment waits for it, and one this many after still counts.
+pub const EARLY: f32 = 2.6
+pub const LATE: f32 = 1.2
+/// From here on a launch goes at once.
+const DUE: f32 = 0.12
+/// Slides away at this speed after a release at the wrong moment.
+const SLIP_SPEED: f32 = 5.0
+/// Usual speed over ground of a launch, and the shortest and longest it may take.
+const LAUNCH_SPEED: f32 = 12.5
+const SHORTEST_FLIGHT: f32 = 1.0
+const LONGEST_FLIGHT: f32 = 1.35
+/// Rope that runs out behind someone launched.
+const FLIGHT_ROPE: f32 = 26.0
+/// Further from where it should be than this in one step, the turning carrier has hit something.
+const BUMP: f32 = 0.12
+
+/// A patch of ice. `target` is where the feet of someone launched from it come down, if it has one.
+@derive(Copy)
+pub struct Rink {
+    pub ice: math.Aabb
+    pub target: Option<math.Vec3> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Turn {
+    pub anchor: u64
+    /// 1 or -1, the way round.
+    pub sense: f32
+    pub speed: f32
+    pub radius: f32
+    pub angle: f32
+    /// Let go, and waits for the right moment.
+    pub is_released: bool = false
+    pub rink: u64
+}
+
+@derive(Copy, Eq)
+pub struct Flight {
+    pub who: u64
+    pub velocity: math.Vec3
+    pub target: math.Vec3
+    left: f32
+}
+
+@derive(Copy, Eq)
+pub enum Whirl {
+    None
+    Turning(Turn)
+    Flying(Flight)
+}
+
+@derive(Copy)
+pub struct Skating {
+    pub whirl: Whirl = .None
+    /// The last one launched, and how often anyone was.
+    pub launches: u64 = 0
+    pub slips: u64 = 0
+    planted: [f32; 2] = [0.0, 0.0]
+    due: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Whether a carrier stands on a patch of ice, and on which.
+pub fn rink_under(center: math.Vec3, rinks: [Rink]) -> Option<u64> {
+    let feet = center.y - sky_post.tuning.CARRIER.half_height()
+    for n in 0..rinks.len() {
+        let ice = rinks[n].ice
+        let is_over = center.x > ice.min.x && center.x < ice.max.x && center.z > ice.min.z && center.z < ice.max.z
+        if is_over && (feet - ice.max.y).abs() < 0.12 { return .Some(n) }
+    }
+    .None
+}
+
+/// Runs before `Crew.step`. It may change what the players press.
+pub fn Skating.before(mut skating: Skating, mut crew: sky_post.crew.Crew, mut intents: [engine.input.Intent; 2], rinks: [Rink], dt: f32) {
+    for i in 0..2u64 {
+        let is_on_ice = crew.bodies[i].grounded && rink_under(crew.bodies[i].center, rinks).is_some()
+        crew.grips[i] = if is_on_ice { .Ice } else { .Firm }
+        let is_planted = is_on_ice && crew.carriers[i].bracing && intents[i].brace_held
+        skating.planted[i] = if is_planted { skating.planted[i] + dt } else { 0.0 }
+    }
+    if skating.whirl == .None { skating.start(crew, intents, rinks) }
+    match skating.whirl {
+        .None => ()
+        .Turning(turn) => skating.turn(mut crew, mut intents, turn, rinks, dt)
+        .Flying(flight) => skating.fly(mut crew, flight, dt)
+    }
+}
+
+/// Runs after `Crew.step`: ends a turn or a flight that met something.
+pub fn Skating.after(mut skating: Skating, mut crew: sky_post.crew.Crew) {
+    match skating.whirl {
+        .None => ()
+        .Turning(turn) => {
+            let i = 1 - turn.anchor
+            let is_bumped = crew.bodies[i].center.distance(skating.due) > BUMP || !crew.carriers[turn.anchor].bracing
+            if is_bumped { skating.stop(mut crew, i, 0.0) }
+        }
+        .Flying(flight) => {
+            let velocity = crew.bodies[flight.who].velocity
+            let is_stopped = math.Vec3.new(velocity.x - flight.velocity.x, 0.0, velocity.z - flight.velocity.z).length() > 1.0
+            if crew.bodies[flight.who].grounded || is_stopped { skating.land(mut crew, flight) }
+        }
+    }
+}
+
+priv fn Skating.start(mut skating: Skating, crew: sky_post.crew.Crew, intents: [engine.input.Intent; 2], rinks: [Rink]) {
+    for anchor in 0..2u64 {
+        let i = 1 - anchor
+        let body = crew.bodies[i]
+        if skating.planted[anchor] < PLANTED_SECONDS || crew.grips[i] != .Ice || crew.carriers[i].bracing { continue }
+        if intents[i].run == math.Vec2.ZERO || intents[i].brace_held || intents[i].jump_held || crew.rope.bends.len() > 0 { continue }
+        let out = body.center.sub(crew.bodies[anchor].center)
+        let radius = math.Vec2.new(out.x, out.z).length()
+        if radius < NEAREST || radius > FURTHEST || out.y.abs() > 0.2 { continue }
+        let away = math.Vec2.new(out.x, out.z).scale(1.0 / radius)
+        // Someone who runs up to their partner only wants to get there.
+        if intents[i].run.normalize_or_zero().dot(away) < -0.75 { continue }
+        let .Some(rink) = rink_under(crew.bodies[anchor].center, rinks) else { continue }
+        let side = math.Vec2.new(-away.y, away.x)
+        let push = intents[i].run.dot(side)
+        let drift = body.velocity.x * side.x + body.velocity.z * side.y
+        let sense: f32 = if push + drift * 0.2 < -0.02 { -1.0 } else { 1.0 }
+        skating.whirl = .Turning(Turn { anchor, sense, speed: (drift * sense).clamp(START_SPEED, READY_SPEED), radius, angle: away.y.atan2(away.x), rink })
+        return
+    }
+}
+
+priv fn Skating.turn(mut skating: Skating, mut crew: sky_post.crew.Crew, mut intents: [engine.input.Intent; 2], before: Turn, rinks: [Rink], dt: f32) {
+    let turn = before
+    let i = 1 - turn.anchor
+    let wants_down = intents[i].brace_held
+    if wants_down { return skating.stop(mut crew, i, 0.0) }
+    let jumps = intents[i].jump_held && !crew.carriers[i].holds_jump()
+    let lets_go = !intents[turn.anchor].brace_held || jumps
+    turn.is_released = turn.is_released || lets_go
+    let is_running = intents[i].run != math.Vec2.ZERO
+    turn.speed = if is_running || turn.is_released { (turn.speed + GAIN * dt).min(TOP_SPEED) } else { turn.speed - LOSS * dt }
+    if turn.is_released {
+        let is_fast = turn.speed >= READY_SPEED
+        let target = rinks[turn.rink].target
+        let to_go: Option<f32> = if target is .Some(place) { .Some(turn.to_go(crew.bodies[i].center, place)) } else { .None }
+        let is_well_timed = is_fast && to_go is .Some(left) && left > -LATE && left < EARLY
+        if !is_well_timed {
+            skating.slips += 1
+            return skating.stop(mut crew, i, SLIP_SPEED)
+        }
+        if to_go is .Some(left) && left <= DUE && target is .Some(place) { return skating.launch(mut crew, i, place) }
+    }
+    if turn.speed < LAZY_SPEED { return skating.stop(mut crew, i, 0.0) }
+
+    turn.radius += (RADIUS - turn.radius).clamp(-CLOSING * dt, CLOSING * dt)
+    turn.angle = wrapped(turn.angle + turn.sense * turn.speed / turn.radius * dt)
+    let hub = crew.bodies[turn.anchor].center
+    let height = LIFT * smooth((turn.speed - READY_SPEED * 0.7) / (TOP_SPEED - READY_SPEED * 0.7))
+    let place = hub.add(math.Vec3.new(turn.angle.cos() * turn.radius, height, turn.angle.sin() * turn.radius))
+    skating.due = place
+    crew.grips[i] = .Carried
+    crew.bodies[i].velocity = place.sub(crew.bodies[i].center).scale(1.0 / dt)
+    crew.rope.length = place.distance(hub) + 0.06
+    skating.whirl = .Turning(turn)
+    intents[turn.anchor] = engine.input.Intent { run: math.Vec2.ZERO, brace_held: true, jump_held: false }
+}
+
+/// How many radians are left until the way round points at a place. Negative just after.
+pub fn Turn.to_go(turn: Turn, center: math.Vec3, place: math.Vec3) -> f32 {
+    let wanted = (place.z - center.z).atan2(place.x - center.x)
+    let heading = turn.angle + turn.sense * std.f32.PI * 0.5
+    wrapped((wanted - heading) * turn.sense)
+}
+
+/// Whether letting go now launches the partner.
+pub fn Skating.is_time(skating: Skating, crew: sky_post.crew.Crew, rinks: [Rink]) -> bool {
+    let .Turning(turn) = skating.whirl else { return false }
+    let .Some(place) = rinks[turn.rink].target else { return false }
+    let left = turn.to_go(crew.bodies[1 - turn.anchor].center, place)
+    turn.speed >= READY_SPEED && left > -LATE && left < EARLY
+}
+
+priv fn Skating.stop(mut skating: Skating, mut crew: sky_post.crew.Crew, i: u64, speed: f32) {
+    let velocity = crew.bodies[i].velocity
+    crew.bodies[i].velocity = math.Vec3.new(velocity.x, 0.0, velocity.z).normalize_or_zero().scale(speed)
+    crew.grips[i] = .Ice
+    crew.rope.length = crew.rope.length.max(sky_post.tuning.FULL_LENGTH)
+    skating.whirl = .None
+    skating.planted = [0.0, 0.0]
+}
+
+/// Throws someone in an arc whose end is known before it starts.
+priv fn Skating.launch(mut skating: Skating, mut crew: sky_post.crew.Crew, i: u64, target: math.Vec3) {
+    let from = crew.bodies[i].center
+    let way = target.add(math.Vec3.Y.scale(sky_post.tuning.CARRIER.half_height())).sub(from)
+    let time = (math.Vec2.new(way.x, way.z).length() / LAUNCH_SPEED).clamp(SHORTEST_FLIGHT, LONGEST_FLIGHT)
+    let gravity = sky_post.tuning.CARRIER.gravity
+    let velocity = math.Vec3.new(way.x / time, way.y / time + 0.5 * gravity * (time + sky_post.world.DT), way.z / time)
+    crew.bodies[i].velocity = velocity
+    crew.carriers[i].flying = true
+    skating.launches += 1
+    skating.fly(mut crew, Flight { who: i, velocity, target, left: time + 0.25 }, 0.0)
+}
+
+priv fn Skating.fly(mut skating: Skating, mut crew: sky_post.crew.Crew, before: Flight, dt: f32) {
+    let flight = Flight { left: before.left - dt, ..before }
+    let is_astray = flight.left <= 0.0
+    if is_astray { return skating.land(mut crew, flight) }
+    crew.grips[flight.who] = .Thrown
+    crew.rope.length = FLIGHT_ROPE
+    skating.whirl = .Flying(flight)
+}
+
+priv fn Skating.land(mut skating: Skating, mut crew: sky_post.crew.Crew, flight: Flight) {
+    let span = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center)
+    crew.rope.length = (span + 0.5).max(sky_post.tuning.FULL_LENGTH)
+    crew.grips[flight.who] = .Firm
+    skating.whirl = .None
+}
+
+priv fn wrapped(angle: f32) -> f32 {
+    let turns = angle / (2.0 * std.f32.PI)
+    (turns - turns.round()) * 2.0 * std.f32.PI
+}
+
+priv fn smooth(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
