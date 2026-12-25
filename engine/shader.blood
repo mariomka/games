@@ -9,7 +9,7 @@ pub const SOURCE: str = r"
 using namespace metal;
 
 constant uint FOLIAGE = 1, GRASS = 2, CLOUD = 3, WATER = 4, GLOSS = 5, GLOW = 6, FAR = 7, ROPE = 8, CARD = 9, BLADES = 10,
-              TURF = 11, PUFF = 12, CAST = 13, WORN = 14, BUILT = 15;
+              TURF = 11, PUFF = 12, CAST = 13, WORN = 14, BUILT = 15, SNOW = 16, ICE = 17;
 // Pictures with holes are drawn by their own pipeline, because holes slow everything else down.
 constant bool HOLES [[function_constant(0)]];
 constant float FAR_AWAY = 5000.0;
@@ -238,6 +238,65 @@ static uint built_of(float3 color) {
     return most > 0.92 && blue < 0.92 ? 2 : 1;
 }
 
+// The place on whichever plane a surface faces.
+static float2 flattened(float3 at, float3 normal) {
+    float3 size = abs(normal);
+    if (size.y >= max(size.x, size.z)) return at.xz;
+    return size.z >= size.x ? at.xy : at.zy;
+}
+
+// Broad drifts with crisp edges, and thin strokes where the wind has combed them.
+static float3 snowy(float3 at, float3 normal, float3 color) {
+    float2 p = flattened(at, normal);
+    p += 0.7 * float2(noise(p * 0.9), noise(p * 0.9 + 5.2));
+    float drift = smoothstep(0.455, 0.480, layered(p * float2(0.28, 0.62)));
+    float stroke = layered(p * float2(0.75, 2.7) + 11.0);
+    color *= mix(float3(0.80, 0.80, 0.96), float3(1.07, 1.00, 1.01), drift);
+    float dent = smoothstep(0.545, 0.565, stroke) * drift;
+    float crest = (1.0 - smoothstep(0.375, 0.395, stroke)) * (1.0 - drift);
+    return color * mix(float3(1.0), float3(0.90, 0.89, 0.98), dent) * mix(float3(1.0), float3(1.15, 1.12, 1.05), crest);
+}
+
+// How far the nearest border between facets is, and a number for the facet.
+static float2 facet(float2 p) {
+    float2 cell = floor(p);
+    float near = 9.0, next = 9.0, which = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float2 other = cell + float2(x, y);
+            float gap = length(other + 0.12 + 0.76 * float2(hash(other), hash(other + 31.7)) - p);
+            if (gap < near) {
+                next = near;
+                near = gap;
+                which = hash(other + 7.3);
+            } else {
+                next = min(next, gap);
+            }
+        }
+    }
+    return float2(next - near, which);
+}
+
+// Deep facets under white cracks, with some snow blown over them. Cracks open and warm as it gives way.
+static float3 icy(float3 at, float3 normal, float3 color, float gone) {
+    float2 p = flattened(at, normal);
+    float2 big = facet(p * float2(0.30, 0.46) + 0.35 * noise(p * 0.8));
+    float2 small = facet(p * 1.15 + 9.0);
+    color *= 0.84 + 0.30 * big.y + 0.10 * small.y;
+    // Light lies across some facets in a slant.
+    float slant = fract((p.x + p.y * 0.8) * 0.34 + big.y * 3.0);
+    color = mix(color, color * float3(1.35, 1.16, 1.04), step(0.45, big.y) * smoothstep(0.50, 0.53, slant) * (1.0 - smoothstep(0.80, 0.83, slant)) * 0.7);
+    float wide = 0.012 + gone * 0.045;
+    float crack = 1.0 - smoothstep(wide, wide + 0.022, big.x);
+    float reach = smoothstep(0.62 - gone * 0.55, 0.70 - gone * 0.55, noise(p * 0.55 + 3.0));
+    crack = max(crack, reach * (1.0 - smoothstep(wide * 1.6, wide * 1.6 + 0.03, small.x)) * 0.8);
+    float dusted = normal.y > 0.8 ? smoothstep(0.575, 0.595, layered(p * float2(0.45, 0.8) + 4.0)) : 0.0;
+    color = mix(color, float3(0.84, 0.90, 1.0), dusted * 0.65 * (1.0 - gone));
+    // Warm light comes through as it thins, and the cracks turn from white to dark.
+    color = mix(color, float3(1.0, 0.56, 0.16), smoothstep(0.10, 0.80, gone) * 0.80);
+    return mix(color, mix(float3(0.86, 0.97, 1.0), float3(0.16, 0.20, 0.52), smoothstep(0.15, 0.45, gone)), crack * 0.78);
+}
+
 static float3 painted(float3 world, float3 normal, uint paint, float3 color, array<texture2d<float>, 48> paints) {
     constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
     float3 weight = pow(abs(normal), 6.0);
@@ -343,6 +402,8 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         albedo = mix(albedo * (1.0 - 0.13 * (1.0 - smoothstep(1.05, 1.55, off)) * in.length), dirt, trodden);
     } else if (in.material == WORN) albedo *= worn(in.local, normal, in.paint, paints);
     else if (in.material == BUILT) albedo *= worn(in.world, normal, in.paint + built_of(albedo), paints);
+    else if (in.material == SNOW) albedo = snowy(mix(in.world, in.local, in.length), normal, albedo);
+    else if (in.material == ICE) albedo = icy(in.world, normal, albedo, in.phase);
     else if (in.paint > 0) albedo = painted(in.world, normal, in.paint, albedo, paints);
 
     if (in.material == ROPE) {
@@ -421,12 +482,13 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         float rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + float3(0, 0.4, -0.7))));
         color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * (in.material == CAST ? 0.8 : 0.35) * (0.25 + albedo);
     }
-    if (in.material == GLOSS) {
+    bool is_polished = in.material == GLOSS || in.material == ICE;
+    if (is_polished) {
         float shine = pow(max(dot(normal, normalize(sun + view)), 0.0), 60.0);
         color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
     }
     // Sun glints on falling water and on polished things wink on and off.
-    bool can_glint = is_water || in.material == GLOSS;
+    bool can_glint = is_water || is_polished;
     if (can_glint) {
         float2 cell = is_water ? in.local.xz * float2(46.0, 5.0) + float2(0.0, in.local.y * 60.0 - time * 7.0) : (in.world.xy + in.world.z) * 9.0;
         float2 inside = fract(cell) - 0.5;
