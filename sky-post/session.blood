@@ -14,6 +14,8 @@ const HIGH_ENOUGH: f32 = 0.70
 /// Where raised advice stands, in screen heights from the top, and how far it reaches each side.
 const STRIP: [f32; 2] = [0.08, 0.185]
 const STRIP_REACH: f32 = 0.33
+/// How far from the middle someone has to be for the strip to fit beside them.
+const STRIP_ASIDE: f32 = 0.11
 /// Advice that hops up and down cannot be read.
 const RAISED_SECONDS: f32 = 2.0
 /// How far the title view turns to look along the route, in radians.
@@ -30,6 +32,10 @@ pub enum Stage {
     Landing
     Playing
 }
+
+/// Raised advice steps to the side of someone in its place, or waits when neither side is free.
+@derive(Copy, Eq)
+pub enum Dodge { Center, Left, Right, Hidden }
 
 pub struct Session {
     pub world: sky_post.world.World
@@ -54,8 +60,8 @@ pub struct Session {
     pub is_someone_low: bool = false
     /// How long raised advice still stays up once nobody is low.
     raised_seconds: f32 = 0.0
-    /// Whether someone is where raised advice stands.
-    pub is_someone_high: bool = false
+    /// Where raised advice goes when someone stands in its place.
+    pub dodge: Dodge = .Center
     pub actors: [sky_post.actor.Actor; 2]
     pub effects: sky_post.effects.Effects
     pub curtain: engine.look.Curtain
@@ -263,19 +269,31 @@ priv fn Session.advise(mut session: Session, dt: f32) {
 priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
     let view = session.rig.view_projection(session.shot, aspect)
     let lowest: f32 = 0.0
-    session.is_someone_high = false
+    let is_blocked = false
+    let across: f32 = 0.0
     for center in shown {
         let feet = view.mul_vec4(center.sub(math.Vec3.new(0.0, 1.0, 0.0)).extend(1.0))
         let sole = 0.5 - 0.5 * feet.y / feet.w
         lowest = lowest.max(sole)
         let head = view.mul_vec4(center.add(math.Vec3.new(0.0, 0.9, 0.0)).extend(1.0))
         let crown = 0.5 - 0.5 * head.y / head.w
-        let is_across = (0.5 * head.x / head.w).abs() < STRIP_REACH
-        if is_across && crown < STRIP[1] && sole > STRIP[0] { session.is_someone_high = true }
+        let x = 0.5 * head.x / head.w
+        if x.abs() < STRIP_REACH && crown < STRIP[1] && sole > STRIP[0] {
+            is_blocked = true
+            across = x
+        }
     }
     let is_low = lowest > if session.is_someone_low { HIGH_ENOUGH } else { TOO_LOW }
     session.raised_seconds = if is_low { RAISED_SECONDS } else { (session.raised_seconds - dt).max(0.0) }
     session.is_someone_low = session.raised_seconds > 0.0
+    // It stays aside until it comes down, so it does not hop.
+    if is_blocked {
+        session.dodge = if across > STRIP_ASIDE { .Left } else if across < -STRIP_ASIDE { .Right } else { .Hidden }
+        return
+    }
+    let has_letter = sky_post.words.open_letter(session.world).is_some()
+    let may_return = !session.is_someone_low || session.dodge == .Hidden || has_letter
+    if may_return { session.dodge = .Center }
 }
 
 /// Notes what they have found. A new game replaces the one to go on with at its first checkpoint,
