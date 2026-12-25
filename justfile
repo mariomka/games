@@ -55,7 +55,7 @@ sweep-storm:
 audition dir:
     mkdir -p build
     blood build sky_post.audition.main --release -o build/audition
-    for part in sounds islands roofs winter storm; do ./build/audition {{ dir }} $part & done; wait
+    for part in sounds airs islands roofs winter storm; do ./build/audition {{ dir }} $part & done; wait
 
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build
