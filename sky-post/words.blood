@@ -12,6 +12,7 @@ const LETTER_WALK: f32 = 6.0
 /// But it stays at least this long.
 const LETTER_LEAST: f32 = 3.5
 const AREA_SECONDS: f32 = 4.0
+const REMARK_SECONDS: f32 = 6.0
 /// The letter image is this many times wider than tall.
 pub const LETTER_SHAPE: f32 = 0.7314
 
@@ -151,6 +152,7 @@ pub struct Shown {
     pub advice: Hint
     /// Whether advice stands at the top, because something happens low in the picture.
     pub is_advice_high: bool
+    pub raised_top: f32
     pub dodge: sky_post.session.Dodge
     /// The area whose name shows at the top.
     pub banner: Option<u64>
@@ -213,9 +215,20 @@ pub enum Hint {
     Bench(u64)
 }
 
+/// Says something nice to know, and nothing they need to get on.
+priv fn Hint.is_remark(hint: Hint) -> bool { hint == .Aloft || hint == .Pipe || hint == .Home || hint == .Summit }
+
+/// Where raised advice starts, in screen heights from the top: below the name of a new area, and
+/// there for a while after the name has gone, so that it does not hop while they read.
+pub fn raised_top(session: sky_post.session.Session) -> f32 {
+    let is_new = session.stage == .Playing && session.area_seconds < AREA_SECONDS * 2.0
+    let is_below = is_new && session.tip != .LetGo
+    if is_below { 0.25 } else { 0.10 }
+}
+
 pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
-    Shown { main: main(session), advice: advice(session), is_advice_high: is_advice_high(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, can_restart: world.can_restart(), menu: session.menu.at_rest(), found: session.progress }
+    Shown { main: main(session), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, can_restart: world.can_restart(), menu: session.menu.at_rest(), found: session.progress }
 }
 
 priv fn banner_of(session: sky_post.session.Session) -> Option<u64> {
@@ -248,9 +261,9 @@ priv fn main(session: sky_post.session.Session) -> Main {
 }
 
 priv fn advice(session: sky_post.session.Session) -> Hint {
-    // The name of a new area goes first where both want the same place.
-    let is_taken = is_advice_high(session) && banner_of(session).is_some()
-    if is_taken { return .None }
+    // Nobody needs a remark for longer than it takes to read.
+    let is_read = session.tip.is_remark() && session.tip_seconds > REMARK_SECONDS
+    if is_read { return .None }
     // Beside an open letter there is only one place for it.
     let is_free = session.dodge == .Center || session.dodge != .Hidden && open_letter(session.world).is_none()
     let is_in_the_way = is_advice_high(session) && !is_free && session.tip != .LetGo
@@ -275,17 +288,24 @@ priv fn is_advice_high(session: sky_post.session.Session) -> bool { session.tip 
 const HANGS_STILL: f32 = 1.2
 
 pub fn hint(world: sky_post.world.World) -> Hint {
+    if world.machines.resting() is .Some(bench) { return .Bench(bench) }
+    for body in world.crew.bodies {
+        if sign_at(body.center) is .Some(sign) { return .Sign(sign) }
+        if body.center.distance(sky_post.props.HOUSE) < HOUSE_SEEN { return .Home }
+    }
+    let lesson = lesson(world)
+    if lesson != .None { return lesson }
+    for body in world.crew.bodies { for pipe in sky_post.level.PIPES { if body.center.distance(pipe) < PIPE_SEEN { return .Pipe } } }
+    .None
+}
+
+/// What this part of the route takes.
+priv fn lesson(world: sky_post.world.World) -> Hint {
     let a = world.crew.bodies[0].center
     let b = world.crew.bodies[1].center
     let last = a.x.min(b.x)
     let is_split = (a.y - b.y).abs() > 2.4
     let is_swinging = world.crew.carriers[0].hanging || world.crew.carriers[1].hanging
-    if world.machines.resting() is .Some(bench) { return .Bench(bench) }
-    for body in world.crew.bodies {
-        if sign_at(body.center) is .Some(sign) { return .Sign(sign) }
-        if body.center.distance(sky_post.props.HOUSE) < HOUSE_SEEN { return .Home }
-        for pipe in sky_post.level.PIPES { if body.center.distance(pipe) < PIPE_SEEN { return .Pipe } }
-    }
     if last < 1.0 { return .Move }
     if last < 16.0 { return .Jump }
     if !world.gate_unlocked && last < 34.0 { return .Plates }
@@ -440,7 +460,7 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32) -> eng
     let advice = shown.advice.text(shown.pads)
     let has_advice = advice.len() > 0
     if has_advice {
-        let down = if shown.is_advice_high { height * 0.10 } else { full - height * 0.125 }
+        let down = if shown.is_advice_high { height * shown.raised_top } else { full - height * 0.125 }
         // An open letter takes the left of the picture.
         let has_letter = match shown.main {
             .Letter(_) => shown.is_advice_high
