@@ -1,0 +1,188 @@
+namespace sky_post.shoulder
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+const JUMP: engine.input.Intent = engine.input.Intent { jump_held: true }
+const RIGHT: math.Vec2 = math.Vec2 { x: 1.0, y: 0.0 }
+const FLOOR: math.Aabb = math.Aabb { min: math.Vec3 { x: -40.0, y: -3.0, z: -6.0 }, max: math.Vec3 { x: 40.0, y: 0.0, z: 6.0 } }
+const DT: f32 = sky_post.world.DT
+
+@derive(Copy, Eq)
+enum Support {
+    Still
+    Braced
+    Late
+    Turning
+}
+
+priv fn lower(mode: Support, t: u64, jump: u64) -> engine.input.Intent {
+    if mode == .Braced || mode == .Late && t >= jump + 24 { return BRACE }
+    if mode == .Turning && t >= jump + 24 && t < jump + 74 {
+        let depth: f32 = if t < jump + 58 { -0.16 } else { 0.16 }
+        return engine.input.Intent { run: math.Vec2.new(0.0, depth) }
+    }
+    IDLE
+}
+
+/// Run for a quarter to a third of a second. A success means staying on
+/// for the final 300 ms and jumping off again on the very next tick.
+priv fn mount(jump: u64, run_ticks: u64, hold: u64, depth: f32, mode: Support) -> bool {
+    let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.6, 0.85, depth), math.Vec3.new(0.0, 0.85, 0.0)])
+    let moments: Vec<sky_post.crew.Moment> = []
+    let aboard = false
+    for t in 0..172u64 {
+        let run = if t >= 16 && t < 16 + run_ticks { RIGHT } else { math.Vec2.ZERO }
+        let top = engine.input.Intent { run, jump_held: t >= jump && t < jump + hold }
+        crew.step([top, lower(mode, t, jump)], [FLOOR], DT, mut moments)
+        if crew.carriers[0].landing_on_partner { assert sky_post.aim.is_coming(crew, 0) }
+        let standing = sky_post.partner.on_shoulders(crew.bodies[0], crew.bodies[1])
+        if aboard { assert standing }
+        aboard = standing
+        if t >= 136 && !aboard { return false }
+    }
+    let gap = crew.bodies[0].center.sub(crew.bodies[1].center)
+    assert math.Vec2.new(gap.x, gap.z).length() < 0.2
+    crew.step([JUMP, lower(mode, 172, jump)], [FLOOR], DT, mut moments)
+    assert crew.bodies[0].velocity.y > 9.0
+    true
+}
+
+test "a head is easy to land on despite depth, timing and a partner changing direction" {
+    let total: u64 = 0
+    // Jump 100 ms before, on, or 100 ms after pressing right.
+    for jump in [4u64, 16, 28] {
+        let near: u64 = 0
+        for duration in [30u64, 36, 42] {
+            for hold in [12u64, 22, 45] {
+                for depth in [0.0f32, 0.35, 0.65, 0.9, 1.15] {
+                    for mode in [Support.Still, .Braced, .Late, .Turning] {
+                        if !mount(jump, duration, hold, depth, mode) { continue }
+                        total += 1
+                        if hold >= 22 && depth <= 0.65 { near += 1 }
+                    }
+                }
+            }
+        }
+        assert near >= 64 // of 72 normal jumps at this timing
+    }
+    assert total >= 310 // of 540, including taps and wide misses
+}
+
+test "running straight through or crossing in the air never steers either player onto a head" {
+    for depth in [0.0f32, 0.65, 0.9] {
+        for other in [IDLE, BRACE, engine.input.Intent { run: RIGHT.scale(-1.0), jump_held: true }] {
+            // Same-height jumps need a lane each to avoid a head-on collision.
+            if other.jump_held && depth < 0.8 { continue }
+            let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.6, 0.85, depth), math.Vec3.new(0.0, 0.85, 0.0)])
+            let moments: Vec<sky_post.crew.Moment> = []
+            for _ in 0..6u64 { crew.step([IDLE, IDLE], [FLOOR], DT, mut moments) }
+            for t in 0..85u64 {
+                let top = engine.input.Intent { run: RIGHT, jump_held: t < 50 }
+                crew.step([top, other], [FLOOR], DT, mut moments)
+                for carrier in crew.carriers { assert !carrier.landing_on_partner }
+                assert !sky_post.partner.on_shoulders(crew.bodies[0], crew.bodies[1])
+            }
+            assert crew.bodies[0].center.x > 1.8
+            assert (crew.bodies[0].center.z - depth).abs() < 0.001
+        }
+    }
+}
+
+test "a light stick held along a parallel lane stays on course" {
+    let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.35, 0.85, 0.87), math.Vec3.new(0.0, 0.85, 0.0)])
+    let moments: Vec<sky_post.crew.Moment> = []
+    for t in 0..150u64 {
+        let intent = engine.input.Intent { run: RIGHT.scale(0.36), jump_held: t >= 6 && t < 55 }
+        crew.step([intent, BRACE], [FLOOR], DT, mut moments)
+        assert !crew.carriers[0].landing_on_partner
+        assert crew.bodies[0].center.z == 0.87
+    }
+    assert crew.bodies[0].center.x > 1.0
+}
+
+test "the same off-axis keyboard jumps clear the meadow wall and light the great lamp" {
+    let screen = engine.input.Snapshot { width: 1280, height: 720 }
+    let a = engine.input.LEFT_HAND
+    let b = engine.input.RIGHT_HAND
+    for wall in [true, false] {
+        for hold_right in [false, true] {
+            if !wall && hold_right { continue }
+            let session = sky_post.session.Session.new(false)
+            session.visit(if wall { 51.0 } else { 386.0 })
+            let base = if wall { math.Vec3.new(57.2, 0.45, 0.0) } else { math.Vec3.new(389.6, 13.25, 0.0) }
+            session.world.crew.place(0, base.add(math.Vec3.new(-1.6, 0.0, -0.65)))
+            session.world.crew.place(1, base)
+            for _ in 0..60u64 { session.advance(screen, 1.0 / 60.0) }
+            let reaching = false
+            for t in 0..110u64 {
+                let keys = screen
+                keys.keys[b.brace / 64] |= 1 << (b.brace % 64)
+                if hold_right || t < 18 || wall && t >= 55 { keys.keys[a.right / 64] |= 1 << (a.right % 64) }
+                if t < 22 || t >= 55 && t < 81 { keys.keys[a.jump / 64] |= 1 << (a.jump % 64) }
+                session.advance(keys, 1.0 / 60.0)
+                let crew = session.world.crew
+                if crew.carriers[0].landing_on_partner { reaching = true }
+                if t == 54 {
+                    assert reaching && !crew.carriers[0].landing_on_partner
+                    assert sky_post.partner.on_shoulders(crew.bodies[0], crew.bodies[1])
+                }
+            }
+            let top = session.world.crew.bodies[0]
+            assert session.world.falls == 0
+            if wall { assert top.center.x > 58.0 && top.center.y > 3.6 && top.grounded }
+            else { assert session.world.machines.lit[6] }
+        }
+    }
+}
+
+test "neither a low hop nor a blocked landing gets a pull" {
+    for roof in [false, true] {
+        let crew = sky_post.crew.Crew.new([math.Vec3.new(-0.96, 0.85, 0.0), math.Vec3.new(0.0, 0.85, 0.0)])
+        if roof { crew.props.push(math.Aabb.new(math.Vec3.new(-0.4, 2.6, -0.5), math.Vec3.new(0.4, 3.2, 0.5))) }
+        let moments: Vec<sky_post.crew.Moment> = []
+        for t in 0..130u64 {
+            let jumps = t >= 5 && t < if roof { 55 } else { 10 }
+            crew.step([if jumps { JUMP } else { IDLE }, BRACE], [FLOOR], DT, mut moments)
+            assert !crew.carriers[0].landing_on_partner
+            assert crew.bodies[0].center.x == -0.96
+        }
+        assert crew.bodies[0].grounded
+    }
+}
+
+test "an early or late second jump beats brace and can always leave the shoulders" {
+    for top in 0..2u64 {
+        for delay in [56u64, 65, 82] {
+            let crew = sky_post.crew.Crew.new([math.Vec3.new(0.0, 0.85, 0.0), math.Vec3.new(0.0, 0.85, 0.0)])
+            crew.place(top, math.Vec3.new(-1.6, 0.85, 0.65))
+            let moments: Vec<sky_post.crew.Moment> = []
+            let reached = false
+            let landed = false
+            let left = false
+            let peak: f32 = 0.0
+            let lower_jump: u64 = if delay == 56 { 0 } else if delay == 65 { 45 } else { 98 }
+            for t in 0..205u64 {
+                let intents = [BRACE, BRACE]
+                intents[1 - top].jump_held = t >= lower_jump
+                let run = if t >= 4 && t < 40 || left && t < 96 { RIGHT } else { math.Vec2.ZERO }
+                let jump_held = t >= 4 && t < 49 || t >= 4 + delay && t < 4 + delay + 35
+                intents[top] = engine.input.Intent { run, jump_held, brace_held: t >= 54 && !left }
+                crew.step(intents, [FLOOR], DT, mut moments)
+                let body = crew.bodies[top]
+                if crew.carriers[top].landing_on_partner {
+                    assert !landed && !body.grounded && body.velocity.y <= 0.0
+                    reached = true
+                }
+                if sky_post.partner.on_shoulders(body, crew.bodies[1 - top]) { landed = true }
+                if landed && !left && body.velocity.y > 0.0 {
+                    assert t <= 4 + delay + 12 && crew.carriers[top].boosted
+                    left = true
+                }
+                if left { peak = peak.max(body.center.y) }
+            }
+            assert reached && landed && left
+            assert peak > 4.7
+            assert crew.bodies[1 - top].center.x == 0.0
+        }
+    }
+}

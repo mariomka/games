@@ -54,6 +54,11 @@ pub struct Carrier {
     pub landing: f32 = 0.0
     /// Took this jump from a braced partner's shoulders.
     pub boosted: bool = false
+    /// Reaching for the partner's shoulders on the way down.
+    pub landing_on_partner: bool = false
+    /// Has moved towards the partner in this jump. A hop on the spot beside them has not.
+    pub heads_for_partner: bool = false
+    jumped_from_partner: bool = false
     turning: f32 = 0.0
     heading: math.Vec3 = math.Vec3.ZERO
     hung: f32 = 0.0
@@ -129,6 +134,20 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     }
     crew.rope.pull(mut crew.bodies, dt)
     if push is .Some(contact) { contact.share(mut crew.bodies) }
+    for i in 0..2u64 {
+        let carrier = crew.carriers[i]
+        crew.carriers[i].landing_on_partner = false
+        let heads_there = sky_post.partner.is_nearing(crew.bodies[i], crew.bodies[1 - i])
+        crew.carriers[i].heads_for_partner = !crew.bodies[i].grounded && (carrier.heads_for_partner || heads_there)
+        if !crew.carriers[i].heads_for_partner { continue }
+        if is_taut || carrier.mantling() || carrier.jumped_from_partner { continue }
+        let base = crew.bodies[1 - i]
+        let .Some(velocity) = sky_post.partner.approach(crew.bodies[i], base, intents[i].run, solids, dt) else { continue }
+        let seat = base.center.add(math.Vec3.Y.scale(2.0 * TUNING.half_height()))
+        if !is_free(seat, solids) || !is_free(seat, crew.props) { continue }
+        crew.bodies[i].velocity = velocity
+        crew.carriers[i].landing_on_partner = true
+    }
     let falling: [f32; 2] = [-crew.bodies[0].velocity.y, -crew.bodies[1].velocity.y]
     let before = crew.bodies
     for body in mut crew.bodies { body = body.travelled(dt) }
@@ -136,6 +155,10 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
         if falling[i] < 0.0 || !sky_post.partner.on_shoulders(before[i], before[1 - i]) { continue }
         let by = crew.bodies[1 - i].center.sub(before[1 - i].center)
         crew.bodies[i].center = crew.bodies[i].center.add(math.Vec3.new(by.x, 0.0, by.z))
+        if intents[i].run == math.Vec2.ZERO {
+            let inward = sky_post.partner.balance(before[i], before[1 - i], dt)
+            crew.bodies[i].center = crew.bodies[i].center.add(inward)
+        }
     }
     crew.follow(solids, dt)
     crew.rope.limit(mut crew.bodies)
@@ -144,6 +167,8 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     crew.follow(solids, dt)
     for i in 0..2u64 {
         let has_landed = crew.bodies[i].grounded && !before[i].grounded
+        let descending = !crew.bodies[i].grounded && crew.bodies[i].velocity.y <= 0.0
+        if !descending || !crew.bodies[1 - i].grounded { crew.carriers[i].landing_on_partner = false }
         if has_landed && crew.carriers[i].flying {
             crew.carriers[i].flying = false
             crew.carriers[1 - i].hold = sky_post.tuning.LANDING_HOLD_SECONDS
@@ -175,7 +200,9 @@ priv fn Crew.pivot(crew: Crew, i: u64) -> math.Vec3 {
 
 /// Bracing needs ground underfoot, and holds the carrier still whatever the rope does.
 priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, partner: engine.input.Intent, mut moments: Vec<Moment>) {
-    let is_bracing = intent.brace_held && crew.bodies[i].grounded
+    let pressed = intent.jump_held && !crew.carriers[i].jump_was_held
+    let steps_off = (pressed || crew.carriers[i].buffer > 0.0) && sky_post.partner.on_shoulders(crew.bodies[i], crew.bodies[1 - i])
+    let is_bracing = intent.brace_held && crew.bodies[i].grounded && !steps_off
     let lets_go = crew.carriers[i].bracing && !is_bracing
     if lets_go && crew.carriers[1 - i].hanging { crew.fling(1 - i, partner) }
     if is_bracing && !crew.carriers[i].bracing { moments.push(.Braced(i)) }
@@ -279,8 +306,14 @@ priv fn Crew.reel(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [ma
     for i in 0..2u64 { crew.pay_out(i, span, solids) }
     let hands: f32 = 0.0
     for i in 0..2u64 {
-        let is_pulling = crew.carriers[i].climbing || (crew.carriers[i].bracing && intents[i].jump_held)
-        if is_pulling { hands += 1.0 }
+        if crew.carriers[i].climbing { hands += 1.0; continue }
+        if !crew.carriers[i].bracing || !intents[i].jump_held { continue }
+        let other = crew.bodies[1 - i]
+        // Holding both controls underneath must not choke a shoulder jump.
+        if sky_post.partner.on_shoulders(other, crew.bodies[i]) { continue }
+        let rising = crew.carriers[1 - i].jump != .None && other.center.y > crew.bodies[i].center.y
+        if rising && span < 2.0 * TUNING.half_height() + sky_post.tuning.BRACED_REACH { continue }
+        hands += 1.0
     }
     if hands == 0.0 { return }
     let is_slack = span < crew.rope.length
@@ -370,8 +403,18 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     let run = if is_vaulting { carrier.vault_toward } else { intent.run }
     let is_idle = run == math.Vec2.ZERO
     let tuning = TUNING
-    if body.grounded { carrier.boosted = jumps && crew.carriers[1 - i].bracing && sky_post.partner.on_shoulders(body, crew.bodies[1 - i]) }
-    if jumps && carrier.boosted { tuning.jump_speed = sky_post.tuning.BOOST_SPEED }
+    if body.grounded {
+        let aboard = sky_post.partner.on_shoulders(body, crew.bodies[1 - i])
+        // A grazing contact can leave the feet with a little upward speed.
+        // Plant them before steering so a jump or a run is always immediate.
+        if aboard && is_idle { body.velocity = math.Vec3.ZERO }
+        carrier.jumped_from_partner = jumps && aboard
+        carrier.boosted = carrier.jumped_from_partner && crew.carriers[1 - i].bracing
+    }
+    if jumps && carrier.jumped_from_partner {
+        if carrier.boosted { tuning.jump_speed = sky_post.tuning.BOOST_SPEED }
+        crew.rope.length = crew.rope.length.max(sky_post.tuning.FULL_LENGTH)
+    }
     let deck = crew.deck_velocity[i]
     if jumps { tuning.jump_speed += deck.y.clamp(0.0, sky_post.tuning.LIFT_BOOST) }
     let speed = math.Vec2.new(body.velocity.x, body.velocity.z)
