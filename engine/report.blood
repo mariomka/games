@@ -5,16 +5,49 @@ namespace engine.report
 const WARMUP: u64 = 30
 /// A frame this long is one somebody could notice.
 const LATE_US: u64 = 20_000
+/// Keep one count per microsecond. A long pause goes in the last bin, but the maximum is exact.
+const OVERFLOW_US: u64 = 65_536
+
+struct Times {
+    bins: Vec<u64>
+    count: u64 = 0
+    latest: u64 = 0
+    longest: u64 = 0
+}
+
+fn Times.new() -> Times { Times { bins: Vec.filled<u64>(OVERFLOW_US + 1, 0) } }
+
+fn Times.add(mut times: Times, us: u64) {
+    times.bins[std.num.min(us, OVERFLOW_US)] += 1
+    times.count += 1
+    times.latest = us
+    times.longest = std.num.max(times.longest, us)
+}
+
+priv fn Times.at(times: Times, rank: u64) -> str {
+    let seen: u64 = 0
+    for us in 0..OVERFLOW_US {
+        seen += times.bins[us]
+        if seen > rank { return "$us" }
+    }
+    ">=$OVERFLOW_US"
+}
+
+fn Times.spread(times: Times) -> str {
+    if times.count == 0 { return "unavailable" }
+    let last = times.count - 1
+    "${times.at(last / 2)} / ${times.at(last * 99 / 100)} / ${times.longest}"
+}
 
 pub struct Report {
     seen: u64
     /// Start of one frame to the start of the next.
-    interval: Vec<u64>
+    interval: Times
     /// Our simulation and scene building, all Blood.
-    game: Vec<u64>
+    game: Times
     /// The whole frame on the CPU, AppKit and Metal included, without waiting for the display.
-    cpu: Vec<u64>
-    gpu: Vec<u64>
+    cpu: Times
+    gpu: Times
     /// The slowest frame, and where its time went.
     worst: Frame
     wait_us: u64 = 0
@@ -22,7 +55,7 @@ pub struct Report {
 }
 
 /// One frame, in microseconds. `interval` is the start of the frame before to the start of this one.
-@derive(Copy)
+@derive(Copy, Eq)
 struct Frame {
     number: u64 = 0
     interval: u64 = 0
@@ -32,7 +65,9 @@ struct Frame {
     wait: u64 = 0
 }
 
-pub fn Report.new() -> Report { Report { seen: 0, interval: [], game: [], cpu: [], gpu: [], worst: Frame {} } }
+pub fn Report.new() -> Report {
+    Report { seen: 0, interval: Times.new(), game: Times.new(), cpu: Times.new(), gpu: Times.new(), worst: Frame {} }
+}
 
 pub fn Report.frames(report: Report) -> u64 { report.seen }
 
@@ -40,35 +75,28 @@ pub fn Report.add(mut report: Report, interval_seconds: f64, game_ns: u64, frame
     report.seen += 1
     if report.seen <= WARMUP { return }
     let interval = (interval_seconds * 1_000_000.0).to_u64()
-    let has_previous = report.cpu.len() > 0
+    let has_previous = report.cpu.count > 0
     if has_previous && interval > report.worst.interval {
-        let last = report.cpu.len() - 1
-        report.worst = Frame { number: report.seen, interval, game: report.game[last], cpu: report.cpu[last], wait: report.wait_us }
+        report.worst = Frame { number: report.seen, interval, game: report.game.latest, cpu: report.cpu.latest, wait: report.wait_us }
     }
     if interval > LATE_US { report.late += 1 }
     report.wait_us = timing.wait_ns / 1000
-    report.interval.push(interval)
-    report.game.push(game_ns / 1000)
-    report.cpu.push((frame_ns - timing.wait_ns) / 1000)
-    report.gpu.push(timing.gpu_ns / 1000)
+    report.interval.add(interval)
+    report.game.add(game_ns / 1000)
+    report.cpu.add((frame_ns - std.num.min(frame_ns, timing.wait_ns)) / 1000)
+    if timing.gpu_ns > 0 { report.gpu.add(timing.gpu_ns / 1000) }
 }
 
-pub fn Report.summary(mut report: Report) -> str {
-    let measured = report.interval.len()
+pub fn Report.summary(report: Report) -> str {
+    let measured = report.interval.count
     if measured == 0 { return "no frames measured" }
     """
     $measured frames after $WARMUP warmup, microseconds: p50 / p99 / max
-    interval ${spread(mut report.interval)}
-    game     ${spread(mut report.game)}
-    cpu      ${spread(mut report.cpu)}
-    gpu      ${spread(mut report.gpu)}
+    interval ${report.interval.spread()}
+    game     ${report.game.spread()}
+    cpu      ${report.cpu.spread()}
+    gpu      ${report.gpu.spread()}
     slowest  frame ${report.worst.number}: ${report.worst.interval}, of which cpu ${report.worst.cpu} (game ${report.worst.game}) and waiting ${report.worst.wait}
     late     ${report.late} frames over $LATE_US
     """
-}
-
-priv fn spread(mut samples: Vec<u64>) -> str {
-    samples.sort()
-    let last = samples.len() - 1
-    "${samples[last / 2]} / ${samples[last * 99 / 100]} / ${samples[last]}"
 }
