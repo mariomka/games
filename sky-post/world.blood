@@ -44,6 +44,7 @@ pub struct World {
     /// When a letter was picked up or delivered, whichever came last.
     pub letter_seconds: f32
     pub falls: u64
+    suspended: f32 = 0.0
     /// What happened since the last `take_moments`.
     moments: Vec<sky_post.crew.Moment>
     jump_was_held: bool
@@ -215,9 +216,17 @@ pub fn World.take_moments(mut world: World) -> Vec<sky_post.crew.Moment> {
 
 /// Carriers who fell come back beside their partner, or both at the last checkpoint.
 priv fn World.rescue(mut world: World) {
+    let both_aloft = !world.crew.bodies[0].grounded && !world.crew.bodies[1].grounded
+    let caught = both_aloft && world.crew.rope.bends.len() > 0 && world.crew.tension() > 0.0
+    // Two ends dangling over the same box have no anchor and cannot reel in.
+    // A moment of slack while the box moves should not restart the whole wait.
+    if !both_aloft { world.suspended = 0.0 }
+    if caught { world.suspended += DT }
+    let stranded = world.suspended >= sky_post.tuning.STRANDED_SECONDS
     for i in 0..2u64 {
         let has_fallen = world.crew.bodies[i].center.y < world.fall_limit()
-        if !has_fallen && !world.is_lost(i) { continue }
+        if !stranded && !has_fallen && !world.is_lost(i) { continue }
+        world.suspended = 0.0
         world.falls += 1
         world.moments.push(.Respawned(i))
         if world.place_beside_partner(i) is .Some(place) {
@@ -225,6 +234,7 @@ priv fn World.rescue(mut world: World) {
         } else {
             let places = sky_post.level.checkpoints()[world.checkpoint].places
             for p in 0..2u64 { world.crew.place(p, places[p]) }
+            return
         }
     }
 }
@@ -248,10 +258,19 @@ priv fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
     if !partner.grounded { return .None }
     let feet = partner.center.y - sky_post.crew.TUNING.half_height()
     for offset in [math.Vec3.new(-1.2, 0.0, 0.0), math.Vec3.new(1.2, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.2), math.Vec3.new(0.0, 0.0, -1.2)] {
-        let place = partner.center.add(offset).add(math.Vec3.new(0.0, 0.05, 0.0))
-        let ground = engine.physics.ground_below(place, world.solids, sky_post.crew.TUNING) ?? std.f32.NEG_INFINITY
-        let is_level = (ground - feet).abs() < 0.1
-        if is_level && sky_post.crew.is_free(place, world.solids) { return .Some(place) }
+        let place = partner.center.add(offset)
+        let margin = sky_post.tuning.RESPAWN_MARGIN
+        for n in 0..world.solids.len() {
+            let is_loose = n >= world.first_slab && n < world.first_barge
+            let solid = world.solids[n]
+            let is_level = (solid.max.y - feet).abs() < 0.1
+            if is_loose || !is_level { continue }
+            let is_inside = place.x > solid.min.x + margin && place.x < solid.max.x - margin
+                && place.z > solid.min.z + margin && place.z < solid.max.z - margin
+            if !is_inside { continue }
+            let safe = math.Vec3 { y: solid.max.y + sky_post.crew.TUNING.half_height() + 0.02, ..place }
+            if sky_post.crew.is_free(safe, world.solids) && sky_post.crew.is_free(safe, world.crew.props) { return .Some(safe) }
+        }
     }
     .None
 }
