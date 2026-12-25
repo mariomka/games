@@ -164,6 +164,23 @@ priv fn pushing(body: engine.physics.Body, cargo: sky_post.cargo.Cargo) -> Optio
     .None
 }
 
+/// A falling carrier starts reaching before the braid straightens. Estimate
+/// only the last segment, as a corner can lie between the two partners.
+priv fn reaching_for_rope(crew: sky_post.crew.Crew, player: u64) -> bool {
+    let body = crew.bodies[player]
+    let ready = crew.carriers[1 - player].bracing && !body.grounded && body.velocity.y < -2.0
+    if !ready { return false }
+    let a = crew.bodies[0].center
+    let b = crew.bodies[1].center
+    let pivot = crew.rope.pivots(a, b)[player]
+    if pivot.y < body.center.y + 0.54 { return false }
+    let ahead: f32 = 0.114
+    let drop = 0.5 * sky_post.crew.TUNING.gravity * ahead * ahead
+    let end = body.center.add(body.velocity.scale(ahead)).sub(math.Vec3.Y.scale(drop))
+    let used = end.distance(pivot) - body.center.distance(pivot)
+    used > 0.0 && used + crew.rope.stretch(a, b) > 0.0
+}
+
 priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap: math.Vec3, parcel: bool) -> sky_post.models.Action {
     let body = world.crew.bodies[player]
     let state = world.crew.carriers[player]
@@ -180,6 +197,7 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     if sky_post.partner.on_shoulders(body, partner) { return .Balance }
     if state.bracing { return .Brace }
     if !body.grounded {
+        if reaching_for_rope(world.crew, player) { return .Hang }
         let rising = body.velocity.y > 0.0 || actor.action == .HighFive
         if rising && greeting(world, gap) { return .HighFive }
         return if body.velocity.y < -4.34 { .Fall } else { .Jump }
@@ -202,12 +220,15 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     .Idle
 }
 
-priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.Vec3, player: u64, dt: f32) {
+priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.Vec3, line: math.Vec3, player: u64, dt: f32) {
     let distance = math.Vec2.new(gap.x, gap.z).length()
     let beside = distance > 0.24
     let toward = gap.x.atan2(gap.z)
     let pulling = action == .Brace || action == .Hang || action == .Climb
-    actor.hold = chase(actor.hold, if pulling { 1.0 } else { 0.0 }, 20.0, dt)
+    let grasp: f32 = if pulling { 1.0 } else { 0.0 }
+    let fast = action == .Hang || action == .Climb
+    actor.hold = if actor.ready { chase(actor.hold, grasp, if fast { 33.0 } else { 20.0 }, dt) } else { grasp }
+    let angled = line.x * line.x + line.z * line.z > 0.0576
     let front = wrap(actor.heading)
     let side = inside_hand(player, gap)
     let goal = match action {
@@ -217,7 +238,7 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
         .Carry => front * (0.32 + actor.pace * 0.51)
         .Celebrate => front * 0.15
         .Skid => if actor.elapsed < 0.061 { actor.yaw } else { front }
-        _ => if pulling && beside { toward } else { front }
+        _ => if pulling && angled { line.x.atan2(line.z) } else if pulling && actor.ready { actor.yaw } else { front }
     }
     let change = wrap(goal - actor.yaw)
     let rate: f32 = if action == .HighFive { 27.0 } else if action == .Turn { 17.0 } else { 13.0 }
@@ -271,7 +292,10 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     actor.placement = actor.placement.lerp(correction, 1.0 - (-rate * dt).exp())
     let steps: f32 = if player == 0 { 2.95 } else { 2.45 }
     if body.grounded { actor.stride += speed * steps * dt }
-    actor.look(action, gap, player, dt)
+    let braided = world.crew.rope.bends.len() > 0
+    let ends = world.crew.rope.pivots(world.crew.bodies[0].center, world.crew.bodies[1].center)
+    let line = if braided { ends[player].sub(center) } else { gap }
+    actor.look(action, gap, line, player, dt)
     let billow = world.reactions.cloth[player].bend()
     let boost: f32 = if carrier.boosted && !body.grounded { 0.31 } else { 0.0 }
     let follow = actor.pace * 0.28 - body.velocity.y * 0.033 + actor.turn.abs() * 0.187 + boost
@@ -293,6 +317,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let duration: f32 = match action {
         .Land => 0.06
         .Jump | .LedgeGrab => 0.051
+        .Hang | .Climb => 0.085
         .Support | .Balance | .Push => 0.084
         .Sit | .Tired | .Cheerful => 0.24
         _ => BLEND_SECONDS
