@@ -4,9 +4,6 @@ namespace sky_post.world
 pub const STEP_HZ: f64 = 120.0
 pub const DT: f32 = 1.0 / 120.0
 const LIFT_SECONDS: f32 = 0.7
-/// Falling this far below a partner who stands but does not brace counts as a fall. So does hanging
-/// from one who can no longer hold on, so a missed jump does not drag them down as well.
-const LOST_DEPTH: f32 = 6.0
 /// A slab that someone stands on shakes this long before it drops, and stays away for a while.
 pub const CRUMBLE_SECONDS: f32 = 0.9
 const GONE_SECONDS: f32 = 3.2
@@ -49,6 +46,7 @@ pub struct World {
     pub letter_seconds: f32
     pub falls: u64
     suspended: f32 = 0.0
+    dropping: [f32; 2] = [0.0, 0.0]
     /// What happened since the last `take_moments`.
     moments: Vec<sky_post.crew.Moment>
     jump_was_held: bool
@@ -328,8 +326,10 @@ priv fn World.rescue(mut world: World) {
     let stranded = world.suspended >= sky_post.tuning.STRANDED_SECONDS
     for i in 0..2u64 {
         let has_fallen = world.crew.bodies[i].center.y < world.fall_limit()
-        if !stranded && !has_fallen && !world.is_lost(i) { continue }
+        let lost = world.lost_grip(i)
+        if !stranded && !has_fallen && !lost { continue }
         world.suspended = 0.0
+        world.dropping = [0.0, 0.0]
         world.falls += 1
         world.moments.push(.Respawned(i))
         if world.place_beside_partner(i) is .Some(place) {
@@ -346,13 +346,19 @@ priv fn World.fall_limit(world: World) -> f32 {
     sky_post.level.checkpoints()[world.checkpoint].places[0].y - sky_post.level.FALL_DEPTH
 }
 
-priv fn World.is_lost(world: World, i: u64) -> bool {
+/// A moving support can strain the rope before anyone has actually fallen.
+/// Give the anchor a chance to catch a partner who has only just lost footing.
+priv fn World.lost_grip(mut world: World, i: u64) -> bool {
     let body = world.crew.bodies[i]
     let partner = world.crew.bodies[1 - i]
-    let is_held = world.crew.carriers[1 - i].bracing
-    let is_low = body.center.y < partner.center.y - LOST_DEPTH
-    let is_dropping = !body.grounded && partner.grounded && !is_held && (is_low || world.crew.carriers[1 - i].is_slipping())
-    is_dropping && engine.physics.ground_below(body.center, world.solids, sky_post.crew.TUNING).is_none()
+    let anchor = world.crew.carriers[1 - i]
+    let unheld = !body.grounded && partner.grounded && !anchor.bracing
+    let falling = unheld && body.velocity.y < 0.0
+    world.dropping[i] = if falling { world.dropping[i] + DT } else { 0.0 }
+    let depth = partner.center.y - body.center.y
+    let slips = anchor.is_slipping() && world.dropping[i] >= sky_post.tuning.SLIP_GRACE && depth > sky_post.crew.TUNING.half_height()
+    let lost = unheld && (slips || depth > sky_post.tuning.LOST_DEPTH)
+    lost && engine.physics.ground_below(body.center, world.solids, sky_post.crew.TUNING).is_none()
 }
 
 /// A free spot at the feet of a partner who stands safely.
