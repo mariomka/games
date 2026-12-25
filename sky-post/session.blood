@@ -11,6 +11,9 @@ const TIP_SECONDS: f32 = 1.4
 /// How far down the picture feet are when advice makes room, and when it comes back, from 0 to 1.
 const TOO_LOW: f32 = 0.77
 const HIGH_ENOUGH: f32 = 0.70
+/// Where raised advice stands, in screen heights from the top, and how far it reaches each side.
+const STRIP: [f32; 2] = [0.08, 0.185]
+const STRIP_REACH: f32 = 0.33
 /// How far the title view turns to look along the route, in radians.
 const OPENING_YAW: f32 = -2.268
 /// The opening flight, from choosing to play until the carriers can move.
@@ -47,6 +50,8 @@ pub struct Session {
     tip_seconds: f32 = 0.0
     /// Whether a carrier stands or hangs low in the picture.
     pub is_someone_low: bool = false
+    /// Whether someone is where raised advice stands.
+    pub is_someone_high: bool = false
     pub actors: [sky_post.actor.Actor; 2]
     pub effects: sky_post.effects.Effects
     pub curtain: engine.look.Curtain
@@ -163,17 +168,26 @@ pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) 
     session.menu.can_continue = progress.has_game()
 }
 
-/// Goes on from the last checkpoint reached, with everything found so far.
+/// Goes on from the last checkpoint reached, with what that game had found.
 priv fn Session.go_on(mut session: Session) {
     let x = session.progress.place.to_f32() / 10.0 + 0.1
     session.world = fresh_world()
-    session.world.letters = session.progress.letters
-    session.world.stamps = session.progress.stamps
+    session.world.letters = session.progress.run_letters
+    session.world.stamps = session.progress.run_stamps
     session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
     session.visit(x)
     session.area = sky_post.level.area_at(session.world.crew.bodies[0].center.x)
     session.area_seconds = 0.0
     session.curtain.closed = 1.0
+}
+
+/// The one just opened, or else the last one found in this game, or else ever.
+priv fn Session.letter_to_read(session: Session) -> u64 {
+    if session.world.reading is .Some(letter) { return letter }
+    let found = if session.world.letters_found() > 0 { session.world.letters } else { session.progress.letters }
+    let last: u64 = 0
+    for n in 0..found.len() { if found[n] { last = n } }
+    last
 }
 
 /// Runs the menu. Returns whether the world stands still.
@@ -187,8 +201,7 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
     if has_changed { session.is_muted = [true, true] }
     let is_opening_letters = session.menu.place == .Letters && before.place != .Letters
     if is_opening_letters {
-        // The one they found last is the one they want to read again.
-        for n in 0..session.progress.letters.len() { if session.progress.letters[n] { session.menu.letter = n } }
+        session.menu.letter = session.letter_to_read()
     }
     if order is .Some(wanted) {
         match wanted {
@@ -246,18 +259,29 @@ priv fn Session.advise(mut session: Session, dt: f32) {
 priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32) {
     let view = session.rig.view_projection(session.shot, aspect)
     let lowest: f32 = 0.0
+    session.is_someone_high = false
     for center in shown {
         let feet = view.mul_vec4(center.sub(math.Vec3.new(0.0, 1.0, 0.0)).extend(1.0))
-        lowest = lowest.max(0.5 - 0.5 * feet.y / feet.w)
+        let sole = 0.5 - 0.5 * feet.y / feet.w
+        lowest = lowest.max(sole)
+        let head = view.mul_vec4(center.add(math.Vec3.new(0.0, 0.9, 0.0)).extend(1.0))
+        let crown = 0.5 - 0.5 * head.y / head.w
+        let is_across = (0.5 * head.x / head.w).abs() < STRIP_REACH
+        if is_across && crown < STRIP[1] && sole > STRIP[0] { session.is_someone_high = true }
     }
     session.is_someone_low = lowest > if session.is_someone_low { HIGH_ENOUGH } else { TOO_LOW }
 }
 
-/// Notes what this game has found so far.
+/// Notes what they have found. A new game replaces the one to go on with at its first checkpoint,
+/// all at once, so the place and the finds always belong together.
 priv fn Session.keep_progress(mut session: Session) {
     let points = sky_post.level.checkpoints()
     let has_moved_on = session.world.checkpoint > 0
-    if has_moved_on { session.progress.place = (points[session.world.checkpoint].from * 10.0).to_u64() }
+    if has_moved_on {
+        session.progress.place = (points[session.world.checkpoint].from * 10.0).to_u64()
+        session.progress.run_letters = session.world.letters
+        session.progress.run_stamps = session.world.stamps
+    }
     for n in 0..session.world.letters.len() { if session.world.letters[n] { session.progress.letters[n] = true } }
     for n in 0..session.world.stamps.len() { if session.world.stamps[n] { session.progress.stamps[n] = true } }
 }

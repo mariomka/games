@@ -76,6 +76,8 @@ test "a saved game goes on at its checkpoint with what was found" {
     let reached: u64 = 7
     let saved = sky_post.save.Progress { place: (points[reached].from * 10.0).to_u64() }
     saved.letters[0] = true
+    saved.letters[5] = true
+    saved.run_letters[0] = true
     let session = Session.new(false)
     session.remember(saved)
     tapped(mut session, PRESSES[1])
@@ -137,4 +139,70 @@ test "the letters open at the last one found" {
     tapped(mut session, engine.input.LEFT_HAND.jump)
     assert session.menu.place == .Letters
     assert session.menu.letter == 3
+}
+
+/// Walks both over the first letter of a new game.
+priv fn collect_first(mut session: Session) {
+    let still = engine.input.Snapshot { width: 1280, height: 720 }
+    session.world.checkpoint = 3
+    let spot = sky_post.level.LETTERS[0]
+    session.world.crew.place(0, spot)
+    session.world.crew.place(1, spot.sub(math.Vec3.new(1.0, 0.0, 0.0)))
+    for _ in 0..4u64 { session.advance(still, FRAME) }
+    assert session.world.letters == [true, false, false, false, false, false]
+}
+
+priv fn finished() -> Session {
+    let session = Session.new(false)
+    session.begin()
+    session.world.checkpoint = sky_post.level.checkpoints().len() - 1
+    session.world.letters = [true; 6]
+    session.world.stamps = [true; 10]
+    session.advance(engine.input.Snapshot { width: 1280, height: 720 }, FRAME)
+    assert session.progress.run_letters == [true; 6]
+    session
+}
+
+test "a second game finds its own letters, before and after closing it" {
+    for from_title in [false, true] {
+        let session = finished()
+        if from_title { session.remember(sky_post.save.parsed(session.progress.text())) }
+        session.world = fresh_world()
+        session.begin()
+        session.advance(engine.input.Snapshot { width: 1280, height: 720 }, FRAME)
+        // Until the first checkpoint the finished game is still the one to go on with.
+        assert session.progress.run_letters == [true; 6] && session.progress.place > 4000
+        collect_first(mut session)
+        tapped(mut session, engine.input.KEY_ESCAPE)
+        tapped(mut session, engine.input.LEFT_HAND.down)
+        tapped(mut session, engine.input.LEFT_HAND.jump)
+        assert session.menu.place == .Letters && session.menu.letter == 0
+        let text = session.progress.text()
+        let again = Session.new(false)
+        again.remember(sky_post.save.parsed(text))
+        tapped(mut again, PRESSES[1])
+        assert again.stage == .Playing
+        assert again.world.letters_found() == 1 && again.world.stamps_found() == 0
+        assert again.progress.letters == [true; 6] && again.progress.stamps == [true; 10]
+    }
+}
+
+test "at both pulleys the advice to reel in comes after the leap, and nobody jumps behind it" {
+    let still = engine.input.Snapshot { width: 1280, height: 720 }
+    for from in [134.0f32, 449.0] {
+        let session = Session.new(true)
+        session.join(from)
+        let has_advised = false
+        for _ in 0..1500u64 {
+            session.advance(still, FRAME)
+            let advice = sky_post.words.shown(session).advice
+            if advice != .PullUp { continue }
+            has_advised = true
+            assert !(session.is_someone_high && session.is_someone_low)
+            let upper = if session.world.crew.bodies[0].center.y > session.world.crew.bodies[1].center.y { 0u64 } else { 1 }
+            let is_leaping = !session.world.crew.bodies[upper].grounded && !session.world.crew.carriers[upper].bracing && session.tip_seconds < 0.5
+            assert !is_leaping
+        }
+        assert has_advised
+    }
 }
