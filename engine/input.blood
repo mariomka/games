@@ -1,0 +1,139 @@
+/// Turns one raw device snapshot into what each player wants. Pure, so tests need no hardware.
+namespace engine.input
+
+pub const PLAYERS: u64 = 2
+pub const MAX_PADS: u64 = 4
+pub const PAD_JUMP: u32 = 1
+const STICK_DEADZONE: f32 = 0.2
+
+@repr(C, nopad)
+@derive(abi.C, Copy, Eq)
+pub struct Pad {
+    /// Non-zero, and the same for as long as the controller stays connected.
+    pub id: u64 = 0
+    pub stick_x: f32 = 0.0
+    /// Positive is up.
+    pub stick_y: f32 = 0.0
+    pub buttons: u32 = 0
+    pub reserved: u32 = 0
+}
+
+/// Everything the window reports each frame.
+@repr(C, nopad)
+@derive(abi.C)
+pub struct Snapshot {
+    /// Bit `k % 64` of `keys[k / 64]` is macOS virtual key `k`. Key codes name positions, so WASD
+    /// stays in place on every layout.
+    pub keys: [u64; 2] = [0, 0]
+    pub pads: [Pad; 4] = [Pad {}, Pad {}, Pad {}, Pad {}]
+    pub pad_count: u32 = 0
+    /// Drawable size in pixels.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub close_requested: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Keys {
+    pub left: u64
+    pub right: u64
+    pub up: u64
+    pub down: u64
+    pub jump: u64
+}
+
+pub const KEY_ESCAPE: u64 = 53
+/// WASD and Space.
+pub const LEFT_HAND: Keys = Keys { left: 0, right: 2, up: 13, down: 1, jump: 49 }
+/// Arrow keys and Return.
+pub const RIGHT_HAND: Keys = Keys { left: 123, right: 124, up: 126, down: 125, jump: 36 }
+const KEYBOARD: [Keys; 2] = [LEFT_HAND, RIGHT_HAND]
+
+@derive(Copy, Eq)
+pub struct Intent {
+    /// `x` right, `y` towards the camera, length at most 1.
+    pub run: math.Vec2 = math.Vec2.ZERO
+    pub jump_held: bool = false
+}
+
+/// Which controller belongs to which player. A player keeps theirs when the other one unplugs.
+@derive(Copy, Eq)
+pub struct Seats {
+    pub pad_ids: [u64; 2] = [0, 0]
+}
+
+/// Remembers a jump press until a simulation step uses it. A frame can run zero steps, so reading
+/// the button only inside a step would lose quick taps.
+@derive(Copy, Eq)
+pub struct JumpLatch {
+    held: bool = false
+    pending: bool = false
+}
+
+pub fn Snapshot.is_down(snapshot: Snapshot, key: u64) -> bool {
+    (snapshot.keys[key / 64] >> (key % 64)) & 1 == 1
+}
+
+pub fn Seats.update(seats: Seats, snapshot: Snapshot) -> Seats {
+    let next = seats
+    for i in 0..PLAYERS {
+        if pad_with_id(snapshot, next.pad_ids[i]).is_none() { next.pad_ids[i] = 0 }
+    }
+    for p in 0..snapshot.pad_count.to_u64() {
+        let id = snapshot.pads[p].id
+        let is_seated = next.pad_ids[0] == id || next.pad_ids[1] == id
+        if is_seated { continue }
+        if next.pad_ids[0] == 0 { next.pad_ids[0] = id } else if next.pad_ids[1] == 0 { next.pad_ids[1] = id }
+    }
+    next
+}
+
+/// Player `player`'s keyboard half and controller combined, so either works at any time.
+pub fn intent(snapshot: Snapshot, seats: Seats, player: u64) -> Intent {
+    let keys = KEYBOARD[player]
+    let typed = math.Vec2.new(
+        axis(snapshot.is_down(keys.left), snapshot.is_down(keys.right)),
+        axis(snapshot.is_down(keys.up), snapshot.is_down(keys.down)),
+    )
+    let pad = pad_with_id(snapshot, seats.pad_ids[player]) ?? Pad {}
+    let run = typed.add(stick(pad))
+    let length = run.length()
+    Intent {
+        run: if length > 1.0 { run.scale(1.0 / length) } else { run },
+        jump_held: snapshot.is_down(keys.jump) || (pad.buttons & PAD_JUMP) != 0,
+    }
+}
+
+pub fn JumpLatch.observe(latch: JumpLatch, held: bool) -> JumpLatch {
+    let is_new_press = held && !latch.held
+    JumpLatch { held, pending: latch.pending || is_new_press }
+}
+
+/// Returns whether a jump is waiting, and clears it.
+pub fn JumpLatch.take(mut latch: JumpLatch) -> bool {
+    let was_pending = latch.pending
+    latch.pending = false
+    was_pending
+}
+
+priv fn pad_with_id(snapshot: Snapshot, id: u64) -> Option<Pad> {
+    if id == 0 { return .None }
+    for p in 0..snapshot.pad_count.to_u64() {
+        if snapshot.pads[p].id == id { return .Some(snapshot.pads[p]) }
+    }
+    .None
+}
+
+priv fn axis(negative: bool, positive: bool) -> f32 {
+    if negative == positive { return 0.0 }
+    if positive { 1.0 } else { -1.0 }
+}
+
+/// Rescaled past the deadzone so motion starts from zero instead of jumping to 20%.
+priv fn stick(pad: Pad) -> math.Vec2 {
+    let raw = math.Vec2.new(pad.stick_x, -pad.stick_y)
+    let length = raw.length()
+    if length <= STICK_DEADZONE { return math.Vec2.ZERO }
+    let strength = ((length - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0)
+    raw.scale(strength / length)
+}

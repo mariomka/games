@@ -1,0 +1,174 @@
+/// Upright capsules moving among axis-aligned boxes. Pure: same inputs, same result.
+namespace engine.physics
+
+/// A contact whose normal points at least this far up counts as ground.
+pub const GROUND_NORMAL_Y: f32 = 0.7
+const SOLVER_PASSES: u64 = 4
+const TOUCHING: f32 = 0.000001
+
+@derive(Copy, Eq)
+pub struct Tuning {
+    pub radius: f32 = 0.4
+    /// Half the distance between the centres of the two capsule ends.
+    pub half_segment: f32 = 0.45
+    pub run_speed: f32 = 6.0
+    pub ground_accel: f32 = 60.0
+    pub air_accel: f32 = 25.0
+    pub gravity: f32 = 28.0
+    pub jump_speed: f32 = 11.0
+    pub max_fall_speed: f32 = 30.0
+}
+
+@derive(Copy, Eq)
+pub struct Body {
+    pub center: math.Vec3
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    pub grounded: bool = false
+}
+
+/// What a player asks of a body for one step. `run` is on the ground plane, `x` right and `y`
+/// towards the camera, with length at most 1.
+@derive(Copy, Eq)
+pub struct Command {
+    pub run: math.Vec2 = math.Vec2.ZERO
+    pub jump: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Contact {
+    /// Unit direction that separates the capsule from what it hit.
+    pub normal: math.Vec3
+    pub depth: f32
+}
+
+pub fn Tuning.half_height(tuning: Tuning) -> f32 { tuning.radius + tuning.half_segment }
+
+pub fn capsule_box(center: math.Vec3, tuning: Tuning, solid: math.Aabb) -> Option<Contact> {
+    let low = center.y - tuning.half_segment
+    let high = center.y + tuning.half_segment
+    let gap = math.Vec3.new(
+        center.x - center.x.clamp(solid.min.x, solid.max.x),
+        segment_gap(low, high, solid.min.y, solid.max.y),
+        center.z - center.z.clamp(solid.min.z, solid.max.z),
+    )
+    let distance = gap.length()
+    if distance >= tuning.radius { return .None }
+    if distance > TOUCHING {
+        return .Some(Contact { normal: gap.scale(1.0 / distance), depth: tuning.radius - distance })
+    }
+    .Some(shallowest_exit(center, tuning, solid))
+}
+
+/// Contact pushing `a` away from `b`.
+pub fn capsule_capsule(a: math.Vec3, b: math.Vec3, tuning: Tuning) -> Option<Contact> {
+    let half = tuning.half_segment
+    let gap = math.Vec3.new(a.x - b.x, segment_gap(a.y - half, a.y + half, b.y - half, b.y + half), a.z - b.z)
+    let reach = tuning.radius * 2.0
+    let distance = gap.length()
+    if distance >= reach { return .None }
+    let normal = gap.try_normalize() ?? math.Vec3.X
+    .Some(Contact { normal, depth: reach - distance })
+}
+
+/// Advances every body by `dt` seconds. `commands[i]` drives `bodies[i]`.
+pub fn step(mut bodies: [Body], commands: [Command], solids: [math.Aabb], tuning: Tuning, dt: f32) {
+    for i in 0..bodies.len() {
+        bodies[i] = moved(bodies[i], commands[i], tuning, dt)
+    }
+    for i in 0..bodies.len() {
+        for j in (i + 1)..bodies.len() {
+            let pair = separated(bodies[i], bodies[j], tuning)
+            bodies[i] = pair.0
+            bodies[j] = pair.1
+        }
+    }
+    for body in mut bodies {
+        body = pushed_out(body, solids, tuning)
+    }
+}
+
+/// Signed distance from one vertical interval to another, 0 when they overlap.
+priv fn segment_gap(low: f32, high: f32, other_low: f32, other_high: f32) -> f32 {
+    if low > other_high { return low - other_high }
+    if high < other_low { return high - other_low }
+    0.0
+}
+
+/// The capsule's axis is inside the box, so there is no gap to follow: leave by the nearest face.
+priv fn shallowest_exit(center: math.Vec3, tuning: Tuning, solid: math.Aabb) -> Contact {
+    let exits: [Contact; 6] = [
+        Contact { normal: math.Vec3.Y, depth: solid.max.y - (center.y - tuning.half_segment) },
+        Contact { normal: math.Vec3.NEG_Y, depth: center.y + tuning.half_segment - solid.min.y },
+        Contact { normal: math.Vec3.X, depth: solid.max.x - center.x },
+        Contact { normal: math.Vec3.NEG_X, depth: center.x - solid.min.x },
+        Contact { normal: math.Vec3.Z, depth: solid.max.z - center.z },
+        Contact { normal: math.Vec3.NEG_Z, depth: center.z - solid.min.z },
+    ]
+    let best = exits[0]
+    for exit in exits {
+        if exit.depth < best.depth { best = exit }
+    }
+    Contact { normal: best.normal, depth: best.depth + tuning.radius }
+}
+
+priv fn moved(body: Body, command: Command, tuning: Tuning, dt: f32) -> Body {
+    let wanted = command.run.scale(tuning.run_speed)
+    let current = math.Vec2.new(body.velocity.x, body.velocity.z)
+    let change = wanted.sub(current)
+    let accel = if body.grounded { tuning.ground_accel } else { tuning.air_accel }
+    let limit = accel * dt
+    let size = change.length()
+    let run = if size > limit { current.add(change.scale(limit / size)) } else { wanted }
+    let jumps = command.jump && body.grounded
+    let rise = if jumps { tuning.jump_speed } else { body.velocity.y }
+    let fall = (rise - tuning.gravity * dt).max(-tuning.max_fall_speed)
+    let velocity = math.Vec3.new(run.x, fall, run.y)
+    let is_running = command.run.length_sq() > 0.01
+    let yaw = if is_running { command.run.x.atan2(command.run.y) } else { body.yaw }
+    Body { center: body.center.add(velocity.scale(dt)), velocity, yaw, grounded: false }
+}
+
+priv fn separated(a: Body, b: Body, tuning: Tuning) -> (Body, Body) {
+    let .Some(contact) = capsule_capsule(a.center, b.center, tuning) else { return (a, b) }
+    let normal = contact.normal
+    if normal.y > GROUND_NORMAL_Y { return (carried(a, b, contact), b) }
+    if normal.y < -GROUND_NORMAL_Y {
+        return (a, carried(b, a, Contact { normal: normal.neg(), depth: contact.depth }))
+    }
+    let half = Contact { normal, depth: contact.depth * 0.5 }
+    (hit(a, half), hit(b, Contact { normal: normal.neg(), depth: half.depth }))
+}
+
+/// `top` stands on `base`. Only `top` moves, so a stack never presses its base into the floor.
+priv fn carried(top: Body, base: Body, contact: Contact) -> Body {
+    let lifted = hit(top, contact)
+    let velocity = math.Vec3 { y: lifted.velocity.y.max(base.velocity.y), ..lifted.velocity }
+    Body { velocity, ..lifted }
+}
+
+priv fn pushed_out(body: Body, solids: [math.Aabb], tuning: Tuning) -> Body {
+    let result = body
+    for _ in 0..SOLVER_PASSES {
+        let touched = false
+        for solid in solids {
+            if capsule_box(result.center, tuning, solid) is .Some(contact) {
+                result = hit(result, contact)
+                touched = true
+            }
+        }
+        if !touched { break }
+    }
+    result
+}
+
+priv fn hit(body: Body, contact: Contact) -> Body {
+    let into = body.velocity.dot(contact.normal)
+    let velocity = if into < 0.0 { body.velocity.sub(contact.normal.scale(into)) } else { body.velocity }
+    Body {
+        center: body.center.add(contact.normal.scale(contact.depth)),
+        velocity,
+        yaw: body.yaw,
+        grounded: body.grounded || contact.normal.y > GROUND_NORMAL_Y,
+    }
+}

@@ -1,0 +1,40 @@
+export PATH := env("HOME") / ".blood/bin:" + env("PATH")
+
+shim := "engine/mac/host.m"
+
+default:
+    @just --list
+
+# Install the pinned Blood compiler into ~/.blood
+setup:
+    sh tools/setup.sh
+
+# Type-check and check ownership
+check:
+    blood check
+
+lint:
+    blood lint
+    xcrun clang-format --dry-run --Werror {{ shim }}
+
+# Blood 0.0.22 has no formatter, so this only tidies whitespace in .blood files
+fmt:
+    git ls-files -z --cached --others --exclude-standard '*.blood' | xargs -0 perl -pi -e 's/[ \t]+$//'
+    xcrun clang-format -i {{ shim }}
+
+# All tests, or one file: just test engine/physics_tests.blood
+test *target:
+    blood test {{ target }}
+
+build:
+    mkdir -p build
+    blood build sandbox.main -o build/sandbox
+
+# Play. Options: --demo, --shots DIR, --frames N, --crowd N
+run *args: build
+    ./build/sandbox {{ args }}
+
+# Rewrite engine/mac/types.h after changing a struct shared with C
+types:
+    blood run engine.gen.main > build/types.h
+    mv build/types.h engine/mac/types.h

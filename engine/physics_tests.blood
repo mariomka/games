@@ -1,0 +1,118 @@
+namespace engine.physics
+
+const DT: f32 = 1.0 / 120.0
+const FLOOR: math.Aabb = math.Aabb {
+    min: math.Vec3 { x: -20.0, y: -1.0, z: -20.0 },
+    max: math.Vec3 { x: 20.0, y: 0.0, z: 20.0 },
+}
+/// Two metres tall, with its near face at x = 2.
+const WALL: math.Aabb = math.Aabb {
+    min: math.Vec3 { x: 2.0, y: 0.0, z: -5.0 },
+    max: math.Vec3 { x: 3.0, y: 2.0, z: 5.0 },
+}
+
+priv fn standing(x: f32, z: f32) -> Body {
+    Body { center: math.Vec3.new(x, Tuning.half_height(Tuning {}), z), grounded: true }
+}
+
+priv fn run_alone(body: Body, command: Command, solids: [math.Aabb], steps: u64) -> Body {
+    let bodies: [Body; 1] = [body]
+    for _ in 0..steps { step(mut bodies, [command], solids, Tuning {}, DT) }
+    bodies[0]
+}
+
+priv fn feet(body: Body) -> f32 { body.center.y - Tuning.half_height(Tuning {}) }
+
+const RIGHT: Command = Command { run: math.Vec2 { x: 1.0, y: 0.0 } }
+
+test "a dropped body lands on the floor and stays there" {
+    let landed = run_alone(Body { center: math.Vec3.new(0.0, 5.0, 0.0) }, Command {}, [FLOOR], 240)
+    assert landed.grounded
+    assert feet(landed).abs() < 0.01
+}
+
+test "a jump rises about as high as its speed and gravity allow, then lands" {
+    let tuning = Tuning {}
+    let expected = tuning.jump_speed * tuning.jump_speed / (2.0 * tuning.gravity)
+    let bodies: [Body; 1] = [standing(0.0, 0.0)]
+    let highest: f32 = 0.0
+    for i in 0..120u64 {
+        step(mut bodies, [Command { jump: i == 0 }], [FLOOR], tuning, DT)
+        highest = highest.max(feet(bodies[0]))
+    }
+    assert (highest - expected).abs() < 0.1
+    assert bodies[0].grounded
+}
+
+test "holding jump in the air does nothing" {
+    let airborne = Body { center: math.Vec3.new(0.0, 5.0, 0.0) }
+    let after = run_alone(airborne, Command { jump: true }, [FLOOR], 10)
+    assert after.velocity.y < 0.0
+}
+
+test "a wall stops a running body at its surface" {
+    let stopped = run_alone(standing(0.0, 0.0), RIGHT, [FLOOR, WALL], 240)
+    assert (stopped.center.x - (2.0 - Tuning {}.radius)).abs() < 0.01
+    assert stopped.grounded
+}
+
+test "running along a wall keeps its sideways speed" {
+    let diagonal = Command { run: math.Vec2.new(0.7, 0.7) }
+    let slid = run_alone(standing(1.0, -3.0), diagonal, [FLOOR, WALL], 120)
+    assert slid.center.z > 0.5
+}
+
+test "a body falls once it runs off an edge" {
+    let ledge = math.Aabb.new(math.Vec3.new(-2.0, -1.0, -2.0), math.Vec3.new(1.0, 0.0, 2.0))
+    let fallen = run_alone(standing(0.0, 0.0), RIGHT, [ledge], 120)
+    assert feet(fallen) < -1.0
+    assert !fallen.grounded
+}
+
+test "a ceiling stops a jump" {
+    let ceiling = math.Aabb.new(math.Vec3.new(-5.0, 2.2, -5.0), math.Vec3.new(5.0, 3.0, 5.0))
+    let bodies: [Body; 1] = [standing(0.0, 0.0)]
+    for i in 0..60u64 {
+        step(mut bodies, [Command { jump: i == 0 }], [FLOOR, ceiling], Tuning {}, DT)
+        assert bodies[0].center.y + Tuning {}.half_height() < 2.21
+    }
+}
+
+test "two players walking into each other never overlap" {
+    let bodies: [Body; 2] = [standing(-2.0, 0.0), standing(2.0, 0.0)]
+    let left = Command { run: math.Vec2.new(-1.0, 0.0) }
+    for _ in 0..240u64 { step(mut bodies, [RIGHT, left], [FLOOR], Tuning {}, DT) }
+    assert bodies[1].center.x - bodies[0].center.x > Tuning {}.radius * 2.0 - 0.02
+}
+
+test "a player can stand on the other one's head and jump from there" {
+    let base = standing(0.0, 0.0)
+    let above = Body { center: math.Vec3.new(0.0, 4.0, 0.0) }
+    let bodies: [Body; 2] = [base, above]
+    for _ in 0..240u64 { step(mut bodies, [Command {}, Command {}], [FLOOR], Tuning {}, DT) }
+    assert bodies[0].grounded && bodies[1].grounded
+    assert (feet(bodies[1]) - Tuning {}.half_height() * 2.0).abs() < 0.02
+    step(mut bodies, [Command {}, Command { jump: true }], [FLOOR], Tuning {}, DT)
+    assert bodies[1].velocity.y > 5.0
+}
+
+test "random play never sinks a body into a box" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let bodies: [Body; 2] = [standing(-1.0, 0.0), standing(0.5, 0.0)]
+    let solids: [math.Aabb; 2] = [FLOOR, WALL]
+    for _ in 0..600u64 {
+        step(mut bodies, [random_command(mut tape), random_command(mut tape)], solids, Tuning {}, DT)
+        for body in bodies {
+            for solid in solids {
+                let depth = if capsule_box(body.center, Tuning {}, solid) is .Some(c) { c.depth } else { 0.0 }
+                assert depth < 0.02
+            }
+        }
+    }
+}
+
+priv fn random_command(mut tape: std.Tape) -> Command {
+    let x = tape.pick(3).to_f32() - 1.0
+    let y = tape.pick(3).to_f32() - 1.0
+    Command { run: math.Vec2.new(x, y).normalize_or_zero(), jump: tape.pick(8) == 0 }
+}

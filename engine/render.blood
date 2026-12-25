@@ -1,0 +1,167 @@
+/// What the GPU draws each frame, and the cel shader that draws it.
+namespace engine.render
+
+@repr(C, nopad)
+@derive(abi.C, abi.Metal)
+pub struct Frame {
+    pub view_projection: [simd<f32, 4>; 4]
+    /// Unit direction towards the light.
+    pub light: simd<f32, 4>
+    pub outline_color: simd<f32, 4>
+    pub background: simd<f32, 4>
+    /// Width and height in pixels, then outline width in pixels.
+    pub viewport: simd<f32, 4>
+}
+
+/// One mesh placed in the world.
+@repr(C, nopad)
+@derive(abi.C, abi.Metal, Copy)
+pub struct Instance {
+    /// World position, then yaw in radians.
+    pub placement: simd<f32, 4>
+    pub scale: simd<f32, 4>
+    pub color: simd<f32, 4>
+}
+
+/// `count` instances of one mesh, starting at `first`.
+@repr(C, nopad)
+@derive(abi.C, Copy, Eq)
+pub struct Draw {
+    pub mesh: u32
+    pub first: u32
+    pub count: u32
+}
+
+/// How the last frame spent its time.
+@repr(C, nopad)
+@derive(abi.C, Copy, Eq)
+pub struct Timing {
+    /// Spent blocked on the display or an earlier frame.
+    pub wait_ns: u64 = 0
+    /// GPU time of the newest finished frame.
+    pub gpu_ns: u64 = 0
+}
+
+/// Instances grouped by mesh. Reuse one across frames so a warm frame allocates nothing.
+pub struct Scene {
+    pub instances: Vec<Instance>
+    pub draws: Vec<Draw>
+}
+
+pub fn Scene.new() -> Scene { Scene { instances: [], draws: [] } }
+
+pub fn Scene.clear(mut scene: Scene) {
+    scene.instances.clear()
+    scene.draws.clear()
+}
+
+/// Consecutive instances of the same mesh share a draw.
+pub fn Scene.add(mut scene: Scene, mesh: u32, instance: Instance) {
+    let first = scene.instances.len().to_u32()
+    scene.instances.push(instance)
+    let last = scene.draws.len()
+    let extends_last = last > 0 && scene.draws[last - 1].mesh == mesh
+    if extends_last {
+        scene.draws[last - 1].count += 1
+    } else {
+        scene.draws.push(Draw { mesh, first, count: 1 })
+    }
+}
+
+pub fn Instance.at(position: math.Vec3, yaw: f32, scale: math.Vec3, color: math.Vec3) -> Instance {
+    Instance {
+        placement: engine.mesh.lanes(position, yaw),
+        scale: engine.mesh.lanes(scale, 0.0),
+        color: engine.mesh.lanes(color, 1.0),
+    }
+}
+
+pub fn columns(m: math.Mat4) -> [simd<f32, 4>; 4] {
+    [column(m.x_axis), column(m.y_axis), column(m.z_axis), column(m.w_axis)]
+}
+
+priv fn column(v: math.Vec4) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) }
+
+/// The Metal source. Its structs come from the Blood ones above, so the layouts cannot drift.
+pub fn shader_source() -> str {
+    let vertex: Option<engine.mesh.Vertex> = .None
+    let frame: Option<Frame> = .None
+    let instance: Option<Instance> = .None
+    let source = abi.metal_header([
+        abi.Metal.metal_decl(vertex),
+        abi.Metal.metal_decl(frame),
+        abi.Metal.metal_decl(instance),
+    ])
+    source.push(CEL_SHADER)
+    source
+}
+
+/// The outline is the mesh again, grown by a fixed number of pixels and drawn inside out in one
+/// dark colour, so only the rim around the silhouette stays visible.
+const CEL_SHADER: str = r"
+using namespace metal;
+
+struct Varying {
+    float4 clip [[position]];
+    float3 normal;
+    float3 color;
+};
+
+static float3 turned(float3 v, float yaw) {
+    float s = sin(yaw);
+    float c = cos(yaw);
+    return float3(c * v.x + s * v.z, v.y, c * v.z - s * v.x);
+}
+
+static float4 projected(constant Frame &frame, float4 v) {
+    return frame.view_projection[0] * v.x + frame.view_projection[1] * v.y
+         + frame.view_projection[2] * v.z + frame.view_projection[3] * v.w;
+}
+
+static float4 placed(constant Frame &frame, Instance inst, float3 local) {
+    float3 world = turned(local * inst.scale.xyz, inst.placement.w) + inst.placement.xyz;
+    return projected(frame, float4(world, 1.0));
+}
+
+vertex Varying cel_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                          constant Vertex *vertices [[buffer(0)]],
+                          constant Instance *instances [[buffer(1)]],
+                          constant Frame &frame [[buffer(2)]]) {
+    Instance inst = instances[i];
+    Varying out;
+    out.clip = placed(frame, inst, vertices[v].position.xyz);
+    out.normal = turned(vertices[v].normal.xyz / inst.scale.xyz, inst.placement.w);
+    out.color = inst.color.rgb;
+    return out;
+}
+
+fragment float4 cel_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
+    float lit = dot(normalize(in.normal), frame.light.xyz);
+    float soft = max(fwidth(lit), 0.001);
+    float band = 0.45 + 0.27 * smoothstep(-soft, soft, lit - 0.05)
+                      + 0.28 * smoothstep(-soft, soft, lit - 0.6);
+    return float4(in.color * band, 1.0);
+}
+
+vertex Varying outline_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                              constant Vertex *vertices [[buffer(0)]],
+                              constant Instance *instances [[buffer(1)]],
+                              constant Frame &frame [[buffer(2)]]) {
+    Instance inst = instances[i];
+    float4 clip = placed(frame, inst, vertices[v].position.xyz);
+    float3 grow = turned(vertices[v].outline.xyz, inst.placement.w);
+    float2 pixels = projected(frame, float4(grow, 0.0)).xy * frame.viewport.xy;
+    float reach = length(pixels);
+    float2 direction = reach > 0.0001 ? pixels / reach : float2(0.0);
+    clip.xy += direction * 2.0 * frame.viewport.z / frame.viewport.xy * clip.w;
+    Varying out;
+    out.clip = clip;
+    out.normal = float3(0.0);
+    out.color = frame.outline_color.rgb;
+    return out;
+}
+
+fragment float4 outline_fragment(Varying in [[stage_in]]) {
+    return float4(in.color, 1.0);
+}
+"

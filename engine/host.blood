@@ -1,0 +1,71 @@
+/// The window, GPU and controllers, reached through the C functions in `mac/host.m`.
+namespace engine
+
+/// Raw imports. Use `engine.Host` instead, which reports errors.
+pub extern service MacHost {
+    fn open(title: [u8], shader: [u8], width: u32, height: u32) -> u32 = "engine_host_open"
+    fn error(mut out: [u8]) -> u64 = "engine_host_error"
+    fn upload(vertices: [engine.mesh.Vertex], indices: [u32]) -> u32 = "engine_host_upload"
+    fn poll(mut out: engine.input.Snapshot) = "engine_host_poll"
+    fn draw(
+        frame: engine.render.Frame,
+        instances: [engine.render.Instance],
+        draws: [engine.render.Draw],
+        mut timing: engine.render.Timing,
+    ) -> u32 = "engine_host_draw"
+    fn save_next(path: [u8]) = "engine_host_save_next"
+    fn plug_fake_pad() -> u32 = "engine_host_plug_fake_pad"
+    fn move_fake_pad(slot: u32, stick_x: f32, stick_y: f32, jump: u32) = "engine_host_move_fake_pad"
+    fn type_key(key: u32, down: u32) = "engine_host_type_key"
+}
+
+pub struct HostError { pub message: str }
+
+@derive(Copy, Eq)
+pub struct WindowSize {
+    pub width: u32
+    pub height: u32
+}
+
+/// The one place the engine touches the machine. Tests provide their own layer.
+pub service Host {
+    fn open(title: str, size: WindowSize) -> () fails { HostError };
+    /// Returns the id that `engine.render.Draw.mesh` refers to.
+    fn upload(mesh: engine.mesh.Mesh) -> u32 fails { HostError };
+    /// Handles pending window events and reads the keyboard and controllers.
+    fn poll() -> engine.input.Snapshot;
+    fn draw(frame: engine.render.Frame, scene: engine.render.Scene) -> engine.render.Timing fails { HostError };
+    /// Writes the next drawn frame to `path` as a PNG.
+    fn save_next(path: str) -> ();
+}
+
+pub layer Host.Mac: Host needs { MacHost } {
+    fn open(title: str, size: WindowSize) -> () fails { HostError } {
+        let shader = engine.render.shader_source()
+        let is_open = MacHost.open(title, shader, size.width, size.height) == 1
+        if !is_open { fail last_error() }
+    }
+    fn upload(mesh: engine.mesh.Mesh) -> u32 fails { HostError } {
+        let id = MacHost.upload(mesh.vertices, mesh.indices)
+        if id == 0 { fail last_error() }
+        id
+    }
+    fn poll() -> engine.input.Snapshot {
+        let snapshot = engine.input.Snapshot {}
+        MacHost.poll(mut snapshot)
+        snapshot
+    }
+    fn draw(frame: engine.render.Frame, scene: engine.render.Scene) -> engine.render.Timing fails { HostError } {
+        let timing = engine.render.Timing {}
+        let is_drawn = MacHost.draw(frame, scene.instances, scene.draws, mut timing) == 1
+        if !is_drawn { fail last_error() }
+        timing
+    }
+    fn save_next(path: str) -> () { MacHost.save_next(path) }
+}
+
+priv fn last_error() -> HostError needs { MacHost } {
+    let buffer = Vec.filled<u8>(4096, 0)
+    let length = MacHost.error(mut buffer)
+    HostError { message: std.text.from_utf8_lossy(buffer.view_of()[0..length]) }
+}
