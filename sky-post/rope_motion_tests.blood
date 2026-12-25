@@ -76,6 +76,32 @@ test "a slack sample between two adjoining steps clears both faces in either ord
     }
 }
 
+test "a pendulous loop can stay beside the rim but never moves straight through the plank" {
+    let rim = math.Vec3.new(2.0, 0.06, -0.10)
+    let beside = math.Vec3.new(3.0, -1.6, 0.16)
+    let kept = sky_post.bends.slid(rim, beside.sub(rim), [DECK])
+    assert kept.distance(beside) < 0.001
+    let path: Vec<math.Vec3> = [rim, kept]
+    assert clear(sky_post.bends.cleared(move path, [DECK]), [DECK])
+    let blocked = sky_post.bends.slid(rim, math.Vec3.new(0.0, -1.6, 0.0), [DECK])
+    assert blocked.y > 0.0
+}
+
+test "a short loop rolls round the near face of an overhang at a blocked corner" {
+    let wall = math.Aabb.new(math.Vec3.new(-3.6, -1.2, -4.0), math.Vec3.new(-0.4, 3.8, -0.6))
+    let shelf = math.Aabb.new(math.Vec3.new(-0.4, 3.3, -4.0), math.Vec3.new(5.5, 3.8, -0.6))
+    let below = math.Vec3.new(-0.3025, 3.24, -0.611)
+    let above = math.Vec3.new(-0.387, 3.86, -0.568)
+    for pair in [[below, above], [above, below]] {
+        let short: Vec<math.Vec3> = [pair[0], pair[1]]
+        let points = sky_post.bends.cleared(move short, [wall, shelf])
+        assert clear(points, [wall, shelf])
+        let length: f32 = 0.0
+        for i in 1..points.len() { length += points[i].distance(points[i - 1]) }
+        assert length < 0.90
+    }
+}
+
 test "a bend shared by the wall and floor stays on the side it came from" {
     let floor = math.Aabb.new(math.Vec3.new(-20.0, -10.0, -4.0), math.Vec3.new(0.0, 0.6, 4.0))
     let wall = math.Aabb.new(math.Vec3.new(-3.6, -1.2, -4.0), math.Vec3.new(-0.4, 3.8, -0.6))
@@ -150,6 +176,64 @@ test "the last centimetre of slack lifts smoothly before the rope takes weight" 
     let early = rope.curve(a, math.Vec3.new(6.75, 0.0, 0.0), [])[12]
     assert last.y > -0.035 && last.y < 0.0 && early.y < -0.35
     assert rope.tension(a, math.Vec3.new(6.99, 0.0, 0.0)) == 0.0
+}
+
+test "a loose bend follows the leaper without skipping a whole shoulder width in one tick" {
+    let rope = sky_post.rope.Rope {}
+    let a = math.Vec3.new(2.0, 0.85, -1.0)
+    let b = math.Vec3.new(4.5, -1.0, 0.8)
+    rope.follow(a, b, [DECK], .None, DT)
+    assert rope.bends.len() == 1
+    let start = rope.bends[0].point
+    let trail = sky_post.bends.Trail { end: 1, heading: math.Vec3.X }
+    for _ in 0..10u64 {
+        let last = rope.bends[0].point
+        rope.follow(a, b, [DECK], .Some(trail), DT)
+        assert rope.bends.len() == 1 && rope.bends[0].point.distance(last) < 0.30
+    }
+    assert rope.bends[0].point.x > start.x + 0.5
+    assert (rope.bends[0].point.x - b.x).abs() < 0.01
+}
+
+test "a new bend cannot fold a loose hanging loop back up to the lip" {
+    let a = math.Vec3.new(0.75, 0.85, -1.085)
+    let b = math.Vec3.new(4.72, -0.60, 1.10)
+    let rope = sky_post.rope.Rope { length: 13.0 }
+    for _ in 0..120u64 {
+        rope.ease(DT)
+        rope.settle(a, b, [DECK], DT)
+    }
+    let step = b.add(math.Vec3.new(0.05, -0.12, -0.005))
+    let trail = sky_post.bends.Trail { end: 1, heading: math.Vec3.X }
+    rope.follow(a, step, [DECK], .Some(trail), DT)
+    assert rope.bends.len() == 1
+    rope.settle(a, step, [DECK], DT)
+    let points = rope.curve(a, step, [DECK])
+    let length: f32 = 0.0
+    for i in 1..points.len() { length += points[i].distance(points[i - 1]) }
+    assert clear(points, [DECK])
+    assert length < rope.length
+}
+
+test "render interpolation never counts the drop over a ledge twice" {
+    let rim = math.Aabb.new(math.Vec3.new(0.0, -5.0, -4.0), math.Vec3.new(7.0, 0.0, 4.0))
+    let a = math.Vec3.new(1.43, 0.85, 0.0)
+    let b = math.Vec3.new(-2.57, -0.83, 0.0)
+    let rope = sky_post.rope.Rope { length: 10.2 }
+    for _ in 0..120u64 {
+        rope.ease(DT)
+        rope.settle(a, b, [rim], DT)
+    }
+    let previous = rope.curve(a, b, [rim])
+    let low = a.y
+    for p in previous { low = low.min(p.y) }
+    let next = b.add(math.Vec3.new(0.05, 0.0, 0.0))
+    rope.settle(a, next, [rim], DT)
+    for fraction in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        let points = rope.curve(a, b.lerp(next, fraction), [rim])
+        assert clear(points, [rim])
+        for p in points { assert p.y > low - 0.20 }
+    }
 }
 
 test "a low brass post will take the rope, ring once and shed every loop" {

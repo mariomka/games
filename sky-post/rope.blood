@@ -83,7 +83,7 @@ pub fn Rope.follow(mut rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aab
     let is_taut = rope.stretch(a, b) > 0.0
     let before = rope.span(a, b)
     let trails: Option<sky_post.bends.Trail> = if is_taut { .None } else { leaper }
-    let speed = if is_taut { sky_post.tuning.TAUT_SLIDE_SPEED } else if trails.is_some() { sky_post.tuning.TRAIL_SPEED } else { sky_post.tuning.SLACK_SLIDE_SPEED }
+    let speed = if is_taut { sky_post.tuning.TAUT_SLIDE_SPEED } else { sky_post.tuning.SLACK_SLIDE_SPEED }
     sky_post.bends.follow(mut rope.bends, a, b, solids, sky_post.bends.Slide { reach: speed * dt, trails })
     let grown = rope.span(a, b) - before
     if grown > SLIP { rope.lent += grown }
@@ -159,32 +159,40 @@ pub fn Rope.curve(rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -
     let next: u64 = 0
     let covered: f32 = 0.0
     let last = a
-    // Evenly spaced along the whole rope, plus every bend, so corners stay sharp.
+    // Keep every loaded bend sharp. If a new contact is above both sides of
+    // a loose loop, forcing it back through that point would double it over.
     for bend in rope.bends {
         covered += last.distance(bend.point)
         last = bend.point
         while next.to_f32() / SAMPLES.to_f32() < covered / span {
-            points.push(rope.drawn(next.to_f32() / SAMPLES.to_f32(), a, b, solids))
+            points.push(rope.drawn(next, a, b, solids))
             next += 1
+        }
+        if rope.seen - span > sky_post.tuning.TAKE_UP && next > 0 && next <= SAMPLES {
+            let left = points[points.len() - 1].sub(bend.point)
+            let right = rope.drawn(next, a, b, solids).sub(bend.point)
+            if left.dot(right) > SLIP * SLIP { continue }
         }
         points.push(bend.point)
     }
     while next <= SAMPLES {
-        points.push(rope.drawn(next.to_f32() / SAMPLES.to_f32(), a, b, solids))
+        points.push(rope.drawn(next, a, b, solids))
         next += 1
     }
     sky_post.bends.cleared(move points, solids)
 }
 
 /// Where a share of the way along the rope is drawn.
-priv fn Rope.drawn(rope: Rope, share: f32, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
-    if share == 0.0 { return a }
-    if share == 1.0 { return b }
-    let place = rope.placed(share, a, b, solids)
+priv fn Rope.drawn(rope: Rope, n: u64, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
+    if n == 0 { return a }
+    if n == SAMPLES { return b }
+    let place = rope.placed(n.to_f32() / SAMPLES.to_f32(), a, b, solids)
     if rope.samples.len() == 0 { return place }
-    let at = (share * SAMPLES.to_f32()).clamp(0.0, SAMPLES.to_f32() - 0.001)
-    let n = at.to_u64()
-    let offset = rope.samples[n].offset.lerp(rope.samples[n + 1].offset, at - n.to_f32())
+    // Interpolated hands may still show the previous side of a lip. In that
+    // case the spring's offset already includes the drop over the edge.
+    let sample = rope.samples[n]
+    let slip = sample.place.sub(place)
+    let offset = if slip.length_sq() > SLIP * SLIP { sample.offset.add(slip) } else { sample.offset }
     sky_post.bends.slid(place, offset, solids)
 }
 
