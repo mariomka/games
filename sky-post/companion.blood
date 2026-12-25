@@ -38,7 +38,7 @@ const HALF: f32 = 0.85
 
 /// What it is up to in one step.
 @derive(Copy)
-enum Wish {
+pub enum Wish {
     Stay
     Brace
     /// Brace and pull the rope in.
@@ -143,6 +143,7 @@ pub fn Companion.play(mut companion: Companion, mut world: sky_post.world.World,
     if companion.is_lost(world) && world.rejoin(companion.seat) {
         companion = Companion { seat: companion.seat, called: companion.called, side: companion.side, rejoins: companion.rejoins + 1 }
     }
+    if sky_post.maps.press(world, companion.seat, human) is .Some(intent) { return intent }
     let me = world.crew.bodies[companion.seat]
     if !me.grounded { return companion.fly(world) }
     companion.footing = me.center.y
@@ -217,7 +218,7 @@ priv fn Companion.fly(mut companion: Companion, world: sky_post.world.World) -> 
         if is_swinging { return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: is_rising && !is_held && companion.hung == 0.0 } }
     }
     if is_held && !companion.is_going_down {
-        let is_lighting = is_in_well(me) && !world.machines.lit[WELL_LAMP] && companion.hung < 12.0
+        let is_lighting = is_in_well(world, me) && !world.machines.lit[WELL_LAMP] && companion.hung < 12.0
         if is_lighting { return engine.input.Intent {} }
         let pivot = world.crew.rope.pivots(world.crew.bodies[0].center, world.crew.bodies[1].center)[i]
         let off = flat(pivot.sub(me.center))
@@ -263,25 +264,25 @@ priv fn Companion.wish(mut companion: Companion, world: sky_post.world.World, hu
     let you = world.crew.bodies[1 - i]
     // Someone who stands there may only be looking around.
     let pace: f32 = if companion.idle > 0.0 { 0.4 } else { 1.0 }
-    companion.left_behind = if companion.is_waiting_for_help(world) { companion.left_behind + sky_post.world.DT * pace } else { 0.0 }
+    companion.left_behind = if sky_post.maps.is_waiting(companion, world) { companion.left_behind + sky_post.world.DT * pace } else { 0.0 }
     if sky_post.partner.on_shoulders(you, me) { return .Brace }
     if companion.has_given_up { return .Stay }
     if sky_post.partner.on_shoulders(me, you) && !companion.is_mounting { return .StepOff }
     if companion.called > 0.0 && you.grounded { return .Beside(SNUG) }
     if companion.for_wind(world, human) is .Some(wish) { return wish }
-    if companion.for_place(world, human) is .Some(wish) { return wish }
+    if sky_post.maps.wish(mut companion, world, human) is .Some(wish) { return wish }
     if companion.for_fall(world, human) is .Some(wish) { return wish }
     companion.is_mounting = false
     .Beside(if companion.is_tight(world) { SNUG } else { NEAR })
 }
 
 /// They stand above, and only their rope could bring it up.
-priv fn Companion.is_waiting_for_help(companion: Companion, world: sky_post.world.World) -> bool {
+pub fn Companion.is_waiting_for_help(companion: Companion, world: sky_post.world.World) -> bool {
     let i = companion.seat
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
     if !you.grounded || world.crew.carriers[1 - i].bracing { return false }
-    let is_past_wall = is_low_at_wall(me) && feet(you) > WALL_TOP - 0.1
+    let is_past_wall = is_low_at_wall(world, me) && feet(you) > WALL_TOP - 0.1
     let is_past_baskets = basket_place(world, me) is .Some(p) && is_out(you, p) && !is_out(me, p)
     let is_past_swing = swing_of(me) is .Some(n) && you.center.x > SWINGS[n].far - 0.4 && me.center.x < SWINGS[n].far - 0.4 && !is_on_ledge(me, SWINGS[n])
     is_past_wall || is_past_baskets || is_past_swing
@@ -290,8 +291,8 @@ priv fn Companion.is_waiting_for_help(companion: Companion, world: sky_post.worl
 /// Where dawdling behind costs a fall: loose ground, decks and the way to the mailbox.
 priv fn Companion.is_tight(companion: Companion, world: sky_post.world.World) -> bool {
     let you = world.crew.bodies[1 - companion.seat]
-    if you.center.distance(sky_post.level.MAILBOX) < 5.0 { return true }
-    for bench in sky_post.level.BENCHES { if you.center.distance(bench) < 2.0 { return true } }
+    if you.center.distance(world.route.finish.place) < 5.0 { return true }
+    if world.route.map == .Islands { for bench in sky_post.level.BENCHES { if you.center.distance(bench) < 2.0 { return true } } }
     for n in world.first_slab..world.first_leaf {
         let solid = world.solids[n]
         let is_near = you.center.x > solid.min.x - 2.5 && you.center.x < solid.max.x + 1.0 && (you.center.y - solid.max.y).abs() < 4.0
@@ -304,7 +305,7 @@ priv fn Companion.is_tight(companion: Companion, world: sky_post.world.World) ->
 priv fn Companion.for_wind(companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
     let me = world.crew.bodies[companion.seat]
     let you = world.crew.bodies[1 - companion.seat]
-    let .Some(gust) = sky_post.world.gust_at(me.center.x) else { return .None }
+    let .Some(gust) = world.gust_at(me.center.x) else { return .None }
     let is_blowing = world.gust_warning() > 0.7 || world.gust_strength() > 0.0
     let is_safe = !is_blowing || world.is_sheltered(me.center, gust.push)
     if is_safe { return .None }
@@ -322,14 +323,14 @@ priv fn Companion.for_fall(companion: Companion, world: sky_post.world.World, hu
     let is_below = you.center.y < me.center.y - 0.6 && you.velocity.y < 0.0
     let is_falling = is_below && landing(world, you.center, you.velocity).is_none()
     if !is_hanging && !is_falling { return .None }
-    let is_lighting = is_in_well(you) && !world.machines.lit[WELL_LAMP]
+    let is_lighting = is_in_well(world, you) && !world.machines.lit[WELL_LAMP]
     // Nobody swings here on purpose.
     let wants_up = human.jump_held || !is_lighting
     .Some(if is_hanging && wants_up { .Reel } else { .Brace })
 }
 
 /// The other half of whatever this place asks of two.
-priv fn Companion.for_place(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
+pub fn Companion.for_place(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
     let me = world.crew.bodies[companion.seat]
     let you = world.crew.bodies[1 - companion.seat]
     let mailbox = sky_post.level.MAILBOX
@@ -341,7 +342,7 @@ priv fn Companion.for_place(mut companion: Companion, world: sky_post.world.Worl
     if you.center.x > 53.5 && you.center.x < 63.0 && me.center.x > 50.0 { return companion.at_wall(world, human) }
     if basket_place(world, you) is .Some(p) && me.center.x > sky_post.level.PULLEYS[p].baskets[0].min.x - 4.0 { return companion.at_baskets(world, human, p) }
     if you.center.x > 262.0 && you.center.x < 268.5 && sky_post.bot.is_aboard(world, companion.seat, LIFT_BARGE) { return companion.on_lift(world, you) }
-    if is_in_well(me) && !world.machines.lit[WELL_LAMP] { return companion.at_well(world) }
+    if is_in_well(world, me) && !world.machines.lit[WELL_LAMP] { return companion.at_well(world) }
     if me.center.x > 384.4 && you.center.x > 385.0 && you.center.x < 394.0 && !world.machines.lit[GREAT_LAMP] { return companion.at_great_lamp(world) }
     let is_dark = you.center.x > 335.5 && you.center.x < 341.0 && !world.machines.lit[1] && world.machines.glow == 0.0
     if is_dark { return .Some(.At(332.0, -0.6)) }
@@ -469,10 +470,10 @@ priv fn Companion.anchor(mut companion: Companion, world: sky_post.world.World, 
 priv fn Companion.at_wall(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
     let me = world.crew.bodies[companion.seat]
     let you = world.crew.bodies[1 - companion.seat]
-    let am_low = is_low_at_wall(me)
+    let am_low = is_low_at_wall(world, me)
     let is_up = feet(you) > WALL_TOP - 0.3 && you.center.x > 57.9
     if am_low && is_up { return .Some(.At(57.1, you.center.z.clamp(-1.4, 1.6))) }
-    if !am_low && is_low_at_wall(you) {
+    if !am_low && is_low_at_wall(world, you) {
         companion.is_mounting = false
         if you.center.x < 55.5 { return .Some(.Stay) }
         let is_placed = me.center.x > 58.9 && me.center.x < 60.2
@@ -590,7 +591,7 @@ priv fn Companion.follow_wish(mut companion: Companion, world: sky_post.world.Wo
         .Mount => {
             let way = math.Vec2.new(you.center.x - me.center.x, you.center.z - me.center.z)
             let is_on_top = sky_post.partner.on_shoulders(me, you)
-            companion.aim = if is_on_top && is_low_at_wall(you) { math.Vec3.new(60.0, 0.0, you.center.z) } else { you.center }
+            companion.aim = if is_on_top && is_low_at_wall(world, you) { math.Vec3.new(60.0, 0.0, you.center.z) } else { you.center }
             let toward = if is_on_top { math.Vec2.new(companion.aim.x - me.center.x, 0.0) } else { way }
             let was_held = world.crew.carriers[i].holds_jump()
             engine.input.Intent { run: toward.normalize_or_zero().scale((toward.length() * 1.5).min(1.0)), jump_held: way.length() < 1.3 && !was_held }
@@ -653,7 +654,7 @@ priv fn Companion.go(mut companion: Companion, world: sky_post.world.World, goal
     let ahead = ground_ahead(world, me, step)
     let height = feet(me)
     if ahead is .Some(top) && (top - height).abs() <= 0.3 { return engine.input.Intent { run } }
-    let is_gusty = sky_post.world.gust_at(me.center.x + step.x * 4.0).is_some() && world.gust_warning() > 0.0
+    let is_gusty = world.gust_at(me.center.x + step.x * 4.0).is_some() && world.gust_warning() > 0.0
     if ahead is .Some(top) && top > height { return engine.input.Intent { run: toward, jump_held: !is_gusty && top < height + 2.2 } }
     if is_gusty {
         companion.stuck = 0.0
@@ -702,9 +703,9 @@ priv fn is_on_ledge(body: engine.physics.Body, swing: Swing) -> bool {
     body.center.x < swing.end + 0.4 && feet(body) > swing.floor + LEDGE_RISE - 0.4
 }
 
-priv fn is_low_at_wall(body: engine.physics.Body) -> bool { body.center.x > 47.5 && body.center.x < 58.5 && feet(body) < WALL_TOP - 0.3 }
+priv fn is_low_at_wall(world: sky_post.world.World, body: engine.physics.Body) -> bool { world.route.map == .Islands && body.center.x > 47.5 && body.center.x < 58.5 && feet(body) < WALL_TOP - 0.3 }
 
-priv fn is_in_well(body: engine.physics.Body) -> bool { body.center.x > 351.0 && body.center.x < 363.0 }
+priv fn is_in_well(world: sky_post.world.World, body: engine.physics.Body) -> bool { world.route.map == .Islands && body.center.x > 351.0 && body.center.x < 363.0 }
 
 /// The baskets someone is at: on their near shore, in them, or just past them.
 priv fn basket_place(world: sky_post.world.World, body: engine.physics.Body) -> Option<u64> {

@@ -101,6 +101,7 @@ pub struct Kit {
     /// Below whoever is in the air.
     spot: u32
     wonders: sky_post.wonders.Kit
+    stretches: Option<sky_post.maps.Kit>
 }
 
 pub fn load_paint() -> Paint needs { engine.Host } fails { engine.HostError } {
@@ -134,7 +135,8 @@ pub fn stamp_of(area: u64) -> u64 { AREA_STAMPS[area] }
 
 priv fn art(name: str) -> u32 needs { engine.Host } fails { engine.HostError } { engine.Host.load_image("sky-post/art/$name.png")? }
 
-pub fn load(paint: Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
+/// The stretches have kits of their own, which only their page and `--map` need.
+pub fn load(paint: Paint, has_stretches: bool) -> Kit needs { engine.Host } fails { engine.HostError } {
     let rope = engine.mesh.unit_cylinder(12)
     let slab = engine.Host.upload(sky_post.terrain.loose_slab())?
     let old_tree = sky_post.flora.tree(PEAR_TREE_TALL, math.Vec3.new(0.56, 0.36, 0.30), PEAR_TREE_SEED)
@@ -199,6 +201,7 @@ pub fn load(paint: Paint) -> Kit needs { engine.Host } fails { engine.HostError 
         ring: engine.Host.upload(ring.mesh)?,
         spot: engine.Host.upload(spot.mesh)?,
         wonders: sky_post.wonders.load(paint.wood, art("leaf-platform")?)?,
+        stretches: if has_stretches { .Some(sky_post.maps.load(paint)?) } else { .None },
     }
 }
 
@@ -206,8 +209,8 @@ pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot,
     let centers = session.shown_centers()
     let down = math.Vec3.new(0.0, -0.85, 0.0)
     let x = session.shot.target.x
-    let look = sky_post.looks.at(x, sky_post.scenery.path_height(x), session.world.machines.brightness())
-    let gust = if sky_post.world.gust_at(x).is_some() { session.world.gust_strength() * 1.8 } else { 0.0 }
+    let look = sky_post.maps.look(session.world, x)
+    let gust = if session.world.gust_at(x).is_some() { session.world.gust_strength() * 1.8 } else { 0.0 }
     let windy = engine.look.Look { wind: look.wind + gust, ..look }
     windy.frame(engine.look.View {
         rig: session.rig,
@@ -217,7 +220,7 @@ pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot,
         seconds: session.clock_seconds,
         feet: [session.world.reactions.imprint(centers[0].add(down)), session.world.reactions.imprint(centers[1].add(down))],
         curtain: session.curtain,
-        lamps: sky_post.wonders.lights(session.world, centers, x),
+        lamps: sky_post.maps.lights(session.world, centers, x),
         meter: if session.menu.settings.meter { .Some(meter) } else { .None },
     })
 }
@@ -262,7 +265,8 @@ pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, k
     let world = session.world
     let x = session.shot.target.x
     scene.only_near(x, SEEN)
-    kit.scenery.draw(mut scene, x)
+    let has_islands = world.route.map == .Islands
+    if has_islands { kit.scenery.draw(mut scene, x) }
     if session.stage == .Title || session.stage == .Landing {
         let still = engine.render.Instance.at(math.Vec3.ZERO, math.Quat.IDENTITY, WHITE, math.Vec3.new(0.93, 0.97, 1.10), engine.render.NO_OUTLINE).made_of(engine.render.CARD, 0.0, 0.0)
         scene.add_unshaded(kit.title_bank, still.painted(kit.paint.title_bank).glowing(0.16))
@@ -277,10 +281,12 @@ pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, k
         easel.group += sky_post.cast.GROUPS
     }
     easel.rope(mut scene, session, centers, kit)
-    easel.machines(mut scene, world, session.blend_seconds(), kit)
+    if has_islands { easel.machines(mut scene, world, session.blend_seconds(), kit) }
     easel.finds(mut scene, world, centers, kit)
-    easel.group = sky_post.wonders.draw(mut scene, world, kit.wonders, easel.time, x, easel.group)
-    easel.group = kit.rigging.draw(mut scene, world, kit.wonders.bell.near, x, easel.group)
+    if has_islands {
+        easel.group = sky_post.wonders.draw(mut scene, world, kit.wonders, easel.time, x, easel.group)
+        easel.group = kit.rigging.draw(mut scene, world, kit.wonders.bell.near, x, easel.group)
+    } else if kit.stretches is .Some(own) { easel.group = own.draw(mut scene, session, x, easel.group) }
     easel.air(mut scene, session, kit)
 }
 
@@ -406,7 +412,8 @@ priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, session: sk
     let world = session.world
     let tension = world.crew.rope.tension(centers[0], centers[1])
     let glow = sky_post.wonders.rope_glow(world, centers[0].lerp(centers[1], 0.5).x)
-    let color = against_dusk(rope_color(world.crew.rope, centers), centers[0].x).lerp(sky_post.wonders.LIGHT, glow)
+    let bare = rope_color(world.crew.rope, centers)
+    let color = (if world.route.map == .Islands { against_dusk(bare, centers[0].x) } else { bare }).lerp(sky_post.wonders.LIGHT, glow)
     let width: f32 = 0.084 - 0.008 * tension
     let points = led(session, centers)
     let along: f32 = 0.0
@@ -540,11 +547,11 @@ priv fn Easel.machines(mut easel: Easel, mut scene: engine.render.Scene, world: 
 
 /// Letters, stamps, the mailbox and its tree.
 priv fn Easel.finds(mut easel: Easel, mut scene: engine.render.Scene, world: sky_post.world.World, centers: [math.Vec3; 2], kit: Kit) {
-    for n in 0..world.letters.len() {
-        if world.letters[n] || (sky_post.level.LETTERS[n].x - easel.x).abs() > SEEN + 1.0 { continue }
+    for n in 0..world.route.letters.len() {
+        if world.letters[n] || (world.route.letters[n].x - easel.x).abs() > SEEN + 1.0 { continue }
         let bob = (easel.time * 2.2 + n.to_f32()).sin() * 0.14
         let turn = math.Quat.from_rotation_y((easel.time * 1.1).sin() * 0.55).mul(math.Quat.from_rotation_z(0.08))
-        let at = sky_post.level.LETTERS[n].add(math.Vec3.new(0.0, bob, 0.0))
+        let at = world.route.letters[n].add(math.Vec3.new(0.0, bob, 0.0))
         scene.add(kit.envelope, engine.render.Instance.at(at, turn, WHITE, WHITE, easel.group).glowing(0.22))
         easel.group += 1
         for s in 0..6u64 {
@@ -553,9 +560,9 @@ priv fn Easel.finds(mut easel: Easel, mut scene: engine.render.Scene, world: sky
             scene.add_unshaded(kit.puff, engine.render.Instance.at(spot, math.Quat.IDENTITY, math.Vec3.splat(0.07), GOLD, engine.render.NO_OUTLINE).made_of(engine.render.GLOW, 0.0, 0.0).glowing(1.2))
         }
     }
-    for n in 0..world.stamps.len() {
-        if world.stamps[n] || (sky_post.level.STAMPS[n].x - easel.x).abs() >= SEEN { continue }
-        let at = sky_post.level.STAMPS[n].add(math.Vec3.new(0.0, (easel.time * 2.6 + n.to_f32() * 1.3).sin() * 0.08, 0.0))
+    for n in 0..world.route.stamps.len() {
+        if world.stamps[n] || (world.route.stamps[n].x - easel.x).abs() >= SEEN { continue }
+        let at = world.route.stamps[n].add(math.Vec3.new(0.0, (easel.time * 2.6 + n.to_f32() * 1.3).sin() * 0.08, 0.0))
         let turn = math.Quat.from_rotation_y((easel.time * 1.7 + n.to_f32()).sin() * 0.7)
         let picture = kit.paint.stamps[STAMP_PICTURES[n]]
         let stamp = engine.render.Instance.at(at, turn, WHITE, WHITE, engine.render.NO_OUTLINE).made_of(engine.render.CARD, 0.0, 0.0).glowing(stamp_light(at.x, easel.time)).painted(picture)
@@ -566,7 +573,7 @@ priv fn Easel.finds(mut easel: Easel, mut scene: engine.render.Scene, world: sky
         let star = engine.render.Instance.at(corner, math.Quat.IDENTITY, math.Vec3.new(size, size * 2.0, 1.0), WHITE, engine.render.NO_OUTLINE)
         scene.add_unshaded(kit.quarters[3], star.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.76).painted(kit.paint.glints))
     }
-    if (sky_post.level.MAILBOX.x - easel.x).abs() < SEEN + 7.0 { easel.delivery(mut scene, world, kit) }
+    if world.route.map == .Islands && (sky_post.level.MAILBOX.x - easel.x).abs() < SEEN + 7.0 { easel.delivery(mut scene, world, kit) }
     // The sun throws shadows far to the side, so a spot straight below says where a jump comes down.
     for i in 0..2u64 {
         let is_in_air = !world.crew.bodies[i].grounded && !world.crew.carriers[i].hanging
@@ -670,7 +677,9 @@ priv fn Easel.air(mut easel: Easel, mut scene: engine.render.Scene, session: sky
     }
     // Petals fill a box that travels with the camera, and wrap round inside it.
     let middle = session.shot.target
-    let area = sky_post.level.area_at(middle.x)
+    let map = session.world.route.map
+    // Orange leaves of the evening for the stretches.
+    let area = if map == .Islands { sky_post.level.area_at(middle.x) } else { 5 }
     let room = math.Vec3.new(38.0, 15.0, 24.0)
     for n in 0..PETALS {
         let home = math.Vec3.new(engine.shape.chance(n * 3 + 1), engine.shape.chance(n * 5 + 2), engine.shape.chance(n * 7 + 3)).mul(room)
@@ -686,7 +695,7 @@ priv fn Easel.air(mut easel: Easel, mut scene: engine.render.Scene, session: sky
         let place = n.to_f32() % 5.0
         let speed = 3.2 + flock * 0.7
         let x = wrapped(easel.time * speed + flock * 37.0 - place.abs() * 1.1, middle.x, 110.0)
-        let high = sky_post.scenery.path_height(x) + 9.0 + flock * 4.0 + (easel.time * 0.6 + place).sin() * 0.7
+        let high = sky_post.maps.path_height(map, x) + 9.0 + flock * 4.0 + (easel.time * 0.6 + place).sin() * 0.7
         let at = math.Vec3.new(x, high - (place - 2.0).abs() * 0.4, -26.0 - flock * 11.0 + (place - 2.0) * 1.5)
         let beat = ((easel.time * 2.6 + n.to_f32() * 0.37).fract() * 4.0).to_u64() % 4
         let pose = if beat == 3 { 1u64 } else { beat }
