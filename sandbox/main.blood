@@ -1,0 +1,128 @@
+namespace sandbox
+
+const USAGE: str = "usage: sandbox [--demo] [--shots DIR] [--frames N] [--crowd N]"
+const SHOT_TIMES: [f64; 5] = [0.5, 1.5, 2.2, 3.5, 5.5]
+const SCRIPT_FRAME: f64 = 1.0 / 60.0
+
+struct Options {
+    /// A script plays instead of people: red on an in-memory controller, blue with key events.
+    demo: bool = false
+    /// Where the demo saves screenshots, or empty.
+    shots: str = ""
+    /// Stop after this many frames, or 0 to run until closed.
+    frames: u64 = 0
+    crowd: u64 = 0
+}
+
+@derive(Copy)
+struct BadUsage {}
+
+priv fn parse(args: [str]) -> Options fails { BadUsage } {
+    let options = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--demo" => options.demo = true
+            "--shots" => {
+                i += 1
+                options.demo = true
+                options.shots = value(args, i)?
+            }
+            "--frames" => {
+                i += 1
+                options.frames = number(args, i)?
+            }
+            "--crowd" => {
+                i += 1
+                options.crowd = number(args, i)?
+            }
+            _ => fail BadUsage {}
+        }
+        i += 1
+    }
+    options
+}
+
+priv fn value(args: [str], i: u64) -> str fails { BadUsage } {
+    if i >= args.len() { fail BadUsage {} }
+    args[i].clone()
+}
+
+priv fn number(args: [str], i: u64) -> u64 fails { BadUsage } {
+    let text = value(args, i)?
+    std.num.parse_u64(text) catch { _ => fail BadUsage {} }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { engine.MacHost, engine.Host.Mac } {
+        try {
+            play(parse(std.os.args())?)?
+            0
+        } catch {
+            BadUsage {} => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
+            engine.HostError { message } => {
+                std.sys.Stdio.eprintln("sandbox: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn play(options: Options) needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    engine.Host.open("sandbox", engine.WindowSize { width: 1280, height: 720 })?
+    let meshes = sandbox.picture.Meshes {
+        box: engine.Host.upload(engine.mesh.unit_box())?,
+        capsule: engine.Host.upload(engine.mesh.capsule(0.4, 0.45, 32, 8))?,
+    }
+    let demo_pad: u32 = if options.demo { engine.MacHost.plug_fake_pad() } else { 0 }
+    let world = sandbox.world.World.new()
+    let blocks = sandbox.level.blocks()
+    let scene = engine.render.Scene.new()
+    let report = sandbox.report.Report.new()
+    let is_scripted = options.shots.len() > 0
+    let script_time = 0.0
+    let shots_taken: u64 = 0
+    let last = std.perf.now_ns()
+
+    loop {
+        let start = std.perf.now_ns()
+        let measured = (start - last).to_f64() / 1_000_000_000.0
+        let elapsed = if is_scripted { SCRIPT_FRAME } else { measured }
+        last = start
+        script_time += elapsed
+
+        if options.demo { perform(demo_pad, script_time % sandbox.script.LENGTH) }
+        let snapshot = engine.Host.poll()
+        let wants_out = snapshot.close_requested != 0 || snapshot.is_down(engine.input.KEY_ESCAPE)
+        if wants_out { break }
+        let polled = std.perf.now_ns()
+        world.advance(snapshot, elapsed)
+        sandbox.picture.draw(mut scene, world, blocks, meshes, options.crowd)
+        let game_ns = std.perf.now_ns() - polled
+
+        let shot_is_due = is_scripted && script_time >= SHOT_TIMES[shots_taken]
+        if shot_is_due {
+            engine.Host.save_next("${options.shots}/sandbox-${shots_taken + 1}.png")
+            shots_taken += 1
+        }
+        let timing = engine.Host.draw(sandbox.picture.frame(world, snapshot), scene)?
+        report.add(measured, game_ns, std.perf.now_ns() - start, timing)
+
+        let is_finished = report.frames() == options.frames || shots_taken == SHOT_TIMES.len()
+        if is_finished { break }
+    }
+    std.sys.Stdio.eprintln(report.summary())
+}
+
+priv fn perform(pad: u32, time: f64) needs { engine.MacHost } {
+    let red = sandbox.script.cue(0, time)
+    engine.MacHost.move_fake_pad(pad, red.stick_x, red.stick_y, flag(red.jump))
+    for state in sandbox.script.cue(1, time).typed(engine.input.RIGHT_HAND) {
+        engine.MacHost.type_key(state.key.to_u32(), flag(state.is_down))
+    }
+}
+
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }

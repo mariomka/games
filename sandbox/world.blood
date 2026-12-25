@@ -1,0 +1,87 @@
+/// The sandbox's whole state. Advancing it is pure, so a test can play it without a window.
+namespace sandbox.world
+
+const STEP_HZ: f64 = 120.0
+
+pub struct World {
+    pub bodies: [engine.physics.Body; 2]
+    pub previous: [engine.physics.Body; 2]
+    pub camera: engine.camera.Shot
+    latches: [engine.input.JumpLatch; 2]
+    seats: engine.input.Seats
+    clock: engine.clock.FixedClock
+    solids: Vec<math.Aabb>
+    tuning: engine.physics.Tuning
+    rig: engine.camera.Rig
+}
+
+pub fn World.new() -> World {
+    let bodies: [engine.physics.Body; 2] = [spawned(0), spawned(1)]
+    let rig = engine.camera.Rig {}
+    let solids: Vec<math.Aabb> = [block.solid for block in sandbox.level.blocks()]
+    World {
+        bodies,
+        previous: bodies,
+        camera: rig.frame_pair(bodies[0].center, bodies[1].center, 1.6),
+        latches: [engine.input.JumpLatch {}, engine.input.JumpLatch {}],
+        seats: engine.input.Seats {},
+        clock: engine.clock.FixedClock.at_hz(STEP_HZ),
+        solids,
+        tuning: engine.physics.Tuning {},
+        rig,
+    }
+}
+
+pub fn World.advance(mut world: World, snapshot: engine.input.Snapshot, elapsed: f64) {
+    world.seats = world.seats.update(snapshot)
+    let intents: [engine.input.Intent; 2] = [
+        engine.input.intent(snapshot, world.seats, 0),
+        engine.input.intent(snapshot, world.seats, 1),
+    ]
+    for i in 0..engine.input.PLAYERS {
+        world.latches[i] = world.latches[i].observe(intents[i].jump_held)
+    }
+    for _ in 0..world.clock.advance(elapsed) { world.step(intents) }
+
+    let shown = world.shown_centers()
+    let goal = world.rig.frame_pair(shown[0], shown[1], aspect(snapshot))
+    world.camera = world.rig.follow(world.camera, goal, elapsed.to_f32())
+}
+
+/// Player centres blended between the last two steps, so motion is smooth at any refresh rate.
+pub fn World.shown_centers(world: World) -> [math.Vec3; 2] {
+    let blend = world.clock.blend()
+    [
+        world.previous[0].center.lerp(world.bodies[0].center, blend),
+        world.previous[1].center.lerp(world.bodies[1].center, blend),
+    ]
+}
+
+pub fn World.view_projection(world: World, snapshot: engine.input.Snapshot) -> math.Mat4 {
+    world.rig.view_projection(world.camera, aspect(snapshot))
+}
+
+pub fn aspect(snapshot: engine.input.Snapshot) -> f32 {
+    snapshot.width.to_f32() / snapshot.height.to_f32()
+}
+
+priv fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
+    let commands: [engine.physics.Command; 2] = [
+        engine.physics.Command { run: intents[0].run, jump: world.latches[0].take() },
+        engine.physics.Command { run: intents[1].run, jump: world.latches[1].take() },
+    ]
+    world.previous = world.bodies
+    let dt = (1.0 / STEP_HZ).to_f32()
+    engine.physics.step(mut world.bodies, commands, world.solids, world.tuning, dt)
+    for i in 0..engine.input.PLAYERS {
+        let has_fallen = world.bodies[i].center.y < sandbox.level.FALL_LIMIT
+        if has_fallen {
+            world.bodies[i] = spawned(i)
+            world.previous[i] = world.bodies[i]
+        }
+    }
+}
+
+priv fn spawned(player: u64) -> engine.physics.Body {
+    engine.physics.Body { center: sandbox.level.SPAWNS[player] }
+}
