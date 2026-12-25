@@ -46,6 +46,8 @@ const READY: f32 = 0.98
 /// Feet this far over the boards have left them on purpose.
 const A_JUMP: f32 = 0.2
 const TOO_LATE: f32 = 0.62
+/// A bend this close to a load lies on it.
+const BY: f32 = 0.2
 const PAY_OUT: f32 = 9.0
 /// How quickly motors get going and run down, in m/s each second.
 const MOTOR: f32 = 3.0
@@ -310,6 +312,8 @@ priv fn off(rope: [math.Vec3], terminal: sky_post.storm.current.Terminal) -> f32
 }
 
 pub fn reach(circuit: u64) -> sky_post.storm.current.Reach {
+    // Anywhere on the rafts will do: there is no room to step nearer.
+    if circuit == CIRCUITS - 1 { return sky_post.storm.current.WIDE }
     if circuit == MILL { sky_post.storm.current.TIGHT } else if circuit < CART || circuit >= CHARGE { sky_post.storm.current.CLOSE } else { sky_post.storm.current.WIDE }
 }
 
@@ -350,7 +354,8 @@ pub fn Storm.until_plate(storm: Storm, n: u64, seconds: f32) -> f32 { if storm.i
 pub fn Storm.step(mut storm: Storm, mut crew: sky_post.crew.Crew, mut solids: Vec<math.Aabb>, mut intents: [engine.input.Intent; 2], seconds: f32, dt: f32) {
     storm.wire(crew, solids, seconds, dt)
     storm.moor(mut crew, intents, dt)
-    storm.pay_out(mut crew, dt)
+    storm.pay_out(mut crew, intents, dt)
+    slip(mut crew, seconds - dt)
     storm.run(crew, solids, dt)
     let has_cracked = sky_post.storm.loads.crack(mut storm.cracks, crew.bodies, seconds - dt, dt)
     if has_cracked { storm.news.push(.Cracked) }
@@ -409,12 +414,44 @@ priv fn Storm.riders(storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb]
 pub fn is_below(crew: sky_post.crew.Crew, i: u64) -> bool { crew.carriers[i].hanging && crew.bodies[i].center.y < crew.bodies[1 - i].center.y - 0.3 }
 
 /// Planted feet hold the rope as short as it is. Where one has to stay while the other goes on it
-/// pays out all the same, unless somebody hangs from it.
-priv fn Storm.pay_out(storm: Storm, mut crew: sky_post.crew.Crew, dt: f32) {
+/// pays out all the same, unless somebody hangs from it. So it does for whoever has climbed up and
+/// would step away, or they would be tied to the feet that helped them.
+priv fn Storm.pay_out(storm: Storm, mut crew: sky_post.crew.Crew, intents: [engine.input.Intent; 2], dt: f32) {
+    if is_down(crew, 0) || is_down(crew, 1) { return }
     let last = crew.bodies[0].center.x.min(crew.bodies[1].center.x)
-    let is_here = sky_post.storm.hands.circuit_at(storm, last) is .Some(n) && n != CART
-    if !is_here || is_below(crew, 0) || is_below(crew, 1) { return }
+    let is_at_circuit = sky_post.storm.hands.circuit_at(storm, last) is .Some(n) && n != CART
+    let is_anyone_hanging = crew.carriers[0].hanging || crew.carriers[1].hanging
+    let is_aloft = last > sky_post.storm.ship.DECKS[sky_post.storm.ship.CATWALK].from && !is_anyone_hanging && !intents[0].reel_held && !intents[1].reel_held
+    if !is_at_circuit && !is_aloft && !is_on_their_head(crew, 0) && !is_on_their_head(crew, 1) { return }
     crew.rope.length = crew.rope.length.max((crew.rope.length + PAY_OUT * dt).min(sky_post.tuning.FULL_LENGTH))
+}
+
+/// Whoever was pulled up on the other side of a load has the rope wound under it. With both back on
+/// their feet above it, it slips off, or it would hold them there.
+priv fn slip(mut crew: sky_post.crew.Crew, seconds: f32) {
+    if crew.rope.bends.len() < 2 || !crew.bodies[0].grounded || !crew.bodies[1].grounded { return }
+    let feet = crew.bodies[0].center.y.min(crew.bodies[1].center.y) - HALF
+    for load in sky_post.storm.loads.LOADS {
+        let box = load.box(seconds)
+        if feet < box.max.y - 0.4 { continue }
+        let is_wound = false
+        for bend in crew.rope.bends { if is_by(bend.point, box) && bend.point.y < box.max.y - 0.4 { is_wound = true } }
+        if is_wound { crew.rope.bends = [bend for bend in crew.rope.bends if !is_by(bend.point, box)] }
+    }
+}
+
+priv fn is_by(point: math.Vec3, box: math.Aabb) -> bool {
+    let off = point.sub(math.Vec3.new(point.x.clamp(box.min.x, box.max.x), point.y.clamp(box.min.y, box.max.y), point.z.clamp(box.min.z, box.max.z)))
+    off.length() < BY
+}
+
+/// Whether someone has climbed on top of the one who holds them.
+priv fn is_on_their_head(crew: sky_post.crew.Crew, i: u64) -> bool { crew.carriers[i].hanging && crew.bodies[i].center.y > crew.bodies[1 - i].center.y + 1.0 }
+
+/// Whether someone hangs from the rope, or has just dropped off what they stood on.
+priv fn is_down(crew: sky_post.crew.Crew, i: u64) -> bool {
+    let body = crew.bodies[i]
+    is_below(crew, i) || !body.grounded && body.center.y < crew.bodies[1 - i].center.y - 1.0
 }
 
 /// The machines do what the current lets them. Whatever stops stays where it is.
@@ -482,21 +519,36 @@ priv fn are_apart(crew: sky_post.crew.Crew, x: f32) -> bool {
 /// How near to an edge somebody under a deck is helped around it, and how fast.
 const LIP: f32 = 1.0
 const AROUND: f32 = 2.4
+/// How fast they climb the outside of a railing, how far above it they let go of it, and the rope
+/// they get for it.
+const OVER_SPEED: f32 = 3.2
+const OVER: f32 = 0.25
+const SLACK: f32 = 0.5
 
 /// Whoever climbs up from below comes out beside the deck and not against its underside, even when
 /// they push towards whoever holds them.
 priv fn Storm.ease(storm: Storm, mut crew: sky_post.crew.Crew, intents: [engine.input.Intent; 2], seconds: f32) {
     for i in 0..2u64 {
         let body = crew.bodies[i]
-        if !crew.carriers[i].hanging || !intents[i].reels() || crew.is_guided(i) { continue }
+        // On the way over a railing the rope goes slack, and still they climb.
+        let is_held = crew.carriers[i].hanging || !body.grounded && crew.carriers[1 - i].bracing
+        if !is_held || !intents[i].reels() || crew.is_guided(i) { continue }
         let deck = sky_post.storm.ship.deck_at(body.center.x)
-        let under = deck.height(body.center.x, seconds) - sky_post.storm.ship.THICK
-        let is_against_it = body.center.y + HALF > under - 0.25 && body.center.y < under
-        let off = body.center.z - deck.z
-        let is_under_a_side = off.abs() > deck.wide - LIP && off.abs() < deck.wide + RADIUS + 0.06
         let is_beside_an_end = body.center.x < deck.from || body.center.x > deck.to
-        if !is_against_it || !is_under_a_side || is_beside_an_end { continue }
-        crew.bodies[i].velocity.z = off.signum() * AROUND
+        if is_beside_an_end { continue }
+        let floor = deck.height(body.center.x, seconds)
+        let under = floor - sky_post.storm.ship.THICK
+        let off = body.center.z - deck.z
+        let is_against_it = body.center.y + HALF > under - 0.25 && body.center.y < under
+        let is_under_a_side = off.abs() > deck.wide - LIP && off.abs() < deck.wide + RADIUS + 0.06
+        let is_behind_railing = off < -deck.wide && off > -deck.wide - RADIUS - 0.2 && body.center.y > under
+        let above_railing = body.center.y - HALF - floor - deck.railing
+        if is_behind_railing && above_railing < OVER {
+            // The rope drags them against the bars, not up. It gives as much as the way over takes.
+            crew.bodies[i].velocity.y = OVER_SPEED
+            if above_railing > 0.0 { crew.bodies[i].velocity.z = AROUND }
+            crew.rope.length = crew.rope.length.max((sky_post.storm.current.length(crew) + SLACK).min(sky_post.tuning.FULL_LENGTH))
+        } else if crew.carriers[i].hanging && is_against_it && is_under_a_side { crew.bodies[i].velocity.z = off.signum() * AROUND }
     }
 }
 
