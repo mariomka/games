@@ -18,9 +18,12 @@ priv fn tap(mut session: Session, key: u64) {
     pass(mut session, QUIET, 0.034)
 }
 
-/// Watches a tale to its end.
+/// The second season once every map of it is whole.
+const WHOLE: sky_post.maps.Season = sky_post.maps.Season { is_open: true, is_desert_whole: true, is_forest_whole: true, is_sea_whole: true, is_moon_whole: true }
+
+/// Watches a tale to its end, and what follows it without a map in between.
 priv fn watch(mut session: Session) {
-    let limit: f32 = 60.0
+    let limit: f32 = 90.0
     while session.telling.is_some() && limit > 0.0 {
         session.advance(QUIET, TICK)
         limit -= TICK.to_f32()
@@ -44,15 +47,18 @@ test "every tale is as long as it should be and has something to say in each sce
     for tale in sky_post.tale.TALES {
         let seconds: f32 = 0.0
         for n in 0..sky_post.tale.count(tale) { seconds += sky_post.tale.scene(tale, n).seconds }
-        let is_long = tale == .Intro || tale == .Ending
+        let is_long = tale == .Intro || tale == .Ending || tale == .Parcels || tale == .Gift
         assert seconds >= if is_long { 25.0f32 } else { 10.0 }
         assert seconds <= if is_long { 45.0f32 } else { 20.0 }
         assert sky_post.tale.named(sky_post.tale.name(tale)) == .Some(tale)
         for n in 0..sky_post.tale.count(tale) {
             let line = sky_post.tale.line(tale, n)
-            assert line.len() > 10 && line.len() < 84
+            let may_be_silent = tale == .Gift
+            assert line.len() > 10 && line.len() < 84 || may_be_silent && line == ""
         }
     }
+    assert sky_post.save.Story {}.seen.len() == sky_post.tale.TALES.len() && sky_post.menu.Menu {}.seen.len() == sky_post.tale.TALES.len()
+    for n in 0..sky_post.tale.TALES.len() { assert sky_post.tale.number(sky_post.tale.TALES[n]) == n }
 }
 
 test "every tale plays to its end without a fall, with both in the picture, and leads to the start of its map" {
@@ -74,15 +80,36 @@ test "every tale plays to its end without a fall, with both in the picture, and 
         assert falls == 0
         assert session.story.seen[sky_post.tale.number(tale)]
         pass(mut session, QUIET, 5.0)
-        let .Some(map) = sky_post.tale.leads_to(tale) else {
+        let .Map(map) = sky_post.tale.leads_to(tale, session.season) else {
             assert session.stage == .Title
             continue
         }
         assert session.stage == .Playing && session.world.route.map == map
         assert session.world.checkpoint == 0 && !session.world.delivered
-        assert session.world.crew.bodies[0].grounded && session.world.crew.bodies[1].grounded
-        assert session.world.crew.bodies[0].center.distance(session.world.route.checkpoints[0].places[0]) < 2.0
+        // At the bottom of the sea one of them floats.
+        let is_floating = map == .Sea
+        assert (session.world.crew.bodies[0].grounded || is_floating) && session.world.crew.bodies[1].grounded
+        assert (session.world.crew.bodies[0].center.x - session.world.route.checkpoints[0].places[0].x).abs() < 2.0
     }
+}
+
+test "on the moon they stop cheering and walk away from the new rope, still tied to the old one" {
+    let session = Session.new(false)
+    session.tell(.Gift, .GoOn)
+    let from: f32 = 0.0
+    let has_walked = false
+    while session.telling is .Some(telling) {
+        session.advance(QUIET, TICK)
+        for actor in session.actors { assert actor.action != .Celebrate }
+        for moment in session.moments { if moment is .Lunar(.Hailed(_, _)) { assert false } }
+        let is_leaving = telling.scene().play == .Leave
+        if !is_leaving { continue }
+        let x = session.world.crew.bodies[1].center.x
+        if telling.seconds < 0.1 { from = x }
+        has_walked = has_walked || x < from - 2.0
+        assert sky_post.tale_props.is_tied(session.props())
+    }
+    assert has_walked
 }
 
 test "in the intro one falls and is pulled up, and one climbs on the other and gets up the wall" {
@@ -172,7 +199,7 @@ test "the end of a map leads through its tale to the next one, and the second ti
         let session = at_end(leg.0)
         session.play_as(.Some(1))
         tap(mut session, engine.input.LEFT_HAND.jump)
-        assert session.telling is .Some(telling) && sky_post.tale.leads_to(telling.tale) == .Some(leg.1)
+        assert session.telling is .Some(telling) && sky_post.tale.leads_to(telling.tale, session.season) == .Map(leg.1)
         watch(mut session)
         assert session.world.route.map == leg.1 && session.story.map == leg.1 && session.story.has_begun
         assert session.solo is .Some(solo) && solo.hero == 1
@@ -183,7 +210,69 @@ test "the end of a map leads through its tale to the next one, and the second ti
     }
     let last = at_end(.Roofs)
     tap(mut last, engine.input.LEFT_HAND.jump)
-    assert if sky_post.tale.HAS_ENDING { last.telling.is_some() } else { last.stage == .Title }
+    assert last.telling is .Some(telling) && telling.tale == .Ending
+}
+
+test "while the second season is on trial nothing leads into it, and playing it leaves the story alone" {
+    let session = at_end(.Roofs)
+    session.season = sky_post.maps.Season { is_open: false, ..WHOLE }
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    watch(mut session)
+    assert session.stage == .Title && !session.story.seen[sky_post.tale.number(.Parcels)]
+    for map in [sky_post.maps.Map.Desert, .Forest, .Sea, .Moon] {
+        let tried = at_end(map)
+        tried.season = sky_post.maps.Season { is_open: false, is_desert_whole: false, is_forest_whole: false, is_sea_whole: false, is_moon_whole: false }
+        let story = tried.story
+        tap(mut tried, engine.input.LEFT_HAND.jump)
+        assert tried.stage == .Title && tried.telling.is_none() && tried.story == story
+    }
+}
+
+test "the second season follows the first one, map by map, to the last parcel" {
+    let session = at_end(.Roofs)
+    session.season = WHOLE
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    watch(mut session)
+    assert session.story.seen[sky_post.tale.number(.Ending)] && session.story.seen[sky_post.tale.number(.Parcels)]
+    pass(mut session, QUIET, 5.0)
+    assert session.world.route.map == .Desert && session.story.map == .Desert && session.stage == .Playing
+    // Whoever has seen the scenes goes from map to map.
+    let again = at_end(.Roofs)
+    again.season = WHOLE
+    again.story = session.story
+    tap(mut again, engine.input.LEFT_HAND.jump)
+    assert again.telling.is_none() && again.world.route.map == .Desert
+    for leg in [(sky_post.maps.Map.Desert, sky_post.tale.Tale.ToForest), (sky_post.maps.Map.Forest, sky_post.tale.Tale.ToSea), (sky_post.maps.Map.Sea, sky_post.tale.Tale.ToMoon), (sky_post.maps.Map.Moon, sky_post.tale.Tale.Gift)] {
+        let over = at_end(leg.0)
+        over.season = WHOLE
+        tap(mut over, engine.input.LEFT_HAND.jump)
+        assert over.telling is .Some(telling) && telling.tale == leg.1
+        let found = over.kept()[sky_post.maps.chapter(leg.0)].stamps
+        watch(mut over)
+        // No scene gives away a stamp.
+        assert over.kept()[sky_post.maps.chapter(leg.0)].stamps == found
+        if sky_post.tale.leads_to(leg.1, WHOLE) is .Map(next) { assert over.world.route.map == next && over.story.map == next } else { assert over.stage == .Title }
+    }
+}
+
+test "choosing the first map of the second season tells its opening once, when that map is whole" {
+    for is_whole in [true, false] {
+        let session = Session.new(false)
+        session.season = sky_post.maps.Season { is_open: false, is_desert_whole: is_whole, ..WHOLE }
+        session.menu.map = sky_post.maps.chapter(.Desert)
+        session.choose_map()
+        while session.menu.items()[session.menu.row] != .AsOlmo { tap(mut session, engine.input.LEFT_HAND.down) }
+        tap(mut session, engine.input.LEFT_HAND.jump)
+        assert session.telling.is_some() == is_whole
+        watch(mut session)
+        pass(mut session, QUIET, 5.0)
+        assert session.world.route.map == .Desert && session.stage == .Playing && session.story.map == .Islands
+        assert session.solo is .Some(solo) && solo.hero == 1
+        session.choose_map()
+        while session.menu.items()[session.menu.row] != .AsOlmo { tap(mut session, engine.input.LEFT_HAND.down) }
+        tap(mut session, engine.input.LEFT_HAND.jump)
+        assert session.telling.is_none() && session.stage == .Playing
+    }
 }
 
 test "going on from the title finds the map and the place, even before its first checkpoint" {
@@ -234,7 +323,7 @@ test "jumping between maps mixes up neither their games nor the one to go on wit
 
 test "what lies over a scene stays inside windows of every shape" {
     let icons: [u32; 14] = [1; 14]
-    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[1; 10]; 8], mount: 1, pictures: [[1; 6]; 8], logo: 1, bough: 1, fence: 1, board: 1, postcards: [1; 7], journey: 1, marks: [1; 4], icons }
+    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[1; 10]; 8], mount: 1, pictures: [[1; 6]; 8], logo: 1, bough: 1, fence: 1, board: 1, postcards: [1; 16], journeys: [1; 2], marks: [1; 8], icons }
     for size in [(1600.0f32, 900.0f32), (1024.0, 768.0), (900.0, 1200.0), (2560.0, 1080.0)] {
         for tale in sky_post.tale.TALES { for n in 0..sky_post.tale.count(tale) {
             let session = Session.new(false)
