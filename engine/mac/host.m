@@ -317,7 +317,8 @@ static Pad readPad(GCController *controller) {
                               gamepad.buttonX.isPressed << 2 | gamepad.buttonY.isPressed << 3 |
                               (gamepad.leftShoulder.isPressed || gamepad.rightShoulder.isPressed ||
                                gamepad.leftTrigger.isPressed || gamepad.rightTrigger.isPressed)
-                                  << 4),
+                                  << 4 |
+                              gamepad.buttonMenu.isPressed << 5),
     };
 }
 
@@ -502,6 +503,30 @@ static NSFont *fontFor(uint32_t face, CGFloat size) {
     return [NSFont fontWithDescriptor:round size:size] ?: plain;
 }
 
+// The symbol of "@a", "@b", "@stick" or "@menu" on the controller in use, so a cross shows as a cross.
+static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
+    GCExtendedGamepad *pad =
+        GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
+    NSDictionary<NSString *, NSString *> *plain = @{
+        @"@a" : @"a.circle.fill",
+        @"@b" : @"b.circle.fill",
+        @"@stick" : @"l.joystick.fill",
+        @"@menu" : @"line.3.horizontal.circle.fill",
+    };
+    GCControllerElement *element = [name isEqualToString:@"@a"]       ? pad.buttonA
+                                   : [name isEqualToString:@"@b"]     ? pad.buttonB
+                                   : [name isEqualToString:@"@stick"] ? pad.leftThumbstick
+                                                                      : pad.buttonMenu;
+    NSString *symbol = element.sfSymbolsName ?: plain[name];
+    NSImageSymbolConfiguration *look = [NSImageSymbolConfiguration configurationWithPointSize:size
+                                                                                       weight:NSFontWeightBold];
+    look =
+        [look configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
+                         ?: [NSImage imageWithSystemSymbolName:plain[name] accessibilityDescription:nil];
+    return [image imageWithSymbolConfiguration:look];
+}
+
 // A key or button in its owner's colour, as an image that flows with the words.
 static NSAttributedString *keycap(NSString *name, unichar owner, CGFloat size) {
     NSColor *ink = [NSColor colorWithSRGBRed:0.17 green:0.13 blue:0.27 alpha:1];
@@ -509,7 +534,8 @@ static NSAttributedString *keycap(NSString *name, unichar owner, CGFloat size) {
     NSColor *teal = [NSColor colorWithSRGBRed:0.38 green:0.78 blue:0.78 alpha:1];
     NSColor *fill = owner == '0' ? coral : owner == '1' ? teal : NSColor.whiteColor;
     NSDictionary *style = @{NSFontAttributeName : fontFor(1, size * 0.82), NSForegroundColorAttributeName : ink};
-    NSSize words = [name sizeWithAttributes:style];
+    NSImage *symbol = [name hasPrefix:@"@"] ? padSymbol(name, size * 1.05, ink) : nil;
+    NSSize words = symbol ? symbol.size : [name sizeWithAttributes:style];
     CGFloat height = ceil(size * 1.5), width = MAX(height, ceil(words.width + size * 0.8)), line = MAX(1, size * 0.09);
     NSImage *image = [NSImage imageWithSize:NSMakeSize(width, height)
                                     flipped:YES
@@ -523,8 +549,16 @@ static NSAttributedString *keycap(NSString *name, unichar owner, CGFloat size) {
                                [fill setFill];
                                [[NSBezierPath bezierPathWithRoundedRect:top xRadius:size * 0.28
                                                                 yRadius:size * 0.28] fill];
-                               [name drawAtPoint:NSMakePoint((width - words.width) / 2, NSMidY(top) - words.height / 2)
-                                   withAttributes:style];
+                               NSPoint corner = NSMakePoint((width - words.width) / 2, NSMidY(top) - words.height / 2);
+                               if (symbol)
+                                   [symbol drawInRect:(NSRect){corner, words}
+                                             fromRect:NSZeroRect
+                                            operation:NSCompositingOperationSourceOver
+                                             fraction:1
+                                       respectFlipped:YES
+                                                hints:nil];
+                               else
+                                   [name drawAtPoint:corner withAttributes:style];
                                return YES;
                              }];
     NSTextAttachment *attachment = [NSTextAttachment new];
