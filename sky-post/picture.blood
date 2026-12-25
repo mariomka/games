@@ -9,19 +9,21 @@ const BRASS: math.Vec3 = math.Vec3 { x: 0.97, y: 0.72, z: 0.24 }
 const AMBER: math.Vec3 = math.Vec3 { x: 0.98, y: 0.56, z: 0.16 }
 const LIT: math.Vec3 = math.Vec3 { x: 0.56, y: 0.92, z: 0.48 }
 /// Feet of the mills.
-pub const MILLS: [math.Vec3; 2] = [
+pub const MILLS: [math.Vec3; 3] = [
     math.Vec3 { x: 196.4, y: 2.0, z: -14.4 },
-    math.Vec3 { x: 218.6, y: 3.4, z: -11.4 },
+    math.Vec3 { x: 225.0, y: 3.4, z: -11.4 },
+    math.Vec3 { x: 433.0, y: 12.4, z: -11.4 },
 ]
 const MILL_SIZE: f32 = 1.3
 const PETALS: u64 = 90
 const BIRDS: u64 = 14
 /// Groups under this belong to things that move.
-const PETAL_COLORS: [math.Vec3; 5] = [
+const PETAL_COLORS: [math.Vec3; 6] = [
     math.Vec3 { x: 1.0, y: 0.82, z: 0.86 },
     math.Vec3 { x: 0.86, y: 0.94, z: 0.62 },
     math.Vec3 { x: 1.0, y: 0.86, z: 0.50 },
     math.Vec3 { x: 0.82, y: 0.94, z: 1.0 },
+    math.Vec3 { x: 0.46, y: 0.98, z: 0.92 },
     math.Vec3 { x: 1.0, y: 0.58, z: 0.30 },
 ]
 
@@ -69,6 +71,7 @@ pub struct Kit {
     quarters: Vec<u32>
     puff: u32
     ring: u32
+    wonders: sky_post.wonders.Kit
 }
 
 pub fn load_paint() -> Paint needs { engine.Host } fails { engine.HostError } {
@@ -83,6 +86,9 @@ pub fn load_paint() -> Paint needs { engine.Host } fails { engine.HostError } {
         stamps: [art("stamp-1-meadow")?, art("stamp-2-post-ruins")?, art("stamp-3-windmill")?, art("stamp-4-waterfall")?, art("stamp-5-summit")?],
     }
 }
+
+/// Which stamp shows an area. The hollow shares the one of the falls until it has its own.
+pub fn stamp_of(area: u64) -> u64 { if area < 4 { area } else { area - 1 } }
 
 priv fn art(name: str) -> u32 needs { engine.Host } fails { engine.HostError } { engine.Host.load_image("sky-post/art/$name.png")? }
 
@@ -141,6 +147,7 @@ pub fn load(paint: Paint) -> Kit needs { engine.Host } fails { engine.HostError 
         quarters: petals,
         puff: engine.Host.upload(puff.mesh)?,
         ring: engine.Host.upload(ring.mesh)?,
+        wonders: sky_post.wonders.load()?,
     }
 }
 
@@ -148,7 +155,7 @@ pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot)
     let centers = session.shown_centers()
     let down = math.Vec3.new(0.0, -0.85, 0.0)
     let x = session.shot.target.x
-    let look = sky_post.looks.at(x, sky_post.scenery.path_height(x))
+    let look = sky_post.looks.at(x, sky_post.scenery.path_height(x), session.world.machines.brightness())
     let gust = if sky_post.world.gust_at(x).is_some() { session.world.gust_strength() * 1.8 } else { 0.0 }
     let windy = engine.look.Look { wind: look.wind + gust, ..look }
     windy.frame(engine.look.View {
@@ -188,6 +195,7 @@ pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, k
     easel.rope(mut scene, session, centers, kit)
     easel.machines(mut scene, world, session.blend_seconds(), kit)
     easel.finds(mut scene, world, centers, kit)
+    easel.group = sky_post.wonders.draw(mut scene, world, kit.wonders, easel.time, x, easel.group)
     easel.air(mut scene, session, kit)
 }
 
@@ -300,7 +308,8 @@ priv fn rounded(points: Vec<math.Vec3>) -> Vec<math.Vec3> {
 priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, session: sky_post.session.Session, centers: [math.Vec3; 2], kit: Kit) {
     let world = session.world
     let tension = world.crew.rope.tension(centers[0], centers[1])
-    let color = rope_color(world.crew.rope, centers)
+    let glow = world.machines.glow
+    let color = rope_color(world.crew.rope, centers).lerp(sky_post.wonders.LIGHT, glow.sqrt())
     let width: f32 = 0.078 - 0.012 * tension
     let points = led(session, centers)
     let along: f32 = 0.0
@@ -318,7 +327,7 @@ priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, session: sk
         let overlap = width * 0.35
         let size = math.Vec3.new(width, length + overlap, width)
         let piece = engine.render.Instance.at(middle, turn, size, color, easel.group).made_of(engine.render.ROPE, length + overlap, along - overlap * 0.5)
-        scene.add(kit.rope, piece.glowing(tension * 0.35))
+        scene.add(kit.rope, piece.glowing(tension * 0.35 + glow.sqrt() * 1.5))
         along += length
     }
     // A knot on each belt ring.
@@ -427,7 +436,7 @@ priv fn Easel.finds(mut easel: Easel, mut scene: engine.render.Scene, world: sky
         if world.stamps[n] { continue }
         let at = sky_post.level.STAMPS[n].add(math.Vec3.new(0.0, (easel.time * 2.6 + n.to_f32() * 1.3).sin() * 0.08, 0.0))
         let turn = math.Quat.from_rotation_y((easel.time * 1.7 + n.to_f32()).sin() * 0.7)
-        let picture = kit.paint.stamps[sky_post.level.area_at(at.x)]
+        let picture = kit.paint.stamps[stamp_of(sky_post.level.area_at(at.x))]
         scene.add(kit.stamp, engine.render.Instance.at(at, turn, WHITE, WHITE, engine.render.NO_OUTLINE).made_of(engine.render.CARD, 0.0, 0.0).glowing(0.12).painted(picture))
     }
     let has_all = world.delivered && world.stamps_found() == world.stamps.len()
@@ -440,7 +449,7 @@ priv fn Easel.finds(mut easel: Easel, mut scene: engine.render.Scene, world: sky
     let root = sky_post.level.TREE
     scene.add(kit.pear_tree[0], engine.render.Instance.at(root, math.Quat.IDENTITY, WHITE, WHITE, easel.group).made_of(engine.render.FOLIAGE, 0.006, 1.0))
     easel.group += 1
-    scene.add(kit.pear_tree[1], engine.render.Instance.at(root, math.Quat.IDENTITY, WHITE, sky_post.terrain.palette(4).leaves.scale(sky_post.scenery.LEAF_LIGHT), engine.render.NO_OUTLINE).made_of(engine.render.CARD, 0.006, 1.0).painted(kit.paint.leaves))
+    scene.add(kit.pear_tree[1], engine.render.Instance.at(root, math.Quat.IDENTITY, WHITE, sky_post.terrain.palette(5).leaves.scale(sky_post.scenery.LEAF_LIGHT), engine.render.NO_OUTLINE).made_of(engine.render.CARD, 0.006, 1.0).painted(kit.paint.leaves))
     for p in 0..15u64 {
         let across = (p.to_f32() + 0.5) / 15.0 * 2.0 - 1.0
         let at = root.add(math.Vec3.new(across * 2.8, 3.45 + engine.shape.chance(p * 7) * 1.3 + across * across * 0.3, 2.35 - across * across * 0.8))
@@ -469,7 +478,7 @@ priv fn Easel.garland(mut easel: Easel, mut scene: engine.render.Scene, since: f
         let sway = (easel.time * 1.8 + n.to_f32() * 0.7).sin()
         let arch = math.Vec3.new((t - 0.5) * 8.2 + 1.3, 2.6 + (t * std.f32.PI).sin() * 2.2 + sway * 0.08 - (1.0 - grown) * 1.5, 1.6)
         let turn = math.Quat.from_rotation_z((0.5 - t) * 0.9 + sway * 0.06)
-        let picture = kit.paint.stamps[n % sky_post.level.AREAS]
+        let picture = kit.paint.stamps[n % kit.paint.stamps.len()]
         scene.add(kit.stamp, engine.render.Instance.at(sky_post.level.MAILBOX.add(arch), turn, math.Vec3.splat(grown * 0.95), WHITE, engine.render.NO_OUTLINE).made_of(engine.render.CARD, 0.0, 0.0).glowing(0.15).painted(picture))
     }
 }
