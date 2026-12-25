@@ -1,0 +1,184 @@
+/// Scripted people of every kind in the giant forest, two of them or one next to the companion.
+/// `just sweep-forest` prints how each does.
+namespace sky_post.forest_sweep
+
+const DT: f32 = sky_post.world.DT
+const PATIENCE: f32 = 420.0
+
+@derive(Copy, Eq)
+pub enum Manner {
+    Normal
+    /// Does everything late.
+    Slow
+    /// Lets go too early or too late, stops, and takes the wrong key.
+    Clumsy
+    /// Hits any key at any time, and only now and then the right one.
+    Mashing
+}
+
+pub const MANNERS: [Manner; 4] = [.Normal, .Slow, .Clumsy, .Mashing]
+const NAMES: [str; 4] = ["normal", "slow", "clumsy", "mashing"]
+const PARTIES: [str; 3] = ["two", "pia alone", "olmo alone"]
+const KEPT: u64 = 60
+
+/// One pair of hands. What it wants reaches the keys a little later.
+struct Hands {
+    manner: Manner
+    seed: u64
+    ticks: u64 = 0
+    chosen: engine.input.Intent = engine.input.Intent {}
+    is_able: bool = true
+    left: f32 = 0.0
+    late: Vec<engine.input.Intent>
+}
+
+@derive(Copy)
+pub struct Outcome { pub is_done: bool, pub seconds: f32, pub falls: u64, pub knocks: u64, pub returns: u64, pub launches: u64, pub rejoins: u64, pub stall: f32, pub stalled_at: f32 }
+
+priv fn Hands.new(manner: Manner, seed: u64) -> Hands { Hands { manner, seed, late: Vec.filled<engine.input.Intent>(KEPT, engine.input.Intent {}) } }
+
+priv fn Hands.luck(mut hands: Hands) -> f32 {
+    hands.ticks += 1
+    engine.shape.chance(hands.seed * 7919 + hands.ticks * 31)
+}
+
+/// `n` is the number of the step.
+priv fn Hands.play(mut hands: Hands, able: engine.input.Intent, n: u64) -> engine.input.Intent {
+    let delay: u64 = match hands.manner { .Normal => 14, .Slow => 32, .Clumsy => 20, .Mashing => 14 }
+    hands.late[n % KEPT] = able
+    // Feet go where the eyes look. Fingers come late.
+    let wanted = engine.input.Intent { run: able.run, ..hands.late[(n + KEPT - delay) % KEPT] }
+    hands.left -= DT
+    let is_due = hands.left <= 0.0
+    match hands.manner {
+        .Normal | .Slow => wanted
+        .Clumsy => {
+            if is_due {
+                let luck = hands.luck()
+                hands.is_able = luck > 0.26
+                hands.left = if hands.is_able { 0.4 + hands.luck() * 1.8 } else { 0.15 + hands.luck() * 0.5 }
+                hands.chosen = engine.input.Intent { run: math.Vec2.new(hands.luck() * 2.0 - 0.8, hands.luck() - 0.5), brace_held: hands.luck() < 0.5, reel_held: hands.luck() < 0.3, jump_held: hands.luck() < 0.2 }
+            }
+            if hands.is_able { wanted } else { hands.chosen }
+        }
+        .Mashing => {
+            if is_due {
+                hands.is_able = hands.luck() > 0.45
+                hands.left = if hands.is_able { 0.3 + hands.luck() * 1.6 } else { 0.08 + hands.luck() * 0.3 }
+                hands.chosen = engine.input.Intent { run: math.Vec2.new(if hands.luck() < 0.7 { 1.0 } else { -0.5 }, (hands.luck() - 0.5) * 0.8), jump_held: hands.luck() < 0.5, brace_held: hands.luck() < 0.5 }
+            }
+            if hands.is_able { wanted } else { hands.chosen }
+        }
+    }
+}
+
+/// Plays from a checkpoint to the end. With `hero` the companion moves the other one.
+pub fn played(manner: Manner, hero: Option<u64>, seed: u64, from: u64, traces: bool) -> Outcome needs { std.sys.Stdio } {
+    let world = sky_post.world.World.on(.Forest)
+    world.checkpoint = from
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[from].places[i]) }
+    for _ in 0..(seed * 61) { world.step([engine.input.Intent {}, engine.input.Intent {}]) }
+    let start = world.seconds
+    let bot = sky_post.bot.Bot { seat: hero }
+    let hands: [Hands; 2] = [Hands.new(manner, seed), Hands.new(manner, seed + 500)]
+    let companion = sky_post.companion.Companion { seat: if hero is .Some(seat) { 1 - seat } else { 1 } }
+    let furthest: f32 = -100.0
+    let since: f32 = 0.0
+    let stall: f32 = 0.0
+    let stalled_at: f32 = 0.0
+    let next: f32 = 0.0
+    let ticks: u64 = 0
+    while !world.delivered && world.seconds - start < PATIENCE {
+        let able = bot.play(world)
+        let intents = able
+        for i in 0..2u64 { intents[i] = hands[i].play(able[i], ticks) }
+        if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
+        world.step(intents)
+        ticks += 1
+        let a = world.crew.bodies[0].center
+        let b = world.crew.bodies[1].center
+        let x = a.x.min(b.x)
+        since += DT
+        if x > furthest + 0.5 { furthest = x; since = 0.0 }
+        if since > stall { stall = since; stalled_at = x }
+        for moment in world.take_moments() { if traces { told(world, moment) } }
+        if traces && world.seconds > next {
+            next = world.seconds + 0.5
+            let c = world.crew.carriers
+            std.sys.Stdio.eprintln("${tenths(world.seconds)}  pia ${tenths(a.x)} ${tenths(a.y)} ${tenths(a.z)} ${c[0].bracing}  olmo ${tenths(b.x)} ${tenths(b.y)} ${tenths(b.z)} ${c[1].bracing}  load ${tenths(world.forest.sling.load)} beetle ${tenths(world.forest.beetle.at.x)} rested ${tenths(world.forest.sling.rested)} rings ${ring(world, 0)} ${ring(world, 1)} point ${world.checkpoint}")
+        }
+    }
+    let state = world.forest
+    Outcome { is_done: world.delivered, seconds: world.seconds - start, falls: world.falls, knocks: state.knocks, returns: state.parcel.returns, launches: state.sling.launches, rejoins: companion.rejoins, stall, stalled_at }
+}
+
+priv fn told(world: sky_post.world.World, moment: sky_post.crew.Moment) needs { std.sys.Stdio } {
+    let what = match moment {
+        .Respawned(i) => "fell $i"
+        .Woods(news) => match news {
+            .Slung(i) => "slung $i"
+            .Alighted(i) => "landed $i"
+            .Struck(i) => "struck $i"
+            .Tripped(_) => "tripped"
+            .Unblocked(_) => "unblocked"
+            .Unrolled(_) => "rolls"
+            .Thrown(_) => "thrown"
+            .Arrived(_) => "arrived"
+            .Returned(_) => "returned"
+            .Sprouted(_) => "sprouted"
+            .Burst(_) => "burst"
+            .Tightened(_) => ""
+        }
+        _ => ""
+    }
+    if what != "" { std.sys.Stdio.eprintln("    ${tenths(world.seconds)} $what  at ${tenths(world.crew.bodies[0].center.x)} ${tenths(world.crew.bodies[1].center.x)}") }
+}
+
+priv fn ring(world: sky_post.world.World, i: u64) -> f32 { if sky_post.forest.landing(world, i) is .Some(place) { tenths(place.x) } else { 0.0 } }
+
+priv fn tenths(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+priv fn picked(text: str) -> u64 { for n in 0..100u64 { if text == "$n" { break n } } else { 0 } }
+
+priv fn hero_of(party: u64) -> Option<u64> { if party == 0 { .None } else { .Some(party - 1) } }
+
+const SEEDS: u64 = 16
+const POINTS: u64 = 5
+
+/// With a party and a manner it prints two rows: the whole way, and from every checkpoint. With a
+/// checkpoint and a seed as well, it traces that one game.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let party = if args.len() > 0 { picked(args[0]) } else { 0 }
+    let manner = if args.len() > 1 { picked(args[1]) } else { 0 }
+    if args.len() > 3 {
+        let one = played(MANNERS[manner], hero_of(party), picked(args[3]), picked(args[2]), true)
+        std.sys.Stdio.eprintln("done ${one.is_done} in ${one.seconds.round()} s, ${one.falls} falls")
+        return
+    }
+    // Fewer games make a quick look.
+    let seeds: u64 = if args.len() > 2 { picked(args[2]) } else { SEEDS }
+    row(party, manner, false, seeds)
+    row(party, manner, true, seeds)
+}
+
+priv fn row(party: u64, manner: u64, from_points: bool, seeds: u64) needs { std.sys.Stdio } {
+    let done: u64 = 0
+    let sum = Outcome { is_done: true, seconds: 0.0, falls: 0, knocks: 0, returns: 0, launches: 0, rejoins: 0, stall: 0.0, stalled_at: 0.0 }
+    let longest: f32 = 0.0
+    let worst: u64 = 0
+    for seed in 0..seeds {
+        let one = played(MANNERS[manner], hero_of(party), seed, if from_points { seed % POINTS } else { 0 }, false)
+        if one.is_done { done += 1 }
+        longest = longest.max(one.seconds)
+        sum.seconds += one.seconds
+        sum.falls += one.falls
+        sum.knocks += one.knocks
+        sum.returns += one.returns
+        sum.launches += one.launches
+        sum.rejoins += one.rejoins
+        if one.stall > sum.stall { sum.stall = one.stall; sum.stalled_at = one.stalled_at; worst = seed }
+    }
+    let n = seeds.to_f32()
+    std.sys.Stdio.eprintln("${PARTIES[party]}, ${NAMES[manner]}, ${if from_points { "from checkpoints" } else { "whole way" }}: $done/$seeds arrive, mean ${(sum.seconds / n).round()} s, longest ${longest.round()} s, falls ${tenths(sum.falls.to_f32() / n)}, knocked ${tenths(sum.knocks.to_f32() / n)}, returned ${tenths(sum.returns.to_f32() / n)}, flights ${tenths(sum.launches.to_f32() / n)}, put back ${sum.rejoins}, longest stop ${sum.stall.round()} s at ${sum.stalled_at.round()} (seed $worst)")
+}
