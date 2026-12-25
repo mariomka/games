@@ -9,7 +9,7 @@ pub const SOURCE: str = r"
 using namespace metal;
 
 constant uint FOLIAGE = 1, GRASS = 2, CLOUD = 3, WATER = 4, GLOSS = 5, GLOW = 6, FAR = 7, ROPE = 8, CARD = 9, BLADES = 10,
-              TURF = 11, PUFF = 12, CAST = 13, WORN = 14, BUILT = 15, SNOW = 16, ICE = 17, WOVEN = 18;
+              TURF = 11, PUFF = 12, CAST = 13, WORN = 14, BUILT = 15, SNOW = 16, ICE = 17, WOVEN = 18, BARE = 19;
 // Pictures with holes are drawn by their own pipeline, because holes slow everything else down.
 constant bool HOLES [[function_constant(0)]];
 constant float FAR_AWAY = 5000.0;
@@ -359,6 +359,31 @@ static float spray(float2 local, float phase, float time, thread float2 &foamy) 
     return (1.0 - smoothstep(-0.008, 0.008, off)) * (1.0 - smoothstep(0.35, 0.95, age)) * smoothstep(0.0, 0.08, age);
 }
 
+// For more steps of see-through than a pixel has samples: spreads the rest over its neighbours.
+static float scattered(float2 pixel) {
+    return 0.98 * fract(52.9829189 * fract(dot(floor(pixel), float2(0.06711056, 0.00583715))));
+}
+
+// Rock where the wind has taken the snow. Returns how much of the surface there is.
+static float barren(float2 local, float2 at, thread float3 &color) {
+    float ragged = (noise(at * 1.3) - 0.5) * 0.20 + (noise(at * 3.7 + 9.0) - 0.5) * 0.09;
+    float off = length(local) + ragged;
+    float3 rock = color;
+    // Broad facets, a little lighter or darker, with soft seams between them.
+    float2 big = facet(at * 0.80 + 0.35 * noise(at * 1.1));
+    color = rock * (0.82 + 0.34 * big.y) * mix(0.90, 1.10, layered(at * float2(1.1, 2.6)));
+    color *= 1.0 - 0.30 * (1.0 - smoothstep(0.020, 0.070, big.x));
+    // The lip of the snow shades the rock, and some snow has blown over it.
+    color *= mix(1.0, 0.80, smoothstep(0.80, 0.93, off));
+    float blown = smoothstep(0.60, 0.63, layered(at * float2(0.9, 1.9) + 3.0) + smoothstep(0.60, 0.95, off) * 0.07);
+    float3 snow = float3(0.86, 0.85, 0.97);
+    color = mix(color, snow, blown * 0.75);
+    // The lip itself is a pale roll that melts into the snow around it.
+    float soft = max(fwidth(off), 0.010);
+    color = mix(color, snow * 1.06, smoothstep(0.95 - soft, 0.95 + soft, off));
+    return 1.0 - smoothstep(1.0, 1.11, off);
+}
+
 // Threads of light laid over and under each other, with colour that runs along them. Returns how much
 // of the surface there is. `local` is the place on the mesh, where cloth reaches from -1 to 1.
 static float woven(float3 local, float3 world, float kind, float whole, float time, thread float3 &color) {
@@ -433,9 +458,11 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     bool is_woven = HOLES && in.material == WOVEN;
     if (is_woven) {
         float solid = woven(in.local, in.world, in.length, in.phase, time, albedo);
-        // More steps than a pixel has samples, spread over its neighbours.
-        float spread = fract(52.9829189 * fract(dot(floor(in.clip.xy), float2(0.06711056, 0.00583715))));
-        kept = (1u << uint(saturate(solid) * 4.0 + spread * 0.98)) - 1u;
+        kept = (1u << uint(saturate(solid) * 4.0 + scattered(in.clip.xy))) - 1u;
+        if (kept == 0) discard_fragment();
+    } else if (HOLES && in.material == BARE) {
+        float solid = barren(in.local.xz, in.world.xz, albedo);
+        kept = (1u << uint(saturate(solid) * 4.0 + scattered(in.clip.xy))) - 1u;
         if (kept == 0) discard_fragment();
     } else if (is_water) {
         float solid = in.glow > 0.0 ? spray(in.local.xy, in.phase, time, foamy) : falls(in.local, in.phase, time, albedo, foamy);
