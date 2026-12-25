@@ -4,12 +4,10 @@ namespace sky_post.winter_hands
 const HALF: f32 = 0.85
 const HIGH: f32 = sky_post.winter.HIGH
 const FAR: f32 = sky_post.winter.FAR
-/// Someone who only runs round at the crossroads is sent on after this long.
-const LONGEST_TURN: f32 = 9.0
+/// Standing still this long before the gate asks the companion to go on alone.
+const PATIENCE: f32 = 1.2
 const IDLE: engine.input.Intent = engine.input.Intent {}
 const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
-/// From the islet back to the ice.
-const HOME: math.Vec2 = math.Vec2 { x: 121.4, y: -3.8 }
 
 priv fn feet(body: engine.physics.Body) -> f32 { sky_post.winter.feet(body) }
 
@@ -26,8 +24,7 @@ pub fn spin(world: sky_post.world.World, seat: u64, rink: u64, is_anchor: bool, 
         .Turning(turn) => {
             if turn.anchor != seat { return toward(math.Vec2.new(1.0, 0.0)) }
             let .Some(place) = goal else { return PLANT }
-            let is_now = turn.speed > sky_post.rink.READY_SPEED + 2.0 && skating.moment(world.crew, sky_post.winter.RINKS, place) is .Some(left) && left > 0.0 && left < 0.5
-            if is_now { IDLE } else { PLANT }
+            if is_time(world, turn, place) { IDLE } else { PLANT }
         }
         .None => {
             if is_anchor {
@@ -46,23 +43,64 @@ pub fn spin(world: sky_post.world.World, seat: u64, rink: u64, is_anchor: bool, 
     }
 }
 
-/// Where the snowball should go next: round the bare rock while it grows, then to the notch.
+/// Whether a release now flies straight to landing place `n`.
+pub fn is_time(world: sky_post.world.World, turn: sky_post.rink.Turn, n: u64) -> bool {
+    let .Some(left) = world.winter.skating.moment(world.crew, sky_post.winter.RINKS, n) else { return false }
+    let enough = if turn.rink != sky_post.winter.THIN { sky_post.rink.READY_SPEED + 2.0 } else if n == 1 { sky_post.winter.FAR_SPEED } else { sky_post.rink.READY_SPEED + 0.3 }
+    turn.speed >= enough && left.abs() < 0.15
+}
+
+/// Where the snowball should go next: over the rock if it is too fat for the arch, over snow while it
+/// is too thin for the notch, and on.
 priv fn next_for(world: sky_post.world.World) -> math.Vec2 {
     let ball = world.winter.ball
-    let first = math.Vec2.new(56.6, -2.9)
-    let second = math.Vec2.new(61.8, -2.9)
+    let track = ball.track
     let at = math.Vec2.new(ball.center.x, ball.center.z)
-    let is_round = at.x > 61.4
-    if ball.is_full() { return if is_round { math.Vec2.new(ball.track.edge + 2.0, sky_post.winter.NOTCH) } else { second } }
-    if !is_round { return if at.x < 56.2 || at.y > -1.8 && at.x < 58.0 { first } else { second } }
-    // Too small still: to and fro along the back until it is not.
-    if (world.seconds % 10.0) < 6.0 { math.Vec2.new(57.4, -2.9) } else { second }
+    let notch = math.Vec2.new(track.edge + 2.0, track.rest.z)
+    if track.arch is .Some(arch) && at.x < arch.at.x {
+        let beyond = math.Vec2.new(arch.at.x + 4.0, arch.at.y)
+        let is_thin = ball.radius < arch.widest - 0.1 || ball.radius <= arch.widest && at.x > arch.at.x - 2.6
+        if is_thin { return beyond }
+        let bare = track.bare
+        let is_past = at.x > bare.at.x + bare.half.x - 0.5
+        let is_in_line = (at.y - bare.at.y).abs() < 1.0
+        if is_past || !is_in_line { return math.Vec2.new(bare.at.x - bare.half.x + 0.4, bare.at.y + 0.3) }
+        return math.Vec2.new(bare.at.x + bare.half.x + 2.0, bare.at.y)
+    }
+    if ball.is_full() || at.x < track.edge - 1.0 { return notch }
+    // Too small still: to and fro until it is not.
+    if (world.seconds % 10.0) < 6.0 { math.Vec2.new(track.edge - 6.0, -1.5) } else { notch }
+}
+
+/// Where to go for someone whose ball has the wall or its hole beside it.
+priv fn through_arch(ball: sky_post.snowball.Ball, me: math.Vec3, side: f32) -> Option<math.Vec2> {
+    let .Some(arch) = ball.track.arch else { return .None }
+    let near = arch.deep + sky_post.tuning.CARRIER.radius
+    let half = ball.radius * sky_post.snowball.SQUARE
+    // In the hole it counts as beyond for those who follow it.
+    let is_in_line = (ball.center.z - arch.at.y).abs() < arch.half() - half + 0.05
+    let is_ball_beyond = ball.center.x > arch.at.x || is_in_line && ball.center.x > arch.at.x - arch.deep - half - 0.1 && ball.radius <= arch.widest + 0.1
+    let follows = is_ball_beyond && ball.center.x > me.x && me.x < arch.at.x + near
+    let goes_back = ball.center.x < me.x && ball.center.x < arch.at.x && me.x > arch.at.x - near
+    if !follows && !goes_back { return .None }
+    let sense: f32 = if follows { 1.0 } else { -1.0 }
+    let room = arch.half() - sky_post.tuning.CARRIER.radius - 0.1
+    let off = arch.at.y - me.z
+    if off.abs() > room {
+        // Back a step first, not to scrape along the wall.
+        let start = arch.at.x - sense * (near + 0.5)
+        let is_at_side = (me.z - ball.center.z).abs() > half + 0.3 && (me.x - ball.center.x).abs() < half + 0.5
+        return .Some(if is_at_side { math.Vec2.new(-sense, 0.0) } else { math.Vec2.new((start - me.x) * 2.0, off).normalize_or_zero() })
+    }
+    // In line with the hole: side by side behind the ball.
+    .Some(math.Vec2.new(sense, (arch.at.y + side * room * 0.8 - me.z) * 1.6).normalize_or_zero())
 }
 
 /// Goes behind the snowball and leans on it, on this side of its middle.
 pub fn roll(world: sky_post.world.World, seat: u64, side: f32) -> engine.input.Intent {
     let me = world.crew.bodies[seat]
     let ball = world.winter.ball
+    if through_arch(ball, me.center, side) is .Some(way) { return toward(way) }
     let goal = next_for(world)
     let way = math.Vec2.new(goal.x - ball.center.x, goal.y - ball.center.z).normalize_or_zero()
     let across = math.Vec2.new(-way.y, way.x)
@@ -88,94 +126,51 @@ pub fn roll(world: sky_post.world.World, seat: u64, side: f32) -> engine.input.I
 pub fn is_at_ball(world: sky_post.world.World, body: engine.physics.Body) -> bool {
     let ball = world.winter.ball
     let apart = math.Vec2.new(body.center.x - ball.center.x, body.center.z - ball.center.z).length()
-    sky_post.winter.is_rolling(world) && apart < ball.radius + 2.6 && (feet(body) - HIGH).abs() < 0.4
+    sky_post.winter.is_on_track(world, body) && apart < ball.radius + 2.6
 }
 
-// The bot.
-
-const BEATS: [sky_post.bot.Beat; 30] = [
-    beat(.Rest, .Rest, .Seconds(1.0)),
-    beat(.Run(14.8, 1.1), .Run(13.6, 0.1), .Both),
-    beat(.Run(20.8, -0.4), .Run(19.6, -1.4), .Both),
-    beat(.Run(27.0, 0.8), .Run(26.0, -0.8), .Both),
-    beat(.Run(34.0, 0.8), .Run(33.0, -0.8), .Both),
-    // Olmo plants, Pía flies.
-    beat(.Run(43.0, -1.0), .Run(40.6, 0.0), .Both),
-    beat(.Rest, .Brace, .Above(0, HIGH + 0.2)),
-    beat(.Run(47.4, 0.0), .Run(45.2, 0.0), .Both),
-    beat(.Reel, .Run(47.4, 0.6), .Above(1, HIGH + 0.2)),
-    beat(.Run(62.6, 2.4), .Run(62.0, 1.0), .Both),
-    beat(.Rest, .Rest, .Seconds(0.8)),
-    beat(.Run(76.0, 2.2), .Run(75.0, 1.0), .Both),
-    beat(.Run(82.4, 0.8), .Run(81.4, -0.8), .Both),
-    beat(.Rest, .Rest, .Seconds(1.4)),
-    beat(.Run(95.4, 0.0), .Run(97.0, -1.6), .Both),
-    // The other way round.
-    beat(.Brace, .Run(111.8, 0.0), .There(1)),
-    beat(.Run(98.6, 0.0), .Run(110.6, 0.0), .Both),
-    beat(.Run(112.4, -0.8), .Brace, .Seconds(1.7)),
-    beat(.Run(112.4, -0.8), .Reel, .There(0)),
-    // First to the stamp and back, then on.
-    beat(.Run(123.6, -1.4), .Run(125.8, 0.0), .Both),
-    beat(.Rest, .Brace, .Above(0, 8.2)),
-    beat(.Rest, .Rest, .Seconds(1.0)),
-    beat(.Run(HOME.x, HOME.y), .Run(125.8, 0.0), .Both),
-    beat(.Run(142.4, 0.0), .Brace, .There(0)),
-    beat(.Run(141.2, 0.0), .Run(129.2, 0.0), .Both),
-    beat(.Brace, .Run(143.0, -0.8), .Seconds(1.7)),
-    beat(.Reel, .Run(143.0, -0.8), .There(1)),
-    beat(.Run(148.4, 0.7), .Run(147.4, -0.7), .Both),
-    // The floor holds just long enough for the gate to open.
-    beat(.Run(168.2, 0.7), .Run(167.2, -0.7), .Both),
-    beat(.Run(184.6, 0.9), .Run(183.8, -0.6), .Delivered),
-]
-
-priv fn beat(a: sky_post.bot.Act, b: sky_post.bot.Act, until: sky_post.bot.Until) -> sky_post.bot.Beat {
-    sky_post.bot.Beat { acts: [a, b], until }
-}
+// The bot: two people who know the way.
 
 pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
-    // Beside the companion a script of two halves would wait for the wrong one.
-    if bot.seat is .Some(seat) {
-        let person = sky_post.winter_walker.Walker { seat, plants: seat == 1, wants_stamp: true }
-        let out: [engine.input.Intent; 2] = [IDLE, IDLE]
+    let out: [engine.input.Intent; 2] = [IDLE, IDLE]
+    if world.delivered { return out }
+    for seat in 0..2u64 {
+        let is_mine = bot.seat.is_none() || bot.seat == .Some(seat)
+        if !is_mine { continue }
+        // They take turns at planting. Beside the companion Olmo plants and Pía runs.
+        let takes_turns = bot.seat.is_none() && sky_post.winter.rink_of(world.crew.bodies[seat]) is .Some(rink) && rink % 2 == 0
+        let person = sky_post.winter_walker.Walker { seat, plants: (seat == 1) != takes_turns, wants_stamp: true, fetcher: .Some(bot.seat ?? 0) }
         out[seat] = person.press(world)
-        return out
     }
-    let intents = bot.follow(world, BEATS)
-    if bot.beat >= BEATS.len() { return intents }
-    let acts = BEATS[bot.beat].acts
-    let are_up = feet(world.crew.bodies[0]) > HIGH - 0.4 && feet(world.crew.bodies[1]) > HIGH - 0.4
-    for i in 0..2u64 {
-        let me = world.crew.bodies[i]
-        let you = world.crew.bodies[1 - i]
-        let is_spinning = is_brace(acts[0]) || is_brace(acts[1])
-        if is_spinning && sky_post.winter.rink_of(me) is .Some(rink) && sky_post.winter.rink_of(you) == .Some(rink) { intents[i] = spin(world, i, rink, is_brace(acts[i]), .Some(wanted(world, rink))) }
-        if are_up && is_at_ball(world, me) { intents[i] = roll(world, i, if i == 0 { 1.0 } else { -1.0 }) }
-        if stops_at_gate(world, me) { intents[i] = IDLE }
-        if intents[i].run.x > 0.5 && leap(world, i) is .Some(leaping) { intents[i] = leaping }
-    }
-    intents
+    out
 }
-
-priv fn is_brace(act: sky_post.bot.Act) -> bool { act is .Brace }
 
 /// The stamp first, then on.
-pub fn wanted(world: sky_post.world.World, rink: u64) -> u64 { if rink == sky_post.winter.CROSSROADS && !world.stamps[0] { 1 } else { 0 } }
-
-/// Whether the gate ahead is still shut, right in front of the nose.
-pub fn stops_at_gate(world: sky_post.world.World, body: engine.physics.Body) -> bool {
-    let gate = sky_post.winter.ICE[sky_post.winter.GATE]
-    body.grounded && !world.winter.ice[sky_post.winter.GATE].is_gone() && body.center.x > gate.min.x - 1.3 && body.center.x < gate.min.x
+pub fn wanted(world: sky_post.world.World, rink: u64) -> u64 {
+    let has_it = match rink {
+        sky_post.winter.CROSSROADS => world.stamps[0]
+        sky_post.winter.FORK => world.stamps[2]
+        sky_post.winter.THIN => world.stamps[4]
+        _ => true
+    }
+    if has_it { 0 } else { 1 }
 }
 
-/// Runs off the ice over the bank of snow at a gap, once the partner beyond has planted.
-priv fn leap(world: sky_post.world.World, seat: u64) -> Option<engine.input.Intent> {
+/// Runs off the ice over the bank of snow at a gap, or up to the high road, once the partner there has planted.
+pub fn leap(world: sky_post.world.World, seat: u64) -> Option<engine.input.Intent> {
     let me = world.crew.bodies[seat]
-    let .Some(gap) = sky_post.winter.gap_between(me, world.crew.bodies[1 - seat]) else { return .None }
-    let is_off = me.center.x > gap.lip - 0.9 && !world.crew.carriers[seat].hanging && world.crew.carriers[1 - seat].bracing
-    if !is_off { return .None }
-    .Some(engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2), jump_held: me.grounded || me.velocity.y > 0.0 })
+    let you = world.crew.bodies[1 - seat]
+    let may_leap = !world.crew.carriers[seat].hanging && world.crew.carriers[1 - seat].bracing
+    if !may_leap { return .None }
+    let jump_held = me.grounded || me.velocity.y > 0.0
+    if sky_post.winter.is_below_north(me, you) {
+        let start = sky_post.winter.NORTH_LEAP
+        let is_off = me.center.z < start.y + 0.5 && (me.center.x - start.x).abs() < 3.5
+        return if is_off { .Some(engine.input.Intent { run: math.Vec2.new(0.0, -1.0), jump_held }) } else { .None }
+    }
+    let .Some(gap) = sky_post.winter.gap_between(me, you) else { return .None }
+    if me.center.x < gap.lip - 0.9 { return .None }
+    .Some(engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2), jump_held })
 }
 
 // The companion.
@@ -186,22 +181,16 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     let you = world.crew.bodies[1 - seat]
     match world.winter.skating.whirl {
         .None => ()
-        .Turning(turn) => {
-            // At the crossroads the person chooses, by jumping off.
-            let is_theirs = turn.rink == sky_post.winter.CROSSROADS && turn.seconds < LONGEST_TURN
-            return .Some(spin(world, seat, turn.rink, turn.anchor == seat, if is_theirs { .None } else { .Some(0) }))
-        }
+        // When to let go is always for the person to say: planted by letting go, going round by jumping off.
+        .Turning(turn) => return .Some(spin(world, seat, turn.rink, turn.anchor == seat, .None))
         .Flying(_) => return .Some(IDLE)
     }
     if leap(world, seat) is .Some(leaping) { return .Some(leaping) }
     if !me.grounded { return .None }
-    let is_with_them = sky_post.winter.rink_of(you) is .Some(rink) && sky_post.winter.rink_of(me) == .Some(rink) && you.grounded
-    if is_with_them && sky_post.winter.rink_of(you) is .Some(rink) {
-        let is_on_ice = you.center.x > sky_post.winter.RINKS[rink].ice.min.x
-        if !is_on_ice { return .None }
+    if sky_post.winter.shared_rink(world) is .Some(rink) && you.grounded {
         return .Some(spin(world, seat, rink, !human.brace_held, .Some(0)))
     }
-    if is_at_ball(world, you) && feet(me) > HIGH - 0.4 {
+    if is_at_ball(world, you) && sky_post.winter.is_on_track(world, me) {
         let ball = world.winter.ball
         let goal = next_for(world)
         let way = math.Vec2.new(goal.x - ball.center.x, goal.y - ball.center.z)
@@ -218,17 +207,10 @@ pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.W
     let holds = world.crew.carriers[1 - seat].bracing
     let fire = sky_post.winter.BRAZIER
     if you.center.distance(math.Vec3.new(fire.x, FAR + HALF, 0.0)) < 2.6 { return .Some(.At(fire.x - 1.0, if you.center.z > 0.0 { -0.7 } else { 0.9 })) }
-    if sky_post.winter.is_on_islet(me) || sky_post.winter.is_on_islet(you) { return .Some(.At(HOME.x + 1.6, HOME.y)) }
-    // One is up, the other still below the wall.
-    let am_below = sky_post.winter.rink_of(me) == .Some(1) && feet(me) < 1.0
-    if am_below && you.grounded && feet(you) > HIGH - 0.4 { return .Some(.At(45.2, you.center.z.clamp(-3.0, 3.0))) }
-    let are_below = you.center.x > 33.0 && you.center.x < 47.0 && feet(you) < HIGH - 2.0
-    if are_below && feet(me) > HIGH - 0.4 {
-        let edge = math.Vec2.new(47.1, you.center.z.clamp(-3.0, 3.0))
-        if you.center.x < 43.0 { return .Some(.At(edge.x, edge.y)) }
-        let is_placed = (me.center.x - edge.x).abs() < 0.5
-        return .Some(if is_placed || world.crew.carriers[seat].bracing { .Reel } else { .At(edge.x, edge.y) })
-    }
+    if sky_post.winter.islet_of(me) is .Some(islet) { return .Some(.At(islet.home.x + 1.2, islet.home.y)) }
+    if sky_post.winter.islet_of(you) is .Some(islet) { return .Some(if islet.stamp == 0 { .At(islet.home.x + 1.6, islet.home.y) } else { .At(313.0, 0.4) }) }
+    if up_wall(world, seat) is .Some(wish) { return .Some(wish) }
+    if up_north(world, seat, human) is .Some(wish) { return .Some(wish) }
     if sky_post.winter.gap_between(me, you) is .Some(gap) && you.grounded { return .Some(if holds { .Leap } else { .At(gap.lip - 1.6, 0.4) }) }
     if sky_post.winter.gap_between(you, me) is .Some(gap) {
         if world.crew.carriers[1 - seat].hanging { return .Some(.Reel) }
@@ -236,10 +218,76 @@ pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.W
         let is_placed = me.center.x < gap.bank + 3.6
         return .Some(if is_placed && is_coming { .Brace } else { .At(gap.bank + 1.8, 0.0) })
     }
+    if you.grounded && over_stone(world, me, you) is .Some(wish) { return .Some(wish) }
+    if you.grounded && at_gate(companion, world) is .Some(wish) { return .Some(wish) }
     // The ice will not wait.
-    let is_on_bridge = you.center.x > 147.0 && you.center.x < 177.0
+    let is_on_bridge = you.center.x > 269.6 && you.center.x < 281.6
     if is_on_bridge && you.grounded { return .Some(.Beside(1.2)) }
     .None
+}
+
+/// The other has crossed a gap on the stone in it, which lies to one side of the way.
+priv fn over_stone(world: sky_post.world.World, me: engine.physics.Body, you: engine.physics.Body) -> Option<sky_post.companion.Wish> {
+    for n in 0..sky_post.winter.TRACKS.len() {
+        let track = sky_post.winter.TRACKS[n]
+        let is_between = me.center.x > track.edge - 4.0 && me.center.x < track.rest.x - 0.6 && you.center.x > track.rest.x - 1.0
+        if is_between && sky_post.winter.is_set(world, n) { return .Some(.At(track.rest.x, track.rest.z)) }
+    }
+    .None
+}
+
+/// One is up the first wall, the other still below it.
+priv fn up_wall(world: sky_post.world.World, seat: u64) -> Option<sky_post.companion.Wish> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let foot = sky_post.winter.RINKS[sky_post.winter.WALL].wall
+    let am_below = sky_post.winter.rink_of(me) == .Some(sky_post.winter.WALL) && feet(me) < 1.0
+    if am_below && you.grounded && feet(you) > HIGH - 0.4 { return .Some(.At(foot - 0.8, you.center.z.clamp(-3.0, 3.0))) }
+    let are_below = you.center.x > foot - 13.0 && you.center.x < foot + 1.0 && feet(you) < HIGH - 2.0
+    if !are_below || feet(me) < HIGH - 0.4 { return .None }
+    let edge = math.Vec2.new(foot + 1.1, you.center.z.clamp(-3.0, 3.0))
+    let is_placed = (me.center.x - edge.x).abs() < 0.5 || world.crew.carriers[seat].bracing
+    .Some(if you.center.x > foot - 3.0 && is_placed { .Reel } else { .At(edge.x, edge.y) })
+}
+
+/// One has the high road at the fork, the other is still on the ice.
+priv fn up_north(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let start = sky_post.winter.NORTH_LEAP
+    if sky_post.winter.is_below_north(me, you) { return .Some(.At(start.x, start.y)) }
+    if !sky_post.winter.is_below_north(you, me) { return .None }
+    if world.crew.carriers[1 - seat].hanging { return .Some(.Reel) }
+    let brink = sky_post.winter.NORTH_BRINK
+    let is_coming = !you.grounded || you.center.z < start.y + 2.0 && human.run.y < 0.0
+    let is_placed = math.Vec2.new(me.center.x - brink.x, me.center.z - brink.y).length() < 1.2
+    .Some(if is_placed && is_coming { .Brace } else { .At(brink.x, brink.y) })
+}
+
+/// The gate wants one of them on the rock and the other at the end of the rope. The person goes where
+/// they like, and the companion takes the other place.
+priv fn at_gate(companion: sky_post.companion.Companion, world: sky_post.world.World) -> Option<sky_post.companion.Wish> {
+    let me = world.crew.bodies[companion.seat]
+    let you = world.crew.bodies[1 - companion.seat]
+    let rock = sky_post.winter.ANCHORAGE
+    let are_here = you.center.x > rock.min.x && you.center.x < rock.max.x + 22.0 && me.center.x > rock.min.x - 1.0 && me.center.x < 297.4
+    if !are_here { return .None }
+    // Off to the niche they go alone, for the lantern hangs between the two.
+    if you.center.z < rock.min.z - 0.2 { return .Some(.At(284.6, -2.0)) }
+    let is_open = world.winter.ice[sky_post.winter.GATE].is_gone()
+    let is_out = me.center.x > rock.max.x + 0.4
+    if is_open {
+        if is_out { return .Some(.At(299.6, 0.6)) }
+        // Whoever tugs at the rope wants them to come, floes or no floes.
+        let is_pulled = me.center.x > rock.max.x - 0.8
+        let may_run = you.center.x > 295.0 && (is_pulled || sky_post.winter.is_bridge_sound(world))
+        if may_run { return .Some(.At(299.6, 0.6)) }
+        return if you.center.x > rock.max.x { .Some(.At(rock.max.x - 0.9, 0.4)) } else { .None }
+    }
+    if you.center.x > rock.max.x - 0.2 { return .Some(.At(sky_post.winter.STAY, 0.4)) }
+    let is_sent = you.center.x > rock.max.x - 3.0 && (companion.idle > PATIENCE || world.crew.carriers[1 - companion.seat].bracing)
+    if is_sent || is_out && you.center.x > rock.max.x - 3.0 { return .Some(.At(sky_post.winter.REACH, 0.0)) }
+    .Some(.At(you.center.x.min(rock.max.x - 1.4) - 1.1, 0.4))
 }
 
 /// Whether only the rope of the one who went ahead can bring it along.
@@ -247,6 +295,6 @@ pub fn is_waiting(world: sky_post.world.World, seat: u64) -> bool {
     let me = world.crew.bodies[seat]
     let you = world.crew.bodies[1 - seat]
     if !you.grounded || world.crew.carriers[1 - seat].bracing { return false }
-    let is_below = sky_post.winter.rink_of(me) == .Some(1) && feet(me) < 1.0 && feet(you) > HIGH - 0.4
-    is_below || sky_post.winter.gap_between(me, you).is_some()
+    let is_below = sky_post.winter.rink_of(me) == .Some(sky_post.winter.WALL) && feet(me) < 1.0 && feet(you) > HIGH - 0.4
+    is_below || sky_post.winter.is_below_north(me, you) || sky_post.winter.gap_between(me, you).is_some()
 }

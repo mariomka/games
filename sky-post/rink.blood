@@ -1,8 +1,9 @@
 /// Ice, and the one trick on it: whoever plants their feet swings the partner round on the rope, and
 /// lets go to launch them. Pure.
 ///
-/// The turn is steered instead of left to the rope, so it is always the same circle, and a release
-/// that comes a little early or late still flies to the landing place. A bad one only slides.
+/// The turn is steered instead of left to the rope, so it is always the same circle. It goes on until
+/// one of the two lets go: nothing here ever does it for them. A release flies at once, to the landing
+/// place it points at. One that points at none slides off that way.
 namespace sky_post.rink
 
 /// The circle the partner ends up on, in metres and metres per second.
@@ -14,7 +15,7 @@ pub const TOP_SPEED: f32 = 11.5
 /// Fast enough to be launched. The picture and the sounds say so.
 pub const READY_SPEED: f32 = 7.5
 const START_SPEED: f32 = 3.0
-/// Below this a turn has died down.
+/// Below this a turn has died down, unless it has been fast. Then it goes on.
 const LAZY_SPEED: f32 = 1.2
 /// Speed gained each second by running, and lost by not running.
 const GAIN: f32 = 5.5
@@ -27,11 +28,9 @@ const LIFT: f32 = 0.9
 const PLANTED_SECONDS: f32 = 0.12
 const NEAREST: f32 = 1.1
 const FURTHEST: f32 = 8.2
-/// A release this many radians before the right moment waits for it, and one this many after still counts.
-const EARLY: f32 = 2.6
-const LATE: f32 = 1.2
-/// From here on a launch goes at once.
-const DUE: f32 = 0.12
+/// A landing place lights up this many radians before the way round points at it, until this many after.
+const EARLY: f32 = 1.0
+const LATE: f32 = 0.7
 /// Fingers that slip off for less than this do not end a turn that is still slow.
 const FUMBLE_SECONDS: f32 = 0.25
 /// Slides away at this speed after a release at the wrong moment.
@@ -54,6 +53,10 @@ pub struct Rink {
     pub side: Option<math.Vec3> = .None
     /// Where a wall rises behind it, so that a turn beside it keeps clear.
     pub wall: f32 = 1.0e9
+    /// Speed gained each second by running.
+    pub gain: f32 = GAIN
+    /// From this speed on they can fly to `side`, and not before.
+    pub far_speed: Option<f32> = .None
 }
 
 /// The landing places of a patch, by number.
@@ -69,8 +72,8 @@ pub struct Turn {
     pub speed: f32
     pub radius: f32
     pub angle: f32
-    /// Let go, and waits for the right moment to fly to this place.
-    pub bound: Option<u64> = .None
+    /// Fast enough at some point, so it does not die down any more.
+    has_been_fast: bool = false
     pub seconds: f32 = 0.0
     /// How long a hand has been off while still too slow to fly.
     fumbled: f32 = 0.0
@@ -179,19 +182,19 @@ priv fn Skating.turn(mut skating: Skating, mut crew: sky_post.crew.Crew, mut int
     let is_fumble = turn.fumbled < FUMBLE_SECONDS
     if wants_down && !is_fumble { return skating.stop(mut crew, i, 0.0) }
     let is_running = intents[i].run != math.Vec2.ZERO
-    turn.speed = if is_running || turn.bound.is_some() { (turn.speed + GAIN * dt).min(TOP_SPEED) } else { turn.speed - LOSS * dt }
+    let least = if turn.has_been_fast { READY_SPEED } else { 0.0 }
+    turn.speed = if is_running { (turn.speed + rinks[turn.rink].gain * dt).min(TOP_SPEED) } else { (turn.speed - LOSS * dt).max(least) }
     let center = crew.bodies[i].center
     let is_fast = turn.speed >= READY_SPEED
+    turn.has_been_fast = turn.has_been_fast || is_fast
     let is_let_go = lets_go && (is_fast || !is_fumble)
-    if is_let_go && turn.bound.is_none() {
-        turn.bound = if is_fast { turn.nearest(center, rinks[turn.rink]) } else { .None }
-        if turn.bound.is_none() {
-            skating.slips += 1
-            return skating.stop(mut crew, i, SLIP_SPEED)
+    if is_let_go {
+        let aimed: Option<u64> = if is_fast { turn.nearest(center, rinks[turn.rink]) } else { .None }
+        if aimed is .Some(n) {
+            if rinks[turn.rink].place(n) is .Some(place) { return skating.launch(mut crew, i, place) }
         }
-    }
-    if turn.bound is .Some(n) && rinks[turn.rink].place(n) is .Some(place) && turn.to_go(center, place) <= DUE {
-        return skating.launch(mut crew, i, place)
+        skating.slips += 1
+        return skating.stop(mut crew, i, SLIP_SPEED)
     }
     if turn.speed < LAZY_SPEED { return skating.stop(mut crew, i, 0.0) }
 
@@ -222,6 +225,8 @@ priv fn Turn.nearest(turn: Turn, center: math.Vec3, rink: Rink) -> Option<u64> {
     let least = std.f32.PI
     for n in 0..PLACES {
         let .Some(place) = rink.place(n) else { continue }
+        let is_out_of_reach = n == 1 && rink.far_speed is .Some(speed) && turn.speed < speed
+        if is_out_of_reach { continue }
         let left = turn.to_go(center, place)
         let is_near = left > -LATE && left < EARLY && left.abs() < least
         if !is_near { continue }
@@ -243,8 +248,12 @@ pub fn Skating.moment(skating: Skating, crew: sky_post.crew.Crew, rinks: [Rink],
 pub fn Skating.aim(skating: Skating, crew: sky_post.crew.Crew, rinks: [Rink]) -> Option<u64> {
     let .Turning(turn) = skating.whirl else { return .None }
     if turn.speed < READY_SPEED { return .None }
-    if turn.bound.is_some() { return turn.bound }
     turn.nearest(crew.bodies[1 - turn.anchor].center, rinks[turn.rink])
+}
+
+/// Ends whatever goes on, because the ice is no longer there.
+pub fn Skating.drop(mut skating: Skating, mut crew: sky_post.crew.Crew) {
+    if skating.whirl is .Turning(turn) { skating.stop(mut crew, 1 - turn.anchor, 0.0) }
 }
 
 priv fn Skating.stop(mut skating: Skating, mut crew: sky_post.crew.Crew, i: u64, speed: f32) {
