@@ -21,7 +21,7 @@ priv fn held(mut world: sky_post.world.World, intents: [engine.input.Intent; 2],
 
 /// Whether both get over the first gap when they jump together and one pulls at this point, if at all.
 priv fn crosses(pulls_after: Option<f32>, apart: f32) -> bool {
-    let rock = ROCKS[1]
+    let rock = STOPS[1].ground
     let world = standing(v(rock.to - 0.6, rock.top, 0.0), v(rock.to - 0.6 - apart, rock.top, 0.0))
     held(mut world, [NOBODY, NOBODY], 0.3)
     for n in 0..600u64 {
@@ -44,7 +44,7 @@ test "the first gap takes a pull near the top, with some rope between them" {
 }
 
 test "one pull is all a flight gives" {
-    let rock = ROCKS[1]
+    let rock = STOPS[1].ground
     let world = standing(v(rock.to - 0.6, rock.top, 0.0), v(rock.to - 4.0, rock.top, 0.0))
     held(mut world, [NOBODY, NOBODY], 0.2)
     held(mut world, [LEAPS, LEAPS], 0.9)
@@ -56,7 +56,7 @@ test "one pull is all a flight gives" {
 }
 
 test "a pull from a partner who is not planted takes them off their rock" {
-    let rock = ROCKS[1]
+    let rock = STOPS[1].ground
     for is_planted in [true, false] {
         let world = standing(v(rock.to - 0.6, rock.top, 0.0), v(rock.to - 3.0, rock.top, 0.0))
         let other = if is_planted { PLANTS } else { NOBODY }
@@ -69,8 +69,8 @@ test "a pull from a partner who is not planted takes them off their rock" {
 }
 
 test "whoever is planted hauls the one who floats to their feet" {
-    let near = ROCKS[5]
-    let far = ROCKS[6]
+    let near = STOPS[20].ground
+    let far = STOPS[21].ground
     let world = standing(v(near.to - 0.8, near.top, 0.0), v(far.from + 1.6, far.top, 0.0))
     held(mut world, [NOBODY, PLANTS], 0.2)
     held(mut world, [LEAPS, PLANTS], 0.6)
@@ -92,16 +92,89 @@ test "the parcel is heavy on the ground, light in the air, and goes to whoever p
     assert world.moon.holder == .Some(1)
 }
 
+/// Flies from the first rock of the quarry and pulls when the one in front is this far from the hook.
+priv fn swung(before: f32, partner: engine.input.Intent) -> sky_post.world.World {
+    let edge = STOPS[5].ground.to
+    let is_flying = partner == LEAPS
+    let world = standing(v(edge - 0.6, STOPS[5].ground.top, 0.0), v(edge - 2.0, STOPS[5].ground.top, 0.0))
+    held(mut world, [NOBODY, if is_flying { NOBODY } else { partner }], 0.2)
+    held(mut world, [LEAPS, partner], 0.8)
+    while world.crew.bodies[0].center.x < HOOKS[0].x - before { world.step([RUNS, if is_flying { RUNS } else { partner }]) }
+    world.step([TUGS, if is_flying { RUNS } else { partner }])
+    world
+}
+
+test "a hook swings those who pull before it on, and those who pull after it back" {
+    let on = swung(3.0, LEAPS)
+    for body in on.crew.bodies { assert body.velocity.x > 7.0 && body.velocity.y > 5.0 }
+    let back = standing(HOOKS[0].add(v(2.0, -3.0, 0.0)), HOOKS[0].sub(v(2.0, 3.0, 0.0)))
+    held(mut back, [NOBODY, NOBODY], 0.2)
+    back.step([TUGS, NOBODY])
+    assert back.crew.bodies[0].velocity.x < -7.0 && back.crew.bodies[1].velocity.x > 7.0
+}
+
+test "each hook swings a flight once" {
+    let world = swung(3.0, LEAPS)
+    held(mut world, [RUNS, RUNS], 0.1)
+    let speed = world.crew.bodies[0].velocity.y
+    world.step([TUGS, RUNS])
+    assert world.moon.pulls == 1 && world.crew.bodies[0].velocity.y < speed
+}
+
+test "a hook leaves a planted partner where they are, and takes any other off the ground" {
+    assert swung(3.0, PLANTS).crew.bodies[1].grounded
+    assert !swung(3.0, NOBODY).crew.bodies[1].grounded
+}
+
+test "a lantern somebody touches opens its flowers until it goes out" {
+    let lantern = LANTERNS[0]
+    let bed = flower(lantern.first)
+    let world = standing(lantern.at.sub(v(0.0, 1.6, 0.0)), v(bed.to + 40.0, 6.0, 0.0))
+    assert world.moon.opens_for(lantern.first) == 0.0
+    world.step([NOBODY, NOBODY])
+    assert world.moon.opens_for(lantern.first) > BURN_SECONDS - 1.0
+    world.crew.place(0, v(bed.from + 3.0, bed.top + 0.87, 0.9))
+    world.crew.place(1, v(bed.from + 2.0, bed.top + 0.87, -0.9))
+    held(mut world, [NOBODY, NOBODY], BURN_SECONDS - 1.0)
+    assert world.crew.bodies[0].grounded && world.falls == 0
+    held(mut world, [NOBODY, NOBODY], 4.0)
+    assert world.falls > 0
+}
+
+test "nobody reaches the first lantern with a jump alone" {
+    let lantern = LANTERNS[0]
+    let world = standing(v(lantern.at.x, STOPS[10].ground.top, 0.0), v(lantern.at.x - 3.0, STOPS[10].ground.top, 0.0))
+    held(mut world, [NOBODY, NOBODY], 0.2)
+    held(mut world, [engine.input.Intent { jump_held: true }, NOBODY], 2.0)
+    assert world.moon.lanterns[0] == 0.0
+}
+
+/// Somebody steps on the high end while the other stands on the low one.
+priv fn mounted(has_parcel: bool) -> sky_post.world.World {
+    let seesaw = SEESAWS[0]
+    let world = standing(v(seesaw.heavy, seesaw.top + SEESAW_RISE + 0.4, -0.9), v(seesaw.light, seesaw.top, 0.9))
+    world.moon.holder = .Some(if has_parcel { 0 } else { 1 })
+    held(mut world, [NOBODY, NOBODY], 1.6)
+    world
+}
+
+test "only the parcel tips a seesaw, and whoever stands on the low end flies over the wall" {
+    let flown = mounted(true)
+    assert flown.crew.bodies[1].center.y > SEESAWS[0].top + 8.0
+    let still = mounted(false)
+    assert still.crew.bodies[1].grounded && still.moon.tipped[0] == 0.0
+}
+
 test "a fall takes both back, so nobody skips a gap that way" {
-    let world = standing(v(ROCKS[2].from + 1.0, ROCKS[2].top, 0.0), v(ROCKS[1].to + 2.0, -2.0, 0.0))
+    let world = standing(v(STOPS[2].ground.from + 1.0, STOPS[2].ground.top, 0.0), v(STOPS[1].ground.to + 2.0, -2.0, 0.0))
     world.checkpoint = 1
     held(mut world, [NOBODY, NOBODY], 4.0)
     assert world.falls == 1
-    for body in world.crew.bodies { assert body.center.x < ROCKS[1].to }
+    for body in world.crew.bodies { assert body.center.x < STOPS[1].ground.to }
 }
 
 test "a crust breaks under them, and is back for the next try" {
-    let crust = CRUSTS[0]
+    let crust = crust(0)
     let world = standing(v(crust.from + 4.0, crust.top, 0.0), v(crust.from + 2.0, crust.top, 0.0))
     held(mut world, [NOBODY, NOBODY], CRUST_SECONDS - 0.3)
     assert world.crew.bodies[0].grounded && world.falls == 0
@@ -113,7 +186,7 @@ test "a crust breaks under them, and is back for the next try" {
 
 test "the companion never pulls, and jumps along with whoever jumps" {
     for seat in [0u64, 1] {
-        let rock = ROCKS[1]
+        let rock = STOPS[1].ground
         let world = standing(v(rock.to - 0.6, rock.top, 0.0), v(rock.to - 2.0, rock.top, 0.0))
         let companion = sky_post.companion.Companion { seat: 1 - seat }
         if seat == 1 { world = standing(v(rock.to - 2.0, rock.top, 0.0), v(rock.to - 0.6, rock.top, 0.0)) }
@@ -134,7 +207,7 @@ test "scripted people of every kind arrive, and clumsy ones fall" {
     let clumsy_falls: u64 = 0
     for hero in [Option<u64>.None, .Some(0), .Some(1)] {
         for manner in sky_post.moon_sweep.MANNERS {
-            let one = sky_post.moon_sweep.played([manner, manner], hero, 3, 0, 600.0)
+            let one = sky_post.moon_sweep.played([manner, manner], hero, 3, 0, 1500.0)
             assert one.has_finished
             // Nobody is ever moved further in a step than the fastest flight goes.
             assert one.jolt < 0.25
@@ -146,14 +219,14 @@ test "scripted people of every kind arrive, and clumsy ones fall" {
 }
 
 test "from every checkpoint they get on, two or alone" {
-    for from in 0..route().checkpoints.len() { for hero in [Option<u64>.None, .Some(0), .Some(1)] { assert sky_post.moon_sweep.played([.Normal, .Normal], hero, 1, from, 120.0).has_finished } }
+    for from in 0..route().checkpoints.len() { for hero in [Option<u64>.None, .Some(0), .Some(1)] { assert sky_post.moon_sweep.played_to([.Normal, .Normal], hero, 1, from, from + 2, 60.0).has_finished } }
 }
 
 /// As wide as a key looks beside letters.
 const KEYS: str = "··············"
 
 test "every piece of advice fits beside the action" {
-    for hint in [Hint.Tug, .TugHigh, .Haul, .Parcel, .Pass, .Crust] {
+    for hint in [Hint.Tug, .TugHigh, .Haul, .Sling, .Lantern, .Seesaw, .Flower, .Parcel, .Pass, .Crust] {
         for text in [hint.text(KEYS, KEYS, KEYS), hint.solo_text(KEYS, KEYS, KEYS, "Olmo")] {
             let wide: u64 = 0
             for _ in text.chars() { wide += 1 }

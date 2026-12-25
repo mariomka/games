@@ -4,6 +4,8 @@ namespace sky_post.pages
 const AMBER: [f32; 3] = [1.0, 0.84, 0.42]
 /// Stamps on the album page: two rows.
 const ALBUM_COLUMNS: u64 = 5
+/// How many letters fit between the arrows of a row at full size.
+const NAME_ROOM: f32 = 21.0
 
 /// The drawn things on the pages.
 @derive(Copy)
@@ -56,6 +58,30 @@ pub struct Desk {
     pub height: f32
     /// The real height of the window.
     pub full: f32
+    /// What the mouse points at.
+    pub pointed: Option<sky_post.pointer.Target> = .None
+}
+
+/// Notes that what is drawn here can be clicked.
+priv fn mark(mut spots: Vec<sky_post.pointer.Spot>, target: sky_post.pointer.Target, rect: [f32; 4]) { spots.push(sky_post.pointer.Spot { target, rect }) }
+
+priv fn paper_rect(rect: [f32; 4]) -> simd<f32, 4> { engine.text.rgba(rect[0], rect[1], rect[2], rect[3]) }
+
+/// Something to click that is not a row. It lights up under the mouse.
+pub fn button(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, target: sky_post.pointer.Target, text: str, rect: [f32; 4], size: f32, desk: Desk) {
+    let is_pointed = desk.pointed == .Some(target)
+    let style = engine.text.Style {
+        size, color: sky_post.words.ink(1.0), panel: if is_pointed { amber() } else { sky_post.words.cream(0.95) }, border: sky_post.words.ink(1.0),
+        shape: engine.text.rgba(size * 0.83, size * 0.12, size * 0.226, 0.0), face: engine.text.HEAVY,
+    }
+    page.write(text, paper_rect(rect), style)
+    mark(mut spots, target, rect)
+}
+
+/// Back from the pages without rows, in the corner all of them leave free.
+priv fn way_back(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, desk: Desk) {
+    let height = desk.height
+    button(mut page, mut spots, .Back, "‹  Volver", [height * 0.035, height * 0.040, height * 0.185, height * 0.062], height * 0.030, desk)
 }
 
 /// How much the world dims behind each place.
@@ -67,37 +93,47 @@ pub fn dim(place: sky_post.menu.Place) -> f32 {
     }
 }
 
-pub fn draw(mut page: engine.text.Page, menu: sky_post.menu.Menu, map: sky_post.maps.Map, found: sky_post.save.Progress, shelf: [sky_post.save.Progress; 8], desk: Desk) {
+pub fn draw(mut page: engine.text.Page, menu: sky_post.menu.Menu, map: sky_post.maps.Map, found: sky_post.save.Progress, shelf: [sky_post.save.Progress; 8], desk: Desk, mut spots: Vec<sky_post.pointer.Spot>) {
     match menu.place {
         .Closed => ()
         .Title => {
             name(mut page, desk)
-            list(mut page, menu, desk, 0.455)
+            list(mut page, mut spots, menu, desk, 0.455)
         }
         .Pause => {
             heading(mut page, "Pausa", desk)
-            list(mut page, menu, desk, 0.36)
+            list(mut page, mut spots, menu, desk, 0.36)
         }
         .Options => {
             heading(mut page, "Opciones", desk)
-            list(mut page, menu, desk, 0.40)
+            list(mut page, mut spots, menu, desk, 0.40)
         }
         .Solo => {
             heading(mut page, "Jugar solo", desk)
-            list(mut page, menu, desk, 0.40)
+            list(mut page, mut spots, menu, desk, 0.40)
         }
         .Maps => {
             heading(mut page, "Mapas", desk)
-            chapters(mut page, menu.map, shelf, desk)
-            list(mut page, menu, desk, 0.50)
+            chapters(mut page, mut spots, menu.map, shelf, desk)
+            list(mut page, mut spots, menu, desk, 0.50)
         }
         .Keepsakes => {
             heading(mut page, "Recuerdos", desk)
-            list(mut page, menu, desk, 0.40)
+            list(mut page, mut spots, menu, desk, 0.40)
         }
-        .Controls => controls(mut page, desk)
-        .Letters => letters(mut page, sky_post.maps.route(map), menu.letter, found, desk)
-        .Album => album(mut page, sky_post.maps.route(map), found, desk)
+        .Controls => {
+            controls(mut page, desk)
+            way_back(mut page, mut spots, desk)
+        }
+        .Letters => {
+            letters(mut page, sky_post.maps.route(map), menu.letter, found, desk)
+            if menu.letters > 1 { beside_letters(mut page, mut spots, desk) }
+            way_back(mut page, mut spots, desk)
+        }
+        .Album => {
+            album(mut page, sky_post.maps.route(map), found, desk)
+            way_back(mut page, mut spots, desk)
+        }
     }
     help(mut page, menu.place, desk)
 }
@@ -129,7 +165,7 @@ priv fn heading(mut page: engine.text.Page, text: str, desk: Desk) {
 }
 
 /// The rows of a menu, the chosen one on a strip of paper. `top` is a part of the height.
-priv fn list(mut page: engine.text.Page, menu: sky_post.menu.Menu, desk: Desk, top: f32) {
+priv fn list(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, menu: sky_post.menu.Menu, desk: Desk, top: f32) {
     let height = desk.height
     let items = menu.items()
     // A tall window has room above the carriers on the title.
@@ -154,6 +190,7 @@ priv fn list(mut page: engine.text.Page, menu: sky_post.menu.Menu, desk: Desk, t
     for n in 0..items.len() {
         let down = spare * 0.5 + height * (top + n.to_f32() * pitch)
         let is_chosen = n == menu.row
+        mark(mut spots, .Row(n), [left, down, wide, height * pitch])
         if is_chosen {
             let strip = engine.text.Style {
                 size: height * 0.02, color: sky_post.words.ink(1.0), panel: sky_post.words.cream(1.0), border: sky_post.words.ink(1.0),
@@ -171,48 +208,68 @@ priv fn list(mut page: engine.text.Page, menu: sky_post.menu.Menu, desk: Desk, t
             .Effects => .Some(menu.settings.effects)
             _ => .None
         }
-        if items[n] == .Map {
-            let row = engine.text.Style { align: engine.text.LEFT, size: height * 0.028, ..style }
-            page.write("‹  ${sky_post.maps.title(sky_post.maps.ALL[menu.map])}  ›", engine.text.rgba(left + height * 0.205, down + height * 0.006, wide - height * 0.21, height * 0.050), row)
+        let choice: Option<str> = match items[n] {
+            .Map => .Some(sky_post.maps.title(sky_post.maps.ALL[menu.map]))
+            .Tale => .Some(sky_post.tale.title(sky_post.tale.TALES[menu.tale]))
+            .From => .Some(place_name(menu))
+            _ => .None
         }
-        if items[n] == .Tale {
-            let row = engine.text.Style { align: engine.text.LEFT, size: height * 0.028, ..style }
-            page.write("‹  ${sky_post.tale.title(sky_post.tale.TALES[menu.tale])}  ›", engine.text.rgba(left + height * 0.205, down + height * 0.006, wide - height * 0.21, height * 0.050), row)
-        }
-        if items[n] == .From {
-            let row = engine.text.Style { align: engine.text.LEFT, size: height * 0.028, ..style }
-            page.write("‹  ${place_name(menu)}  ›", engine.text.rgba(left + height * 0.205, down + height * 0.006, wide - height * 0.21, height * 0.050), row)
+        if choice is .Some(name) {
+            // The arrows stand still while the words between them change.
+            let first = left + height * 0.213
+            let last = left + wide - height * 0.040
+            let arrow = height * 0.034
+            for side in [(first, "‹", sky_post.pointer.Target.Before(n)), (last, "›", sky_post.pointer.Target.After(n))] {
+                let is_pointed = desk.pointed == .Some(side.2)
+                let look = engine.text.Style { size: height * if is_pointed { 0.046 } else { 0.034 }, ..style }
+                page.write(side.1, engine.text.rgba(side.0, down + height * 0.002, arrow, height * 0.052 * tight), look)
+                mark(mut spots, side.2, [side.0, down, arrow, height * pitch])
+            }
+            // The longest names shrink to fit between them.
+            let shrunk = (NAME_ROOM / name.len().to_f32()).min(1.0)
+            page.write(name, engine.text.rgba(first + arrow, down + height * 0.006, last - first - arrow, height * 0.050), engine.text.Style { size: height * 0.0265 * shrunk, ..style })
         }
         if items[n] == .Meter {
             let row = engine.text.Style { size: height * 0.028, ..style }
             page.write(if menu.settings.meter { "Sí  ●" } else { "No  ○" }, engine.text.rgba(left + height * 0.40, down + height * 0.006, wide - height * 0.41, height * 0.050), row)
         }
         if volume is .Some(level) {
-            let row = engine.text.Style { align: engine.text.LEFT, size: height * 0.028, ..style }
-            page.write(dots(level), engine.text.rgba(left + height * 0.225, down + height * 0.006, wide - height * 0.23, height * 0.050), row)
+            let row = engine.text.Style { size: height * 0.028, ..style }
+            let first = left + height * 0.225
+            let step = height * 0.029
+            for d in 0..sky_post.menu.LOUDEST { page.write(if d < level { "●" } else { "○" }, engine.text.rgba(first + d.to_f32() * step, down + height * 0.006, step, height * 0.050), row) }
+            // One step wider on the left, for silence.
+            mark(mut spots, .Level(n), [first - step, down, step * (sky_post.menu.LOUDEST + 1).to_f32(), height * pitch])
         }
     }
 }
 
 /// The maps on the page of the chosen one, with what was found on each.
-priv fn chapters(mut page: engine.text.Page, chosen: u64, shelf: [sky_post.save.Progress; 8], desk: Desk) {
+priv fn chapters(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, chosen: u64, shelf: [sky_post.save.Progress; 8], desk: Desk) {
     let height = desk.height
     let wide = height * 0.36
     let tall = height * 0.175
     let gap = height * 0.022
     let left = (desk.width - wide * 4.0 - gap * 3.0) * 0.5
     let top = (desk.full - height) * 0.5 + height * 0.265
-    let first = chosen / sky_post.maps.PER_PAGE * sky_post.maps.PER_PAGE
-    for n in first..std.num.min(first + sky_post.maps.PER_PAGE, sky_post.maps.ALL.len()) {
+    let first = sky_post.maps.first_beside(chosen)
+    let end = std.num.min(first + sky_post.maps.PER_PAGE, sky_post.maps.ALL.len())
+    let arrow = height * 0.050
+    let beside = [top + tall * 0.24, arrow, tall * 0.52]
+    if first > 0 { button(mut page, mut spots, .MapsBefore, "‹", [left - height * 0.013 - arrow, beside[0], beside[1], beside[2]], height * 0.046, desk) }
+    if end < sky_post.maps.ALL.len() { button(mut page, mut spots, .MapsAfter, "›", [desk.width - left + height * 0.013, beside[0], beside[1], beside[2]], height * 0.046, desk) }
+    for n in first..end {
         let is_chosen = n == chosen
+        let is_pointed = desk.pointed == .Some(.Map(n))
         let across = left + (n - first).to_f32() * (wide + gap)
         let route = sky_post.maps.route(sky_post.maps.ALL[n])
         let paper = engine.text.Style {
-            size: height * 0.02, color: sky_post.words.ink(1.0), border: if is_chosen { sky_post.words.ink(1.0) } else { sky_post.words.cream(0.92) },
+            size: height * 0.02, color: sky_post.words.ink(1.0), border: if is_chosen { sky_post.words.ink(1.0) } else if is_pointed { amber() } else { sky_post.words.cream(0.92) },
             panel: if is_chosen { sky_post.words.cream(1.0) } else { engine.text.rgba(0.10, 0.14, 0.30, 0.80) },
-            shape: engine.text.rgba(height * 0.022, height * 0.0036, height * 0.007, 0.0),
+            shape: engine.text.rgba(height * 0.022, height * if is_pointed { 0.0060 } else { 0.0036 }, height * 0.007, 0.0),
         }
         page.write(" ", engine.text.rgba(across, top, wide, tall), paper)
+        mark(mut spots, .Map(n), [across, top, wide, tall])
         let ink = if is_chosen { sky_post.words.ink(1.0) } else { sky_post.words.cream(1.0) }
         let big = engine.text.Style { face: engine.text.HEAVY, ..engine.text.plain(height * 0.029, ink) }
         page.write("${n + 1}. ${sky_post.maps.title(sky_post.maps.ALL[n])}", engine.text.rgba(across, top + height * 0.018, wide, height * 0.048), big)
@@ -288,12 +345,6 @@ priv fn label(item: sky_post.menu.Item, menu: sky_post.menu.Menu) -> str {
         .Meter => "Mostrar FPS"
         .Back => "Volver"
     }
-}
-
-priv fn dots(volume: u64) -> str {
-    let text = ""
-    for n in 0..sky_post.menu.LOUDEST { text.push(if n < volume { "●" } else { "○" }) }
-    text
 }
 
 /// Which buttons work here, at the bottom.
@@ -382,6 +433,17 @@ priv fn letters(mut page: engine.text.Page, route: sky_post.maps.Route, letter: 
     let text = if is_found { sky_post.maps.letter(route.map, letter) } else { "\n\nEsta carta sigue perdida.\n\nSe le perdió la pista en\n«$area»." }
     let card = sky_post.words.Card { letter: desk.art.letter, stamp: if is_found { desk.art.stamps[chapter][sky_post.prints.corner(route.map, letter)] } else { 0 }, note: "Carta ${letter + 1} de ${route.letters.len()}  ·  $area" }
     sky_post.words.card(mut page, card, text, place)
+}
+
+/// Both stay at the edges of the window, so they do not move from one letter to the next.
+priv fn beside_letters(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, desk: Desk) {
+    let height = desk.height
+    let wide = height * 0.060
+    let tall = height * 0.110
+    let edge = height * 0.035
+    let top = (desk.full - tall) * 0.5
+    button(mut page, mut spots, .LetterBefore, "‹", [edge, top, wide, tall], height * 0.052, desk)
+    button(mut page, mut spots, .LetterAfter, "›", [desk.width - edge - wide, top, wide, tall], height * 0.052, desk)
 }
 
 priv fn album(mut page: engine.text.Page, route: sky_post.maps.Route, found: sky_post.save.Progress, desk: Desk) {

@@ -1,0 +1,222 @@
+/// Moving under water. One wears lead boots and the other a bubble. Each has a weight of their own, the
+/// water brakes both, and the rope adds them up: planted, the boots hold the bubble. Off the ground,
+/// the lead takes both down, faster the less air is left.
+namespace sky_post.sea.swim
+
+// All in metres and seconds.
+const WATER_DRAG: f32 = 2.2
+/// How hard the bubble pulls up, empty and full.
+const LIFT_LEAST: f32 = 3.6
+const LIFT_MOST: f32 = 6.8
+const LEAD: f32 = 18.0
+const LEAD_SIDE_DRAG: f32 = 3.0
+const LEAD_RUN: f32 = 4.7
+const LEAD_ACCEL: f32 = 42.0
+/// In open water boots are no use for swimming.
+const LEAD_SWIM: f32 = 2.1
+const LEAD_SWIM_ACCEL: f32 = 7.0
+const HOP: f32 = 4.0
+const FLOAT_RUN: f32 = 4.5
+const FLOAT_ACCEL: f32 = 16.0
+/// With the boots off the ground there is nothing to push against, so a bubble cannot tow them.
+const FLOAT_LOOSE_ACCEL: f32 = 6.0
+const FLOAT_REST: f32 = 5.0
+/// A kick with both legs. It also gives back some of the rope that was taken in.
+const STROKE: f32 = 1.8
+const STROKE_SECONDS: f32 = 0.55
+pub const STROKE_AIR: f32 = 0.02
+const STROKE_ROPE: f32 = 0.8
+const REEL_SPEED: f32 = 4.5
+const REGROW_SPEED: f32 = 4.0
+/// How near the bubble may be to the boots before it drifts aside, and how hard.
+const ELBOW_ROOM: f32 = 0.85
+const ELBOW: f32 = 16.0
+/// Both have to hold on this long before they change.
+const AGREE_SECONDS: f32 = 0.07
+
+/// What the two of them wear.
+@derive(Copy)
+pub struct Gear {
+    /// Who has the boots on. The other one has the bubble.
+    pub lead: u64 = 1
+    /// Air for both, from 0 to 1.
+    pub air: f32 = 1.0
+    pub since_swap: f32 = 100.0
+    pub swaps: u64 = 0
+    agreed: f32 = 0.0
+    /// After a change someone has to let go before the next one.
+    is_spent: bool = false
+    stroke: f32 = 0.0
+}
+
+pub fn Gear.floater(gear: Gear) -> u64 { 1 - gear.lead }
+
+/// Whether someone pulls the rope in. The jump key does it too, but only while planted.
+pub fn pulls(intent: engine.input.Intent) -> bool { intent.reel_held || (intent.brace_held && intent.reels()) }
+
+/// Whether someone offers what they wear.
+pub fn offers(intent: engine.input.Intent) -> bool { intent.brace_held && !pulls(intent) }
+
+/// Boots and bubble change places along the rope once both hold on. Returns whether they just did.
+pub fn Gear.trade(mut gear: Gear, intents: [engine.input.Intent; 2], dt: f32) -> bool {
+    gear.since_swap += dt
+    let both = offers(intents[0]) && offers(intents[1])
+    if !both {
+        gear.is_spent = false
+        gear.agreed = 0.0
+        return false
+    }
+    if gear.is_spent { return false }
+    gear.agreed += dt
+    if gear.agreed < AGREE_SECONDS { return false }
+    gear.is_spent = true
+    gear.agreed = 0.0
+    gear.lead = 1 - gear.lead
+    gear.since_swap = 0.0
+    gear.swaps += 1
+    true
+}
+
+pub fn step(mut crew: sky_post.crew.Crew, mut gear: Gear, intents: [engine.input.Intent; 2], solids: [math.Aabb], dt: f32, mut moments: Vec<sky_post.crew.Moment>) {
+    let follow_dt = dt / 3.0
+    crew.rope.ease(dt)
+    crew.rope.follow(crew.bodies[0].center, crew.bodies[1].center, solids, .None, follow_dt)
+    let low = gear.lead
+    let high = gear.floater()
+    plant(mut crew, low, intents[low], mut moments)
+    crew.carriers[high].bracing = false
+    crew.bodies[high].pinned = false
+    for i in 0..2u64 {
+        crew.carriers[i].hanging = false
+        crew.carriers[i].climbing = false
+        crew.carriers[i].vault_left = 0.0
+    }
+    walk(mut crew, low, intents[low], dt, mut moments)
+    float(mut crew, mut gear, high, intents[high], dt)
+    reel(mut crew, low, intents, dt)
+    let is_walking = crew.bodies[low].grounded && crew.bodies[low].velocity.y <= 0.0
+    crew.rope.pull(mut crew.bodies, dt)
+    // A bubble may drag the boots along, but it never lifts them.
+    if is_walking { crew.bodies[low].velocity = math.Vec3 { y: crew.bodies[low].velocity.y.min(0.0), ..crew.bodies[low].velocity } }
+    let falling: [f32; 2] = [-crew.bodies[0].velocity.y, -crew.bodies[1].velocity.y]
+    let before = crew.bodies
+    for body in mut crew.bodies { body = body.travelled(dt) }
+    crew.rope.follow(crew.bodies[0].center, crew.bodies[1].center, solids, .None, follow_dt)
+    let floor = crew.bodies[low].center.y
+    crew.rope.limit(mut crew.bodies)
+    if is_walking { crew.bodies[low].center = math.Vec3 { y: crew.bodies[low].center.y.min(floor), ..crew.bodies[low].center } }
+    crew.bodies[low] = sky_post.footing.walked(crew.bodies[low], before[low], solids, crew.props)
+    for body in mut crew.bodies { body = in_the_lane(body) }
+    apart(mut crew.bodies, before, solids, crew.props, high, dt)
+    crew.rope.follow(crew.bodies[0].center, crew.bodies[1].center, solids, .None, follow_dt)
+    let has_landed = crew.bodies[low].grounded && !before[low].grounded && falling[low] > sky_post.tuning.LOUD_LANDING
+    if has_landed {
+        crew.carriers[low].landing = 1.0
+        moments.push(.Landed(low))
+    }
+    crew.remember_jumps(intents)
+    crew.rope.settle(crew.bodies[0].center, crew.bodies[1].center, solids, dt)
+}
+
+/// Boots hold on to the ground, and hop out of it with a button that only jumps.
+priv fn plant(mut crew: sky_post.crew.Crew, i: u64, intent: engine.input.Intent, mut moments: Vec<sky_post.crew.Moment>) {
+    let steps_off = intent.only_jumps && intent.jump_held && !intent.reel_held && !crew.carriers[i].holds_jump()
+    let is_planted = (intent.brace_held || intent.reel_held) && crew.bodies[i].grounded && !steps_off
+    if is_planted && !crew.carriers[i].bracing { moments.push(.Braced(i)) }
+    crew.carriers[i].bracing = is_planted
+    // Lead that stands still is an anchor, whoever tugs at it.
+    let is_still = crew.bodies[i].grounded && intent.run == math.Vec2.ZERO && !intent.jump_held
+    crew.bodies[i].pinned = is_planted || is_still
+}
+
+priv fn walk(mut crew: sky_post.crew.Crew, i: u64, intent: engine.input.Intent, dt: f32, mut moments: Vec<sky_post.crew.Moment>) {
+    let body = crew.bodies[i]
+    let carrier = crew.carriers[i]
+    let jumps = carrier.takes_off(body, intent, dt)
+    if jumps { moments.push(.Jumped(i)) }
+    let tuning = engine.physics.Tuning {
+        run_speed: if body.grounded { LEAD_RUN } else { LEAD_SWIM }, ground_accel: LEAD_ACCEL, air_accel: LEAD_SWIM_ACCEL, air_brake: 1.0, gravity: LEAD, jump_speed: HOP, ..sky_post.crew.TUNING
+    }
+    let moved = body.steered(engine.physics.Command { run: intent.run, jump: jumps }, tuning, dt)
+    if !body.grounded {
+        let side = 1.0 / (1.0 + LEAD_SIDE_DRAG * dt)
+        moved.velocity = math.Vec3.new(moved.velocity.x * side, moved.velocity.y / (1.0 + WATER_DRAG * dt), moved.velocity.z * side)
+    }
+    if carrier.bracing {
+        moved.velocity = math.Vec3.new(0.0, moved.velocity.y, 0.0)
+        moved.yaw = body.yaw
+    }
+    carrier.landing = (carrier.landing - dt / sky_post.tuning.LANDING_RECOVERY).max(0.0)
+    crew.bodies[i] = moved
+    crew.carriers[i] = carrier
+}
+
+priv fn float(mut crew: sky_post.crew.Crew, mut gear: Gear, i: u64, intent: engine.input.Intent, dt: f32) {
+    let body = crew.bodies[i]
+    let current = math.Vec2.new(body.velocity.x, body.velocity.z)
+    let change = intent.run.scale(FLOAT_RUN).sub(current)
+    let limit = (if intent.run == math.Vec2.ZERO { FLOAT_REST } else if crew.bodies[1 - i].grounded { FLOAT_ACCEL } else { FLOAT_LOOSE_ACCEL }) * dt
+    let size = change.length()
+    let run = if size > limit { current.add(change.scale(limit / size)) } else { current.add(change) }
+    gear.stroke = (gear.stroke - dt).max(0.0)
+    let kicks = intent.jump_held && !pulls(intent) && gear.stroke == 0.0
+    if kicks {
+        gear.stroke = STROKE_SECONDS
+        gear.air -= STROKE_AIR
+        crew.rope.length = (crew.rope.length + STROKE_ROPE).min(sky_post.tuning.FULL_LENGTH)
+    }
+    let lift = LIFT_LEAST.lerp(LIFT_MOST, gear.air.clamp(0.0, 1.0))
+    let rise = (body.velocity.y + lift * dt + if kicks { STROKE } else { 0.0 }) / (1.0 + WATER_DRAG * dt)
+    let is_steering = intent.run.length_sq() > 0.01
+    let yaw = if is_steering { intent.run.x.atan2(intent.run.y) } else { body.yaw }
+    crew.bodies[i] = engine.physics.Body { velocity: math.Vec3.new(run.x, rise, run.y), yaw, ..body }
+    crew.carriers[i].coyote = 0.0
+    crew.carriers[i].buffer = 0.0
+}
+
+/// Either of them takes the rope in. It stays short while the boots stand still, and runs out again
+/// once they walk.
+priv fn reel(mut crew: sky_post.crew.Crew, low: u64, intents: [engine.input.Intent; 2], dt: f32) {
+    let span = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center)
+    let hands: f32 = 0.0
+    for intent in intents { if pulls(intent) { hands += 1.0 } }
+    if hands > 0.0 {
+        let least = sky_post.tuning.SHORTEST.max(span - sky_post.tuning.MAX_STRETCH * 0.5)
+        crew.rope.length = crew.rope.length.min((crew.rope.length - REEL_SPEED * hands * dt).max(least))
+        return
+    }
+    let is_anchored = crew.bodies[low].pinned
+    if is_anchored { return }
+    crew.rope.length = (crew.rope.length + REGROW_SPEED * dt).min(sky_post.tuning.FULL_LENGTH)
+}
+
+priv fn in_the_lane(body: engine.physics.Body) -> engine.physics.Body {
+    let center = math.Vec3.new(body.center.x.max(sky_post.sea.reef.WEST), body.center.y, body.center.z.clamp(-sky_post.sea.reef.LANE, sky_post.sea.reef.LANE))
+    if center == body.center { return body }
+    let velocity = math.Vec3 { x: if center.x != body.center.x { 0.0 } else { body.velocity.x }, z: if center.z != body.center.z { 0.0 } else { body.velocity.z }, ..body.velocity }
+    engine.physics.Body { center, velocity, ..body }
+}
+
+/// Nobody stands on anybody under water, or two people could climb each other's heads to the surface.
+/// Each meets the walls alone, and the bubble gives way to the one in boots.
+priv fn apart(mut bodies: [engine.physics.Body; 2], before: [engine.physics.Body; 2], solids: [math.Aabb], props: [math.Aabb], high: u64, dt: f32) {
+    let out = bodies
+    for i in 0..2u64 {
+        let pair = bodies
+        let old = before
+        pair[1 - i] = away(bodies[1 - i])
+        old[1 - i] = away(bodies[1 - i])
+        sky_post.footing.contacts(mut pair, old, solids, props)
+        out[i] = pair[i]
+    }
+    let off = out[high].center.sub(out[1 - high].center)
+    let flat = math.Vec2.new(off.x, off.z)
+    let is_crowded = off.y.abs() < 1.6 && flat.length() < ELBOW_ROOM
+    if is_crowded {
+        let way = if flat.length() < 0.05 { math.Vec2.new(0.0, -1.0) } else { flat.normalize_or_zero() }
+        out[high].velocity = out[high].velocity.add(math.Vec3.new(way.x, 0.0, way.y).scale(ELBOW * dt))
+    }
+    bodies = out
+}
+
+priv fn away(body: engine.physics.Body) -> engine.physics.Body { engine.physics.Body { center: math.Vec3.new(body.center.x, body.center.y + 1000.0, body.center.z), ..body } }

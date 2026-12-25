@@ -84,6 +84,7 @@ pub struct Session {
     /// Whether the last input came from a controller, for each player.
     pub uses_pad: [bool; 2]
     pub menu: sky_post.menu.Menu = sky_post.menu.Menu {}
+    pub pointer: sky_post.pointer.Pointer = sky_post.pointer.Pointer {}
     /// What was ever found, and where to go on.
     pub progress: sky_post.save.Progress = sky_post.save.Progress {}
     /// The same for each map in `sky_post.maps.ALL`. The one being played is out of date.
@@ -270,6 +271,10 @@ pub fn Session.show_page(mut session: Session, name: str) {
         session.choose_map()
         return
     }
+    if name == "ending" {
+        session.world.delivered = true
+        return
+    }
     session.menu.can_continue = true
     session.progress.letters = [true, true, true, false, false, false]
     session.progress.stamps = [true, true, false, true, true, true, false, true, false, false]
@@ -286,7 +291,10 @@ pub fn Session.show_page(mut session: Session, name: str) {
     }
     let is_on_title = session.menu.place == .Title || session.menu.place == .Solo || session.menu.place == .Keepsakes
     session.menu.seen = [true; 5]
-    if is_on_title { session.stage = .Title }
+    if is_on_title {
+        session.stage = .Title
+        session.menu.root = .Title
+    }
 }
 
 /// Takes over what an earlier evening left.
@@ -339,15 +347,26 @@ priv fn Session.letter_to_read(session: Session) -> u64 {
     last
 }
 
+/// Whether what is on show can be clicked: menus, scenes and the end of a map, never the game.
+priv fn Session.takes_pointer(session: Session) -> bool {
+    let is_played_by_itself = session.bot.is_some() || session.walker.is_some()
+    let has_ended = session.stage == .Playing && session.world.can_restart()
+    !is_played_by_itself && (session.menu.is_open() || session.stage == .Telling || has_ended)
+}
+
 /// Runs the menu. Returns whether the world stands still.
-priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) -> bool {
+priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot, gesture: sky_post.pointer.Gesture) -> bool {
     if session.bot.is_some() || session.walker.is_some() { return false }
     let is_landing = session.stage == .Landing
     let buttons = if is_landing { sky_post.menu.Buttons {} } else { sky_post.menu.read(snapshot) }
     let before = session.menu.at_rest()
-    let order = session.menu.update(buttons)
+    let order: Option<sky_post.menu.Order> = if session.menu.is_open() { session.menu.point(gesture) } else { .None }
+    // A click that led somewhere else is all that happens in this frame.
+    let has_clicked = order.is_some() || session.menu.place != before.place
+    if has_clicked { session.menu.hold(buttons) } else { order = session.menu.update(buttons) }
     let has_changed = session.menu.at_rest() != before
     if has_changed { session.is_muted = [true, true] }
+    if session.menu.place != before.place { session.pointer.forget() }
     let is_opening_letters = session.menu.place == .Letters && before.place != .Letters
     if is_opening_letters {
         session.menu.letter = session.letter_to_read()
@@ -506,7 +525,8 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     session.clock_seconds += dt
     if snapshot.is_commanded(engine.input.KEY_P) { session.menu.settings.meter = !session.menu.settings.meter }
     let was_open = session.menu.is_open()
-    let is_paused = session.attend(snapshot) && (session.stage == .Playing || session.stage == .Telling)
+    let gesture = session.pointer.read(snapshot, session.takes_pointer())
+    let is_paused = session.attend(snapshot, gesture) && (session.stage == .Playing || session.stage == .Telling)
     let moving_dt: f32 = if is_paused { 0.0 } else { dt }
     session.stage_seconds += moving_dt
     let last_x = session.world.crew.bodies[0].center.x.min(session.world.crew.bodies[1].center.x)
@@ -553,7 +573,9 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let steps: u64 = if is_paused { 0 } else { session.clock.advance(elapsed) }
     let is_telling = session.stage == .Telling && !is_paused
     for _ in 0..steps { if is_playing || is_telling { session.step(held) } }
-    if is_telling { session.tell_on(held[0].jump_held || held[1].jump_held, dt) }
+    let is_skipping = is_telling && gesture == .Press(.Skip)
+    if is_skipping { session.end_tale(false) } else if is_telling { session.tell_on(held[0].jump_held || held[1].jump_held, dt) }
+    if is_playing && gesture == .Press(.GoOn) { session.is_leaving = true }
     if session.is_leaving {
         session.is_leaving = false
         session.move_on()

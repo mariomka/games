@@ -1,6 +1,6 @@
 namespace sky_post
 
-const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--reel DIR] [--visit X] [--solo pia|olmo] [--checkpoints] [--map NAME] [--stretches] [--page NAME] [--tale NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
+const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--drive FILE] [--film DIR] [--reel DIR] [--visit X] [--solo pia|olmo] [--checkpoints] [--map NAME] [--stretches] [--page NAME] [--tale NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
 const SCRIPT_FRAME: f64 = 1.0 / 60.0
 /// A film keeps every second frame.
 const FILM_EVERY: u64 = 2
@@ -19,6 +19,8 @@ struct Options {
     demo: bool = false
     /// Where the demo saves its pictures, or empty.
     shots: str = ""
+    /// A script of mouse and keys for `sky_post.drive`, which takes the pictures instead, or empty.
+    drive: str = ""
     /// Where the demo saves all its frames, or empty.
     film: str = ""
     /// Where the short reel saves its raw frames and its sound, or empty.
@@ -32,7 +34,7 @@ struct Options {
     map: sky_post.maps.Map = .Islands
     /// Open the page of maps.
     stretches: bool = false
-    /// Open this page of the menu, to look at it: title, pause, options, solo, controls, letters, album or maps.
+    /// Open this page of the menu, to look at it: title, pause, options, solo, controls, letters, album, keepsakes, maps or ending.
     page: str = ""
     /// Tell this scene of the story first: intro, winter, storm, roofs or ending.
     tale: Option<sky_post.tale.Tale> = .None
@@ -59,6 +61,10 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
             "--shots" => {
                 i += 1
                 options.shots = value(args, i)?
+            }
+            "--drive" => {
+                i += 1
+                options.drive = value(args, i)?
             }
             "--film" => {
                 i += 1
@@ -112,10 +118,12 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
         i += 1
     }
     let is_visiting = options.visit > -1000.0
+    let is_driven = options.drive.len() > 0
+    if is_driven && options.shots.len() == 0 { fail BadUsage {} }
     // The demo that takes pictures by itself knows only the islands.
-    let is_lost = options.shots.len() > 0 && !is_visiting && options.tale.is_none() && (options.map != .Islands || options.stretches)
+    let is_lost = options.shots.len() > 0 && !is_driven && !is_visiting && options.tale.is_none() && (options.map != .Islands || options.stretches)
     if is_lost { fail BadUsage {} }
-    if options.shots.len() > 0 && !is_visiting && options.tale.is_none() { options.demo = true }
+    if options.shots.len() > 0 && !is_driven && !is_visiting && options.tale.is_none() { options.demo = true }
     options
 }
 
@@ -144,7 +152,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
+priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
     let is_scripted = options.shots.len() > 0 || options.film.len() > 0 || options.reel.len() > 0
     // Pictures can be taken while somebody plays or works.
     if is_scripted { engine.Host.stay_behind() }
@@ -189,6 +197,9 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
     let kept = session.shelf
     let kept_story = session.story
     if options.meter { session.menu.settings.meter = true }
+    let is_driven = options.drive.len() > 0
+    let script = if is_driven { std.sys.Fs.read_text(options.drive) catch { std.sys.IoError { path, .. } => fail engine.HostError { message: "cannot read $path" }, _ => fail engine.HostError { message: "${options.drive} is not text" } } } else { "" }
+    let drive = sky_post.drive.Drive.new(script)
     let page_is_due = options.page.len() > 0
     let scene = engine.render.Scene.new()
     let report = engine.report.Report.new()
@@ -208,6 +219,7 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         last = start
         meter.add(measured)
         let snapshot = engine.Host.poll()
+        let pictured: Option<str> = if is_driven { drive.act(session, snapshot)? } else { .None }
         engine.Host.stay_awake(wake.update(snapshot, measured))
         let is_escaping_demo = options.demo && snapshot.is_down(engine.input.KEY_ESCAPE)
         let wants_out = snapshot.close_requested != 0 || is_escaping_demo
@@ -240,6 +252,7 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
             kept_story = session.story
         }
 
+        engine.Host.show_pointer(session.pointer.is_shown)
         let moments = session.take_moments()
         let is_filming = options.film.len() > 0
         if is_filming {
@@ -257,12 +270,20 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
             let is_new = written is .Some(old) && (old.0.main != wanted.0.main || old.0.menu.place != wanted.0.menu.place)
             let is_another_page = is_new && wanted.0.main != .Tale
             if is_another_page { session.curtain.text = 0.0 }
-            engine.Host.write(sky_post.words.page(wanted.0, art, snapshot.width.to_f32(), snapshot.height.to_f32()))
+            let spots: Vec<sky_post.pointer.Spot> = []
+            engine.Host.write(sky_post.words.page(wanted.0, art, snapshot.width.to_f32(), snapshot.height.to_f32(), mut spots))
+            session.pointer.spots = spots
             written = .Some(wanted)
         }
 
         let is_over = false
-        if options.film.len() > 0 {
+        if is_driven {
+            if pictured is .Some(name) {
+                engine.Host.save_next("${options.shots}/$name.png")
+                std.sys.Stdio.eprintln("$name ${drive.place()} ${session.pointer.is_shown}")
+            }
+            is_over = drive.is_over()
+        } else if options.film.len() > 0 {
             filmed += 1
             if options.tale.is_some() {
                 // Bare pictures for an encoder at the other end of a pipe, which leaves nothing on the disk.

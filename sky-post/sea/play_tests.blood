@@ -1,0 +1,153 @@
+/// The bottom of the sea, played by people of every kind and one rule at a time.
+namespace sky_post.sea
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const HOLD: engine.input.Intent = engine.input.Intent { brace_held: true }
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const LEAP: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 }, jump_held: true, only_jumps: true }
+
+priv fn standing_at(stop: u64) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Sea)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    world
+}
+
+priv fn pass(mut world: sky_post.world.World, seconds: f32, intents: [engine.input.Intent; 2]) {
+    for _ in 0..(seconds / DT).to_u64() { world.step(intents) }
+}
+
+priv fn arrives(party: u64, manner: sky_post.sea.sweep.Manner) -> bool {
+    let is_done = true
+    for seed in 0..3u64 { if !sky_post.sea.sweep.play(0, manner, sky_post.sea.sweep.hero_of(party), seed).is_done { is_done = false } }
+    is_done
+}
+
+test "two people arrive: normal and slow" { assert arrives(0, .Normal) && arrives(0, .Slow) }
+
+test "two people arrive: clumsy and mashing" { assert arrives(0, .Clumsy) && arrives(0, .Mashing) }
+
+test "Pía arrives with the companion: normal and slow" { assert arrives(1, .Normal) && arrives(1, .Slow) }
+
+test "Pía arrives with the companion: clumsy and mashing" { assert arrives(1, .Clumsy) && arrives(1, .Mashing) }
+
+test "Olmo arrives with the companion: normal and slow" { assert arrives(2, .Normal) && arrives(2, .Slow) }
+
+test "Olmo arrives with the companion: clumsy and mashing" { assert arrives(2, .Clumsy) && arrives(2, .Mashing) }
+
+test "clumsy people pay for it" {
+    let falls: u64 = 0
+    for seed in 0..4u64 { falls += sky_post.sea.sweep.play(0, .Clumsy, .None, seed).falls }
+    assert falls >= 3
+}
+
+test "the bubble floats as far as the rope lets it, and the boots stay down" {
+    let world = standing_at(0)
+    pass(mut world, 6.0, [IDLE, IDLE])
+    let low = world.sea.gear.lead
+    assert world.crew.bodies[low].grounded
+    let apart = world.crew.bodies[1 - low].center.y - world.crew.bodies[low].center.y
+    assert apart > 6.0 && apart < 7.6
+}
+
+test "boots and bubble change places only when both hold on, and once each time" {
+    let world = standing_at(0)
+    let first = world.sea.gear.lead
+    pass(mut world, 1.0, [HOLD, IDLE])
+    assert world.sea.gear.lead == first
+    pass(mut world, 1.0, [HOLD, HOLD])
+    assert world.sea.gear.lead == 1 - first && world.sea.gear.swaps == 1
+    pass(mut world, 0.2, [HOLD, IDLE])
+    pass(mut world, 0.2, [HOLD, HOLD])
+    assert world.sea.gear.lead == first && world.sea.gear.swaps == 2
+}
+
+test "the companion never changes by itself" {
+    for seat in 0..2u64 {
+        let world = standing_at(1)
+        let mate = sky_post.companion.Companion { seat }
+        for _ in 0..(20.0 / DT).to_u64() {
+            let intents = [IDLE, IDLE]
+            intents[seat] = mate.play(mut world, IDLE)
+            world.step(intents)
+        }
+        assert world.sea.gear.swaps == 0
+    }
+}
+
+test "nobody hops over a gap in lead boots" {
+    for lead in 0..2u64 {
+        let world = standing_at(1)
+        world.sea.gear.lead = lead
+        for n in 0..(9.0 / DT).to_u64() {
+            // Jumps again and again, and the bubble pulls along.
+            let leap = if n % 40 < 20 { LEAP } else { RIGHT }
+            world.step([leap, leap])
+        }
+        assert world.falls > 0
+        assert world.crew.bodies[lead].center.x < 44.0
+        assert world.sea.furthest <= sky_post.sea.reef.QUAY
+
+    }
+}
+
+test "without air both go back, and with a full bubble" {
+    let world = standing_at(0)
+    world.sea.gear.air = 0.001
+    pass(mut world, 0.2, [IDLE, IDLE])
+    assert world.falls == 1 && world.sea.drowned == 1 && world.sea.gear.air > 0.9
+}
+
+test "a shell gives back the air" {
+    let world = standing_at(1)
+    let shell = sky_post.sea.reef.SHELLS[1]
+    world.sea.gear.air = 0.3
+    world.crew.place(world.sea.gear.lead, shell.add(math.Vec3.new(0.0, HALF + 0.02, 1.0)))
+    pass(mut world, 1.5, [IDLE, IDLE])
+    assert world.sea.gear.air > 0.9
+}
+
+test "whoever stays to think in the square does not drown" {
+    let world = standing_at(0)
+    // One of them stands by the first shell, and they wait for two minutes.
+    world.crew.place(world.sea.gear.lead, sky_post.sea.reef.SHELLS[0].add(math.Vec3.new(0.0, HALF + 0.02, 1.0)))
+    pass(mut world, 120.0, [IDLE, IDLE])
+    assert world.falls == 0
+}
+
+test "spines cost air" {
+    let world = standing_at(2)
+    let high = world.sea.gear.floater()
+    world.crew.place(1 - high, math.Vec3.new(sky_post.sea.reef.URCHINS[0].x, 4.8 + HALF + 0.02, 0.0))
+    world.crew.place(high, sky_post.sea.reef.URCHINS[0].add(math.Vec3.new(0.0, -1.1, 0.0)))
+    world.step([IDLE, IDLE])
+    assert world.sea.stings == 1 && world.sea.gear.air < 0.75
+}
+
+test "a loose column gives way under boots, and comes back" {
+    let world = standing_at(3)
+    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE[0]]
+    let low = world.sea.gear.lead
+    world.crew.place(low, math.Vec3.new(column.land, column.top + HALF + 0.02, 0.0))
+    world.crew.place(1 - low, math.Vec3.new(column.land, column.top + 3.0, 0.0))
+    pass(mut world, LOOSE_SECONDS - 0.4, [IDLE, IDLE])
+    assert world.crew.bodies[low].grounded && world.falls == 0
+    pass(mut world, 6.0, [IDLE, IDLE])
+    assert world.falls == 1
+    pass(mut world, GONE_SECONDS + 1.0, [IDLE, IDLE])
+    assert world.sea.loose[0] == 0.0
+}
+
+test "only lead opens the shutter" {
+    let world = standing_at(2)
+    let low = world.sea.gear.lead
+    world.crew.place(low, sky_post.sea.reef.HATCHES[0].add(math.Vec3.new(0.0, HALF + 0.02, 0.0)))
+    world.crew.place(1 - low, sky_post.sea.reef.HATCHES[0].add(math.Vec3.new(-3.0, 3.0, 0.0)))
+    pass(mut world, 1.0, [IDLE, IDLE])
+    assert world.sea.shutter == 1.0
+    let shut = standing_at(2)
+    let other = shut.sea.gear.floater()
+    shut.crew.place(other, sky_post.sea.reef.HATCHES[0].add(math.Vec3.new(0.0, HALF + 0.02, 0.0)))
+    pass(mut shut, 1.0, [IDLE, IDLE])
+    assert shut.sea.shutter == 0.0
+}
