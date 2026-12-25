@@ -1,0 +1,243 @@
+/// The pulleys, the wheels and the lamps, met by people who are late, clumsy or idle.
+namespace sky_post.machines
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+
+priv fn standing(a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.new()
+    world.crew.place(0, a)
+    world.crew.place(1, b)
+    world
+}
+
+priv fn wait(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) {
+    for _ in 0..(seconds / sky_post.world.DT).to_u64() { world.step(intents) }
+}
+
+/// Middle of a basket, for someone who stands in it.
+priv fn aboard(p: u64, side: u64) -> math.Vec3 {
+    let basket = sky_post.level.PULLEYS[p].baskets[side]
+    math.Vec3.new(basket.center().x, basket.max.y + 0.87, 0.0)
+}
+
+test "the braced one goes down and lifts the other, on both pulleys and from both baskets" {
+    for p in 0..2u64 {
+        let travel = sky_post.level.PULLEYS[p].travel
+        for side in 0..2u64 {
+            let world = standing(aboard(p, side), aboard(p, 1 - side))
+            let start = world.crew.bodies[0].center.y
+            wait(mut world, [BRACE, IDLE], 2.5)
+            assert (world.crew.bodies[0].center.y - (start - travel)).abs() < 0.1
+            assert (world.crew.bodies[1].center.y - (start + travel)).abs() < 0.1
+            // Letting go changes nothing until one of them steps off. Then the other comes back up.
+            wait(mut world, [IDLE, IDLE], 1.0)
+            assert (world.crew.bodies[1].center.y - (start + travel)).abs() < 0.1
+            let ledge = sky_post.level.PULLEYS[p].baskets[1].max.add(math.Vec3.new(1.2, travel + 0.87, -1.5))
+            world.crew.place(1, ledge)
+            wait(mut world, [IDLE, IDLE], 3.0)
+            assert (world.crew.bodies[0].center.y - start).abs() < 0.1
+        }
+    }
+}
+
+test "a basket never sinks under someone alone, or under both at once" {
+    for p in 0..2u64 {
+        let court = math.Vec3.new(sky_post.level.PULLEYS[p].baskets[0].min.x - 1.6, aboard(p, 0).y, 0.0)
+        for other in [court, aboard(p, 0).add(math.Vec3.new(0.0, 0.0, 0.9))] {
+            let world = standing(aboard(p, 0), other)
+            let start = world.crew.bodies[0].center.y
+            wait(mut world, [BRACE, IDLE], 3.0)
+            assert (world.crew.bodies[0].center.y - start).abs() < 0.1
+        }
+    }
+}
+
+test "a paddle carries idle riders right round the wheel" {
+    for w in 0..2u64 {
+        for n in 0..sky_post.level.PADDLES {
+            let top = sky_post.level.WHEELS[w].paddle(n, 0.0)
+            let middle = math.Vec3.new(top.center().x, top.max.y + 0.87, 0.0)
+            let world = standing(middle.add(math.Vec3.new(0.0, 0.0, -0.8)), middle.add(math.Vec3.new(0.0, 0.0, 0.8)))
+            // They hold their last checkpoint far below, so the wheel's lowest point is no fall.
+            wait(mut world, [IDLE, IDLE], sky_post.level.WHEELS[w].period)
+            assert world.falls == 0
+            for body in world.crew.bodies { assert body.grounded && (body.center.x - middle.x).abs() < 0.3 }
+        }
+    }
+}
+
+/// Two people take a wheel, each with a late reaction, and get off when the far side looks level.
+priv fn rides(w: u64, floor: f32, exit: f32, start: f32, delays: [f32; 2]) -> bool {
+    let wheel = sky_post.level.WHEELS[w]
+    let edge = wheel.hub.x - 6.0
+    let far = wheel.hub.x + 6.4
+    let world = standing(math.Vec3.new(edge - 0.6, floor + 0.87, -0.7), math.Vec3.new(edge - 0.8, floor + 0.87, 0.7))
+    world.seconds = start
+    // Where they come back to if they fall.
+    let points = sky_post.level.checkpoints()
+    for p in 0..points.len() { if points[p].from < edge { world.checkpoint = p } }
+    let seen: [f32; 2] = [0.0, 0.0]
+    while world.seconds < start + 75.0 {
+        if world.crew.bodies[0].center.x > far && world.crew.bodies[1].center.x > far && world.crew.bodies[0].grounded && world.crew.bodies[1].grounded { return true }
+        let intents: [engine.input.Intent; 2] = [IDLE, IDLE]
+        for i in 0..2u64 {
+            let body = world.crew.bodies[i]
+            let feet = body.center.y - 0.85
+            let is_waiting = body.center.x < edge + 0.3 && (feet - floor).abs() < 0.3
+            let is_down = body.center.x > wheel.hub.x + 2.0 && feet < exit + 0.9
+            let goes = is_down
+            if is_waiting {
+                for n in 0..sky_post.level.PADDLES {
+                    let top = wheel.paddle(n, world.seconds)
+                    let is_coming = top.center().x < wheel.hub.x && top.max.y > floor - 1.3 && top.max.y < floor + 0.9
+                    goes = goes || is_coming
+                }
+            }
+            seen[i] = if goes { seen[i] + sky_post.world.DT } else { 0.0 }
+            let is_flying = !body.grounded && body.center.x < wheel.hub.x - 3.0
+            if (seen[i] > delays[i] || is_flying) && body.center.x < far + 1.0 {
+                let jumps = body.grounded || body.velocity.y > 0.0
+                intents[i] = engine.input.Intent { jump_held: jumps, ..RIGHT }
+            }
+        }
+        world.step(intents)
+    }
+    false
+}
+
+test "late and uneven riders still get over both wheels in about a minute" {
+    for w in [(0u64, 5.2f32, 8.4f32), (1, 14.4, 17.4)] {
+        let crossed: u64 = 0
+        for start in [0.0f32, 1.7, 3.1, 4.6] {
+            for delays in [[0.0f32, 0.0f32], [0.2, 0.0], [0.0, 0.3], [0.35, 0.15], [0.5, 0.5]] {
+                if rides(w.0, w.1, w.2, start, delays) { crossed += 1 }
+            }
+        }
+        assert crossed >= 18
+    }
+}
+
+test "light goes from a lit lamp into the rope, and from the rope into a dark lamp" {
+    let source = sky_post.level.LAMPS[0].flame
+    let dark = sky_post.level.LAMPS[1].flame
+    let near = math.Vec3.new(source.x, 11.07, 0.0)
+    let world = standing(near, near.add(math.Vec3.new(1.2, 0.0, 0.0)))
+    wait(mut world, [IDLE, IDLE], 0.2)
+    assert world.machines.glow == 1.0 && !world.machines.lit[1]
+    // Either of them may carry it, and a rope that has gone dark lights nothing.
+    let there = math.Vec3.new(dark.x, 11.07, 0.0)
+    let late = standing(near.add(math.Vec3.new(3.4, 0.0, 0.0)), near.add(math.Vec3.new(3.4, 0.0, 1.0)))
+    late.machines.glow = 0.5
+    wait(mut late, [IDLE, IDLE], GLOW_SECONDS * 0.5 + 0.1)
+    late.crew.place(1, there)
+    wait(mut late, [IDLE, IDLE], 0.2)
+    assert !late.machines.lit[1]
+    for i in 0..2u64 { world.crew.place(i, there.add(math.Vec3.new(0.0, 0.0, i.to_f32()))) }
+    wait(mut world, [IDLE, IDLE], 0.2)
+    assert world.machines.lit[1]
+    wait(mut world, [IDLE, IDLE], LEAF_SECONDS + 0.1)
+    assert world.machines.open[0] == 1.0 && world.machines.open[1] == 1.0
+}
+
+test "whoever hangs in the well lights its lamp, wherever the anchor stands, and climbs out again" {
+    for back in [0.8f32, 1.5, 2.2, 3.0] {
+        for jumps in [false, true] {
+            let world = standing(math.Vec3.new(359.0 - back, 12.67, -0.6), math.Vec3.new(358.2, 12.67, 0.4))
+            world.machines.glow = 1.0
+            wait(mut world, [BRACE, IDLE], 0.2)
+            while world.seconds < 2.6 {
+                let body = world.crew.bodies[1]
+                let is_leaving = body.grounded
+                world.step([BRACE, if is_leaving { engine.input.Intent { jump_held: jumps && body.center.x > 358.6, ..RIGHT } } else { IDLE }])
+            }
+            wait(mut world, [BRACE, IDLE], 2.0)
+            if !world.machines.lit[3] { let _ = dbg((back, jumps, world.crew.bodies[1].center.x)) }
+            if !world.machines.lit[3] { let _ = dbg((world.crew.bodies[1].center.y, world.crew.bodies[1].center.z)) }
+            assert world.machines.lit[3]
+            assert world.falls == 0
+            wait(mut world, [BRACE, IDLE], 0.5)
+            // Climbing takes only jump, and a push back towards the edge.
+            let climbs = engine.input.Intent { run: math.Vec2.new(-1.0, 0.0), jump_held: true }
+            let limit = world.seconds + 6.0
+            while world.seconds < limit && !(world.crew.bodies[1].grounded && world.crew.bodies[1].center.y > 12.5) { world.step([BRACE, climbs]) }
+            assert world.crew.bodies[1].center.y > 12.5
+        }
+    }
+}
+
+test "the great lamp is out of reach for one, and within it from a partner's head" {
+    let flame = sky_post.level.LAMPS[6].flame
+    let floor = math.Vec3.new(flame.x, 13.27, 0.0)
+    for on_head in [false, true] {
+        let at = if on_head { floor.add(math.Vec3.new(0.0, 1.72, 0.0)) } else { floor.add(math.Vec3.new(-1.0, 0.0, 0.0)) }
+        let world = standing(at, floor)
+        world.machines.glow = 1.0
+        wait(mut world, [IDLE, BRACE], 0.2)
+        wait(mut world, [engine.input.Intent { jump_held: true, run: if on_head { math.Vec2.ZERO } else { math.Vec2.new(0.3, 0.0) } }, BRACE], 0.6)
+        assert world.machines.lit[6] == on_head
+    }
+}
+
+test "birds fly from company, bells ring, pipes post and benches wait for two" {
+    let flock = sky_post.level.FLOCKS[2]
+    let world = standing(flock.add(math.Vec3.new(-6.0, 0.87, 0.0)), flock.add(math.Vec3.new(-7.0, 0.87, 0.0)))
+    wait(mut world, [IDLE, IDLE], 0.3)
+    assert world.machines.flown[2] < 0.0
+    wait(mut world, [RIGHT, RIGHT], 1.2)
+    assert world.machines.flown[2] >= 0.0
+
+    let bell = sky_post.level.BELLS[1]
+    let ringing = standing(math.Vec3.new(bell.x - 0.2, 0.47, bell.z), math.Vec3.new(bell.x - 2.0, 0.47, 0.0))
+    wait(mut ringing, [engine.input.Intent { jump_held: true }, IDLE], 0.5)
+    assert ringing.machines.rung[1] < 0.6
+
+    let pipe = sky_post.level.PIPES[0]
+    let posted = standing(pipe.add(math.Vec3.new(0.0, 0.87, 0.0)), pipe.add(math.Vec3.new(2.0, 0.87, 1.6)))
+    let highest: f32 = 0.0
+    for _ in 0..180u64 {
+        posted.step([IDLE, IDLE])
+        highest = highest.max(posted.crew.bodies[0].center.y)
+    }
+    assert highest > sky_post.level.STAMPS[3].y - 0.3
+    assert posted.stamps[3]
+    assert posted.falls == 0
+
+    let bench = sky_post.level.BENCHES[1]
+    let left = bench.add(math.Vec3.new(-0.6, 0.87, 0.8))
+    let right = bench.add(math.Vec3.new(0.6, 0.87, 0.8))
+    let alone = standing(left, right.add(math.Vec3.new(3.0, 0.0, 0.0)))
+    wait(mut alone, [IDLE, IDLE], 2.0)
+    assert alone.machines.resting().is_none()
+    let together = standing(left, right)
+    wait(mut together, [IDLE, IDLE], 2.0)
+    assert together.machines.resting() == .Some(1)
+}
+
+test "the pipe under the second swing posts one up to the ledge, and nobody jumps that high" {
+    let pipe = sky_post.level.PIPES[3]
+    let on_top = 6.0f32
+    for is_posted in [true, false] {
+        let from = if is_posted { pipe } else { pipe.add(math.Vec3.new(0.0, 0.0, 2.2)) }
+        let world = standing(from.add(math.Vec3.new(0.0, 0.87, 0.0)), pipe.add(math.Vec3.new(-1.8, 0.87, 3.6)))
+        for _ in 0..240u64 { world.step([RIGHT, IDLE]) }
+        let is_up = world.crew.bodies[0].grounded && world.crew.bodies[0].center.y > on_top
+        assert is_up == is_posted
+    }
+}
+
+test "two who jump together clap once, and one alone never does" {
+    let place = math.Vec3.new(30.0, 1.47, 0.0)
+    let leap = engine.input.Intent { jump_held: true }
+    for others in [(leap, true), (IDLE, false)] {
+        let world = standing(place, place.add(math.Vec3.new(1.0, 0.0, 0.0)))
+        wait(mut world, [IDLE, IDLE], 0.2)
+        let claps: u64 = 0
+        for _ in 0..90u64 {
+            world.step([leap, others.0])
+            if world.machines.clapped == 0.0 { claps += 1 }
+        }
+        assert claps == if others.1 { 1 } else { 0 }
+    }
+}

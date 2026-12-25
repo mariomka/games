@@ -88,8 +88,10 @@ typedef struct Frame {
     blood_f32x4 grade_light;
     blood_f32x4 curtain;
     blood_f32x4 curtain_color;
+    blood_f32x4 lamps[8];
+    blood_f32x4 lamp_color;
 } Frame;
-_Static_assert(sizeof(Frame) == 560, "Frame: size");
+_Static_assert(sizeof(Frame) == 704, "Frame: size");
 _Static_assert(_Alignof(Frame) == 16, "Frame: align");
 _Static_assert(offsetof(Frame, view_projection) == 0, "Frame.view_projection: offset");
 _Static_assert(offsetof(Frame, sun_projection) == 64, "Frame.sun_projection: offset");
@@ -119,6 +121,8 @@ _Static_assert(offsetof(Frame, grade_dark) == 496, "Frame.grade_dark: offset");
 _Static_assert(offsetof(Frame, grade_light) == 512, "Frame.grade_light: offset");
 _Static_assert(offsetof(Frame, curtain) == 528, "Frame.curtain: offset");
 _Static_assert(offsetof(Frame, curtain_color) == 544, "Frame.curtain_color: offset");
+_Static_assert(offsetof(Frame, lamps) == 560, "Frame.lamps: offset");
+_Static_assert(offsetof(Frame, lamp_color) == 688, "Frame.lamp_color: offset");
 
 typedef struct Instance {
     blood_f32x4 placement;
@@ -142,8 +146,9 @@ typedef struct Draw {
     uint32_t count;
     uint32_t shades;
     uint32_t holes;
+    uint32_t ghosts;
 } Draw;
-_Static_assert(sizeof(Draw) == 24, "Draw: size");
+_Static_assert(sizeof(Draw) == 28, "Draw: size");
 _Static_assert(_Alignof(Draw) == 4, "Draw: align");
 _Static_assert(offsetof(Draw, mesh) == 0, "Draw.mesh: offset");
 _Static_assert(offsetof(Draw, batch) == 4, "Draw.batch: offset");
@@ -151,6 +156,7 @@ _Static_assert(offsetof(Draw, first) == 8, "Draw.first: offset");
 _Static_assert(offsetof(Draw, count) == 12, "Draw.count: offset");
 _Static_assert(offsetof(Draw, shades) == 16, "Draw.shades: offset");
 _Static_assert(offsetof(Draw, holes) == 20, "Draw.holes: offset");
+_Static_assert(offsetof(Draw, ghosts) == 24, "Draw.ghosts: offset");
 
 typedef struct Timing {
     uint64_t wait_ns;

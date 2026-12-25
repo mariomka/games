@@ -1,0 +1,90 @@
+/// No place on the route may keep two people for good.
+namespace sky_post.bot
+
+const LEG_SECONDS: f32 = 45.0
+const LEAVE_SECONDS: f32 = 9.0
+
+priv fn fresh_at(point: sky_post.level.Checkpoint, index: u64) -> sky_post.world.World {
+    let world = sky_post.world.World.new()
+    world.checkpoint = index
+    for i in 0..2u64 { world.crew.place(i, point.places[i]) }
+    world
+}
+
+/// The step of the bot's plan at which it reaches each checkpoint.
+priv fn beats() -> Vec<u64> {
+    let world = sky_post.world.World.new()
+    let bot = Bot {}
+    let out: Vec<u64> = [0]
+    while !world.delivered && world.seconds < 400.0 {
+        world.step(bot.play(world))
+        if world.checkpoint == out.len() { out.push(bot.beat) }
+    }
+    out
+}
+
+test "from every checkpoint, with nothing opened or lit, the next one can be reached" {
+    let points = sky_post.level.checkpoints()
+    let plan = beats()
+    assert plan.len() == points.len()
+    for p in 0..points.len() {
+        // The bot may be half way through something here, such as leaving a barge. A step or two back
+        // it does the whole of it.
+        let is_open = false
+        for back in 0..4u64 {
+            if is_open || back > plan[p] { continue }
+            let world = fresh_at(points[p], p)
+            let bot = Bot { beat: plan[p] - back }
+            world.letters[0] = true
+            while world.checkpoint == p && !world.delivered && world.falls == 0 && world.seconds < LEG_SECONDS { world.step(bot.play(world)) }
+            is_open = world.checkpoint > p || world.delivered
+        }
+        if !is_open { let _ = dbg(p) }
+        assert is_open
+    }
+}
+
+/// Whether two people who just run one way and jump end up falling, and so back at a checkpoint,
+/// or at a checkpoint on foot.
+priv fn leaves(from: math.Vec3, way: math.Vec2, checkpoint: u64) -> bool {
+    let world = sky_post.world.World.new()
+    world.checkpoint = checkpoint
+    world.crew.place(0, from.add(math.Vec3.new(0.0, 0.0, -0.5)))
+    world.crew.place(1, from.add(math.Vec3.new(0.0, 0.0, 0.5)))
+    let points = sky_post.level.checkpoints()
+    while world.seconds < LEAVE_SECONDS {
+        if world.falls > 0 || world.checkpoint > checkpoint { return true }
+        for point in points {
+            let is_there = world.crew.bodies[0].center.distance(point.places[0]) < 2.0 && world.crew.bodies[1].center.distance(point.places[1]) < 2.0
+            if is_there && world.seconds > 0.1 { return true }
+        }
+        let jumps = world.seconds.fract() < 0.35
+        let intent = engine.input.Intent { run: way, jump_held: jumps }
+        world.step([intent, intent])
+    }
+    false
+}
+
+test "wherever two people stand, one simple way out always works" {
+    let tops: Vec<math.Aabb> = [block.solid for block in sky_post.level.blocks()]
+    for leaf in sky_post.level.leaves() { tops.push(leaf.solid) }
+    let points = sky_post.level.checkpoints()
+    let tried: u64 = 0
+    for top in tops {
+        let count = (top.extents().x / 2.4).to_u64() + 1
+        for n in 0..count {
+            let x = top.min.x + (n.to_f32() + 0.5) / count.to_f32() * top.extents().x
+            let from = math.Vec3.new(x, top.max.y + 0.87, top.center().z)
+            let last: u64 = 0
+            for p in 0..points.len() { if points[p].from <= x { last = p } }
+            let is_free = false
+            for way in [math.Vec2.new(1.0, 0.0), math.Vec2.new(-1.0, 0.0), math.Vec2.new(0.0, 1.0)] {
+                is_free = is_free || leaves(from, way, last)
+            }
+            if !is_free { let _ = dbg((x, top.max.y, last)) }
+            assert is_free
+            tried += 1
+        }
+    }
+    assert tried > 100
+}
