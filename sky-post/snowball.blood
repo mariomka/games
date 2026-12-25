@@ -1,13 +1,14 @@
 /// A snowball that two people steer. It rolls away from whoever leans on it, grows on fresh snow and
-/// wears off on bare rock. Only a full one goes through the notch at the edge, where it drops onto a
-/// spike of ice and stays as a stepping stone. Pure.
+/// wears off on bare rock. Only a thin one fits through an arch, and only a full one goes through the
+/// notch at the edge, where it drops onto a spike of ice and stays as a stepping stone. Pure.
 namespace sky_post.snowball
 
 pub const START_RADIUS: f32 = 0.6
-pub const FULL_RADIUS: f32 = 1.7
+/// Low enough to see the heads of those who push from behind.
+pub const FULL_RADIUS: f32 = 1.25
 /// Radius gained for each metre of snow, and lost for each metre of rock.
-const GROWTH: f32 = 0.10
-const WEAR: f32 = 0.06
+const GROWTH: f32 = 0.07
+const WEAR: f32 = 0.09
 const PAIR_SPEED: f32 = 2.8
 const LONE_SPEED: f32 = 0.9
 const SPEEDS_UP: f32 = 6.0
@@ -34,6 +35,25 @@ pub struct Patch {
     pub half: math.Vec2
 }
 
+/// A hole in a wall across the way. It does not let a fat ball through.
+@derive(Copy)
+pub struct Arch {
+    /// The middle of the hole on the ground, and half the depth of the wall.
+    pub at: math.Vec2
+    pub deep: f32
+    /// The biggest radius that fits.
+    pub widest: f32
+}
+
+/// Half the hole's width, so that a ball that fits never scrapes.
+pub fn Arch.half(arch: Arch) -> f32 { arch.widest * SQUARE + ARCH_ROOM }
+
+const ARCH_ROOM: f32 = 0.35
+/// How near the hole takes it, along the way and to the sides, and the room it leaves behind.
+const TAKEN: f32 = 1.2
+const TAKEN_ASIDE: f32 = 1.4
+const LEFT_CLEAR: f32 = 1.3
+
 /// The ground it rolls on, from where it lies to where it ends.
 @derive(Copy)
 pub struct Track {
@@ -47,6 +67,8 @@ pub struct Track {
     pub bare: Patch
     /// Where its flat top comes to rest, right behind the notch.
     pub rest: math.Vec3
+    pub start_radius: f32 = START_RADIUS
+    pub arch: Option<Arch> = .None
 }
 
 @derive(Copy, Eq)
@@ -74,9 +96,24 @@ pub struct Ball {
     let_go: math.Vec3 = math.Vec3.ZERO
 }
 
-pub fn Ball.new(track: Track) -> Ball { Ball { track, center: track.start.add(math.Vec3.Y.scale(START_RADIUS)) } }
+pub fn Ball.new(track: Track) -> Ball { Ball { track, radius: track.start_radius, center: track.start.add(math.Vec3.Y.scale(track.start_radius)) } }
 
-pub fn Ball.solid(ball: Ball) -> math.Aabb { box_around(ball.center, ball.radius) }
+/// Half as wide as the stone that a ball leaves in the end. It flattens as it lands.
+const STONE_HALF: f32 = 1.45
+
+/// That stone.
+pub fn stone(track: Track) -> math.Aabb {
+    let top = track.rest
+    math.Aabb.new(top.sub(math.Vec3.new(STONE_HALF, FULL_RADIUS * (1.0 + SQUARE), STONE_HALF)), top.add(math.Vec3.new(STONE_HALF, 0.0, STONE_HALF)))
+}
+
+/// Whether it lies before an arch that it is too fat for.
+pub fn Ball.is_too_fat(ball: Ball) -> bool {
+    let .Some(arch) = ball.track.arch else { return false }
+    ball.stage == .Rolling && ball.radius > arch.widest && ball.center.x < arch.at.x && ball.center.x > arch.at.x - arch.deep - ball.radius * SQUARE - 0.6
+}
+
+pub fn Ball.solid(ball: Ball) -> math.Aabb { if ball.stage == .Set { stone(ball.track) } else { box_around(ball.center, ball.radius) } }
 
 pub fn Ball.is_full(ball: Ball) -> bool { ball.radius >= FULL_RADIUS - 0.001 }
 
@@ -125,8 +162,11 @@ priv fn Ball.roll(mut ball: Ball, bodies: [engine.physics.Body; 2], intents: [en
         hands += 1
     }
     let wanted = if hands == 2 { push.scale(PAIR_SPEED * 0.5) } else { push.scale(LONE_SPEED) }
+    if ball.is_passing() { wanted.x = wanted.x.max(LONE_SPEED) }
     let is_near_notch = ball.is_full() && ball.track.edge - ball.center.x < FUNNEL && wanted.x > 0.0
     if is_near_notch { wanted.y += ((ball.track.rest.z - ball.center.z) * 1.5).clamp(-FUNNEL_SPEED, FUNNEL_SPEED) }
+    let is_near_arch = ball.track.arch is .Some(arch) && ball.radius <= arch.widest && (arch.at.x - ball.center.x).abs() < FUNNEL && wanted.x != 0.0
+    if is_near_arch && ball.track.arch is .Some(arch) { wanted.y += ((arch.at.y - ball.center.z) * 1.5).clamp(-FUNNEL_SPEED, FUNNEL_SPEED) }
     let change = wanted.sub(ball.velocity)
     ball.velocity = ball.velocity.add(change.scale((SPEEDS_UP * dt / change.length().max(0.0001)).min(1.0)))
     for i in 0..2u64 {
@@ -141,15 +181,32 @@ priv fn Ball.roll(mut ball: Ball, bodies: [engine.physics.Body; 2], intents: [en
     }
 }
 
+/// Whether it is on its way through the arch. It goes by itself from right before the hole to a little
+/// beyond, for nobody could get behind it there.
+pub fn Ball.is_passing(ball: Ball) -> bool {
+    let .Some(arch) = ball.track.arch else { return false }
+    let reach = arch.deep + ball.radius * SQUARE
+    let off = ball.center.x - arch.at.x
+    let is_there = off > -reach - TAKEN && off < reach + LEFT_CLEAR && (ball.center.z - arch.at.y).abs() < TAKEN_ASIDE
+    ball.stage == .Rolling && ball.radius <= arch.widest && is_there
+}
+
 /// Rolls it on over snow or rock, as far as the ground goes.
 priv fn Ball.travel(mut ball: Ball, dt: f32) {
     let track = ball.track
     let room = track.half_width - ball.radius - PASSAGE
     let x = (ball.center.x + ball.velocity.x * dt).clamp(track.back, track.edge)
     let z = (ball.center.z + ball.velocity.y * dt).clamp(track.start.z - room, track.start.z + room)
+    if track.arch is .Some(arch) {
+        let off = (x - arch.at.x).abs()
+        let reach = arch.deep + ball.radius * SQUARE
+        let is_inside = (ball.center.x - arch.at.x).abs() < reach
+        let fits = ball.radius <= arch.widest && (z - arch.at.y).abs() < ARCH_ROOM
+        if is_inside { z = z.clamp(arch.at.y - ARCH_ROOM, arch.at.y + ARCH_ROOM) } else if off < reach && !fits { x = arch.at.x + (if ball.center.x < arch.at.x { -reach } else { reach }) }
+    }
     let way = math.Vec2.new(x - ball.center.x, z - ball.center.z)
     ball.velocity = way.scale(1.0 / dt)
-    let gain = if track.bare.holds(x, z) { -WEAR } else { GROWTH }
+    let gain = if ball.is_passing() { 0.0 } else if track.bare.holds(x, z) { -WEAR } else { GROWTH }
     let radius = (ball.radius + way.length() * gain).clamp(START_RADIUS, FULL_RADIUS)
     ball.swelling = (radius - ball.radius) / dt
     ball.radius = radius
