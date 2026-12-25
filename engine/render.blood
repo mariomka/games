@@ -1,6 +1,11 @@
 /// What the GPU draws each frame, and the cel shader that draws it.
 namespace engine.render
 
+/// Outline group for things that get no outline, such as clouds.
+pub const NO_OUTLINE: u64 = 1
+/// First group for outlined things. Parts that share a group look like one object.
+pub const FIRST_GROUP: u64 = 2
+
 @repr(C, nopad)
 @derive(abi.C, abi.Metal)
 pub struct Frame {
@@ -8,18 +13,23 @@ pub struct Frame {
     /// Unit direction towards the light.
     pub light: simd<f32, 4>
     pub outline_color: simd<f32, 4>
-    pub background: simd<f32, 4>
-    /// Width and height in pixels, then outline width in pixels.
+    pub sky_top: simd<f32, 4>
+    pub sky_horizon: simd<f32, 4>
+    /// Width and height in pixels, then outline width in pixels, then the distance where haze ends.
     pub viewport: simd<f32, 4>
+    /// Round shadows on level ground: centre `x`, ground height, centre `z`, radius.
+    pub shadows: [simd<f32, 4>; 2]
 }
 
 /// One mesh placed in the world.
 @repr(C, nopad)
 @derive(abi.C, abi.Metal, Copy)
 pub struct Instance {
-    /// World position, then yaw in radians.
+    /// World position, then outline group.
     pub placement: simd<f32, 4>
     pub scale: simd<f32, 4>
+    /// Unit quaternion.
+    pub rotation: simd<f32, 4>
     pub color: simd<f32, 4>
 }
 
@@ -68,10 +78,11 @@ pub fn Scene.add(mut scene: Scene, mesh: u32, instance: Instance) {
     }
 }
 
-pub fn Instance.at(position: math.Vec3, yaw: f32, scale: math.Vec3, color: math.Vec3) -> Instance {
+pub fn Instance.at(position: math.Vec3, rotation: math.Quat, scale: math.Vec3, color: math.Vec3, group: u64) -> Instance {
     Instance {
-        placement: engine.mesh.lanes(position, yaw),
+        placement: engine.mesh.lanes(position, group.to_f32()),
         scale: engine.mesh.lanes(scale, 0.0),
+        rotation: std.simd.f32x4.from_array([rotation.x, rotation.y, rotation.z, rotation.w]),
         color: engine.mesh.lanes(color, 1.0),
     }
 }
@@ -96,31 +107,27 @@ pub fn shader_source() -> str {
     source
 }
 
-/// The outline is the mesh again, grown by a fixed number of pixels and drawn inside out in one
-/// dark colour, so only the rim around the silhouette stays visible.
+/// The scene pass writes colour plus a number for the surface under each sample. The composite
+/// pass then draws a line wherever neighbouring numbers differ, so objects are outlined where they
+/// touch the ground as well as against the sky.
 const CEL_SHADER: str = r"
 using namespace metal;
 
 struct Varying {
     float4 clip [[position]];
+    float3 world;
     float3 normal;
-    float3 color;
+    float3 color [[flat]];
+    uint surface [[flat]];
 };
 
-static float3 turned(float3 v, float yaw) {
-    float s = sin(yaw);
-    float c = cos(yaw);
-    return float3(c * v.x + s * v.z, v.y, c * v.z - s * v.x);
-}
+struct Painted {
+    float4 color [[color(0)]];
+    uint surface [[color(1)]];
+};
 
-static float4 projected(constant Frame &frame, float4 v) {
-    return frame.view_projection[0] * v.x + frame.view_projection[1] * v.y
-         + frame.view_projection[2] * v.z + frame.view_projection[3] * v.w;
-}
-
-static float4 placed(constant Frame &frame, Instance inst, float3 local) {
-    float3 world = turned(local * inst.scale.xyz, inst.placement.w) + inst.placement.xyz;
-    return projected(frame, float4(world, 1.0));
+static float3 turned(float3 v, float4 q) {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
 
 vertex Varying cel_vertex(uint v [[vertex_id]], uint i [[instance_id]],
@@ -129,39 +136,73 @@ vertex Varying cel_vertex(uint v [[vertex_id]], uint i [[instance_id]],
                           constant Frame &frame [[buffer(2)]]) {
     Instance inst = instances[i];
     Varying out;
-    out.clip = placed(frame, inst, vertices[v].position.xyz);
-    out.normal = turned(vertices[v].normal.xyz / inst.scale.xyz, inst.placement.w);
+    out.world = turned(vertices[v].position.xyz * inst.scale.xyz, inst.rotation) + inst.placement.xyz;
+    out.clip = frame.view_projection[0] * out.world.x + frame.view_projection[1] * out.world.y
+             + frame.view_projection[2] * out.world.z + frame.view_projection[3];
+    out.normal = turned(vertices[v].normal.xyz / inst.scale.xyz, inst.rotation);
     out.color = inst.color.rgb;
+    uint group = uint(inst.placement.w);
+    out.surface = group < 2 ? group : group * 8 + uint(vertices[v].normal.w);
     return out;
 }
 
-fragment float4 cel_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
-    float lit = dot(normalize(in.normal), frame.light.xyz);
+fragment Painted cel_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
+    float3 normal = normalize(in.normal);
+    float lit = dot(normal, frame.light.xyz);
     float soft = max(fwidth(lit), 0.001);
-    float band = 0.45 + 0.27 * smoothstep(-soft, soft, lit - 0.05)
-                      + 0.28 * smoothstep(-soft, soft, lit - 0.6);
-    return float4(in.color * band, 1.0);
-}
-
-vertex Varying outline_vertex(uint v [[vertex_id]], uint i [[instance_id]],
-                              constant Vertex *vertices [[buffer(0)]],
-                              constant Instance *instances [[buffer(1)]],
-                              constant Frame &frame [[buffer(2)]]) {
-    Instance inst = instances[i];
-    float4 clip = placed(frame, inst, vertices[v].position.xyz);
-    float3 grow = turned(vertices[v].outline.xyz, inst.placement.w);
-    float2 pixels = projected(frame, float4(grow, 0.0)).xy * frame.viewport.xy;
-    float reach = length(pixels);
-    float2 direction = reach > 0.0001 ? pixels / reach : float2(0.0);
-    clip.xy += direction * 2.0 * frame.viewport.z / frame.viewport.xy * clip.w;
-    Varying out;
-    out.clip = clip;
-    out.normal = float3(0.0);
-    out.color = frame.outline_color.rgb;
+    float band = 0.55 * smoothstep(-soft, soft, lit - 0.05) + 0.45 * smoothstep(-soft, soft, lit - 0.6);
+    for (int s = 0; s < 2; s++) {
+        float4 shadow = frame.shadows[s];
+        float reach = distance(in.world.xz, shadow.xz);
+        float rim = max(fwidth(reach), 0.001);
+        bool on_ground = normal.y > 0.9 && abs(in.world.y - shadow.y) < 0.08;
+        if (on_ground) band *= smoothstep(shadow.w - rim, shadow.w + rim, reach);
+    }
+    float3 color = in.color * mix(float3(0.46, 0.47, 0.62), float3(1.0), band);
+    float haze = smoothstep(0.4, 1.0, 1.0 / (in.clip.w * frame.viewport.w));
+    Painted out;
+    out.color = float4(mix(color, frame.sky_horizon.rgb, haze), 1.0);
+    out.surface = in.surface;
     return out;
 }
 
-fragment float4 outline_fragment(Varying in [[stage_in]]) {
-    return float4(in.color, 1.0);
+struct Screen {
+    float4 clip [[position]];
+    float2 uv;
+};
+
+vertex Screen composite_vertex(uint v [[vertex_id]]) {
+    float2 uv = float2((v << 1) & 2, v & 2);
+    return { float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv };
+}
+
+fragment float4 composite_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
+                                   texture2d<float> scene [[texture(0)]],
+                                   texture2d_ms<uint> surfaces [[texture(1)]],
+                                   texture2d<float> overlay [[texture(2)]]) {
+    int2 at = int2(in.clip.xy);
+    int2 last = int2(surfaces.get_width(), surfaces.get_height()) - 1;
+    int reach = max(1, int(round(frame.viewport.z * 0.5)));
+    const int2 around[4] = { int2(reach, 0), int2(-reach, 0), int2(0, reach), int2(0, -reach) };
+    float line = 0.0;
+    float open = 0.0;
+    uint samples = surfaces.get_num_samples();
+    for (uint s = 0; s < samples; s++) {
+        uint here = surfaces.read(uint2(at), s).r;
+        bool is_edge = false;
+        for (int n = 0; n < 4; n++) {
+            uint there = surfaces.read(uint2(clamp(at + around[n], int2(0), last)), s).r;
+            is_edge = is_edge || (here != there && max(here, there) > 1);
+        }
+        line += is_edge ? 1.0 : 0.0;
+        open += here == 0 ? 1.0 : 0.0;
+    }
+    float3 color = scene.read(uint2(at)).rgb;
+    float3 sky = mix(frame.sky_top.rgb, frame.sky_horizon.rgb, smoothstep(0.0, 0.9, in.uv.y));
+    color += (sky - frame.sky_horizon.rgb) * (open / float(samples));
+    color = mix(color, frame.outline_color.rgb, line / float(samples));
+    constexpr sampler smooth(filter::linear);
+    float4 text = overlay.sample(smooth, in.uv);
+    return float4(color * (1.0 - text.a) + text.rgb, 1.0);
 }
 "

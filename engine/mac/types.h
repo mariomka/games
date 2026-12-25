@@ -53,39 +53,43 @@ typedef __n128 blood_f32x4;
 typedef struct Vertex {
     blood_f32x4 position;
     blood_f32x4 normal;
-    blood_f32x4 outline;
 } Vertex;
-_Static_assert(sizeof(Vertex) == 48, "Vertex: size");
+_Static_assert(sizeof(Vertex) == 32, "Vertex: size");
 _Static_assert(_Alignof(Vertex) == 16, "Vertex: align");
 _Static_assert(offsetof(Vertex, position) == 0, "Vertex.position: offset");
 _Static_assert(offsetof(Vertex, normal) == 16, "Vertex.normal: offset");
-_Static_assert(offsetof(Vertex, outline) == 32, "Vertex.outline: offset");
 
 typedef struct Frame {
     blood_f32x4 view_projection[4];
     blood_f32x4 light;
     blood_f32x4 outline_color;
-    blood_f32x4 background;
+    blood_f32x4 sky_top;
+    blood_f32x4 sky_horizon;
     blood_f32x4 viewport;
+    blood_f32x4 shadows[2];
 } Frame;
-_Static_assert(sizeof(Frame) == 128, "Frame: size");
+_Static_assert(sizeof(Frame) == 176, "Frame: size");
 _Static_assert(_Alignof(Frame) == 16, "Frame: align");
 _Static_assert(offsetof(Frame, view_projection) == 0, "Frame.view_projection: offset");
 _Static_assert(offsetof(Frame, light) == 64, "Frame.light: offset");
 _Static_assert(offsetof(Frame, outline_color) == 80, "Frame.outline_color: offset");
-_Static_assert(offsetof(Frame, background) == 96, "Frame.background: offset");
-_Static_assert(offsetof(Frame, viewport) == 112, "Frame.viewport: offset");
+_Static_assert(offsetof(Frame, sky_top) == 96, "Frame.sky_top: offset");
+_Static_assert(offsetof(Frame, sky_horizon) == 112, "Frame.sky_horizon: offset");
+_Static_assert(offsetof(Frame, viewport) == 128, "Frame.viewport: offset");
+_Static_assert(offsetof(Frame, shadows) == 144, "Frame.shadows: offset");
 
 typedef struct Instance {
     blood_f32x4 placement;
     blood_f32x4 scale;
+    blood_f32x4 rotation;
     blood_f32x4 color;
 } Instance;
-_Static_assert(sizeof(Instance) == 48, "Instance: size");
+_Static_assert(sizeof(Instance) == 64, "Instance: size");
 _Static_assert(_Alignof(Instance) == 16, "Instance: align");
 _Static_assert(offsetof(Instance, placement) == 0, "Instance.placement: offset");
 _Static_assert(offsetof(Instance, scale) == 16, "Instance.scale: offset");
-_Static_assert(offsetof(Instance, color) == 32, "Instance.color: offset");
+_Static_assert(offsetof(Instance, rotation) == 32, "Instance.rotation: offset");
+_Static_assert(offsetof(Instance, color) == 48, "Instance.color: offset");
 
 typedef struct Draw {
     uint32_t mesh;
@@ -106,5 +110,24 @@ _Static_assert(sizeof(Timing) == 16, "Timing: size");
 _Static_assert(_Alignof(Timing) == 8, "Timing: align");
 _Static_assert(offsetof(Timing, wait_ns) == 0, "Timing.wait_ns: offset");
 _Static_assert(offsetof(Timing, gpu_ns) == 8, "Timing.gpu_ns: offset");
+
+typedef struct Label {
+    blood_f32x4 rect;
+    blood_f32x4 color;
+    blood_f32x4 panel;
+    float size;
+    uint32_t start;
+    uint32_t length;
+    uint32_t reserved;
+} Label;
+_Static_assert(sizeof(Label) == 64, "Label: size");
+_Static_assert(_Alignof(Label) == 16, "Label: align");
+_Static_assert(offsetof(Label, rect) == 0, "Label.rect: offset");
+_Static_assert(offsetof(Label, color) == 16, "Label.color: offset");
+_Static_assert(offsetof(Label, panel) == 32, "Label.panel: offset");
+_Static_assert(offsetof(Label, size) == 48, "Label.size: offset");
+_Static_assert(offsetof(Label, start) == 52, "Label.start: offset");
+_Static_assert(offsetof(Label, length) == 56, "Label.length: offset");
+_Static_assert(offsetof(Label, reserved) == 60, "Label.reserved: offset");
 
 #endif
