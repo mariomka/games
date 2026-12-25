@@ -20,3 +20,107 @@ test "loose planks and stacked crate lids sound like wood and both mooring bells
         assert sounds.cues.bell == .Some(bell) && sounds.cues.hits > before
     }
 }
+
+test "a sliding crate pans with its base, fades on pause and knocks only at a hard stop" {
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let sounds = load()
+    let at = session.world.cargo.boxes[0].foot
+    session.shot.target = at.add(math.Vec3.X.scale(4.0))
+    let out = Vec.filled<f32>(44100, 0.0)
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) == 0.0
+    session.world.cargo.boxes[0].grounded = true
+    session.world.cargo.boxes[0].velocity.x = sky_post.tuning.BOX_SPEED
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    for i in 0..22050u64 {
+        left += out[i * 2].abs()
+        right += out[i * 2 + 1].abs()
+    }
+    assert left > right && peak(out) > 0.02
+    session.menu.open(.Pause)
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out.view_of()[40000..44100]) < 0.00001
+    session.menu.place = .Closed
+    session.world.cargo.boxes[0].velocity.x -= sky_post.tuning.BOX_COAST * 0.15
+    sounds.actions(session, [], 0.15)
+    assert sounds.cues.hits == 0
+    session.world.cargo.boxes[0].velocity.x = 0.0
+    for _ in 0..6u64 { sounds.actions(session, [], 0.016) }
+    assert sounds.cues.hits == 1
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) > 0.04
+}
+
+test "a falling stack makes one knock while a reset and a distant landing stay silent" {
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let sounds = load()
+    let at = math.Vec3.new(10.0, 0.0, 2.5)
+    let floor = math.Aabb.new(math.Vec3.new(6.0, -1.0, -4.0), math.Vec3.new(14.0, 0.0, 4.0))
+    let idle = engine.input.Intent {}
+    let dt = sky_post.world.DT
+    for every in [1u64, 2, 4, 8] {
+        let far = every == 8
+        let before = sounds.cues.hits
+        session.shot.target = if far { at.add(math.Vec3.X.scale(17.0)) } else { at }
+        let lower = at.add(math.Vec3.Y.scale(1.4))
+        let upper = lower.add(math.Vec3.Y.scale(sky_post.tuning.BOX_HEIGHT))
+        session.world.crew = sky_post.crew.Crew.new([math.Vec3.ZERO, math.Vec3.X])
+        session.world.cargo = sky_post.cargo.Cargo.new(mut session.world.crew, [
+            sky_post.cargo.Crate { foot: lower }, sky_post.cargo.Crate { foot: upper },
+        ])
+        for n in 0..96u64 {
+            session.world.cargo.step(mut session.world.crew, [floor], [idle, idle])
+            if n % every == 0 { sounds.actions(session, [], dt * every.to_f32()) }
+            if !session.world.cargo.boxes[0].grounded { assert sounds.cues.hits == before }
+        }
+        assert session.world.cargo.boxes[0].grounded && session.world.cargo.boxes[1].grounded
+        let expected = if far { before } else { before + 1 }
+        assert sounds.cues.hits == expected
+    }
+    session.shot.target = at
+    let before = sounds.cues.hits
+    session.world.cargo.boxes[0] = sky_post.cargo.Crate {
+        foot: at.sub(math.Vec3.Y.scale(17.0)), velocity: math.Vec3.Y.scale(-32.0),
+    }
+    sounds.actions(session, [], dt)
+    session.world.cargo.boxes[0] = sky_post.cargo.Crate { foot: at, grounded: true }
+    sounds.actions(session, [], dt)
+    assert sounds.cues.hits == before
+}
+
+test "a bridge groans as weight arrives, stays quiet under load and rearms when empty" {
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let sounds = load()
+    let plank = session.world.planks[2]
+    let at = plank.rest.center()
+    let place = math.Vec3 { y: plank.rest.max.y + sky_post.crew.TUNING.half_height(), ..at }
+    session.shot.target = at
+    let dt = sky_post.world.DT
+    let brace = engine.input.Intent { brace_held: true }
+    let idle = engine.input.Intent {}
+    sounds.actions(session, [], dt)
+    for pass in 0..2u64 {
+        session.world.crew.place(0, place.add(math.Vec3.Z.scale(0.55)))
+        session.world.crew.place(1, place.sub(math.Vec3.Z.scale(0.55)))
+        for _ in 0..180u64 {
+            session.world.step([brace, brace])
+            sounds.actions(session, [], dt)
+        }
+        assert sounds.cues.hits == pass + 1
+        assert sounds.cues.bent[2]
+        for i in 0..2u64 { session.world.crew.place(i, sky_post.level.checkpoints()[0].places[i]) }
+        for _ in 0..120u64 {
+            session.world.step([idle, idle])
+            sounds.actions(session, [], dt)
+        }
+        assert !sounds.cues.bent[2] && sounds.cues.hits == pass + 1
+    }
+}
