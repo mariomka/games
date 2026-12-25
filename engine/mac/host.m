@@ -8,6 +8,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <os/lock.h>
 #include <stdatomic.h>
 #include <time.h>
 
@@ -47,6 +48,11 @@ static AVAudioEngine *audio;
 static NSMutableArray<AVAudioPlayerNode *> *voices;
 static NSMutableArray<AVAudioPCMBuffer *> *sounds;
 static NSUInteger nextVoice;
+static NSMutableDictionary<NSNumber *, AVAudioPlayerNode *> *loops;
+static uint64_t nextAudioTry;
+static dispatch_queue_t pageQueue;
+static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
+static id<MTLTexture> nextOverlay;
 static NSString *savePath;
 static NSString *lastError = @"";
 static uint64_t keysDown[2];
@@ -611,10 +617,15 @@ static void drawLabel(const Label *label, NSString *words) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
-void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
+static void takePage(void) {
+    os_unfair_lock_lock(&pageLock);
+    if (nextOverlay) overlay = nextOverlay;
+    nextOverlay = nil;
+    os_unfair_lock_unlock(&pageLock);
+}
+
+static void drawPage(const Label *labels, size_t labelCount, const uint8_t *words, CGSize size) {
     @autoreleasepool {
-        (void)wordsLength;
-        CGSize size = drawnSize();
         size_t width = (size_t)size.width, height = (size_t)size.height;
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
@@ -630,9 +641,29 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
                  mipmapLevel:0
                    withBytes:CGBitmapContextGetData(context)
                  bytesPerRow:width * 4];
-        overlay = drawn;
+        os_unfair_lock_lock(&pageLock);
+        nextOverlay = drawn;
+        os_unfair_lock_unlock(&pageLock);
         CGContextRelease(context);
         CGColorSpaceRelease(space);
+    }
+}
+
+// Text takes longer to draw than a frame lasts, so another thread does it and the page before stays
+// until it is ready.
+void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
+    CGSize size = drawnSize();
+    NSMutableData *keptLabels = [NSMutableData dataWithBytes:labels length:labelCount * sizeof *labels];
+    NSData *keptWords = [NSData dataWithBytes:words length:wordsLength];
+    dispatch_block_t draw = ^{
+      drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
+    };
+    if (overlay) {
+        dispatch_async(pageQueue, draw);
+    } else {
+        pageQueue = dispatch_queue_create("page", DISPATCH_QUEUE_SERIAL);
+        dispatch_sync(pageQueue, draw);
+        takePage();
     }
 }
 
@@ -641,6 +672,7 @@ static void openAudio(void) {
     audio = [AVAudioEngine new];
     voices = [NSMutableArray new];
     sounds = [NSMutableArray new];
+    loops = [NSMutableDictionary new];
     AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:1];
     for (int i = 0; i < VOICES; i++) {
         [voices addObject:[AVAudioPlayerNode new]];
@@ -659,13 +691,38 @@ uint32_t engine_host_load_sound(const float *samples, size_t count) {
     return (uint32_t)sounds.count - 1;
 }
 
+// The engine stops by itself when headphones come or go. Without an output it tries again later.
+static BOOL audioRuns(void) {
+    if (audio.isRunning) return YES;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now < nextAudioTry) return NO;
+    nextAudioTry = now + 2 * NSEC_PER_SEC;
+    if (![audio startAndReturnError:nil]) return NO;
+    for (AVAudioPlayerNode *loop in loops.allValues)
+        [loop play];
+    return YES;
+}
+
 void engine_host_play(uint32_t sound, float volume) {
-    // The engine stops by itself when headphones come or go.
-    if (!audio.isRunning && ![audio startAndReturnError:nil]) return;
+    if (!audioRuns()) return;
     AVAudioPlayerNode *voice = voices[nextVoice++ % VOICES];
     voice.volume = volume;
     [voice scheduleBuffer:sounds[sound] atTime:nil options:AVAudioPlayerNodeBufferInterrupts completionHandler:nil];
     [voice play];
+}
+
+void engine_host_loop(uint32_t sound, float volume) {
+    if (!audioRuns()) return;
+    AVAudioPlayerNode *loop = loops[@(sound)];
+    if (!loop) {
+        loop = [AVAudioPlayerNode new];
+        loops[@(sound)] = loop;
+        [audio attachNode:loop];
+        [audio connect:loop to:audio.mainMixerNode format:sounds[sound].format];
+        [loop scheduleBuffer:sounds[sound] atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
+        [loop play];
+    }
+    loop.volume = volume;
 }
 
 void engine_host_toggle_fullscreen(void) { [window toggleFullScreen:nil]; }
@@ -676,6 +733,7 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         CGSize size = drawnSize();
         NSUInteger width = (NSUInteger)size.width, height = (NSUInteger)size.height;
         fitTargets(size);
+        takePage();
 
         uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dispatch_semaphore_wait(freeFrames, DISPATCH_TIME_FOREVER);
