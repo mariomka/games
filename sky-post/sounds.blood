@@ -9,24 +9,28 @@ const EASE: f32 = 0.9
 const LAYERS: u64 = 5
 
 pub struct Sounds {
-    ids: Vec<u32>
-    layers: Vec<u32>
+    pub levels: engine.mixer.Levels = engine.mixer.Levels {}
+    mixer: engine.mixer.Mixer
+    buffer: Vec<f32>
+    ids: Vec<u64>
+    layers: Vec<u64>
     volumes: [f32; 5]
     /// Seconds until the next bird calls.
     quiet: f32
     calls: u64
 }
 
-pub fn load() -> Sounds needs { engine.Host } {
-    let ids: Vec<u32> = []
-    for i in 0..COUNT { ids.push(engine.Host.load_sound(engine.sound.render(notes(i)))) }
-    let layers: Vec<u32> = []
-    layers.push(engine.Host.load_sound(sky_post.music.chords()))
-    layers.push(engine.Host.load_sound(sky_post.music.strings()))
-    layers.push(engine.Host.load_sound(sky_post.music.tune()))
-    layers.push(engine.Host.load_sound(engine.sound.rush(9.0, 0.975, 4.0)))
-    layers.push(engine.Host.load_sound(engine.sound.rush(7.0, 0.80, 0.9)))
-    Sounds { ids, layers, volumes: [0.0; 5], quiet: 3.0, calls: 0 }
+pub fn load() -> Sounds {
+    let mixer = engine.mixer.Mixer.new()
+    let ids: Vec<u64> = []
+    for i in 0..COUNT { ids.push(mixer.add(engine.sound.render(notes(i)))) }
+    let layers: Vec<u64> = []
+    layers.push(mixer.add(sky_post.music.chords()))
+    layers.push(mixer.add(sky_post.music.strings()))
+    layers.push(mixer.add(sky_post.music.tune()))
+    layers.push(mixer.add(engine.sound.rush(9.0, 0.975, 4.0)))
+    layers.push(mixer.add(engine.sound.rush(7.0, 0.80, 0.9)))
+    Sounds { ids, layers, mixer, buffer: Vec.filled<f32>(2048, 0.0), volumes: [0.0; 5], quiet: 3.0, calls: 0 }
 }
 
 /// How loud each layer should be now. The strings come in with the walk, and the tune when the
@@ -49,7 +53,9 @@ pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f3
     let goals = wanted(session)
     for n in 0..LAYERS {
         sounds.volumes[n] = sounds.volumes[n].lerp(goals[n], 1.0 - (-EASE * dt).exp())
-        engine.Host.loop_sound(sounds.layers[n], sounds.volumes[n])
+        let pans: [f32; 5] = [0.11, -0.34, 0.18, -0.38, 0.44]
+        let bus: engine.mixer.Bus = if n < 3 { .Music } else { .Ambience }
+        sounds.mixer.loop_sound(sounds.layers[n], engine.mixer.Play { bus, gain: sounds.volumes[n], pan: pans[n] })
     }
     sounds.quiet -= dt
     let is_call_due = sounds.quiet < 0.0
@@ -57,11 +63,23 @@ pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f3
         sounds.calls += 1
         sounds.quiet = 3.0 + engine.shape.chance(sounds.calls * 7) * 7.0
         let has_birds = session.area < 3
-        if has_birds { engine.Host.play(sounds.ids[CHIRP + sounds.calls % 2], 0.10 + engine.shape.chance(sounds.calls) * 0.12) }
+        if has_birds {
+            sounds.mixer.play(sounds.ids[CHIRP + sounds.calls % 2], engine.mixer.Play {
+                bus: .Ambience, gain: 0.10 + engine.shape.chance(sounds.calls) * 0.12,
+                pan: engine.shape.chance(sounds.calls * 11) * 1.6 - 0.8,
+            })
+        }
+    }
+    let room = engine.Host.audio_room() * 2
+    while room > 0 {
+        let count = std.num.min(room, sounds.buffer.len())
+        sounds.mixer.render(sounds.levels, mut sounds.buffer.slice_mut(0, count))
+        engine.Host.write_audio(sounds.buffer.view_of()[0..count])
+        room -= count
     }
 }
 
-pub fn Sounds.play(sounds: Sounds, moments: [sky_post.crew.Moment]) needs { engine.Host } {
+pub fn Sounds.play(mut sounds: Sounds, moments: [sky_post.crew.Moment]) {
     for moment in moments {
         let choice: (u64, f32) = match moment {
             .Jumped(player) => (player, 0.35)
@@ -76,7 +94,8 @@ pub fn Sounds.play(sounds: Sounds, moments: [sky_post.crew.Moment]) needs { engi
             .Crumbled => (9, 0.8)
             .Stamped => (10, 0.6)
         }
-        engine.Host.play(sounds.ids[choice.0], choice.1)
+        if moment is .PickedUp | .Delivered | .Opened | .Stamped { sounds.mixer.duck_for(0.42) }
+        sounds.mixer.play(sounds.ids[choice.0], engine.mixer.Play { gain: choice.1 })
     }
 }
 
