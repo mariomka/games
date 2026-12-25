@@ -12,7 +12,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | `just test engine/physics_tests.blood` | One test file. No argument runs all |
 | `just build` | Release builds in `build/` |
 | `just play` | The game, `sky-post`. `--demo` lets the bot play, `--mute` silences it |
-| `just play --shots DIR` | Bot run that saves ten PNGs to `DIR` and quits. `DIR` must exist |
+| `just play --shots DIR` | Bot run that saves fourteen PNGs to `DIR` and quits. `DIR` must exist |
 | `just play --visit X --shots DIR` | One PNG from the last checkpoint before `X`. The quick way to look at a place |
 | `just play --visit X --page NAME --shots DIR` | The same with a page of the menu open: `title`, `pause`, `options`, `controls`, `letters` or `album` |
 | `just play --film DIR` | Bot run that saves every frame at 30 per second, for `ffmpeg` |
