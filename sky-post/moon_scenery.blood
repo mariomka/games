@@ -20,7 +20,7 @@ const ROCKET: math.Vec3 = math.Vec3 { x: 44.0, y: -2.0, z: -15.0 }
 const CRESCENT: math.Vec3 = math.Vec3 { x: 268.0, y: 1.0, z: -27.0 }
 /// How long the rope still hangs from a hook after it has swung somebody.
 const HANGS_ON: f32 = 0.45
-const GROUND_TILES: u64 = 16
+const GROUND_TILES: u64 = 19
 const TALL: f32 = 36.0
 const RIM_TALL: f32 = 32.0
 const STALK_TALL: f32 = 37.0
@@ -81,6 +81,13 @@ pub fn look(x: f32) -> engine.look.Look {
 pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] {
     let out: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
     let count: u64 = 0
+    for n in 0..sky_post.moon.LANTERNS.len() {
+        let at = sky_post.moon.LANTERNS[n].at
+        let is_seen = (at.x - x).abs() < 40.0 && world.moon.lanterns[n] > 0.0
+        if !is_seen { continue }
+        out[count] = engine.mesh.lanes(at, 0.60 * brightness(world, n))
+        count += 1
+    }
     for foot in lamps() {
         let is_seen = (foot.x - x).abs() < 40.0 && count < out.len()
         if !is_seen { continue }
@@ -90,6 +97,15 @@ pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] {
     let has_home = (home().x - x).abs() < 40.0 && count < out.len()
     if has_home { out[count] = engine.mesh.lanes(home().add(v(0.0, 1.4, 3.4)), 0.22) }
     out
+}
+
+/// How strongly a lantern burns, from 0 to 1. It gutters before it goes out.
+priv fn brightness(world: sky_post.world.World, n: u64) -> f32 {
+    let left = world.moon.lanterns[n]
+    if left <= 0.0 { return 0.0 }
+    let waning = (left / sky_post.moon.WANING_SECONDS).min(1.0)
+    let flicker = if waning < 1.0 { 0.12 * (left * 9.0).sin() } else { 0.0 }
+    (0.35 + 0.65 * waning + flicker).clamp(0.0, 1.0)
 }
 
 @derive(Copy)
@@ -102,6 +118,13 @@ pub struct Kit {
     rocks: Vec<Piece>
     cranes: Vec<Piece>
     hook_light: u32
+    /// The lanterns, the flowers and the high jump.
+    lanterns: Vec<Piece>
+    glass: u32
+    stems: Vec<Piece>
+    petal: u32
+    heart: u32
+    record: u32
     rocket: u32
     crescent: u32
     stones: Vec<Boulder>
@@ -146,6 +169,12 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         rocks.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.cut_pillar(math.Vec2.new(size.x, size.z), TALL + stop.ground.top, n))?, at: top_of(stop.ground.box()) })
     }
     let cranes: Vec<Piece> = [Piece { mesh: engine.Host.upload(sky_post.moon_models.crane(TALL + hook.y))?, at: hook } for hook in sky_post.moon.HOOKS]
+    let lanterns: Vec<Piece> = [Piece { mesh: engine.Host.upload(sky_post.moon_models.lantern(foot_under(lantern.at)))?, at: lantern.at } for lantern in sky_post.moon.LANTERNS]
+    let stems: Vec<Piece> = []
+    for n in 0..sky_post.moon.FLOWERS {
+        let at = top_of(sky_post.moon.flower(n).shell())
+        stems.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.stem(TALL + at.y))?, at })
+    }
     let ground: Vec<Piece> = []
     let tile = sky_post.moon_models.TILE
     for n in 0..GROUND_TILES {
@@ -162,9 +191,13 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         stalks.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.stalk(STALK_TALL, 1.7))?, at: top_of(box).sub(v(0.0, 0.55, 0.0)) })
     }
     Kit {
-        rocks, cranes, ground, slabs, stalks, stones: boulders(), lamps: lamps(),
+        rocks, cranes, lanterns, stems, ground, slabs, stalks, stones: boulders(), lamps: lamps(),
         boulders: [engine.Host.upload(sky_post.moon_models.boulder(1))?, engine.Host.upload(sky_post.moon_models.boulder(2))?, engine.Host.upload(sky_post.moon_models.boulder(3))?],
         hook_light: engine.Host.upload(sky_post.moon_models.hook_light())?,
+        glass: engine.Host.upload(sky_post.moon_models.glass())?,
+        petal: engine.Host.upload(sky_post.moon_models.petal())?,
+        heart: engine.Host.upload(sky_post.moon_models.heart())?,
+        record: engine.Host.upload(sky_post.moon_models.record(sky_post.moon.RECORD.y - sky_post.moon.path_height(sky_post.moon.RECORD.x)))?,
         rocket: engine.Host.upload(sky_post.moon_models.rocket())?,
         crescent: engine.Host.upload(sky_post.moon_models.crescent(TALL + CRESCENT.y))?,
         parcel: engine.Host.upload(sky_post.moon_models.parcel())?,
@@ -181,6 +214,15 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         rim: engine.Host.upload(sky_post.earth.rim())?,
         stars: engine.Host.upload(sky_post.moon_models.stars(420, 260.0, 125.0))?,
     }
+}
+
+/// How tall the post of a lantern is: down to the rock behind it, or to the plain.
+priv fn foot_under(at: math.Vec3) -> f32 {
+    for stop in sky_post.moon.STOPS {
+        let is_on_it = stop.is_firm() && at.x > stop.ground.from && at.x < stop.ground.to && stop.ground.wide > sky_post.moon_models.POST_BACK
+        if is_on_it { return at.y - stop.ground.top }
+    }
+    TALL + at.y
 }
 
 priv fn thing(at: math.Vec3, group: u64) -> engine.render.Instance { engine.render.Instance.at(at, math.Quat.IDENTITY, WHITE, WHITE, group) }
@@ -205,6 +247,7 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     }
     scene.add(kit.rocket, thing(ROCKET, group))
     group = kit.hooks(mut scene, session, group + 1)
+    group = kit.garden(mut scene, world, time, group)
     for foot in kit.lamps {
         scene.add(kit.lamp, thing(foot, group))
         scene.add_unshaded(kit.flame, thing(foot, engine.render.NO_OUTLINE).made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.75))
@@ -257,6 +300,50 @@ priv fn Kit.hooks(kit: Kit, mut scene: engine.render.Scene, session: sky_post.se
         }
     }
     group
+}
+
+/// The lanterns, dark until somebody touches them, and the flowers, closed until then.
+priv fn Kit.garden(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, time: f32, first: u64) -> u64 {
+    let group = first
+    for n in 0..kit.lanterns.len() {
+        let piece = kit.lanterns[n]
+        let light = brightness(world, n)
+        scene.add(piece.mesh, thing(piece.at, group))
+        group += 1
+        let glass = engine.render.Instance.at(piece.at, math.Quat.IDENTITY, WHITE, if light > 0.0 { v(1.0, 0.80, 0.42) } else { v(0.36, 0.40, 0.78) }, group)
+        if light > 0.0 { scene.add_unshaded(kit.glass, glass.made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.35 + 0.75 * light)) } else { scene.add(kit.glass, glass.glowing(0.10 + 0.06 * (time * 2.0).sin())) }
+        group += 1
+    }
+    for n in 0..kit.stems.len() {
+        let stem = kit.stems[n]
+        scene.add(stem.mesh, thing(stem.at, group))
+        scene.add(kit.heart, thing(stem.at, group))
+        group += 1
+        let open = openness(world, n)
+        let half = sky_post.moon.flower(n).shell().extents().scale(0.5)
+        for k in 0..sky_post.moon_models.PETALS {
+            let angle = (k.to_f32() + 0.5) * std.f32.PI * 2.0 / sky_post.moon_models.PETALS.to_f32()
+            // As long as the ground they stand for, which has corners.
+            let reach = (half.x / angle.cos().abs().max(0.01)).min(half.z / angle.sin().abs().max(0.01)) * 1.02
+            let turn = math.Quat.from_rotation_y(-angle).mul(math.Quat.from_rotation_z((1.0 - open) * (1.22 + (k % 2).to_f32() * 0.08)))
+            let level = v(0.0, -0.012 * (k % 4).to_f32(), 0.0)
+            let petal = engine.render.Instance.at(stem.at.add(level), turn, v(reach, 1.0, half.x.min(half.z) * 1.12), v(0.56, 0.58, 0.92).lerp(WHITE, open), group)
+            scene.add(kit.petal, petal.glowing(0.04 + 0.05 * open))
+            group += 1
+        }
+    }
+    scene.add(kit.record, engine.render.Instance.at(sky_post.moon.RECORD, math.Quat.from_rotation_x((world.moon.since_bell * 13.0).sin() * 0.03 * (-world.moon.since_bell * 2.0).exp()), WHITE, WHITE, group))
+    group + 1
+}
+
+/// How far a flower is open, from 0 to 1. Near the end it trembles and starts to rise.
+priv fn openness(world: sky_post.world.World, n: u64) -> f32 {
+    let left = world.moon.opens_for(n)
+    if left <= 0.0 { return 0.0 }
+    let opening = (world.moon.lit_for(n) / 0.45).min(1.0)
+    let waning = (1.0 - left / sky_post.moon.WANING_SECONDS).max(0.0)
+    let closing = waning * 0.10 + (left * 23.0).sin() * 0.03 * waning
+    (1.0 - (1.0 - opening) * (1.0 - opening)) * (1.0 - closing)
 }
 
 priv fn reached(world: sky_post.world.World, i: u64) -> Option<u64> { if world.moon.aloft[i] > 0.15 { sky_post.moon.hook_near(world, i) } else { .None } }
