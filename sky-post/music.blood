@@ -77,6 +77,20 @@ const THEME: [[u32; 6]; 32] = [
     [62, 0, 0, 1, 64, 0],   [61, 0, 0, 1, 1, 1],
 ]
 
+/// On a longer walk, keep the opening call but give it two new eight-bar answers.
+/// The first comes in late and climbs to E. The second descends to the low B.
+const RESPONSES: [[u32; 6]; 16] = [
+    [1, 1, 62, 67, 0, 71],   [69, 0, 66, 62, 0, 1],
+    [64, 69, 0, 67, 0, 66],  [62, 0, 0, 59, 0, 1],
+    [62, 67, 0, 0, 69, 71],  [76, 0, 74, 71, 0, 67],
+    [69, 0, 0, 64, 0, 62],   [61, 0, 0, 1, 1, 1],
+
+    [74, 0, 71, 67, 0, 1],   [62, 0, 66, 69, 0, 1],
+    [67, 0, 64, 59, 0, 62],  [61, 0, 0, 1, 1, 1],
+    [59, 66, 0, 0, 64, 62],  [62, 0, 67, 71, 0, 69],
+    [64, 69, 0, 0, 0, 1],    [67, 0, 64, 61, 0, 1],
+]
+
 /// A slower answer at the mailbox. The last bar leaves the major sixth hanging in the air.
 const ENDING: [[u32; 6]; 6] = [
     [69, 74, 0, 0, 73, 71], [69, 0, 0, 64, 66, 69],
@@ -98,6 +112,10 @@ pub fn area_at(index: u64) -> Area {
 
 /// A different answer to the same call in each place.
 priv fn melody(area: Area, bar: u64) -> [u32; 6] {
+    let repeat = bar / THEME.len() % 2 == 1
+    let at = bar % THEME.len()
+    if repeat && at >= 8 && at < 16 { return RESPONSES[at - 8] }
+    if repeat && at >= 24 { return RESPONSES[at - 16] }
     let first = bar % 16
     match area {
         .Ruins if first == 0 => [66, 71, 0, 0, 69, 66]
@@ -116,8 +134,19 @@ priv fn melody(area: Area, bar: u64) -> [u32; 6] {
         .Sunset if first == 1 => [69, 0, 0, 64, 0, 1]
         .Sunset if first == 2 => [66, 71, 0, 0, 74, 0]
         .Sunset if first == 3 => [71, 0, 0, 0, 1, 1]
-        _ => THEME[bar]
+        _ => THEME[at]
     }
+}
+
+/// Each letter adds a note to the other carrier's reply in the gap between phrases.
+/// The last three notes follow the change to A or D over F sharp.
+priv fn reply(bar: u64, n: u64, progress: f32) -> Option<u32> {
+    let at = bar % 16 * BAR + n
+    let start = 6 * BAR + 3
+    let count = (6.0 * progress.clamp(0.0, 1.0)).round().to_u64()
+    if at < start || at >= start + count { return .None }
+    let notes: [u32; 6] = if bar < 16 { [69, 74, 78, 76, 73, 69] } else { [69, 74, 78, 74, 69, 66] }
+    .Some(notes[at - start])
 }
 
 priv fn harmony(area: Area, bar: u64) -> [u32; 5] {
@@ -193,6 +222,12 @@ priv fn Score.accompany(score: Score, mut mixer: engine.mixer.Mixer, band: sky_p
     let sparse = state.area == .Hollow && !state.delivered
     let breath = !state.delivered && bar % 8 == 7
     let pulse = if state.title { 0.0 } else { state.pace * 0.6 + state.tension * 0.4 }
+    let answer: Option<u32> = if state.delivered || state.title { .None } else { reply(bar, n, state.progress) }
+    if answer is .Some(key) {
+        let voice: sky_post.instruments.Voice = if state.area is .Wind | .Hollow { .Guitar } else { .Mallet }
+        let gain: f32 = if sparse { 0.071 + state.light * 0.038 } else { 0.116 }
+        score.play(mut mixer, band, voice, key, 2.8, gain, -0.46, 0.022, 5)
+    }
     let hand: [u64; 6] = match state.area {
         .Morning => [0, 2, 3, 4, 3, 2]
         .Ruins => [0, 3, 2, 1, 4, 2]
@@ -234,7 +269,7 @@ priv fn Score.accompany(score: Score, mut mixer: engine.mixer.Mixer, band: sky_p
     }
     // The free hand answers on the other side. The short extra pickup is only heard under strain.
     let answers = state.area is .Wind | .Falls || bar % 4 == 3 || state.progress > 0.58
-    if answers && (n == 2 || n == 5) && !sparse {
+    if answers && (n == 2 || n == 5) && !sparse && answer.is_none() {
         let key = chord[if n == 2 { 4 } else { 3 }]
         let gain = 0.062 + pulse * 0.055
         score.play(mut mixer, band, .Mallet, key + 12, 2.3, gain, 0.53, 0.014, 0)
@@ -274,7 +309,7 @@ priv fn Score.strike(mut score: Score, band: sky_post.instruments.Band, mut mixe
         if n == 3 && bar % 4 == 2 { score.play(mut mixer, band, .Bell, 81, 5.0, 0.078, 0.45, 0.0, 0) }
     } else {
         let at = bar % THEME.len()
-        let line = if ending { ENDING[bar] } else { melody(area, at) }
+        let line = if ending { ENDING[bar] } else { melody(area, bar) }
         let chord = if ending { CADENCE[bar] } else { harmony(area, at) }
         score.lead(mut mixer, band, line, at, n)
         if !ending || bar < 5 { score.accompany(mut mixer, band, chord, at, n) }
