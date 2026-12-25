@@ -34,7 +34,7 @@ const STRETCHED: f32 = 3.0
 const SHORT_WITH_PARCEL: f32 = 0.6
 /// The flight in to whoever is planted: the least and the most it goes up, how far above their feet
 /// it passes and how fast it may go. It ends a little short, because the flight slows down.
-const HAUL_LIFTS: (f32, f32) = (3.4, 8.6)
+const HAUL_LIFTS: (f32, f32) = (3.4, 12.6)
 const HAUL_CLEARANCE: f32 = 1.1
 const HAUL_SPEED: f32 = 10.0
 /// Whoever hauls needs this long for the next one.
@@ -63,6 +63,14 @@ const PARCEL_REACH: f32 = 1.5
 
 pub fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
 
+// The seesaw.
+
+/// How fast whoever stands on the light end goes up, how long a seesaw takes to tip, and how long it
+/// stays down once nobody holds it.
+const SEESAW_LIFT: f32 = 12.8
+const TIPS_IN: f32 = 0.14
+const TIPPED_SECONDS: f32 = 0.9
+
 // The lanterns.
 
 pub const FLOWERS: u64 = 5
@@ -83,6 +91,8 @@ pub enum News {
     Faded(math.Vec3)
     /// The bell of the high jump.
     Chimed(math.Vec3)
+    /// The parcel tips a seesaw, and whether somebody flies.
+    Tipped(math.Vec3, bool)
 }
 
 // What it remembers.
@@ -105,6 +115,9 @@ pub struct State {
     /// How long each crust has been stepped on, or 0.
     pub crusts: [f32; 2] = [0.0; 2]
     first_crust: u64 = 0
+    /// How far each seesaw has tipped, from 0 to 1, and how long it still stays that way.
+    pub tipped: [f32; 2] = [0.0; 2]
+    held_down: [f32; 2] = [0.0; 2]
     /// How long each lantern still burns.
     pub lanterns: [f32; 3] = [0.0; 3]
     /// How long each has been lit without a break.
@@ -128,6 +141,7 @@ pub fn start(mut world: sky_post.world.World) {
     world.moon = State { first_crust: world.solids.len() }
     for n in 0..CRUSTS { world.solids.push(crust(n).shell()) }
     for n in 0..FLOWERS { world.solids.push(away(flower(n).shell())) }
+    for seesaw in SEESAWS { for plate in plates(seesaw, 0.0) { world.solids.push(plate) } }
 }
 
 /// Whether the weight of the parcel holds a carrier down now.
@@ -155,6 +169,7 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
     }
     for n in 0..CRUSTS { age_crust(mut world, n) }
     burn(mut world)
+    for n in 0..SEESAWS.len() { tip(mut world, n) }
 }
 
 /// Nothing holds the rope back while they fly.
@@ -301,6 +316,33 @@ priv fn age_crust(mut world: sky_post.world.World, n: u64) {
 }
 
 priv fn away(solid: math.Aabb) -> math.Aabb { sky_post.level.moved(solid, v(0.0, -GONE_DEPTH, 0.0)) }
+
+// The seesaw.
+
+priv fn plates(seesaw: Seesaw, tipped: f32) -> [math.Aabb; 2] { [plate(seesaw.heavy, seesaw, 1.0 - tipped), plate(seesaw.light, seesaw, tipped)] }
+
+priv fn is_on_plate(body: engine.physics.Body, plate: math.Aabb) -> bool {
+    body.grounded && (feet(body) - plate.max.y).abs() < 0.2 && body.center.x > plate.min.x - 0.2 && body.center.x < plate.max.x + 0.2 && body.center.z.abs() < PLATE.y + 0.2
+}
+
+/// The parcel on the high end throws whoever stands on the low one.
+priv fn tip(mut world: sky_post.world.World, n: u64) {
+    let seesaw = SEESAWS[n]
+    let old = plates(seesaw, world.moon.tipped[n])
+    let holder = world.moon.holder ?? 2
+    let is_held = holder < 2 && is_on_plate(world.crew.bodies[holder], old[0])
+    let is_fresh = is_held && world.moon.held_down[n] == 0.0
+    world.moon.held_down[n] = if is_held { TIPPED_SECONDS } else { (world.moon.held_down[n] - DT).max(0.0) }
+    let change = if world.moon.held_down[n] > 0.0 { DT / TIPS_IN } else { -DT / TIPS_IN * 0.3 }
+    world.moon.tipped[n] = (world.moon.tipped[n] + change).clamp(0.0, 1.0)
+    if is_fresh {
+        let light = 1 - holder
+        let flies = is_on_plate(world.crew.bodies[light], old[1])
+        if flies { world.crew.throw(light, v(0.0, SEESAW_LIFT, 0.0)) }
+        world.tell(.Lunar(.Tipped(v(seesaw.heavy, seesaw.top, 0.0), flies)))
+    }
+    world.carry(world.moon.first_crust + CRUSTS + FLOWERS + n * 2, plates(seesaw, world.moon.tipped[n]))
+}
 
 // The lanterns and the flowers.
 

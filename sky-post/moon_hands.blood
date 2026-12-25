@@ -23,6 +23,8 @@ const APART_SECONDS: f32 = 9.0
 /// How far from the plumb of a lantern each stands, and how much light is enough to set off with.
 const UNDER_LANTERN: f32 = 2.3
 const ENOUGH_LIGHT: f32 = 8.0
+/// Where the run on to the high end of a seesaw starts.
+const RUN_UP: f32 = 3.0
 const RESTING: engine.input.Intent = engine.input.Intent {}
 const PLANTED: engine.input.Intent = engine.input.Intent { brace_held: true }
 
@@ -63,7 +65,8 @@ priv fn flying(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine
     let here = ground(from)
     // Straight up on their own rock, or back down on it.
     let is_hop = me.center.x < here.to - if sky_post.moon.STOPS[from].way == .Step { 1.0 } else { SECOND_SPOT + 2.0 }
-    let goal = if is_hop { me.center.x } else { there.from + if is_first(i, hero) { 2.0 } else { 3.8 } }
+    let is_aiming = mounting(world, i, from)
+    let goal = if is_aiming is .Some(x) { x } else if is_hop { me.center.x } else { there.from + if is_first(i, hero) { 2.0 } else { 3.8 } }
     let gravity = world.crew.legs[i].gravity
     let floor = if is_hop { here.top } else { there.top }
     let drop = sky_post.moon.feet(me) - floor
@@ -88,9 +91,16 @@ priv fn flying(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine
     let climbs = world.crew.carriers[i].hanging && sky_post.moon.feet(me) < sky_post.moon.feet(you) - 0.5
     let is_free = sky_post.moon.STOPS[from].way != .Sling && !world.moon.is_spent[i]
     let lights = is_hop && dark_lantern(world, from).is_some() && me.velocity.y < PULLS_UP && !you.grounded
-    let has_to = sky_post.moon.STOPS[from].way != .Step
+    let has_to = !(sky_post.moon.STOPS[from].way is .Step | .Seesaw(_)) || has_anchor
     let pulls = (is_due && is_mine && is_useful && is_free && has_to) || (lights && is_mine && !world.moon.is_spent[i]) || (slings && is_mine && !is_hop) || climbs
     engine.input.Intent { run, jump_held: is_rising && !world.moon.is_spent[i] && !pulls && !world.crew.carriers[i].hanging, reel_held: pulls }
+}
+
+/// The high end of the seesaw on stop `n`, for whoever jumps on it with the parcel.
+priv fn mounting(world: sky_post.world.World, i: u64, n: u64) -> Option<f32> {
+    let .Seesaw(seesaw) = sky_post.moon.STOPS[n].way else { return .None }
+    let x = sky_post.moon.SEESAWS[seesaw].heavy
+    if world.moon.holder == .Some(i) && world.crew.bodies[i].center.x < x + 2.6 { .Some(x) } else { .None }
 }
 
 /// The next hook on the way over the gap behind stop `n`, if they still need one.
@@ -146,6 +156,7 @@ priv fn standing(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engi
         .Together => together(world, i, hero, here.to, SECOND_SPOT, are_gone)
         .Sling => together(world, i, hero, here.to, CLOSE_SPOT, are_gone)
         .Home => go(me, sky_post.moon.END.x, lane(i))
+        .Seesaw(seesaw) => tipping(world, i, sky_post.moon.SEESAWS[seesaw], here.to)
         .Relay => {
             if world.moon.holder == .Some(i) { return planted_at(me, i, here.to - 1.6) }
             let is_wall = ground(n + 1).from - here.to < 1.0
@@ -204,6 +215,31 @@ priv fn lighting(world: sky_post.world.World, i: u64, hero: Option<u64>, x: f32)
     if is_first(i, hero) && are_ready { engine.input.Intent { jump_held: true } } else { RESTING }
 }
 
+/// The light one stands on the low end. Once they do, the laden one jumps on the high one, and then
+/// waits at the wall to be brought up.
+priv fn tipping(world: sky_post.world.World, i: u64, seesaw: sky_post.moon.Seesaw, wall: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if world.moon.holder != .Some(i) {
+        // Round the high end, which is a wall to whoever walks.
+        let is_before = me.center.x < seesaw.heavy + 1.5
+        return if is_before && me.center.z < 2.0 { go(me, me.center.x.min(seesaw.heavy - 2.0), 2.4) } else { go(me, seesaw.light, if is_before { 2.4 } else { 0.0 }) }
+    }
+    let is_above = !you.grounded && sky_post.moon.feet(you) > seesaw.top + 1.5
+    if is_above { return planted_at(me, i, wall - 1.6) }
+    let is_on_it = (me.center.x - seesaw.heavy).abs() < 1.1
+    if is_on_it && sky_post.moon.feet(me) < seesaw.top + 0.3 { return go(me, seesaw.heavy - RUN_UP, 0.0) }
+    let are_ready = you.grounded && (you.center.x - seesaw.light).abs() < 0.9
+    let beyond = me.center.x - seesaw.heavy
+    let goes_round = beyond > 0.9 && (beyond > 2.2 || me.center.z > 1.9)
+    if goes_round { return if me.center.z < 2.0 { go(me, me.center.x, 2.4) } else { go(me, seesaw.heavy - RUN_UP, 2.4) } }
+    // Between the two ends there is no room to run, but the jump up is as good from there. A key
+    // that is still down from the last one does nothing.
+    if beyond > 0.9 { return engine.input.Intent { run: sky_post.bot.steer(me, seesaw.heavy, 0.0), jump_held: are_ready && (world.seconds * 2.0).fract() < 0.5 } }
+    let is_running = me.velocity.x > 1.0 && me.center.x > seesaw.heavy - RUN_UP + SNUG
+    if are_ready && (is_running || is_near(me, seesaw.heavy - RUN_UP)) { engine.input.Intent { run: sky_post.bot.steer(me, seesaw.heavy, 0.0), jump_held: me.center.x > seesaw.heavy - RUN_UP + 0.7 } } else { go(me, seesaw.heavy - RUN_UP, 0.0) }
+}
+
 priv fn together(world: sky_post.world.World, i: u64, hero: Option<u64>, edge: f32, second: f32, are_gone: bool) -> engine.input.Intent {
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
@@ -248,7 +284,7 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     // Beside the person until they come to the edge.
     let far = here.to - you.center.x
     let is_lighting = if dark_lantern(world, n) is .Some(lantern) { (sky_post.moon.LANTERNS[lantern].at.x - you.center.x).abs() < 5.0 } else { false }
-    let is_strolling = is_together && you.grounded && far > 8.5 && !is_lighting
+    let is_strolling = is_together && you.grounded && far > if sky_post.moon.STOPS[n].way is .Seesaw(_) { 10.5 } else { 8.5 } && !is_lighting
     if is_strolling {
         let is_close = math.Vec2.new(you.center.x - me.center.x, you.center.z - me.center.z).length() < 2.6
         return .Some(if is_close { RESTING } else { go(me, you.center.x - 1.6, lane(seat)) })
