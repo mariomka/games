@@ -37,6 +37,9 @@ struct Cues {
     scrape: u64
     knock: u64
     parcels: Vec<sky_post.cargo.Crate> = []
+    timber: u64
+    bent: Vec<bool> = []
+    since_bend: f32 = 1.0
     paddles: Vec<u64>
     tilts: Vec<f32>
     length: f32 = sky_post.tuning.FULL_LENGTH
@@ -64,6 +67,7 @@ pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
         leaf: mixer.add(sky_post.foley.make(.Leaf)),
         axle: mixer.add(sky_post.foley.make(.Axle)),
         scrape: mixer.add(sky_post.foley.scrape()), knock: mixer.add(sky_post.foley.make(.Knock)),
+        timber: mixer.add(sky_post.foley.make(.Timber)),
         paddles: Vec.filled<u64>(sky_post.level.WHEELS.len(), 0),
         tilts: Vec.filled<f32>(sky_post.level.PULLEYS.len(), 0.0),
     }
@@ -289,6 +293,28 @@ priv fn Sounds.machinery(mut sounds: Sounds, session: sky_post.session.Session) 
     }
 }
 
+/// One groan as the board takes weight. Wait for it to spring back before another.
+priv fn Sounds.boards(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    let planks = session.world.planks
+    let dip = sky_post.tuning.PLANK_DIP
+    if planks.len() != sounds.cues.bent.len() {
+        sounds.cues.bent = [plank.dip >= dip * 0.45 for plank in planks]
+    }
+    sounds.cues.since_bend += dt
+    for n in 0..planks.len() {
+        let weight = planks[n].dip / dip
+        if weight < 0.13 { sounds.cues.bent[n] = false }
+        if weight < 0.45 || sounds.cues.bent[n] { continue }
+        sounds.cues.bent[n] = true
+        let at = planks[n].rest.center()
+        let near = (1.0 - session.shot.target.distance(at) / 14.0).max(0.0)
+        if near == 0.0 || sounds.cues.since_bend < 0.19 { continue }
+        let rate = 0.86 + engine.shape.chance(n * 23) * 0.25
+        sounds.effect(sounds.cues.timber, 0.21 * near, pan(session, at), rate)
+        sounds.cues.since_bend = 0.0
+    }
+}
+
 priv fn sliding(box: sky_post.cargo.Crate) -> f32 { math.Vec2.new(box.velocity.x, box.velocity.z).length() }
 
 /// A lid can still carry the parcel above it while the whole stack is falling.
@@ -345,7 +371,10 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
     sounds.fabric(session, moving)
     sounds.parcels(session, moving, dt)
     if !playing { return }
-    if !world.delivered { sounds.machinery(session) }
+    if !world.delivered {
+        sounds.machinery(session)
+        sounds.boards(session, dt)
+    }
     let bodies = world.crew.bodies
     sounds.cues.since_bell += dt
     for moment in moments {
