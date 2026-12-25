@@ -14,45 +14,48 @@ pub enum End {
 pub fn End.other(end: End) -> End { if end == .Live { .Motor } else { .Live } }
 
 /// The boards between plates, where nothing strikes.
-pub const PADS: [f32; 5] = [91.6, 96.3, 101.3, 106.3, 111.6]
+pub const PADS: [f32; 4] = [303.0, 308.1, 313.1, 318.2]
 /// Crossing one plate takes less than this.
 pub const CROSSING: f32 = 1.15
+/// Behind the bulkhead there has to be room to land past a hole.
+const ROOM: f32 = 1.2
 const SNUG: f32 = 0.45
 /// How far past a column someone walks round it.
 const ROUND: f32 = 1.5
-/// A pallet this close to its end can be stepped on and off.
+/// A pallet this close to where it waits can be stepped on and off.
 const AT_REST: f32 = 0.02
+/// Where to wait before a deck that is out of reach.
+const EDGE: f32 = 1.3
+/// How near a rolling barrel makes them plant their feet.
+const BARREL_NEAR: f32 = 2.6
 
 /// Where to stand to hold an end, except at the cranes.
 pub fn post(storm: sky_post.storm.machines.Storm, circuit: u64, end: End) -> math.Vec2 {
     let is_live = end == .Live
-    match circuit {
-        sky_post.storm.machines.CART => if is_live { math.Vec2.new(storm.cart - 1.7, -1.9) } else { math.Vec2.new(storm.cart - 1.5, 2.1) }
-        sky_post.storm.machines.RODS => {
-            let pair = storm.pair()
-            let rod = sky_post.storm.ship.RODS[if is_live { pair.0 } else { pair.1 }]
-            math.Vec2.new(rod.0, rod.1 * sky_post.storm.ship.DISC_Z)
-        }
-        _ => math.Vec2.new(sky_post.storm.ship.COLUMNS[std.num.min(circuit, 1)].posts, if is_live { -sky_post.storm.ship.DISC_Z } else { sky_post.storm.ship.DISC_Z })
-    }
+    if circuit == sky_post.storm.machines.CART { return if is_live { math.Vec2.new(storm.cart - 1.7, -1.9) } else { math.Vec2.new(storm.cart - 1.5, 2.1) } }
+    let posts = sky_post.storm.machines.posts_of(circuit)
+    if is_live { math.Vec2.new(posts[0], -sky_post.storm.ship.DISC_Z) } else { math.Vec2.new(posts[1], sky_post.storm.ship.DISC_Z) }
 }
 
 /// The circuit at hand for a pair whose last one is at `x`.
 pub fn circuit_at(storm: sky_post.storm.machines.Storm, x: f32) -> Option<u64> {
     let decks = sky_post.storm.ship.DECKS
-    if x < decks[sky_post.storm.ship.WINCHES].from { return .None }
-    if x < sky_post.storm.ship.DOOR {
-        for n in 0..2u64 { if storm.wants(n) { return .Some(n) } }
-        return .None
+    let on = sky_post.storm.ship.number_at(x)
+    let here: Option<u64> = match on {
+        sky_post.storm.ship.PORCH => .Some(sky_post.storm.machines.GATE)
+        sky_post.storm.ship.WINCHES => if storm.wants(sky_post.storm.machines.WINCH) { .Some(sky_post.storm.machines.WINCH) } else { .Some(sky_post.storm.machines.WINCH + 1) }
+        sky_post.storm.ship.PARCELS => .Some(sky_post.storm.machines.BELT)
+        sky_post.storm.ship.SORTING => .Some(sky_post.storm.machines.MILL)
+        sky_post.storm.ship.BAGGAGE => .Some(sky_post.storm.machines.CART)
+        _ => .None
     }
-    if x < sky_post.storm.ship.CART_TO && storm.wants(sky_post.storm.machines.CART) { return .Some(sky_post.storm.machines.CART) }
+    if here is .Some(n) { return if storm.wants(n) { .Some(n) } else { .None } }
     for n in 0..2u64 {
         let crane = sky_post.storm.ship.CRANES[n]
         let is_here = x > crane.stations()[0] - 3.4 && x < decks[crane.far].from
         if is_here { return .Some(sky_post.storm.machines.CRANE + n) }
     }
-    let is_in_hold = x > decks[sky_post.storm.ship.HOLD].from
-    if is_in_hold && storm.wants(sky_post.storm.machines.RODS) { .Some(sky_post.storm.machines.RODS) } else { .None }
+    .None
 }
 
 /// `leads` is for someone whose partner waits to see which end they take.
@@ -66,54 +69,143 @@ pub fn act(world: sky_post.world.World, i: u64, end: End, leads: bool) -> sky_po
     let aside: f32 = if end == .Motor { 0.0 } else { -1.0 }
     let lane: f32 = if end == .Motor { 0.6 } else { -0.6 }
     let decks = sky_post.storm.ship.DECKS
-    let winches = decks[sky_post.storm.ship.WINCHES]
-    if last < winches.from + 0.4 { return .Run(winches.from + 2.4 + aside, lane) }
-    if last < sky_post.storm.ship.DOOR && storm.door_gone < 0.9 {
-        for n in 0..2u64 { if storm.wants(n) { return if leads { hold(storm, me, n, end) } else { at_column(world, i, n, end) } } }
-        return .Rest
+    let on = sky_post.storm.ship.number_at(last)
+    // Both aboard this deck before they start on what it holds.
+    let is_just_there = on > 0 && last < decks[on].from + 0.6 && !is_up(world, on)
+    if is_just_there && on != sky_post.storm.ship.GALLERY { return .Run(decks[on].from + 2.6 + aside, lane) }
+    if circuit_at(storm, last) is .Some(n) {
+        if n >= sky_post.storm.machines.CRANE { return at_crane(world, i, n - sky_post.storm.machines.CRANE, end) }
+        let is_column = sky_post.storm.machines.column_of(n) is .Some(_)
+        return if is_column && !leads { at_column(world, i, n, end) } else { hold(storm, me, n, end) }
     }
-    let baggage = decks[sky_post.storm.ship.BAGGAGE]
-    if last < baggage.from + 0.6 { return .Run(baggage.from + 2.6 + aside, lane) }
-    if storm.wants(sky_post.storm.machines.CART) { return hold(storm, me, sky_post.storm.machines.CART, end) }
-    if storm.cart_gone < 0.9 { return .Rest }
-    if last < decks[sky_post.storm.ship.REST].from { return at_crane(world, i, 0, end) }
-    if last < decks[sky_post.storm.ship.REST].from + 1.0 { return .Run(decks[sky_post.storm.ship.REST].from + 3.4 + aside, lane) }
-    if last < sky_post.storm.ship.CRANES[1].stations()[0] - 3.4 { return over_plates(world, me, last, aside, lane) }
-    let last_deck = decks[sky_post.storm.ship.HOLD]
-    if last < last_deck.from { return at_crane(world, i, 1, end) }
-    if storm.wants(sky_post.storm.machines.RODS) { return hold(storm, me, sky_post.storm.machines.RODS, end) }
-    if storm.hold_gone < 0.9 { return .Rest }
-    .Run(sky_post.storm.ship.ARRIVED + 1.4 + aside * 0.8, lane)
+    if waits_for_a_door(storm, last) { return .Rest }
+    if on == sky_post.storm.ship.REFUGE { return .Run(sky_post.storm.ship.ARRIVED + 1.4 + aside * 0.8, lane) }
+    if on == sky_post.storm.ship.BRIDGE && last < PADS[3] - 1.0 { return over_plates(world, me, last, aside, lane) }
+    let am_on_deck = me.x < decks[on].to
+    if on == sky_post.storm.ship.BARRELS && am_on_deck && barrel_near(world, me) { return .Brace }
+    if sky_post.storm.stones.are_after(on) { return sky_post.storm.stones.cross(world, i, on, end, if leads { .Leads } else { .Even }) }
+    climb(world, on, me, aside, lane)
+}
+
+/// Whether both have their feet on a deck, or further on.
+priv fn is_up(world: sky_post.world.World, on: u64) -> bool {
+    let deck = sky_post.storm.ship.DECKS[on]
+    for body in world.crew.bodies {
+        let is_over = body.center.x > deck.from && body.center.y - 0.85 > deck.height(body.center.x, world.seconds) - 0.3
+        if !is_over || !body.grounded { return false }
+    }
+    true
+}
+
+/// Whether something that is on its way down still stands before them.
+priv fn waits_for_a_door(storm: sky_post.storm.machines.Storm, x: f32) -> bool {
+    let on = sky_post.storm.ship.number_at(x)
+    match on {
+        sky_post.storm.ship.PORCH => storm.gate_gone < 0.9
+        sky_post.storm.ship.WINCHES => storm.door_gone < 0.9
+        sky_post.storm.ship.SORTING => storm.last_gone < 0.9
+        sky_post.storm.ship.BAGGAGE => storm.cart_gone < 0.9
+        _ => false
+    }
+}
+
+/// On to the next deck. Where that one is out of reach they wait at the edge for the ship to lift them.
+priv fn climb(world: sky_post.world.World, on: u64, me: math.Vec3, aside: f32, lane: f32) -> sky_post.bot.Act {
+    let decks = sky_post.storm.ship.DECKS
+    let next = decks[on + 1]
+    let goal = next.from + 2.6 + aside
+    if on == sky_post.storm.ship.PARCELS { return over_crate(me, goal, aside) }
+    let is_ready = me.x > decks[on].to - EDGE - 1.6
+    // Halfway over the gap there is no turning back.
+    let has_jumped = me.x > decks[on].to
+    if !is_climb(on) || has_jumped { return .Run(goal, lane) }
+    if can_climb(on, world.seconds) && is_ready { return .Run(goal, lane) }
+    steady(me, decks[on].to - EDGE + aside * 0.8, lane)
+}
+
+pub fn is_climb(on: u64) -> bool {
+    for deck in sky_post.storm.ship.CLIMBS { if deck == on { return true } }
+    false
+}
+
+/// Whether the next deck is within a jump now, and will be for long enough.
+pub fn can_climb(on: u64, seconds: f32) -> bool {
+    sky_post.storm.ship.rise_after(on, seconds) < sky_post.storm.ship.CLIMBABLE && sky_post.storm.ship.rise_after(on, seconds + 0.5) < sky_post.storm.ship.CLIMBABLE
+}
+
+/// By the crate up to the next room.
+pub fn over_crate(me: math.Vec3, goal: f32, aside: f32) -> sky_post.bot.Act {
+    let crate_x = sky_post.storm.ship.CRATE_TO
+    let lane = -sky_post.storm.ship.DISC_Z
+    let floor = sky_post.storm.ship.DECKS[sky_post.storm.ship.PARCELS].top
+    let is_up = me.y > floor + sky_post.storm.ship.CRATE_TALL + 0.3
+    if is_up { return .Run(goal, lane) }
+    if (me.z - lane).abs() > 0.8 { return .Run(crate_x - 3.4 + aside, lane) }
+    .Run(crate_x, lane)
+}
+
+/// Whether a barrel comes down the lane towards someone, fast enough to matter.
+pub fn barrel_near(world: sky_post.world.World, me: math.Vec3) -> bool {
+    let storm = world.storm.ship
+    for b in 0..2u64 {
+        let gap = me.x - storm.barrels[b]
+        let is_in_lane = (me.z - sky_post.storm.ship.BARREL_LANES[b]).abs() < sky_post.storm.ship.BARREL_DEEP + 0.45
+        if is_in_lane && gap * storm.rolls[b] > 0.0 && gap.abs() < BARREL_NEAR && storm.rolls[b].abs() > 0.5 { return true }
+    }
+    false
 }
 
 priv fn hold(storm: sky_post.storm.machines.Storm, me: math.Vec3, circuit: u64, end: End) -> sky_post.bot.Act {
+    if circuit == sky_post.storm.machines.CART && over_hole(storm, me) is .Some(act) { return act }
     let goal = post(storm, circuit, end)
     let is_there = math.Vec2.new(goal.x - me.x, goal.y - me.z).length() < SNUG
-    // The bulkhead rolls away from whoever plants their feet.
-    if is_there && circuit != sky_post.storm.machines.CART { .Brace } else { .Run(goal.x, goal.y) }
+    if is_there && !is_on_the_move(circuit, end) { .Brace } else { .Run(goal.x, goal.y) }
+}
+
+/// At a hole in the deck: wait until the bulkhead has left room beyond it, and jump.
+pub fn over_hole(storm: sky_post.storm.machines.Storm, me: math.Vec3) -> Option<sky_post.bot.Act> {
+    for hole in sky_post.storm.ship.HOLES {
+        let is_at_it = me.x > hole.0 - 1.1 && me.x < hole.1 + 0.2
+        if !is_at_it { continue }
+        let has_room = storm.cart > hole.1 + ROOM || storm.cart_gone > 0.0
+        let has_jumped = me.x > hole.0 - 0.1
+        return .Some(if has_room || has_jumped { .Run(hole.1 + 1.1, me.z) } else { steady(me, hole.0 - 0.6, me.z) })
+    }
+    .None
+}
+
+/// The bulkhead rolls away from whoever plants their feet, and a belt takes them along.
+pub fn is_on_the_move(circuit: u64, end: End) -> bool {
+    circuit == sky_post.storm.machines.CART || circuit == sky_post.storm.machines.MILL || circuit == sky_post.storm.machines.BELT && end == .Live
 }
 
 /// The one who holds the back goes straight to the post, and the other brings the rope round.
-priv fn at_column(world: sky_post.world.World, i: u64, n: u64, end: End) -> sky_post.bot.Act {
+priv fn at_column(world: sky_post.world.World, i: u64, circuit: u64, end: End) -> sky_post.bot.Act {
     let storm = world.storm.ship
+    let n = sky_post.storm.machines.column_of(circuit) ?? 0
     let column = sky_post.storm.ship.COLUMNS[n]
     let me = world.crew.bodies[i].center
-    if end == .Live { return hold(storm, me, n, end) }
+    if end == .Live { return hold(storm, me, circuit, end) }
     // Only once the other one holds the back, or the rope would come along on the wrong side.
     let you = world.crew.bodies[1 - i].center
     let is_held = (you.x - column.posts).abs() < 1.4 && you.z < -0.6
     if !is_held { return .Run(column.posts - 1.4, -0.4) }
-    round(column, me, 1.0, storm.turns(world.crew, world.solids, n) > 0)
+    round(circuit, me, 1.0, storm.turns(world.crew, world.solids, n) > 0)
 }
 
 /// Takes the rope round a column to the post on `side`, while the partner holds the one across.
 /// Where the posts stand level with the column any way round will do.
-pub fn round(column: sky_post.storm.ship.Column, me: math.Vec3, side: f32, is_round: bool) -> sky_post.bot.Act {
+pub fn round(circuit: u64, me: math.Vec3, side: f32, is_round: bool) -> sky_post.bot.Act {
+    let column = sky_post.storm.ship.COLUMNS[sky_post.storm.machines.column_of(circuit) ?? 0]
     let goal = sky_post.storm.ship.DISC_Z * side
     let mine = me.z * side
     let is_level = column.posts == column.x
     let is_past = me.x > column.x + sky_post.storm.ship.COLUMN_HALF + 0.4
     let has_come_round = is_round && mine > 0.6
+    // With the column between them and the post they first go round it.
+    let is_behind_it = mine < 0.6 && (me.x - column.x).abs() < 1.0
+    if is_level && is_behind_it { return .Run(column.x - 1.5, goal * 0.2) }
+    if circuit == sky_post.storm.machines.MILL { return .Run(column.posts, goal) }
     if is_level || has_come_round || is_past && mine > 0.9 { return steady(me, column.posts, goal) }
     if is_past { return .Run(column.x + ROUND, goal) }
     // On its own side without the rope behind the column: back, and round the other way.
@@ -136,17 +228,47 @@ pub fn at_crane(world: sky_post.world.World, i: u64, n: u64, end: End) -> sky_po
     let am_riding = storm.rides(world.crew, world.solids, n, i)
     let are_you_riding = storm.rides(world.crew, world.solids, n, 1 - i)
     let is_docked = storm.along[n] > 1.0 - AT_REST
-    let is_waiting = storm.along[n] < AT_REST
+    let is_at_start = storm.along[n] < AT_REST
+    let is_at_halt = (storm.along[n] - crane.halt()).abs() < AT_REST
+    let are_you_across = you.x > across - 0.3
     if am_riding {
         if is_docked { return .Run(stations[1] + 0.4, 0.2) }
         let is_crowded = are_you_riding && end == .Live
-        if is_crowded { return if is_waiting { .Run(stations[0], 0.0) } else { .Brace } }
-        return steady(me, pallet.middle(), 0.0)
+        if is_crowded { return if is_at_start { .Run(stations[0], 0.0) } else { .Brace } }
+        if n == 1 && storm.net_gone == 0.0 && over_net(me, pallet) is .Some(hop) { return hop }
+        return steady(me, pallet.middle(), pallet.z)
     }
+    // Someone pulled over by the rope scrambles up at the edge.
+    let is_at_the_wall = are_you_across && me.x > across - 1.3
+    if is_at_the_wall && me.x < across { return .Run(stations[1], me.z) }
     if me.x > across - 0.3 { return steady(me, stations[1], 0.0) }
-    let is_my_turn = you.x > across - 0.3 || !are_you_riding && end == .Motor
+    let is_my_turn = are_you_across || !are_you_riding && end == .Motor
+    if n == 1 && !is_my_turn { return along_rail(world, me, if are_you_riding { pallet.middle() } else { edge - 0.6 }) }
     if !is_my_turn { return steady(me, stations[0], 0.0) }
-    if is_waiting { .Run(pallet.middle(), 0.0) } else { steady(me, edge - 1.0, 0.3) }
+    let is_there_for_me = if are_you_across { is_at_halt } else { is_at_start }
+    if n == 0 { return if is_at_start { .Run(pallet.middle(), pallet.z) } else { steady(me, edge - 1.0, 0.3) } }
+    if !are_you_across { return if is_at_start { .Run(pallet.middle(), pallet.z) } else { steady(me, edge - 1.0, pallet.z) } }
+    // The second one goes to the end of the gallery, where the pallet comes back to.
+    let gallery = sky_post.storm.ship.DECKS[sky_post.storm.ship.GALLERY]
+    let is_at_end = me.x > gallery.to - 2.4 && me.x < gallery.to + 1.0
+    if is_there_for_me && is_at_end { return .Run(pallet.middle(), pallet.z) }
+    along_rail(world, me, gallery.to - 1.0)
+}
+
+/// Along the gallery, as far as `x`. It starts behind the lane of the pallet.
+pub fn along_rail(world: sky_post.world.World, me: math.Vec3, x: f32) -> sky_post.bot.Act {
+    let gallery = sky_post.storm.ship.DECKS[sky_post.storm.ship.GALLERY]
+    let goal = x.min(gallery.to - 0.7)
+    let is_in_line = me.z < gallery.z + gallery.wide - 0.2
+    if !is_in_line && goal > gallery.from - 0.8 { return .Run(gallery.from - 1.4, gallery.z) }
+    steady(me, goal, gallery.z)
+}
+
+/// The net over the pallet's lane: up close, and over it in one hop.
+pub fn over_net(me: math.Vec3, pallet: sky_post.storm.ship.Deck) -> Option<sky_post.bot.Act> {
+    let net = sky_post.storm.ship.NET
+    let is_before_it = me.x > net - 0.95 && me.x < net + 0.45
+    if is_before_it { .Some(.Run(net + 1.4, pallet.z)) } else { .None }
 }
 
 /// Walks there and plants the feet.
@@ -165,7 +287,7 @@ priv fn over_plates(world: sky_post.world.World, me: math.Vec3, last: f32, aside
         let goal = PADS[n + 1] + 0.3 + aside * 0.7
         return if has_time || is_on_it { .Run(goal, lane) } else { .Run(PADS[n] + 0.3 + aside * 0.7, lane) }
     }
-    .Run(sky_post.storm.ship.CRANES[1].stations()[0] - 1.2 + aside, lane)
+    .Run(PADS[3] + aside, lane)
 }
 
 /// The keys for an act. Whoever hangs from the rope climbs towards the one who holds it.
