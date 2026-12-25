@@ -46,14 +46,17 @@ const TOWER_FROM: f32 = 46.0
 const TOWER_TO: f32 = 17.0
 const TOWER_Z: f32 = -72.0
 const STREET_FROM: f32 = -70.0
-const STREET_TO: f32 = 1110.0
+const STREET_TO: f32 = 1190.0
 
 pub fn path_height(x: f32) -> f32 {
     for cable in CABLES { if x > cable.from.x && x < cable.to.x { return cable.point(cable.along(x)).y - HOOK } }
     for stop in STOPS { if x > ROOFS[stop.0].to && x < ROOFS[stop.1].from { return street_at(x) } }
     for roof in ROOFS { if x < roof.to { return roof.top } }
-    ROOFS[ROOFS.len() - 1].top
+    tower_height(x)
 }
+
+/// The same without steps, and for the hoists of the tower too.
+priv fn path_smooth(x: f32) -> f32 { skyline_height(x) }
 
 /// The same without steps, for whatever goes along with it.
 priv fn skyline_height(x: f32) -> f32 {
@@ -69,6 +72,12 @@ priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
 
 /// How much of the evening has fallen here, from 0 in the sun to 1 when only the windows shine.
 pub fn evening(x: f32) -> f32 { smooth(270.0, 480.0, x) }
+
+/// And how much of the night, from the first train to the last lantern of the market.
+priv fn night(x: f32) -> f32 { smooth(610.0, 850.0, x) }
+
+/// How far they are inside the tower.
+priv fn indoors(x: f32) -> f32 { smooth(TOWER_LEFT - 6.0, TOWER_LEFT + 8.0, x) }
 
 /// From the last clear light through sunset to the blue hour.
 pub fn look(x: f32) -> engine.look.Look {
@@ -87,7 +96,16 @@ pub fn look(x: f32) -> engine.look.Look {
         sky_top: v(0.15, 0.17, 0.52), sky_horizon: v(0.84, 0.50, 0.68), sky_low: v(0.46, 0.38, 0.72), glow: v(0.98, 0.56, 0.50), glow_strength: 0.22,
         cloud: v(0.62, 0.50, 0.74), cloud_shade: v(0.28, 0.27, 0.56), bloom_from: 1.0, bloom: 0.5, ink: v(0.52, 0.42, 0.86), saturation: 1.06, ..sky_post.looks.of_area(5)
     }
-    let turning = late.towards(sunset, smooth(70.0, 290.0, x)).towards(dusk, evening(x))
+    let deep = engine.look.Look {
+        light: v(-0.46, 0.72, 0.52), sun: v(0.58, 0.60, 0.98), shade: v(0.30, 0.27, 0.58), bounce: v(0.40, 0.30, 0.50), rim: v(0.50, 0.56, 0.96),
+        sky_top: v(0.05, 0.08, 0.32), sky_horizon: v(0.30, 0.30, 0.66), sky_low: v(0.20, 0.20, 0.50), glow: v(0.60, 0.56, 0.86), glow_strength: 0.10,
+        cloud: v(0.36, 0.38, 0.68), cloud_shade: v(0.14, 0.16, 0.42), bloom_from: 0.95, bloom: 0.62, aurora: 0.06, ..dusk
+    }
+    // Lamplight on stone.
+    let tower = engine.look.Look {
+        light: v(-0.36, 0.66, 0.66), sun: v(0.86, 0.68, 0.62), shade: v(0.42, 0.32, 0.54), bounce: v(0.54, 0.36, 0.38), rim: v(0.86, 0.62, 0.44), ..deep
+    }
+    let turning = late.towards(sunset, smooth(70.0, 290.0, x)).towards(dusk, evening(x)).towards(deep, night(x)).towards(tower, indoors(x))
     engine.look.Look { mist_from: height - 11.0, mist_to: height - 30.0, ..turning }
 }
 
@@ -98,12 +116,18 @@ priv fn lamp_of(end: math.Vec3) -> math.Vec3 { end.add(v(0.0, 1.0, -2.5)) }
 pub fn lights(x: f32) -> [simd<f32, 4>; 8] {
     let out: [simd<f32, 4>; 8] = [std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]); 8]
     let count: u64 = 0
-    for cable in CABLES {
-        for end in [cable.from, cable.to] {
-            let strength = evening(end.x) * 1.1
-            let is_seen = (end.x - x).abs() < 45.0 && strength > 0.0 && count < out.len()
-            if !is_seen { continue }
-            out[count] = engine.mesh.lanes(lamp_of(end).add(v(0.0, -0.6, 1.2)), strength)
+    let all: Vec<(math.Vec3, f32)> = []
+    for lamp in LAMPS { all.push((lamp.add(v(0.0, -0.3, 0.9)), if lamp.y > FLOORS[ATTIC].top { 0.7 } else { 1.15 })) }
+    for lantern in LANTERNS { all.push((v(lantern.x, feet_at(lantern.x) + 0.6, 0.0), 1.0)) }
+    for at in BOOTHS_AT { all.push((at.add(v(0.0, 2.2, 1.6)), 0.6)) }
+    for n in 0..HOISTS { for end in [CABLES[n].from, CABLES[n].to] { all.push((lamp_of(end).add(v(0.0, -0.6, 1.2)), evening(end.x) * 1.1)) } }
+    // The nearest ones first, as many as there is room for.
+    for reach in [14.0f32, 26.0, 45.0] {
+        for lamp in all {
+            let off = (lamp.0.x - x).abs()
+            let is_next = off < reach && off >= (if reach == 14.0 { 0.0 } else if reach == 26.0 { 14.0 } else { 26.0 })
+            if !is_next || lamp.1 <= 0.0 || count == out.len() { continue }
+            out[count] = engine.mesh.lanes(lamp.0, lamp.1)
             count += 1
         }
     }
@@ -138,6 +162,8 @@ pub struct Kit {
     tower: House
     dress: Dress
     line7: Line7
+    bazaar: Bazaar
+    clockwork: Tower
     paint: sky_post.picture.Paint
 }
 
@@ -276,6 +302,9 @@ priv fn spot(r: u64, n: u64) -> Option<Spot> {
     if is_alley { return .None }
     let luck = engine.shape.chance(n * 37 + r * 1009)
     let x = STREET_FROM + n.to_f32() * row.1 + (luck - 0.5) * 1.4
+    // Nothing leans on the tower. From its windows one sees the city from above.
+    let is_tower = x > TOWER_LEFT - 6.0 && r < 2
+    if is_tower { return .None }
     let high = skyline_height(x) - row.2 + (engine.shape.chance(n * 29 + r * 7) - 0.4) * (3.0 + r.to_f32() * 2.2)
     let kind = (engine.shape.chance(n * 61 + r * 13) * KINDS.to_f32()).to_u64() % KINDS
     .Some(Spot { house: kind, at: v(x, high, row.0 + (luck - 0.5) * 1.6), size: 1.0 + r.to_f32() * 0.10, tint: math.Vec3.ONE.lerp(v(0.90, 0.92, 1.0), luck), has_ink: r < 2 })
@@ -572,6 +601,8 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     Kit {
         dress: load_dress(paint)?,
         line7: load_line7()?,
+        bazaar: load_market()?,
+        clockwork: load_tower()?,
         tower: kept(made.0, made.1)?,
         roofs, houses, spots, cables, pole: engine.Host.upload(pole.mesh)?, globe: engine.Host.upload(globe.mesh)?, chimneys, awning: engine.Host.upload(cloth.0)?, frame: engine.Host.upload(cloth.1)?,
         grate: engine.Host.upload(grate.mesh)?, puffs, lines, mailbox: sky_post.cast.upload(sky_post.models.prop(.Mailbox))?, paint,
@@ -644,7 +675,7 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
         scene.add(chimney.0, stack.glowing(0.22 * evening(chimney.1.x)).painted(kit.paint.wood).made_of(engine.render.BUILT, 0.0, 0.0))
         next += 1
     }
-    for n in 0..CABLES.len() {
+    for n in 0..HOISTS {
         scene.add(kit.cables[n].0, engine.render.Instance.at(kit.cables[n].1, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
         next += 1
         for end in [CABLES[n].from, CABLES[n].to] {
@@ -668,9 +699,14 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     }
     kit.smoke(mut scene, world, x)
     let along = (x / END.x).clamp(0.0, 1.0)
-    kit.stand(mut scene, kit.tower, v(x + TOWER_FROM + (TOWER_TO - TOWER_FROM) * along, skyline_height(x) - 21.0 + 5.0 * along, TOWER_Z), 1.0 + 0.45 * along, math.Vec3.ONE, engine.render.NO_OUTLINE)
+    // Close by it goes out of the picture, and the real one comes in.
+    let aside = 70.0 * smooth(940.0, 1030.0, x)
+    kit.stand(mut scene, kit.tower, v(x + TOWER_FROM + (TOWER_TO - TOWER_FROM) * along + aside, skyline_height(x) - 21.0 + 5.0 * along, TOWER_Z), 1.0 + 0.45 * along, math.Vec3.ONE, engine.render.NO_OUTLINE)
     next = furnish(kit.dress, mut scene, world, kit.paint, x, time, next)
     next = kit.line7.draw(mut scene, world, kit.paint, x, time, next)
+    next = kit.bazaar.draw(mut scene, world, x, time, next)
+    next = kit.inside_tower(mut scene, world, x, time, next)
+    next = kit.attic_of_tomas(mut scene, x, time, next)
     kit.banks(mut scene, x, time)
     let raised = if world.delivered { ((world.seconds - world.letter_seconds) * 3.0).min(1.0) } else { 0.0 }
     let box = sky_post.models.prop_pose(.Mailbox, 0.0, 1.0 - raised)
@@ -689,7 +725,7 @@ priv fn Kit.banks(kit: Kit, mut scene: engine.render.Scene, x: f32, time: f32) {
             let luck = engine.shape.chance(seed)
             let at = v(cell * bank.1 + luck * 5.0 + (time * 0.12 + luck * 6.0).sin() * 1.5, skyline_height(cell * bank.1) - bank.2 + luck * 1.6, bank.0)
             let size = bank.1 * (0.62 + 0.3 * engine.shape.chance(seed + 1))
-            let tint = v(1.02, 0.88, 0.92).lerp(v(0.62, 0.50, 0.84), evening(at.x))
+            let tint = v(1.02, 0.88, 0.92).lerp(v(0.62, 0.50, 0.84), evening(at.x)).lerp(v(0.26, 0.28, 0.58), night(at.x))
             let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 0.8, 1.0), tint, engine.render.NO_OUTLINE)
             scene.add_unshaded(kit.puffs[seed % 4], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.12).painted(kit.paint.clouds))
         }
@@ -733,6 +769,6 @@ priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, world: sky_post.worl
 }
 
 priv fn Kit.puff(kit: Kit, mut scene: engine.render.Scene, n: u64, at: math.Vec3, size: f32) {
-    let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 1.5, 1.0), SMOKE, engine.render.NO_OUTLINE)
+    let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 1.5, 1.0), SMOKE.lerp(v(0.52, 0.50, 0.78), night(at.x)), engine.render.NO_OUTLINE)
     scene.add_unshaded(kit.puffs[n % 4], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.30).painted(kit.paint.clouds))
 }
