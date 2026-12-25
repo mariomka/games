@@ -50,7 +50,7 @@ test "a braced carrier stops a running partner at the end of the rope and does n
     run(mut crew, [held(0.0, false, true), held(1.0, false, false)], solids, 4.0)
     assert crew.bodies[0].center.x.abs() < 0.001
     let reach = crew.bodies[1].center.x
-    assert reach > sky_post.rope.FULL_LENGTH && reach < sky_post.rope.FULL_LENGTH + sky_post.rope.MAX_STRETCH
+    assert reach > sky_post.tuning.FULL_LENGTH && reach < sky_post.tuning.FULL_LENGTH + sky_post.tuning.MAX_STRETCH
     assert crew.bodies[1].velocity.length() < 0.05
 }
 
@@ -124,7 +124,7 @@ test "letting go of a stretched rope never throws anyone out of control" (seed: 
         }
         for _ in 0..30u64 {
             crew.step(intents, solids, DT, mut moments)
-            assert crew.bodies[0].center.distance(crew.bodies[1].center) < crew.rope.length + sky_post.rope.MAX_STRETCH + 0.5
+            assert crew.bodies[0].center.distance(crew.bodies[1].center) < crew.rope.length + sky_post.tuning.MAX_STRETCH + 0.5
             for body in crew.bodies { assert body.velocity.length() < 45.0 }
         }
     }
@@ -157,5 +157,129 @@ test "a jump that falls just short scrambles over the edge, a much higher edge s
         run(mut crew, [IDLE, IDLE], solids, 0.1)
         run(mut crew, [held(1.0, true, false), IDLE], solids, 1.5)
         assert (crew.bodies[0].center.y > top + STAND - 0.05) == (top < 3.0)
+    }
+}
+
+/// The first island's ledge over a gap, with ground on both sides.
+priv fn ledge_and_gap() -> [math.Aabb; 4] {
+    [
+        box(-20.0, 0.0, 0.6),
+        box(8.0, 30.0, -0.4),
+        math.Aabb.new(math.Vec3.new(-3.6, -1.2, -4.0), math.Vec3.new(-0.4, 3.8, -0.6)),
+        math.Aabb.new(math.Vec3.new(-0.4, 3.3, -4.0), math.Vec3.new(5.5, 3.8, -0.6)),
+    ]
+}
+
+test "minutes of random play over a ledge: no jumps in the rope, no tunnelling, nothing breaks" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let solids = ledge_and_gap()
+    let crew = Crew.new([math.Vec3.new(1.0, 4.65, -2.0), math.Vec3.new(-1.0, 1.45, 0.5)])
+    let moments: Vec<Moment> = []
+    let bent: u64 = 0
+    let widest: f32 = 0.0
+    for _ in 0..240u64 {
+        let intents: [engine.input.Intent; 2] = [IDLE, IDLE]
+        for intent in mut intents {
+            intent.run = math.Vec2.new(tape.pick(3).to_f32() - 1.0, (tape.pick(3).to_f32() - 1.0) * 0.5)
+            intent.jump_held = tape.pick(2) == 1
+            intent.brace_held = tape.pick(3) > 0
+        }
+        for _ in 0..60u64 {
+            let before = crew.tension()
+            let places = crew.bodies
+            let drawn = crew.rope.curve(places[0].center, places[1].center, solids)
+            crew.step(intents, solids, DT, mut moments)
+            let moved = places[0].center.distance(crew.bodies[0].center) + places[1].center.distance(crew.bodies[1].center)
+            // Coming free of an edge may leave the rope slack at once, but it never goes taut by a jump.
+            assert crew.tension() - before < (moved + 0.3) / sky_post.tuning.MAX_STRETCH
+            let redrawn = crew.rope.curve(crew.bodies[0].center, crew.bodies[1].center, solids)
+            let middle = drawn[drawn.len() / 2]
+            let nearest = std.f32.INFINITY
+            for point in redrawn { nearest = nearest.min(point.distance(middle)) }
+            // Even a rope that slips off falls into place over several frames.
+            widest = widest.max(nearest - moved)
+            for body in crew.bodies {
+                assert body.center.is_finite() && body.velocity.length() < 45.0
+                for solid in solids { assert !solid.contains(body.center) }
+            }
+            if crew.rope.bends.len() > 0 { bent += 1 }
+        }
+        let has_fallen = crew.bodies[0].center.y < -9.0 || crew.bodies[1].center.y < -9.0
+        if has_fallen {
+            crew.place(0, math.Vec3.new(1.0, 4.65, -2.0))
+            crew.place(1, math.Vec3.new(-1.0, 1.45, 0.5))
+        }
+    }
+    assert bent > 500
+    assert widest < 1.5
+}
+
+test "hanging over an edge from far back comes to rest without jitter" {
+    let solids = ledge_and_gap()
+    let crew = Crew.new([math.Vec3.new(2.0, 4.65, -3.0), math.Vec3.new(3.0, 1.0, 0.4)])
+    crew.bodies[1].grounded = false
+    run(mut crew, [held(0.0, false, true), IDLE], solids, 15.0)
+    assert crew.rope.bends.len() >= 1
+    let still = crew.bodies[1].center
+    for _ in 0..240u64 {
+        run(mut crew, [held(0.0, false, true), IDLE], solids, 0.0084)
+        assert crew.bodies[1].center.distance(still) < 0.05
+    }
+}
+
+test "both hanging over the same ledge on a bent rope settle or slide off, and never gain speed" {
+    let solids: [math.Aabb; 1] = [math.Aabb.new(math.Vec3.new(-3.0, -0.5, -1.0), math.Vec3.new(3.0, 0.0, 1.0))]
+    let crew = Crew.new([math.Vec3.new(0.0, 0.4, 2.5), math.Vec3.new(0.2, 0.4, -2.5)])
+    let moments: Vec<Moment> = []
+    let start = crew.bodies[0].center.y
+    for _ in 0..600u64 {
+        crew.step([IDLE, IDLE], solids, DT, mut moments)
+        for body in crew.bodies {
+            // Nobody moves faster than falling from the start would make them.
+            let fallen = (start + 1.5 - body.center.y).max(0.0)
+            assert body.velocity.length_sq() < 2.0 * 28.0 * (fallen + 1.0)
+        }
+    }
+    assert crew.rope.bends.len() >= 1
+    assert crew.bodies[0].center.y > -9.0
+}
+
+test "putting someone back while the rope is bent leaves a slack rope that pulls on nobody" {
+    let solids = ledge_and_gap()
+    let crew = Crew.new([math.Vec3.new(2.0, 4.65, -3.0), math.Vec3.new(3.0, 1.0, 0.4)])
+    run(mut crew, [held(0.0, false, true), IDLE], solids, 2.0)
+    assert crew.rope.bends.len() > 0 && crew.tension() > 0.0
+    crew.place(1, math.Vec3.new(1.0, 4.65, -3.0))
+    run(mut crew, [IDLE, IDLE], solids, 0.5)
+    assert crew.rope.bends.len() == 0 && crew.tension() == 0.0
+    for body in crew.bodies { assert body.grounded && body.velocity.length() < 0.1 }
+}
+
+test "landing from a swing and running on lets the partner keep their place for a while" {
+    let solids = ledge_and_gap()
+    let crew = Crew.new([math.Vec3.new(4.5, 4.65, -1.0), math.Vec3.new(-1.0, 1.45, 0.5)])
+    let moments = run(mut crew, [IDLE, IDLE], solids, 0.1)
+    let since_landing: f32 = 0.0
+    while since_landing < 1.0 {
+        let body = crew.bodies[1]
+        let has_landed = body.grounded && body.center.x > 8.0
+        if has_landed || since_landing > 0.0 { since_landing += DT }
+        crew.step([held(0.0, false, body.center.x < 7.0), held(1.0, body.center.x > -0.3 && body.center.x < 3.0, false)], solids, DT, mut moments)
+    }
+    assert (crew.bodies[0].center.x - 4.5).abs() < 0.1
+    run(mut crew, [IDLE, held(1.0, false, false)], solids, 5.0)
+    assert crew.bodies[0].center.x > 5.5
+}
+
+test "being reeled in ends on the ledge, even when the partner stands right at the edge" {
+    let solids = ledge_and_gap()
+    for back in [-1.0f32, -1.5, -3.0] {
+        let crew = Crew.new([math.Vec3.new(2.0, 4.65, back), math.Vec3.new(2.0, -1.0, 0.1)])
+        let seconds: f32 = 0.0
+        while seconds < 3.0 && !(crew.bodies[1].grounded && crew.bodies[1].center.y > 4.0) {
+            run(mut crew, [held(0.0, true, true), IDLE], solids, 0.0084)
+            seconds += 0.0084
+        }
+        assert seconds < 2.5
     }
 }

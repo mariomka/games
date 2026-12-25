@@ -1,93 +1,197 @@
-/// The elastic rope between the two carriers. It only ever pulls, and only when it is taut.
+/// The elastic rope between the two carriers. It only ever pulls, and only when it is taut. It bends
+/// over the edges of boxes, and pulls each carrier towards the bend nearest them.
 ///
 /// The pull is solved for the end of the step rather than its start. That keeps it stable however
 /// stiff it is, and means it can lose energy but never create it.
 namespace sky_post.rope
 
-/// Length between the carriers' waists before the rope starts to pull.
-pub const FULL_LENGTH: f32 = 7.0
-pub const SHORTEST: f32 = 1.3
-/// How far past its length the rope can ever stretch.
-pub const MAX_STRETCH: f32 = 1.4
-/// Pull per metre of stretch, for a carrier of mass 1. Hanging still stretches it about 0.4 m.
-const STIFFNESS: f32 = 60.0
-/// How much stiffer it is at full stretch, so it firms up instead of hitting a wall.
-const FIRMING: f32 = 3.0
-const DAMPING: f32 = 6.0
+const SAMPLES: u64 = 24
+/// A step in which bends change the length of the way by more than this is a slip, not a slide.
+const SLIP: f32 = 0.25
 
-@derive(Copy, Eq)
 pub struct Rope {
-    pub length: f32 = FULL_LENGTH
+    /// How much rope there is before it stretches.
+    pub length: f32 = sky_post.tuning.FULL_LENGTH
+    pub bends: Vec<sky_post.bends.Bend> = []
+    /// Extra rope that makes up for a bend that took up a lot at once.
+    lent: f32 = 0.0
+    /// The length it is drawn with, which follows the real one.
+    seen: f32 = sky_post.tuning.FULL_LENGTH
+    /// Where each sample belongs, and how far from it a slip still leaves it drawn.
+    places: Vec<math.Vec3> = []
+    slips: Vec<math.Vec3> = []
+}
+
+/// Lets everything that changed at once catch up. Once per step.
+pub fn Rope.ease(mut rope: Rope, dt: f32) {
+    rope.lent = (rope.lent - sky_post.tuning.LENT_RETURN_SPEED * dt).max(0.0)
+    let most = sky_post.tuning.SEEN_LENGTH_SPEED * dt
+    rope.seen += (rope.length - rope.seen).clamp(-most, most)
+}
+
+/// Lets samples that jumped, because the rope slipped off something, fall into place. Once per step.
+pub fn Rope.settle(mut rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb], dt: f32) {
+    let places = [rope.placed(n.to_f32() / SAMPLES.to_f32(), a, b, solids) for n in 0..(SAMPLES + 1)]
+    let is_fresh = rope.places.len() == 0
+    let jumps = [if is_fresh { math.Vec3.ZERO } else { rope.places[n].sub(places[n]) } for n in 0..places.len()]
+    let has_slipped = false
+    for jump in jumps { has_slipped = has_slipped || jump.length() > SLIP }
+    let kept = 1.0 - (dt / sky_post.tuning.SLIP_SECONDS).min(1.0)
+    let slips: Vec<math.Vec3> = []
+    for n in 0..places.len() {
+        let slip = if is_fresh { math.Vec3.ZERO } else { rope.slips[n].scale(kept) }
+        slips.push(if has_slipped { slip.add(jumps[n]) } else { slip })
+    }
+    rope.places = places
+    rope.slips = slips
+}
+
+/// How far the rope is stretched. Negative when slack.
+pub fn Rope.stretch(rope: Rope, a: math.Vec3, b: math.Vec3) -> f32 { rope.span(a, b) - rope.length - rope.lent }
+
+/// Lets the rope bend over, slide along or come free of whatever edges the carriers have moved it to.
+/// A slack rope can trail along the edge after a carrier who leaps off it. A taut one grips.
+pub fn Rope.follow(mut rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb], leaper: Option<sky_post.bends.Trail>, dt: f32) {
+    let is_taut = rope.stretch(a, b) > 0.0
+    let before = rope.span(a, b)
+    let trails: Option<sky_post.bends.Trail> = if is_taut { .None } else { leaper }
+    let speed = if is_taut { sky_post.tuning.TAUT_SLIDE_SPEED } else if trails.is_some() { sky_post.tuning.TRAIL_SPEED } else { sky_post.tuning.SLACK_SLIDE_SPEED }
+    sky_post.bends.follow(mut rope.bends, a, b, solids, sky_post.bends.Slide { reach: speed * dt, trails })
+    let grown = rope.span(a, b) - before
+    if grown > SLIP { rope.lent += grown }
+}
+
+/// The point the rope pulls each end towards.
+pub fn Rope.pivots(rope: Rope, a: math.Vec3, b: math.Vec3) -> [math.Vec3; 2] {
+    let count = rope.bends.len()
+    if count == 0 { return [b, a] }
+    [rope.bends[0].point, rope.bends[count - 1].point]
+}
+
+/// The distance between the carriers along the rope.
+pub fn Rope.span(rope: Rope, a: math.Vec3, b: math.Vec3) -> f32 {
+    let total: f32 = 0.0
+    let last = a
+    for bend in rope.bends {
+        total += last.distance(bend.point)
+        last = bend.point
+    }
+    total + last.distance(b)
 }
 
 /// How tense the rope is, from 0 when slack to 1 at full stretch.
 pub fn Rope.tension(rope: Rope, a: math.Vec3, b: math.Vec3) -> f32 {
-    ((a.distance(b) - rope.length) / MAX_STRETCH).clamp(0.0, 1.0)
+    (rope.stretch(a, b) / sky_post.tuning.MAX_STRETCH).clamp(0.0, 1.0)
 }
 
 /// Changes the velocities of both ends for one step. A pinned end does not move.
 pub fn Rope.pull(rope: Rope, mut bodies: [engine.physics.Body; 2], dt: f32) {
-    let span = bodies[1].center.sub(bodies[0].center)
-    let distance = span.length()
-    let stretch = distance - rope.length
+    let stretch = rope.stretch(bodies[0].center, bodies[1].center)
     let mobility = weight(bodies[0]) + weight(bodies[1])
     if stretch <= 0.0 || mobility == 0.0 { return }
-    let direction = span.scale(1.0 / distance)
-    let parting = bodies[1].velocity.sub(bodies[0].velocity).dot(direction)
-    let firmness = stretch / MAX_STRETCH
-    let stiffness = STIFFNESS * (1.0 + FIRMING * firmness * firmness)
-    let response = stiffness * dt + DAMPING
+    let ways = rope.ways(bodies)
+    let parting = -bodies[0].velocity.dot(ways[0]) - bodies[1].velocity.dot(ways[1])
+    let firmness = stretch / sky_post.tuning.MAX_STRETCH
+    let stiffness = sky_post.tuning.STIFFNESS * (1.0 + sky_post.tuning.FIRMING * firmness * firmness)
+    let damping = sky_post.tuning.DAMPING * (stretch / sky_post.tuning.SOFT_START).min(1.0)
+    let response = stiffness * dt + damping
     let force = (stiffness * stretch + response * parting) / (1.0 + mobility * dt * response)
-    if force <= 0.0 { return }
-    shove(mut bodies, direction.scale(force * dt))
+    if force > 0.0 { shove(mut bodies, ways, force * dt) }
 }
 
 /// Brings the ends back within the longest stretch, after they have moved.
 pub fn Rope.limit(rope: Rope, mut bodies: [engine.physics.Body; 2]) {
-    let span = bodies[1].center.sub(bodies[0].center)
-    let distance = span.length()
-    let excess = distance - rope.length - MAX_STRETCH
+    let excess = rope.stretch(bodies[0].center, bodies[1].center) - sky_post.tuning.MAX_STRETCH
     let mobility = weight(bodies[0]) + weight(bodies[1])
     if excess <= 0.0 || mobility == 0.0 { return }
-    let direction = span.scale(1.0 / distance)
-    let step = direction.scale(excess / mobility)
-    bodies[0].center = bodies[0].center.add(step.scale(weight(bodies[0])))
-    bodies[1].center = bodies[1].center.sub(step.scale(weight(bodies[1])))
-    let parting = bodies[1].velocity.sub(bodies[0].velocity).dot(direction)
-    if parting > 0.0 { shove(mut bodies, direction.scale(parting / mobility)) }
+    let ways = rope.ways(bodies)
+    for i in 0..2u64 {
+        // Never past the bend itself, which would send the carrier through the edge.
+        let room = rope.pivots(bodies[0].center, bodies[1].center)[i].distance(bodies[i].center)
+        let step = (excess / mobility * weight(bodies[i])).min(room * 0.5)
+        bodies[i].center = bodies[i].center.add(ways[i].scale(step))
+    }
+    let parting = -bodies[0].velocity.dot(ways[0]) - bodies[1].velocity.dot(ways[1])
+    if parting > 0.0 { shove(mut bodies, ways, parting / mobility) }
+}
+
+/// Unit directions the rope pulls each end in.
+priv fn Rope.ways(rope: Rope, bodies: [engine.physics.Body; 2]) -> [math.Vec3; 2] {
+    let pivots = rope.pivots(bodies[0].center, bodies[1].center)
+    [
+        pivots[0].sub(bodies[0].center).normalize_or_zero(),
+        pivots[1].sub(bodies[1].center).normalize_or_zero(),
+    ]
 }
 
 /// Points along the rope for drawing. A slack rope sags, and rests on whatever is under it.
-pub fn Rope.curve(rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> [math.Vec3; 17] {
-    let distance = a.distance(b)
-    let spare = (rope.length - distance).max(0.0)
-    let sag = (0.375 * distance.max(0.5) * spare).sqrt()
-    let points: [math.Vec3; 17] = [a; 17]
-    for i in 0..points.len() {
-        let t = i.to_f32() / 16.0
-        let straight = a.lerp(b, t)
-        let hanging = straight.sub(math.Vec3.Y.scale(sag * 4.0 * t * (1.0 - t)))
-        points[i] = resting(hanging, straight.y, solids)
+pub fn Rope.curve(rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> Vec<math.Vec3> {
+    let span = rope.span(a, b).max(0.01)
+    let points: Vec<math.Vec3> = []
+    let next: u64 = 0
+    let covered: f32 = 0.0
+    let last = a
+    // Evenly spaced along the whole rope, plus every bend, so corners stay sharp.
+    for bend in rope.bends {
+        covered += last.distance(bend.point)
+        last = bend.point
+        while next.to_f32() / SAMPLES.to_f32() < covered / span {
+            points.push(rope.drawn(next.to_f32() / SAMPLES.to_f32(), a, b, solids))
+            next += 1
+        }
+        points.push(rope.drawn(covered / span, a, b, solids))
+    }
+    while next <= SAMPLES {
+        points.push(rope.drawn(next.to_f32() / SAMPLES.to_f32(), a, b, solids))
+        next += 1
     }
     points
 }
 
-/// Lifts a point out of any box whose top is not above the straight line between the ends by more
-/// than a ledge, so the rope bends over edges instead of passing through them.
-priv fn resting(point: math.Vec3, ceiling: f32, solids: [math.Aabb]) -> math.Vec3 {
-    let height = point.y
-    for solid in solids {
-        let is_inside = point.x > solid.min.x && point.x < solid.max.x
-            && point.z > solid.min.z && point.z < solid.max.z
-            && height < solid.max.y + 0.06 && ceiling > solid.min.y
-        if is_inside { height = height.max(solid.max.y + 0.06) }
+/// Where a share of the way along the rope is drawn.
+priv fn Rope.drawn(rope: Rope, share: f32, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
+    let place = rope.placed(share, a, b, solids)
+    if rope.slips.len() == 0 { return place }
+    let at = (share * SAMPLES.to_f32()).clamp(0.0, SAMPLES.to_f32() - 0.001)
+    let n = at.to_u64()
+    place.add(rope.slips[n].lerp(rope.slips[n + 1], at - n.to_f32()))
+}
+
+/// Where a share of the way along the rope belongs. Between two bends it hangs by itself, with its
+/// part of the slack, so the bends stay on their edges.
+priv fn Rope.placed(rope: Rope, share: f32, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
+    let span = rope.span(a, b).max(0.01)
+    let spare = (rope.seen - span).max(0.0)
+    let left = share * span
+    let last = a
+    for n in 0..(rope.bends.len() + 1) {
+        let corner = if n == rope.bends.len() { b } else { rope.bends[n].point }
+        let leg = last.distance(corner)
+        let is_here = left <= leg && leg > 0.0001
+        if is_here {
+            let sag = (0.375 * leg.max(0.5) * spare * leg / span).sqrt()
+            return sagged(last.lerp(corner, left / leg), left / leg, sag, solids)
+        }
+        left -= leg
+        last = corner
     }
-    math.Vec3 { y: height, ..point }
+    b
+}
+
+/// Hangs a point of the taut line down by its share of the sag, but not into a box below it.
+priv fn sagged(taut: math.Vec3, along: f32, sag: f32, solids: [math.Aabb]) -> math.Vec3 {
+    let height = taut.y - sag * 4.0 * along * (1.0 - along)
+    for solid in solids {
+        let is_over = taut.x > solid.min.x && taut.x < solid.max.x && taut.z > solid.min.z && taut.z < solid.max.z
+        let rest = solid.max.y + 0.06
+        let is_through = is_over && taut.y >= solid.max.y && height < rest
+        if is_through { height = rest }
+    }
+    math.Vec3 { y: height, ..taut }
 }
 
 priv fn weight(body: engine.physics.Body) -> f32 { if body.pinned { 0.0 } else { 1.0 } }
 
-priv fn shove(mut bodies: [engine.physics.Body; 2], impulse: math.Vec3) {
-    bodies[0].velocity = bodies[0].velocity.add(impulse.scale(weight(bodies[0])))
-    bodies[1].velocity = bodies[1].velocity.sub(impulse.scale(weight(bodies[1])))
+priv fn shove(mut bodies: [engine.physics.Body; 2], ways: [math.Vec3; 2], impulse: f32) {
+    for i in 0..2u64 { bodies[i].velocity = bodies[i].velocity.add(ways[i].scale(impulse * weight(bodies[i]))) }
 }
