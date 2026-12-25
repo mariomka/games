@@ -1,0 +1,131 @@
+/// The album prints share a square die with ten punches per side. One
+/// continuous edge follows the paint through the curl at the top corner.
+namespace sky_post.models
+
+priv const TEETH: u64 = 10
+priv const PAPER_HALF: f32 = 0.476
+priv const HALF_PLY: f32 = 0.012
+priv const PUNCH: [(f32, f32); 5] = [
+    (0.0, 0.033), (0.174, 0.027), (0.344, 0.003), (0.656, 0.003), (0.826, 0.027),
+]
+
+/// Coordinates on the print, measured from its centre in picture widths.
+priv fn paper_row(i: u64) -> f32 {
+    ((i.to_f32() * 2.0 / TEETH.to_f32() - 1.0) * PAPER_HALF).clamp(-0.419, 0.419)
+}
+
+priv fn paper_rim() -> Vec<math.Vec2> {
+    let rim: Vec<math.Vec2> = []
+    let step = PAPER_HALF * 2.0 / TEETH.to_f32()
+    for edge in 0..4u64 {
+        for i in 0..TEETH {
+            for j in 0..PUNCH.len() {
+                let x = -PAPER_HALF + (i.to_f32() + PUNCH[j].0) * step
+                let y = -PAPER_HALF + PUNCH[j].1
+                // The two edges meet halfway around the corner punch.
+                if i == 0 && j == 0 {
+                    x = -0.453
+                    y = -0.453
+                }
+                if i == 0 && j == 1 {
+                    x = -0.448
+                    y = -0.460
+                }
+                if i + 1 == TEETH && j == 4 {
+                    x = 0.448
+                    y = -0.460
+                }
+                rim.push(match edge {
+                    0 => math.Vec2.new(x, y)
+                    1 => math.Vec2.new(-y, x)
+                    2 => math.Vec2.new(-x, -y)
+                    _ => math.Vec2.new(y, -x)
+                })
+            }
+        }
+    }
+    rim
+}
+
+priv fn paper_point(uv: math.Vec2, side: f32) -> Vertex {
+    let x = 1.1 * uv.x
+    let y = 1.1 * uv.y
+    let curl = (x + y - 0.53).max(0.0)
+    let z = 0.096 * x * x + 0.107 * x * y + 0.58 * curl * curl
+    let slope = 1.16 * curl
+    let normal = v(-0.192 * x - 0.107 * y - slope, -0.107 * x - slope, 1.0)
+    Vertex {
+        position: v(x, y, z + side * HALF_PLY), normal: normal.normalize_or_zero().scale(side),
+        uv: math.Vec2.new(uv.x + 0.5, 0.5 - uv.y),
+    }
+}
+
+priv fn paper_index(edge: u64, i: u64) -> u64 {
+    let row = TEETH + 1
+    match edge {
+        0 => i
+        1 => TEETH + i * row
+        2 => row * row - 1 - i
+        _ => (TEETH - i) * row
+    }
+}
+
+priv fn paper_face(mut surface: Surface, rim: [math.Vec2], side: f32) {
+    let first = surface.vertices.len()
+    let start = surface.indices.len()
+    let row = TEETH + 1
+    for j in 0..=TEETH {
+        for i in 0..=TEETH {
+            let at = math.Vec2.new(paper_row(i), paper_row(j))
+            let k = surface.vertices.len()
+            surface.vertices.push(paper_point(at, side))
+            if i == 0 || j == 0 { continue }
+            triangle(mut surface, k - row - 1, k - row, k)
+            triangle(mut surface, k - row - 1, k, k - 1)
+        }
+    }
+    let ring = surface.vertices.len()
+    for point in rim { surface.vertices.push(paper_point(point, side)) }
+    for edge in 0..4u64 {
+        for i in 0..TEETH {
+            let a = first + paper_index(edge, i)
+            let b = first + paper_index(edge, i + 1)
+            let outer = (edge * TEETH + i) * PUNCH.len()
+            for j in 0..PUNCH.len() {
+                let start = ring + outer + j
+                let end = ring + (outer + j + 1) % rim.len()
+                triangle(mut surface, start, end, if j < 3 { a } else { b })
+            }
+            triangle(mut surface, a, ring + outer + 3, b)
+        }
+    }
+    if side < 0.0 {
+        for i in 0..(surface.indices.len() - start) / 3 {
+            let j = start + i * 3
+            let a = surface.indices[j]
+            surface.indices[j] = surface.indices[j + 1]
+            surface.indices[j + 1] = a
+        }
+    }
+}
+
+/// One upload for all ten designs. The cut edge samples the unprinted margin.
+pub fn stamp_paper() -> Model {
+    let model = Model {}
+    let rim = paper_rim()
+    let face = batch(mut model, Local {}, PAPER)
+    for side in [1.0f32, -1.0] { paper_face(mut model.surfaces[face], rim, side) }
+    let edge = batch(mut model, Local {}, PAPER_EDGE)
+    for i in 0..rim.len() {
+        let a = rim[i]
+        let b = rim[(i + 1) % rim.len()]
+        let normal = v(b.y - a.y, a.x - b.x, 0.0).normalize_or_zero()
+        let k = model.surfaces[edge].vertices.len()
+        for point in [paper_point(a, -1.0), paper_point(b, -1.0), paper_point(b, 1.0), paper_point(a, 1.0)] {
+            vertex(mut model.surfaces[edge], Local {}, point.position, normal, 0.07, 0.5)
+        }
+        triangle(mut model.surfaces[edge], k, k + 1, k + 2)
+        triangle(mut model.surfaces[edge], k, k + 2, k + 3)
+    }
+    model
+}
