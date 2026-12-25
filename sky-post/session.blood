@@ -8,6 +8,8 @@ const TELEPORT: f32 = 2.0
 const CURTAIN_SECONDS: f32 = 14.0
 /// Advice stays at least this long.
 const TIP_SECONDS: f32 = 1.4
+/// How long the keys of a game alone show at its start.
+const COMPANY_SECONDS: f32 = 6.0
 /// How far down the picture feet are when advice makes room, and when it comes back, from 0 to 1.
 const TOO_LOW: f32 = 0.77
 const HIGH_ENOUGH: f32 = 0.70
@@ -44,6 +46,14 @@ pub struct Session {
     film: sky_post.film.Film
     /// Plays instead of people in the demo.
     pub bot: Option<sky_post.bot.Bot>
+    /// The companion of someone who plays alone.
+    pub solo: Option<sky_post.solo.Solo> = .None
+    /// Plays instead of that person in the solo demo.
+    walker: Option<sky_post.walker.Walker> = .None
+    /// How long the two keys of a game alone have been on show.
+    introduced: f32 = 0.0
+    /// Where this game began. It replaces the saved one only beyond.
+    started: u64 = 0
     pub stage: Stage
     /// How long this stage has lasted.
     pub stage_seconds: f32
@@ -142,6 +152,47 @@ pub fn Session.visit(mut session: Session, x: f32) {
     session.begin()
 }
 
+/// Hands the other carrier to the companion, or to a second person.
+pub fn Session.play_as(mut session: Session, hero: Option<u64>) {
+    session.solo = if hero is .Some(seat) { .Some(sky_post.solo.Solo.new(seat)) } else { .None }
+    session.introduced = 0.0
+}
+
+/// Lets a scripted person play next to the companion from here on.
+pub fn Session.show_solo(mut session: Session, hero: u64) {
+    let walker = sky_post.walker.Walker.new(hero, .Upper, .Normal)
+    walker.resume(session.world.crew.bodies[hero].center.x)
+    session.walker = .Some(walker)
+    session.bot = .None
+    session.begin()
+}
+
+/// Opens the page to start from any checkpoint.
+pub fn Session.test_places(mut session: Session) {
+    session.menu.is_testing = true
+    session.menu.last_start = sky_post.level.checkpoints().len() - 1
+    session.menu.place = .Solo
+}
+
+/// Starts at a checkpoint, with what was ever found on the way there.
+priv fn Session.start_at(mut session: Session, checkpoint: u64) {
+    let x = sky_post.level.checkpoints()[checkpoint].from
+    session.world = fresh_world()
+    for n in 0..session.world.letters.len() { session.world.letters[n] = session.progress.letters[n] && sky_post.level.LETTERS[n].x < x }
+    for n in 0..session.world.stamps.len() { session.world.stamps[n] = session.progress.stamps[n] && sky_post.level.STAMPS[n].x < x }
+    session.started = checkpoint
+    session.arrive(x + 0.1)
+}
+
+/// Puts both carriers down there and opens the curtain.
+priv fn Session.arrive(mut session: Session, x: f32) {
+    session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
+    session.visit(x)
+    session.area = sky_post.level.area_at(session.world.crew.bodies[0].center.x)
+    session.area_seconds = 0.0
+    session.curtain.closed = 1.0
+}
+
 /// Lets the bot play up to `x` before the first frame, and go on from there.
 pub fn Session.join(mut session: Session, x: f32) {
     let bot = sky_post.bot.Bot {}
@@ -163,12 +214,14 @@ pub fn Session.show_page(mut session: Session, name: str) {
     session.menu.place = match name {
         "title" => .Title
         "options" => .Options
+        "solo" => .Solo
         "controls" => .Controls
         "letters" => .Letters
         "album" => .Album
         _ => .Pause
     }
-    if session.menu.place == .Title { session.stage = .Title }
+    let is_on_title = session.menu.place == .Title || session.menu.place == .Solo
+    if is_on_title { session.stage = .Title }
 }
 
 /// Takes over what an earlier evening left.
@@ -176,6 +229,7 @@ pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) 
     session.progress = progress
     session.menu.settings = progress.settings
     session.menu.can_continue = progress.has_game()
+    session.menu.last_start = sky_post.level.area_at(progress.reached.to_f32() / 10.0 + 6.0)
 }
 
 /// Goes on from the last checkpoint reached, with what that game had found.
@@ -184,11 +238,9 @@ priv fn Session.go_on(mut session: Session) {
     session.world = fresh_world()
     session.world.letters = session.progress.run_letters
     session.world.stamps = session.progress.run_stamps
-    session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
-    session.visit(x)
-    session.area = sky_post.level.area_at(session.world.crew.bodies[0].center.x)
-    session.area_seconds = 0.0
-    session.curtain.closed = 1.0
+    session.play_as(session.progress.hero)
+    session.started = 0
+    session.arrive(x)
 }
 
 /// The one just opened, or else the last one found in this game, or else ever.
@@ -202,7 +254,7 @@ priv fn Session.letter_to_read(session: Session) -> u64 {
 
 /// Runs the menu. Returns whether the world stands still.
 priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) -> bool {
-    if session.bot.is_some() { return false }
+    if session.bot.is_some() || session.walker.is_some() { return false }
     let is_landing = session.stage == .Landing
     let buttons = if is_landing { sky_post.menu.Buttons {} } else { sky_post.menu.read(snapshot) }
     let before = session.menu.at_rest()
@@ -216,15 +268,23 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
     if order is .Some(wanted) {
         match wanted {
             .Play => {
+                session.play_as(.None)
+                session.started = 0
                 session.world = fresh_world()
                 session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
                 session.area = 0
                 session.area_seconds = 0.0
                 session.take_off()
             }
+            .Start(hero) => {
+                session.play_as(hero)
+                session.start_at(session.menu.checkpoint())
+            }
             .Continue => session.go_on()
             .Resume => ()
             .ToTitle => {
+                session.play_as(.None)
+                if !session.menu.is_testing { session.menu.last_start = sky_post.level.area_at(session.progress.reached.to_f32() / 10.0 + 6.0) }
                 session.world = fresh_world()
                 session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
                 session.stage = .Title
@@ -257,6 +317,12 @@ priv fn Session.take_off(mut session: Session) {
 priv fn Session.advise(mut session: Session, dt: f32) {
     session.tip_seconds += dt
     let wanted = sky_post.words.hint(session.world)
+    let is_free = wanted != .Move && wanted != .LetGo && wanted != .PullUp && wanted != .Crumble
+    let is_introducing = session.solo.is_some() && session.introduced < COMPANY_SECONDS && is_free
+    if is_introducing {
+        wanted = .Company
+        session.introduced += dt
+    }
     let is_urgent = wanted == .LetGo
     let is_due = wanted != session.tip && (is_urgent || session.tip == .None || session.tip_seconds > TIP_SECONDS)
     if is_due {
@@ -300,9 +366,11 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
 /// all at once, so the place and the finds always belong together.
 priv fn Session.keep_progress(mut session: Session) {
     let points = sky_post.level.checkpoints()
-    let has_moved_on = session.world.checkpoint > 0
+    let has_moved_on = session.world.checkpoint > session.started
     if has_moved_on {
         session.progress.place = (points[session.world.checkpoint].from * 10.0).to_u64()
+        session.progress.hero = if session.solo is .Some(solo) { .Some(solo.hero) } else { .None }
+        if session.progress.reached < session.progress.place { session.progress.reached = session.progress.place }
         session.progress.run_letters = session.world.letters
         session.progress.run_stamps = session.world.stamps
     }
@@ -314,6 +382,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let dt = elapsed.to_f32().min(0.1)
     session.clock_seconds += dt
     if snapshot.is_commanded(engine.input.KEY_P) { session.menu.settings.meter = !session.menu.settings.meter }
+    let was_open = session.menu.is_open()
     let is_paused = session.attend(snapshot) && session.stage == .Playing
     let moving_dt: f32 = if is_paused { 0.0 } else { dt }
     session.stage_seconds += moving_dt
@@ -330,6 +399,15 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         engine.input.intent(snapshot, session.seats, 0),
         engine.input.intent(snapshot, session.seats, 1),
     ]
+    if session.solo is .Some(playing) {
+        let solo = playing
+        if was_open || is_paused { solo.pause(snapshot) } else if session.stage == .Playing {
+            let read = solo.read(snapshot, dt)
+            held = read.0
+            if read.1 { session.is_muted = [true, true] }
+        }
+        session.solo = .Some(solo)
+    }
     for i in 0..2u64 { if engine.input.touches_pad(snapshot, session.seats, i) { session.uses_pad[i] = true } else if engine.input.touches_keys(snapshot, i) { session.uses_pad[i] = false } }
     for i in 0..2u64 {
         session.is_muted[i] = session.is_muted[i] && (held[i].jump_held || is_paused)
@@ -451,12 +529,26 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
             session.bot = .Some(sky_post.bot.Bot {})
         }
     }
+    if session.walker is .Some(playing) {
+        let walker = playing
+        intents[walker.seat] = walker.play(session.world)
+        session.walker = .Some(walker)
+    }
+    if session.solo is .Some(playing) {
+        let solo = playing
+        solo.complete(mut session.world, mut intents)
+        session.solo = .Some(solo)
+    }
     session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
     let seconds = session.world.seconds
     session.world.step(intents)
     // The press that starts over must not also be a jump.
     let has_restarted = session.world.seconds < seconds
-    if has_restarted { session.is_muted = [true, true] }
+    if has_restarted {
+        session.is_muted = [true, true]
+        session.started = 0
+        session.play_as(if session.solo is .Some(solo) { .Some(solo.hero) } else { .None })
+    }
     for i in 0..2u64 {
         let center = session.world.crew.bodies[i].center
         if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }
