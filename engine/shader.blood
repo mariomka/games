@@ -195,6 +195,56 @@ static float3 painted(float3 world, float3 normal, uint paint, float3 color, arr
     return color * sum;
 }
 
+// Falling water, on the mesh of `sky_post.landmarks.cascade`: 1 wide, and as long as 16 of its lip.
+// Returns how much of the surface there is: half a surface shows what is behind it. `foamy` says how
+// much of it is foam, and how light that is.
+static float falls(float3 local, float phase, float time, thread float3 &color, thread float2 &foamy) {
+    float down = -local.y;
+    float run = local.z * 0.8 + down * 16.0;
+    float u = local.x + sin(run * 0.35 + phase) * 0.02;
+    // It gathers speed, so the pattern stretches on the way down.
+    float moved = pow(max(run + 2.0, 0.0), 0.8) * 1.7 - time * 3.4;
+    // Folds of deeper and lighter water.
+    float fold = noise(float2(u * 11.0 + phase + noise(float2(u * 3.0, moved * 0.3)) * 1.2, moved * 0.09));
+    color = mix(color * float3(0.72, 0.88, 0.97), color, smoothstep(0.34, 0.40, fold));
+    color = mix(color, color * float3(1.42, 1.15, 1.06), smoothstep(0.60, 0.66, fold));
+    // Torn bands of foam cross it at a slant, trail threads and break up.
+    float slant = moved * 0.42 - u * 3.4 - noise(float2(u * 5.0 + phase, moved * 0.2)) * 0.9;
+    float across = fract(slant * 0.5);
+    float thread_length = 0.10 + 0.30 * noise(float2(u * 26.0 + phase, floor(slant * 0.5) * 3.7 + moved * 0.08));
+    float broken = noise(float2(u * 6.0 - phase, moved * 0.35)) * 0.6 + noise(float2(u * 15.0, moved * 0.5)) * 0.4;
+    float foam = smoothstep(0.0, 0.03, across - (1.0 - thread_length)) * smoothstep(0.40, 0.46, broken);
+    // Fine bright threads between them.
+    foam = max(foam, 0.8 * smoothstep(0.70, 0.74, noise(float2(u * 36.0 + phase, moved * 0.22)) * 0.8 + broken * 0.25));
+    // Foam where it bends over the lip, dripping into the fall.
+    float drip = noise(float2(u * 13.0 + phase, time * 0.9)) * 1.5 + noise(float2(u * 31.0, time * 1.6)) * 0.6;
+    foam = max(foam, smoothstep(-0.05, 0.08, run - 0.12) * (1.0 - smoothstep(-0.05, 0.05, run - 0.35 - drip)));
+    // And at the sides, wider further down.
+    float torn = noise(float2(moved * 0.9, phase + sign(u) * 7.0)) * 0.6 + noise(float2(moved * 2.6, phase - sign(u) * 3.0)) * 0.4;
+    float side = 0.5 - abs(u);
+    foam = max(foam, 1.0 - smoothstep(0.0, 0.015, side - 0.03 - torn * (0.09 + down * 0.10)));
+    // It breaks into spray before the clouds.
+    float ragged = noise(float2(u * 8.0, moved * 0.8)) * 0.6 + noise(float2(u * 19.0, moved * 1.6)) * 0.4;
+    foam = max(foam, smoothstep(0.0, 0.05, down - 0.98 + ragged * 0.62));
+    foamy = float2(foam, 0.80 + 0.20 * smoothstep(0.35, 0.45, broken));
+    float veil = step(0.015 + torn * 0.045, side) * 0.5 + step(0.035 + torn * 0.085, side) * 0.5;
+    float end = 1.0 - smoothstep(0.62, 1.0, down + (ragged - 0.5) * 0.35);
+    return veil * end;
+}
+
+// A puff of spray on a card 1 wide: it swells, rises and thins out, again and again.
+static float spray(float2 local, float phase, float time, thread float2 &foamy) {
+    float age = fract(time * 0.28 + phase);
+    float turn = floor(time * 0.28 + phase);
+    float2 at = local - float2((hash(float2(turn, phase * 9.0)) - 0.5) * 0.35, -0.22 + age * 0.34);
+    float angle = atan2(at.y, at.x);
+    float size = 0.10 + 0.20 * sqrt(age);
+    float lumps = abs(sin(angle * 2.5 + turn * 1.7 + phase * 5.0)) * 0.05 + abs(sin(angle * 4.0 - phase * 3.0)) * 0.02;
+    float off = length(at) - size - lumps * (0.5 + age);
+    foamy = float2(1.0, 0.45 + 0.55 * smoothstep(-0.12, 0.04, at.y + at.x * 0.3));
+    return (1.0 - smoothstep(-0.008, 0.008, off)) * (1.0 - smoothstep(0.35, 0.95, age)) * smoothstep(0.0, 0.08, age);
+}
+
 fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]],
                                 array<texture2d<float>, 29> paints [[texture(0)]],
                                 depth2d<float> shade [[texture(29)]]) {
@@ -206,8 +256,14 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     float time = frame.eye.w;
     float3 albedo = in.color;
     uint kept = 15;
-    bool is_card = HOLES;
-    if (HOLES) {
+    bool is_water = HOLES && in.material == WATER;
+    bool is_card = HOLES && !is_water;
+    float2 foamy = 0.0;
+    if (is_water) {
+        float solid = in.glow > 0.0 ? spray(in.local.xy, in.phase, time, foamy) : falls(in.local, in.phase, time, albedo, foamy);
+        kept = (1u << uint(saturate(solid) * 4.0 + 0.5)) - 1u;
+        if (kept == 0) discard_fragment();
+    } else if (HOLES) {
         constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
         float4 seen = paints[in.paint - 1].sample(smooth, in.local.xy);
         float solid = saturate((seen.a - 0.5) / max(fwidth(seen.a), 0.02) + 0.5);
@@ -257,15 +313,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
 
     // The rope is what matters most, so it stays light in the shade.
     if (in.material == ROPE) lit = max(lit, 0.6);
-    if (in.material == WATER) {
-        float2 flow = float2(in.local.x * 5.0 + in.phase, in.local.y * 7.0);
-        float streak = noise(float2(flow.x * 2.2, flow.y * 0.45 + time * 3.2)) * 0.65
-                     + noise(float2(flow.x * 5.0, flow.y * 0.9 + time * 5.0)) * 0.35;
-        albedo = mix(albedo * float3(0.70, 0.82, 0.92), albedo, smoothstep(0.38, 0.42, streak));
-        albedo = mix(albedo, float3(1.05), smoothstep(0.58, 0.62, streak));
-        albedo = mix(albedo, float3(1.05), smoothstep(0.40, 0.47, abs(in.local.x) + (streak - 0.5) * 0.12));
-        lit = max(lit, 0.75);
-    }
+    if (is_water) lit = max(lit, 0.8);
 
     // Shade is cooler and a little richer than light, never just darker.
     float up = normal.y * 0.5 + 0.5;
@@ -278,8 +326,11 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     // The picture has the light and shade of a cloud. The sky decides their colours.
     if (in.material == PUFF) color = mix(frame.cloud_shade.rgb, frame.cloud.rgb, smoothstep(0.62, 0.97, grey)) * in.glow;
 
+    // Foam and spray are the same stuff as clouds.
+    if (is_water) color = mix(color, mix(frame.cloud_shade.rgb, frame.cloud.rgb, foamy.y), foamy.x);
+
     float edge = 1.0 - max(dot(normal, view), 0.0);
-    bool has_rim = in.paint == 0 && in.material != GRASS && in.material != FAR && normal.y < 0.8;
+    bool has_rim = in.paint == 0 && !is_water && in.material != GRASS && in.material != FAR && normal.y < 0.8;
     if (has_rim) {
         float rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + float3(0, 0.4, -0.7))));
         color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * (in.material == CAST ? 0.8 : 0.35) * (0.25 + albedo);
@@ -292,7 +343,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         float glow = pow(max(dot(-view, sun), 0.0), 3.0);
         color += albedo * frame.sun_color.rgb * glow * 0.35 * shadow;
     }
-    if (in.material != PUFF) color += albedo * in.glow;
+    if (in.material != PUFF && !is_water) color += albedo * in.glow;
 
     // Distance takes on the colour of the sky behind it. The deep below is a sea of mist.
     float3 air = sky(-view, frame);
@@ -305,7 +356,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
 
     Painted out;
     out.color = float4(color, 1.0);
-    float3 plain = in.material == GRASS || in.material == ROPE || is_card ? float3(0, 1, 0) : normal;
+    float3 plain = in.material == GRASS || in.material == ROPE || HOLES ? float3(0, 1, 0) : normal;
     out.shape = float4(plain.xy, 1.0 / in.clip.w, plain.z < 0.0 ? -float(in.surface) : float(in.surface));
     if (HOLES) out.kept = kept;
     return out;
@@ -331,13 +382,12 @@ fragment Painted sky_fragment(Screen in [[stage_in]], constant Frame &frame [[bu
     float3 lifted = normalize(float3(ray.x, ray.y + frame.sky_top.w, ray.z));
     float disk = smoothstep(0.9984, 0.9988, dot(lifted, frame.sun_seen.xyz));
     color += frame.sky_glow.rgb * disk * 2.2 * frame.sky_glow.w;
-    // High thin clouds, painted in two flat tones.
-    float height = max(lifted.y, 0.02);
-    float2 plane = lifted.xz / (height + 0.12) * float2(0.9, 2.2) + frame.eye.xz * 0.004 + frame.eye.w * 0.006;
-    float wisp = layered(plane * 1.4 + layered(plane * 0.7) * 1.5);
-    float veil = smoothstep(0.02, 0.22, lifted.y);
-    color = mix(color, frame.cloud.rgb, smoothstep(0.52, 0.56, wisp) * 0.30 * veil);
-    color = mix(color, frame.cloud.rgb, smoothstep(0.60, 0.63, wisp) * 0.42 * veil);
+    // High thin clouds: long soft strokes that lie nearly level.
+    float2 plane = float2(atan2(lifted.x, -lifted.z) * 2.2 + frame.eye.x * 0.0015 + frame.eye.w * 0.004, lifted.y * 15.0);
+    plane.y += sin(plane.x * 1.3) * 0.7 + plane.x * 0.5;
+    float stroke = noise(float2(plane.x * 1.1, plane.y)) * 0.7 + noise(float2(plane.x * 2.6 + 9.0, plane.y * 1.9 + 4.0)) * 0.3;
+    float veil = smoothstep(0.04, 0.24, lifted.y);
+    color = mix(color, frame.cloud.rgb, smoothstep(0.46, 0.86, stroke) * 0.62 * veil);
     Painted out;
     out.color = float4(color, 1.0);
     out.shape = float4(0.0, 0.0, FAR_AWAY, 0.0);
