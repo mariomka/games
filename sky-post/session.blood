@@ -11,7 +11,9 @@ const CUT: f32 = 20.0
 const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
 /// How long the demo admires the ending before it starts again.
 const CURTAIN_SECONDS: f32 = 9.0
-/// The opening flight, from pressing jump until the carriers can move.
+/// Advice stays at least this long.
+const TIP_SECONDS: f32 = 1.4
+/// The opening flight, from choosing to play until the carriers can move.
 const LANDING_SECONDS: f32 = 3.2
 const DEMO_TITLE_SECONDS: f32 = 5.0
 pub const RIG: engine.camera.Rig = engine.camera.Rig {
@@ -40,11 +42,23 @@ pub struct Session {
     /// The area they are in, and for how long.
     pub area: u64
     pub area_seconds: f32
+    /// The advice on show, and for how long. It stays long enough to be read.
+    pub tip: sky_post.words.Hint = .None
+    tip_seconds: f32 = 0.0
     pub actors: [sky_post.actor.Actor; 2]
     pub effects: sky_post.effects.Effects
     pub curtain: engine.look.Curtain
     /// Whether the last input came from a controller, for each player.
     pub uses_pad: [bool; 2]
+    pub menu: sky_post.menu.Menu = sky_post.menu.Menu {}
+    /// What was ever found, and where to go on.
+    pub progress: sky_post.save.Progress = sky_post.save.Progress {}
+    /// What only the program can do: leave, or change the window.
+    wish: Option<sky_post.menu.Order> = .None
+    /// The press that closed a menu must not make anyone jump.
+    is_muted: bool = false
+    /// Where the opening flight starts.
+    takeoff: engine.camera.Shot
     moments: Vec<sky_post.crew.Moment>
     previous: [math.Vec3; 2]
     latches: [engine.input.JumpLatch; 2]
@@ -69,6 +83,8 @@ pub fn Session.new(is_demo: bool) -> Session {
         effects: sky_post.effects.Effects.new(),
         curtain: engine.look.Curtain { closed: 1.0 },
         uses_pad: [false, false],
+        menu: sky_post.menu.Menu { place: if is_demo { .Closed } else { .Title } },
+        takeoff: opening_shot(0.0),
         moments: [],
         previous: places,
         latches: [engine.input.JumpLatch {}, engine.input.JumpLatch {}],
@@ -81,6 +97,7 @@ pub fn Session.new(is_demo: bool) -> Session {
 pub fn Session.begin(mut session: Session) {
     session.stage = .Playing
     session.stage_seconds = 0.0
+    session.menu.place = .Closed
     session.curtain.closed = 0.0
     session.shot = session.clear_shot(session.shown_centers(), 1.6)
 }
@@ -96,13 +113,120 @@ pub fn Session.visit(mut session: Session, x: f32) {
     session.begin()
 }
 
+/// Opens a page of the menu over a game with a few things found, for looking at it.
+pub fn Session.show_page(mut session: Session, name: str) {
+    session.menu.can_continue = true
+    session.progress.letters = [true, true, true, false, false]
+    session.progress.stamps = [true, true, false, true, true, true, false, true, false, false]
+    session.menu.open(.Pause)
+    session.menu.place = match name {
+        "title" => .Title
+        "options" => .Options
+        "controls" => .Controls
+        "letters" => .Letters
+        "album" => .Album
+        _ => .Pause
+    }
+}
+
+/// Takes over what an earlier evening left.
+pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) {
+    session.progress = progress
+    session.menu.settings = progress.settings
+    session.menu.can_continue = progress.has_game()
+}
+
+/// Goes on from the last checkpoint reached, with everything found so far.
+priv fn Session.go_on(mut session: Session) {
+    let x = session.progress.place.to_f32() / 10.0 + 0.1
+    session.world = sky_post.world.World.new()
+    session.world.letters = session.progress.letters
+    session.world.stamps = session.progress.stamps
+    session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
+    session.visit(x)
+    session.area = sky_post.level.area_at(session.world.crew.bodies[0].center.x)
+    session.area_seconds = 0.0
+    session.curtain.closed = 1.0
+}
+
+/// Runs the menu. Returns whether the world stands still.
+priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) -> bool {
+    if session.bot.is_some() { return false }
+    let is_landing = session.stage == .Landing
+    let buttons = if is_landing { sky_post.menu.Buttons {} } else { sky_post.menu.read(snapshot) }
+    let before = session.menu.at_rest()
+    let order = session.menu.update(buttons)
+    let has_changed = session.menu.at_rest() != before
+    if has_changed { session.is_muted = true }
+    if order is .Some(wanted) {
+        match wanted {
+            .Play => {
+                session.world = sky_post.world.World.new()
+                session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+                session.area = 0
+                session.area_seconds = 0.0
+                session.take_off()
+            }
+            .Continue => session.go_on()
+            .Resume => ()
+            .ToTitle => {
+                session.world = sky_post.world.World.new()
+                session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+                session.stage = .Title
+                session.stage_seconds = 0.0
+                session.menu.can_continue = session.progress.has_game()
+                session.menu.open(.Title)
+                session.curtain.closed = 1.0
+            }
+            .Quit => session.wish = order
+            .FullScreen => session.wish = order
+        }
+    }
+    session.menu.is_open()
+}
+
+pub fn Session.take_wish(mut session: Session) -> Option<sky_post.menu.Order> {
+    let wish = session.wish
+    session.wish = .None
+    wish
+}
+
+priv fn Session.take_off(mut session: Session) {
+    session.takeoff = session.shot
+    session.stage = .Landing
+    session.stage_seconds = 0.0
+}
+
+/// Changes the advice once the old one could be read, or at once when it must be now.
+priv fn Session.advise(mut session: Session, dt: f32) {
+    session.tip_seconds += dt
+    let wanted = sky_post.words.hint(session.world)
+    let is_urgent = wanted == .LetGo
+    let is_due = wanted != session.tip && (is_urgent || session.tip == .None || session.tip_seconds > TIP_SECONDS)
+    if is_due {
+        session.tip = wanted
+        session.tip_seconds = 0.0
+    }
+}
+
+/// Notes what this game has found so far.
+priv fn Session.keep_progress(mut session: Session) {
+    let points = sky_post.level.checkpoints()
+    let has_moved_on = session.world.checkpoint > 0
+    if has_moved_on { session.progress.place = (points[session.world.checkpoint].from * 10.0).to_u64() }
+    for n in 0..session.world.letters.len() { if session.world.letters[n] { session.progress.letters[n] = true } }
+    for n in 0..session.world.stamps.len() { if session.world.stamps[n] { session.progress.stamps[n] = true } }
+}
+
 pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, elapsed: f64) {
     let dt = elapsed.to_f32().min(0.1)
     session.clock_seconds += dt
-    session.stage_seconds += dt
+    let is_paused = session.attend(snapshot) && session.stage == .Playing
+    let moving_dt: f32 = if is_paused { 0.0 } else { dt }
+    session.stage_seconds += moving_dt
     let last_x = session.world.crew.bodies[0].center.x.min(session.world.crew.bodies[1].center.x)
     let area = sky_post.level.area_at(last_x)
-    if session.stage == .Playing { session.area_seconds += dt }
+    if session.stage == .Playing { session.area_seconds += moving_dt }
     if area > session.area || area == 0 && session.area > 0 {
         session.area = area
         session.area_seconds = 0.0
@@ -113,21 +237,31 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         engine.input.intent(snapshot, session.seats, 1),
     ]
     for i in 0..2u64 { if engine.input.touches_pad(snapshot, session.seats, i) { session.uses_pad[i] = true } else if engine.input.touches_keys(snapshot, i) { session.uses_pad[i] = false } }
-    let is_playing = session.stage == .Playing
+    let is_any_jump_held = held[0].jump_held || held[1].jump_held
+    session.is_muted = session.is_muted && (is_any_jump_held || is_paused)
+    if session.is_muted { for i in 0..2u64 { held[i].jump_held = false } }
+    let is_playing = session.stage == .Playing && !is_paused
     if is_playing {
         for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
     }
-    for _ in 0..session.clock.advance(elapsed) { if is_playing { session.step(held) } }
+    let steps: u64 = if is_paused { 0 } else { session.clock.advance(elapsed) }
+    for _ in 0..steps { if is_playing { session.step(held) } }
+    if is_playing { session.advise(dt) }
+    if is_playing && session.bot.is_none() { session.keep_progress() }
+    session.progress.settings = session.menu.settings
 
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let shown = session.shown_centers()
-    session.film(held, shown, aspect, elapsed.to_f32())
-    session.moments = session.world.take_moments()
-    session.effects.answer(session.world, session.moments)
-    session.effects.update(session.world, session.shot.target, dt)
-    for i in 0..2u64 { session.actors[i].update(i, session.world, shown[i], shown[1 - i], dt) }
+    session.film(shown, aspect, moving_dt)
+    let news = session.world.take_moments()
+    session.effects.answer(session.world, news)
+    for moment in news { session.moments.push(moment) }
+    session.effects.update(session.world, session.shot.target, moving_dt)
+    for i in 0..2u64 { session.actors[i].update(i, session.world, shown[i], shown[1 - i], moving_dt) }
     let closed = session.curtain.closed
     session.curtain.closed = (closed - dt * 0.9).max(0.0)
+    let dim = session.curtain.dim
+    session.curtain.dim = dim.lerp(sky_post.pages.dim(session.menu.place), 1.0 - (-9.0 * dt).exp())
     session.curtain.text = (session.curtain.text + dt * 4.0).min(1.0)
 }
 
@@ -138,21 +272,18 @@ priv fn opening_shot(seconds: f32) -> engine.camera.Shot {
     engine.camera.Shot { target: math.Vec3.new(18.0 + (seconds * 0.12).sin() * 6.0, 3.4, -6.0), distance: 50.0 - (seconds * 0.10).sin() * 4.0 }
 }
 
-priv fn Session.film(mut session: Session, held: [engine.input.Intent; 2], shown: [math.Vec3; 2], aspect: f32, dt: f32) {
+priv fn Session.film(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
     let goal = session.clear_shot(shown, aspect)
     match session.stage {
         .Title => {
             session.shot = opening_shot(session.stage_seconds)
-            let is_pressed = held[0].jump_held || held[1].jump_held || (session.bot.is_some() && session.stage_seconds > DEMO_TITLE_SECONDS)
-            if is_pressed && session.stage_seconds > 0.6 {
-                session.stage = .Landing
-                session.stage_seconds = 0.0
-            }
+            let is_demo_due = session.bot.is_some() && session.stage_seconds > DEMO_TITLE_SECONDS
+            if is_demo_due { session.take_off() }
         }
         .Landing => {
             let t = (session.stage_seconds / LANDING_SECONDS).min(1.0)
             let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-            let from = opening_shot(DEMO_TITLE_SECONDS)
+            let from = session.takeoff
             session.shot = engine.camera.Shot { target: from.target.lerp(goal.target, eased), distance: from.distance.lerp(goal.distance, eased) }
             if t == 1.0 {
                 session.stage = .Playing

@@ -5,12 +5,14 @@ namespace sky_post.words
 const WIDEST: f32 = 0.60
 const LETTER_SECONDS: f32 = 8.0
 /// Walking on this far puts a letter away, so it never covers what comes next.
-const LETTER_WALK: f32 = 3.5
+const LETTER_WALK: f32 = 6.0
+/// But it stays at least this long.
+const LETTER_LEAST: f32 = 3.5
 const AREA_SECONDS: f32 = 4.0
 /// The letter image is this many times wider than tall.
-const LETTER_SHAPE: f32 = 0.7314
+pub const LETTER_SHAPE: f32 = 0.7314
 
-const AREA_NAMES: [str; 5] = ["El prado de salida", "La vieja estafeta", "Los altos del molino", "El paso del agua", "La cumbre"]
+pub const AREA_NAMES: [str; 5] = ["El prado de salida", "La vieja estafeta", "Los altos del molino", "El paso del agua", "La cumbre"]
 const AREA_LINES: [str; 5] = [
     "Una cuerda, dos carteros",
     "Aquí se selló la primera carta",
@@ -18,7 +20,7 @@ const AREA_LINES: [str; 5] = [
     "Las barcas no esperan, pero vuelven",
     "Al fondo, un buzón rojo",
 ]
-const LETTERS: [str; 5] = [
+pub const LETTERS: [str; 5] = [
     """
     Querida Nora:
 
@@ -106,16 +108,22 @@ Hoy es domingo.
 @derive(Copy, Eq)
 pub struct Shown {
     pub main: Main
+    /// The area whose name shows at the top.
+    pub banner: Option<u64>
     pub letters: u64
     pub stamps: u64
     pub pads: [bool; 2]
+    pub menu: sky_post.menu.Menu
+    /// All that was ever found, for the pages of the menu.
+    pub found: sky_post.save.Progress
 }
 
 @derive(Copy, Eq)
 pub enum Main {
+    /// The game's name, while the demo waits to start.
     Title
+    Menu
     Nothing
-    Area(u64)
     Hint(Hint)
     Letter(u64)
     Ending
@@ -130,6 +138,7 @@ pub enum Hint {
     HoldPlate
     Launch
     LetGo
+    Follow
     Boost
     PullUp
     Again
@@ -147,21 +156,28 @@ pub enum Hint {
 
 pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
-    Shown { main: main(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad }
+    Shown { main: main(session), banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, menu: session.menu.at_rest(), found: session.progress }
+}
+
+priv fn banner_of(session: sky_post.session.Session) -> Option<u64> {
+    let is_new = session.stage == .Playing && !session.menu.is_open() && !session.world.delivered && session.area_seconds < AREA_SECONDS
+    if is_new { .Some(session.area) } else { .None }
 }
 
 priv fn main(session: sky_post.session.Session) -> Main {
     let world = session.world
+    if session.menu.is_open() { return .Menu }
     if session.stage == .Title { return .Title }
     if session.stage == .Landing { return .Nothing }
     if world.delivered { return .Ending }
     if world.reading is .Some(letter) {
         let front = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
-        let is_reading = world.seconds - world.letter_seconds < LETTER_SECONDS && front < sky_post.level.LETTERS[letter].x + LETTER_WALK
+        let age = world.seconds - world.letter_seconds
+        let is_near = front < sky_post.level.LETTERS[letter].x + LETTER_WALK
+        let is_reading = age < LETTER_LEAST || (age < LETTER_SECONDS && is_near)
         if is_reading { return .Letter(letter) }
     }
-    if session.area_seconds < AREA_SECONDS { return .Area(session.area) }
-    .Hint(hint(world))
+    .Hint(session.tip)
 }
 
 pub fn hint(world: sky_post.world.World) -> Hint {
@@ -174,7 +190,11 @@ pub fn hint(world: sky_post.world.World) -> Hint {
     if last < 16.0 { return .Jump }
     if !world.gate_unlocked && last < 34.0 { return .Plates }
     let on_swing = (last > 33.0 && last < 48.0) || (last > 135.0 && last < 149.8) || (last > 267.6 && last < 288.6) || (last > 65.0 && last < 78.5) || (last > 346.0 && last < 359.5)
-    if on_swing && is_swinging { return .LetGo }
+    // From the leap to the landing there is one thing to do, so nothing else is said.
+    let is_flying = (world.crew.carriers[0].bracing && !world.crew.bodies[1].grounded) || (world.crew.carriers[1].bracing && !world.crew.bodies[0].grounded)
+    if on_swing && (is_swinging || is_flying) { return .LetGo }
+    let is_someone_across = on_swing && a.x.max(b.x) - last > 7.0
+    if is_someone_across { return .Follow }
     if on_swing && is_split { return .Launch }
     if last < 47.0 { return if last > 32.0 { .HoldPlate } else { .None } }
     let is_one_up = a.y.max(b.y) > 3.0
@@ -202,9 +222,9 @@ priv fn keys(left: str, right: str, button: str, pads: [bool; 2]) -> str {
 }
 
 priv fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
-    let jump = keys("Espacio", "Intro", "A", pads)
-    let brace = keys("⇧ izq", "⇧ der", "B", pads)
-    let run = keys("W A S D", "↑ ← ↓ →", "Palanca", pads)
+    let jump = keys("Espacio", "Intro", "@a", pads)
+    let brace = keys("⇧ izq", "⇧ der", "@b", pads)
+    let run = keys("W A S D", "↑ ← ↓ →", "@stick", pads)
     match hint {
         .None => ""
         .Move => "$run  moverse     $jump  saltar"
@@ -212,7 +232,8 @@ priv fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
         .Plates => "Pisad las dos placas rojas a la vez. La cuerda llega justa"
         .HoldPlate => "Uno pisa la placa naranja. El otro sube a la repisa"
         .Launch => "Arriba, mantén  $brace  para clavarte.  Abajo, ¡salta al vacío!"
-        .LetGo => "¡Suelta  $brace  cuando suba!"
+        .LetGo => "Quien se clava: ¡suelta  $brace  cuando suba!"
+        .Follow => "Ahora quien se clavaba: suelta y salta, que te sujetan"
         .Boost => "Uno se queda quieto. El otro salta sobre su cabeza y sube"
         .PullUp => "Arriba, mantén  $brace  y  $jump  para recoger cuerda"
         .Again => "Otra vez: cabeza, agarre y columpio"
@@ -233,29 +254,33 @@ pub fn page(shown: Shown, letter: u32, stamps: [u32; 5], width: f32, full: f32) 
     let page = engine.text.Page.new()
     // Everything is sized by height, so a narrow window counts as a lower one.
     let height = full.min(width * WIDEST)
+    let desk = sky_post.pages.Desk { letter, stamps, pads: shown.pads, width, height, full }
+    let tall = height * 0.56
+    let corner: [f32; 4] = [height * 0.05, height * 0.07, tall * LETTER_SHAPE, tall]
     match shown.main {
-        .Title => title(mut page, shown.pads, width, height, full)
+        .Title => sky_post.pages.name(mut page, desk)
+        .Menu => sky_post.pages.draw(mut page, shown.menu, shown.found, desk)
         .Nothing => ()
-        .Area(area) => banner(mut page, area, width, height)
         .Hint(hint) => {
             let text = hint.text(shown.pads)
             if text.len() > 0 { prompt(mut page, text, width, height, full - height * 0.125) }
         }
-        .Letter(n) => card(mut page, letter, stamps[n], LETTERS[n], "Carta ${n + 1} de 5", width, height)
+        .Letter(n) => card(mut page, Card { letter, stamp: stamps[n], note: "Carta ${n + 1} de 5  ·  se relee en la pausa" }, LETTERS[n], corner)
         .Ending => {
             let has_all = shown.stamps == sky_post.level.STAMPS.len()
-            card(mut page, letter, stamps[4], if has_all { COLLECTED } else { DELIVERED }, "${shown.letters} cartas · ${shown.stamps} de 10 sellos", width, height)
-            prompt(mut page, "${keys("Espacio", "Intro", "A", shown.pads)}  volver a empezar", width, height, full - height * 0.10)
+            card(mut page, Card { letter, stamp: stamps[4], note: "${shown.letters} cartas · ${shown.stamps} de 10 sellos" }, if has_all { COLLECTED } else { DELIVERED }, corner)
+            prompt(mut page, "${keys("Espacio", "Intro", "@a", shown.pads)}  volver a empezar", width, height, full - height * 0.10)
         }
     }
-    let is_counting = shown.main != .Title && shown.main != .Nothing
+    if shown.banner is .Some(area) { banner(mut page, area, width, height) }
+    let is_counting = shown.main != .Title && shown.main != .Menu && shown.main != .Nothing
     if is_counting { tally(mut page, shown, width, height) }
     page
 }
 
-priv fn cream(alpha: f32) -> simd<f32, 4> { engine.text.rgba(1.0, 0.97, 0.88, alpha) }
+pub fn cream(alpha: f32) -> simd<f32, 4> { engine.text.rgba(1.0, 0.97, 0.88, alpha) }
 
-priv fn ink(alpha: f32) -> simd<f32, 4> { engine.text.rgba(0.17, 0.13, 0.27, alpha) }
+pub fn ink(alpha: f32) -> simd<f32, 4> { engine.text.rgba(0.17, 0.13, 0.27, alpha) }
 
 /// A strip of paper that fits its words, `down` pixels from the top.
 priv fn prompt(mut page: engine.text.Page, text: str, width: f32, height: f32, down: f32) {
@@ -265,14 +290,6 @@ priv fn prompt(mut page: engine.text.Page, text: str, width: f32, height: f32, d
         shape: engine.text.rgba(height * 0.022, height * 0.0032, height * 0.006, 0.0), align: engine.text.HUGGED,
     }
     page.write(text, rect, style)
-}
-
-priv fn title(mut page: engine.text.Page, pads: [bool; 2], width: f32, height: f32, full: f32) {
-    let big = engine.text.Style { size: height * 0.135, face: engine.text.HEAVY, border: ink(1.0), shape: engine.text.rgba(0.0, height * 0.012, height * 0.010, -2.0), ..engine.text.plain(1.0, cream(1.0)) }
-    page.write("Correo del cielo", engine.text.rgba(0.0, height * 0.14, width, height * 0.20), big)
-    let small = engine.text.Style { border: ink(1.0), shape: engine.text.rgba(0.0, height * 0.005, height * 0.004, -2.0), face: engine.text.HEAVY, ..engine.text.plain(height * 0.036, engine.text.rgba(1.0, 0.84, 0.42, 1.0)) }
-    page.write("Dos carteros, una cuerda y cinco cartas con cien años de retraso", engine.text.rgba(0.0, height * 0.335, width, height * 0.06), small)
-    prompt(mut page, "${keys("Espacio", "Intro", "A", pads)}  empezar", width, height, full - height * 0.20)
 }
 
 priv fn banner(mut page: engine.text.Page, area: u64, width: f32, height: f32) {
@@ -292,22 +309,28 @@ priv fn tally(mut page: engine.text.Page, shown: Shown, width: f32, height: f32)
     page.write("✉ ${shown.letters}/5    ❀ ${shown.stamps}/10", engine.text.rgba(width - wide - height * 0.03, height * 0.03, wide, height * 0.045), style)
 }
 
-/// The letter on the left, away from the carriers and from where they go next.
-priv fn card(mut page: engine.text.Page, letter: u32, stamp: u32, text: str, note: str, width: f32, height: f32) {
-    let tall = height * 0.56
-    let wide = tall * LETTER_SHAPE
-    let left = height * 0.05
-    let top = height * 0.07
-    let _ = width
-    page.show(letter, engine.text.rgba(left, top, wide, tall), -1.6)
-    // Over the stamp already on the paper goes the one of this area.
+/// A sheet of paper with a stamp and a note under it.
+pub struct Card {
+    pub letter: u32
+    /// Goes over the stamp already on the paper, or 0 to leave that one.
+    pub stamp: u32
+    pub note: str
+}
+
+/// A letter in `place`: left, top, width and height.
+pub fn card(mut page: engine.text.Page, card: Card, text: str, place: [f32; 4]) {
+    let left = place[0]
+    let top = place[1]
+    let wide = place[2]
+    let tall = place[3]
+    page.show(card.letter, engine.text.rgba(left, top, wide, tall), -1.6)
     let side = wide * 0.27
-    page.show(stamp, engine.text.rgba(left + wide * 0.806 - side * 0.5, top + tall * 0.132 - side * 0.5, side, side), 5.5)
-    let hand = engine.text.Style { face: engine.text.HAND, shape: engine.text.rgba(0.0, 0.0, 0.0, -1.6), ..engine.text.plain(height * 0.0255, ink(1.0)) }
-    page.write(text, engine.text.rgba(left + wide * 0.07, top + tall * 0.24, wide * 0.86, tall * 0.68), hand)
+    if card.stamp > 0 { page.show(card.stamp, engine.text.rgba(left + wide * 0.806 - side * 0.5, top + tall * 0.132 - side * 0.5, side, side), 5.5) }
+    let hand = engine.text.Style { face: engine.text.HAND, shape: engine.text.rgba(0.0, 0.0, 0.0, -1.6), ..engine.text.plain(tall * 0.0405, ink(1.0)) }
+    page.write(text, engine.text.rgba(left + wide * 0.07, top + tall * 0.185, wide * 0.86, tall * 0.74), hand)
     let small = engine.text.Style {
-        size: height * 0.020, color: ink(1.0), panel: engine.text.rgba(1.0, 0.84, 0.42, 1.0), border: ink(1.0),
-        shape: engine.text.rgba(height * 0.014, height * 0.0026, height * 0.004, 0.0), align: engine.text.HUGGED,
+        size: tall * 0.0357, color: ink(1.0), panel: engine.text.rgba(1.0, 0.84, 0.42, 1.0), border: ink(1.0),
+        shape: engine.text.rgba(tall * 0.025, tall * 0.0046, tall * 0.007, 0.0), align: engine.text.HUGGED,
     }
-    page.write(note, engine.text.rgba(left, top + tall * 0.965, wide, height * 0.044), small)
+    page.write(card.note, engine.text.rgba(left, top + tall * 0.965, wide, tall * 0.0786), small)
 }

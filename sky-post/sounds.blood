@@ -12,9 +12,9 @@ pub struct Sounds {
     mixer: engine.mixer.Mixer
     band: sky_post.instruments.Band
     score: sky_post.music.Score = sky_post.music.Score {}
-    stage: sky_post.session.Stage = .Title
+    previous: Option<sky_post.menu.Menu> = .None
+    touches: u64 = 0
     delivered: bool = false
-    buffer: Vec<f32>
     ids: Vec<u64>
     wind: u64
     water: u64
@@ -30,14 +30,17 @@ pub fn load() -> Sounds {
     for i in 0..COUNT { ids.push(mixer.add(engine.sound.render(notes(i)))) }
     let wind = mixer.add(engine.sound.rush(9.0, 0.975, 4.0))
     let water = mixer.add(engine.sound.rush(7.0, 0.80, 0.9))
-    Sounds { ids, wind, water, mixer, band, buffer: Vec.filled<f32>(2048, 0.0), quiet: 3.0, calls: 0 }
+    Sounds { ids, wind, water, mixer, band, quiet: 3.0, calls: 0 }
 }
 
 /// The first two notes of the call go up to enter and back down to leave.
 pub fn Sounds.menu(mut sounds: Sounds, action: Menu) {
+    if sounds.levels.effects == 0.0 { return }
+    sounds.touches += 1
     let is_back = action == .Back
     let is_move = action == .Move
-    let first: u32 = if is_back { 74 } else { 69 }
+    let steps: [u32; 5] = [66, 69, 71, 74, 69]
+    let first: u32 = if is_move { steps[sounds.touches % steps.len()] } else if is_back { 74 } else { 69 }
     let second: u32 = if is_back { 69 } else { 74 }
     sounds.band.note(mut sounds.mixer, .Mallet, first, engine.mixer.Play {
         gain: if is_move { 0.12 } else { 0.23 }, pan: -0.08, length: if is_move { 0.12 } else { 0.36 }, release: 0.095,
@@ -47,29 +50,49 @@ pub fn Sounds.menu(mut sounds: Sounds, action: Menu) {
     sounds.mixer.duck_for(0.18)
 }
 
+priv fn Sounds.options(mut sounds: Sounds, menu: sky_post.menu.Menu, paused: bool) {
+    let m = menu.settings.music.to_f32() / sky_post.menu.LOUDEST.to_f32()
+    let e = menu.settings.effects.to_f32() / sky_post.menu.LOUDEST.to_f32()
+    let dim = paused && menu.place != .Options
+    sounds.levels.music = if dim { m * 0.65 } else { m }
+    sounds.levels.effects = e
+    sounds.levels.ambience = if paused { e * 0.28 } else { e }
+    let now = menu.at_rest()
+    let before = sounds.previous ?? now
+    sounds.previous = .Some(now)
+    if before.place != now.place {
+        let leaving = now.place == .Title || before.place == .Pause && now.place == .Closed ||
+            now.place == .Pause && before.place != .Closed
+        sounds.menu(if leaving { .Back } else { .Confirm })
+    } else if before.row != now.row || before.letter != now.letter || before.settings != now.settings {
+        sounds.menu(.Move)
+    }
+}
+
 /// Remember a short tug long enough for the next beat to answer it.
 priv fn Sounds.follow(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
     let world = session.world
     let is_swinging = world.crew.carriers[0].hanging || world.crew.carriers[1].hanging
-    let strain = (world.crew.tension() * 1.5 + (if is_swinging { 0.5 } else { 0.0 })).min(1.0)
+    let at_rest = session.menu.is_open() || world.delivered
+    let strain = if at_rest { 0.0 } else { (world.crew.tension() * 1.5 + (if is_swinging { 0.5 } else { 0.0 })).min(1.0) }
     let tension = strain.max(sounds.score.wanted.tension * (-1.6 * dt).exp())
     let speed = world.crew.bodies[0].velocity.length() + world.crew.bodies[1].velocity.length()
     sounds.score.wanted = sky_post.music.State {
         area: sky_post.music.area_at(session.area), title: session.stage == .Title,
         progress: world.letters_found().to_f32() / world.letters.len().to_f32(),
-        tension, pace: (speed / (2.0 * sky_post.crew.TUNING.run_speed)).min(1.0), delivered: world.delivered,
+        tension, pace: if at_rest { 0.0 } else { (speed / (2.0 * sky_post.crew.TUNING.run_speed)).min(1.0) }, delivered: world.delivered,
     }
 }
 
-/// Moves every layer towards its volume, and lets a bird call now and then by day.
-pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) needs { engine.Host } {
-    let started = sounds.stage == .Title && session.stage == .Landing
-    let restarted = sounds.delivered && !session.world.delivered
-    if started { sounds.menu(.Confirm) }
+/// React to the last frame of play, independently of when the device asks for its next samples.
+pub fn Sounds.update(mut sounds: Sounds, session: sky_post.session.Session, moments: [sky_post.crew.Moment], dt: f32) {
+    let paused = session.menu.is_open() && session.stage == .Playing
+    sounds.options(session.menu, paused)
+    let restarted = sounds.delivered && !session.world.delivered && !session.menu.is_open()
     if restarted { sounds.menu(.Back) }
-    sounds.stage = session.stage
     sounds.delivered = session.world.delivered
     sounds.follow(session, dt)
+    if sounds.levels.effects > 0.0 { sounds.play(moments) }
     let world = session.world
     let is_windy = sky_post.world.gust_at(world.crew.bodies[0].center.x).is_some()
     let gust = if is_windy { world.gust_warning() * 0.3 + world.gust_strength() * 0.6 } else { 0.0 }
@@ -89,16 +112,24 @@ pub fn Sounds.tend(mut sounds: Sounds, session: sky_post.session.Session, dt: f3
             })
         }
     }
+}
+
+pub fn Sounds.render(mut sounds: Sounds, mut out: [f32]) {
+    sounds.score.render(sounds.band, mut sounds.mixer, sounds.levels, mut out)
+}
+
+pub fn Sounds.flush(mut sounds: Sounds) needs { engine.Host } {
+    let buffer = [0.0f32; 2048]
     let room = engine.Host.audio_room() * 2
     while room > 0 {
-        let count = std.num.min(room, sounds.buffer.len())
-        sounds.score.render(sounds.band, mut sounds.mixer, sounds.levels, mut sounds.buffer.slice_mut(0, count))
-        engine.Host.write_audio(sounds.buffer.view_of()[0..count])
+        let count = std.num.min(room, buffer.len())
+        sounds.render(mut buffer[0..count])
+        engine.Host.write_audio(buffer[0..count])
         room -= count
     }
 }
 
-pub fn Sounds.play(mut sounds: Sounds, moments: [sky_post.crew.Moment]) {
+priv fn Sounds.play(mut sounds: Sounds, moments: [sky_post.crew.Moment]) {
     for moment in moments {
         let choice: (u64, f32) = match moment {
             .Jumped(player) => (player, 0.35)
