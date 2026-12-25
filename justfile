@@ -35,6 +35,10 @@ build:
 play *args: build
     ./build/sky-post {{ args }}
 
+# Film the short reel into DIR/reel.mp4, 1920x1080 at 60 frames per second. Needs ffmpeg
+reel dir: build
+    sh tools/reel.sh {{ dir }}
+
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build
     ./build/sandbox {{ args }}

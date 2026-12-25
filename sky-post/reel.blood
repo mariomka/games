@@ -1,0 +1,81 @@
+/// A short film of the game for people who have never seen it: a few takes of real play, cut together
+/// at a fixed 60 frames per second however long each one needs, with one unbroken track of sound.
+namespace sky_post.reel
+
+const FPS: f32 = 60.0
+const SAMPLES: u64 = 735
+const DT: f64 = sky_post.SCRIPT_FRAME
+
+@derive(Copy)
+struct Take {
+    script: sky_post.bot.Script = .Route
+    /// The bot plays the route up to here first. Negative starts at the title.
+    from: f32
+    /// Seconds played before the camera rolls.
+    skip: f32
+    seconds: f32
+}
+
+const TAKES: [Take; 9] = [
+    Take { from: -100.0, skip: 1.6, seconds: 1.3 },
+    Take { script: .Meadow, from: -3.0, skip: 0.2, seconds: 4.2 },
+    Take { from: 33.0, skip: 7.0, seconds: 3.4 },
+    Take { from: 131.0, skip: 4.2, seconds: 2.4 },
+    Take { from: 210.0, skip: 6.0, seconds: 2.4 },
+    Take { from: 326.0, skip: 0.6, seconds: 4.6 },
+    Take { from: 350.0, skip: 1.4, seconds: 4.4 },
+    Take { from: 374.0, skip: 1.4, seconds: 5.6 },
+    Take { from: 469.0, skip: 1.0, seconds: 4.2 },
+]
+
+priv fn Take.frames(take: Take) -> u64 { (take.seconds * FPS).round().to_u64() }
+
+/// A session about to show the first frame of `take`.
+priv fn Take.open(take: Take, snapshot: engine.input.Snapshot) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(true)
+    let has_title = take.from < -50.0
+    if !has_title {
+        session.join(take.from)
+        if take.script != .Route { session.bot = .Some(sky_post.bot.Bot { script: take.script }) }
+    }
+    for _ in 0..(take.skip * FPS).round().to_u64() { session.advance(snapshot, DT) }
+    let _ = session.take_moments()
+    session
+}
+
+/// Saves every frame to `reel.bgra` in `directory`, which may be a pipe, and the sound to `reel.wav`.
+pub fn record(directory: str, kit: sky_post.picture.Kit, art: sky_post.pages.Art, mut sounds: sky_post.sounds.Sounds) needs { engine.Host, std.sys.Fs, std.sys.Stdio } fails { engine.HostError, std.sys.IoError } {
+    let total: u64 = 0
+    for take in TAKES { total += take.frames() }
+    let scene = engine.render.Scene.new()
+    let meter = engine.meter.Meter {}
+    let track = sky_post.listen.header(total * SAMPLES)
+    let stereo = Vec.filled<f32>(SAMPLES * 2, 0.0)
+    let filmed: u64 = 0
+    for take in TAKES {
+        let session = take.open(engine.Host.poll())
+        std.sys.Stdio.eprintln("${filmed.to_f32() / FPS}s  from ${take.from}")
+        let written: Option<sky_post.words.Shown> = .None
+        for _ in 0..take.frames() {
+            let snapshot = engine.Host.poll()
+            session.advance(snapshot, DT)
+            sounds.update(session, session.take_moments(), DT.to_f32())
+            sounds.render(mut stereo)
+            sky_post.listen.encode(mut track, stereo, (total - filmed) * SAMPLES)
+            let wanted = sky_post.words.shown(session)
+            if written != .Some(wanted) {
+                let is_new = written is .Some(old) && old.main != wanted.main
+                if is_new { session.curtain.text = 0.0 }
+                engine.Host.write(sky_post.words.page(wanted, art, snapshot.width.to_f32(), snapshot.height.to_f32()))
+                written = .Some(wanted)
+            }
+            sky_post.picture.draw(mut scene, session, kit)
+            engine.Host.save_next("$directory/reel.bgra")
+            let _ = engine.Host.draw(sky_post.picture.frame(session, snapshot, meter), scene)?
+            filmed += 1
+        }
+    }
+    let file = std.sys.Fs.open(std.path.join(directory, "reel.wav"), .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, track.view_of())?
+}
