@@ -61,7 +61,7 @@ sweep-winter:
 audition dir:
     mkdir -p build
     blood build sky_post.audition.main --release -o build/audition
-    for part in sounds islands roofs winter storm; do ./build/audition {{ dir }} $part & done; wait
+    for part in sounds airs islands roofs winter storm; do ./build/audition {{ dir }} $part & done; wait
 
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build
@@ -77,4 +77,4 @@ types:
 sweep:
     mkdir -p build
     blood build --release sky_post.ride_sweep.main -o build/sweep
-    ./build/sweep
+    for party in 0 1 2 3; do ./build/sweep $party 2>&1 & done; wait

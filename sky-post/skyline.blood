@@ -12,8 +12,8 @@ const COVERS: [(math.Vec3, math.Vec3); 4] = [
     (math.Vec3 { x: 0.86, y: 0.82, z: 0.78 }, math.Vec3 { x: 0.60, y: 0.54, z: 0.60 }),
 ]
 const HOUSE_COVERS: [u64; 12] = [1, 0, 2, 1, 0, 1, 2, 0, 1, 2, 0, 1]
-/// For the roofs they stand on, in order.
-const TERRACE_COVERS: [u64; 11] = [0, 1, 1, 2, 0, 0, 3, 1, 2, 0, 1]
+/// For the roofs they stand on, in order, and then the yards.
+const TERRACE_COVERS: [u64; 11] = [0, 1, 2, 0, 1, 0, 3, 1, 2, 0, 1]
 const IRON: math.Vec3 = math.Vec3 { x: 0.27, y: 0.24, z: 0.40 }
 const GLASS: math.Vec3 = math.Vec3 { x: 0.36, y: 0.38, z: 0.60 }
 const LAMPLIGHT: math.Vec3 = math.Vec3 { x: 1.0, y: 0.72, z: 0.26 }
@@ -40,14 +40,18 @@ const KINDS: u64 = 12
 const ROWS: [(f32, f32, f32); 4] = [(-10.5, 9.4, 3.6), (-19.0, 10.2, 3.0), (-33.0, 11.6, 4.2), (-54.0, 13.0, 7.0)]
 /// Cloud between the rows: how far behind, how wide each, and how much lower than the way.
 const BANKS: [(f32, f32, f32); 3] = [(-14.8, 10.0, 9.0), (-26.0, 13.0, 7.6), (-43.0, 17.0, 8.6)]
-const TOWER: math.Vec3 = math.Vec3 { x: 436.0, y: -15.0, z: -62.0 }
-const STREET_FROM: f32 = -60.0
-const STREET_TO: f32 = 490.0
+/// The clock tower stands so far away that it goes along with them: how far to the right it is seen
+/// at the start and at the end of the way, and how big.
+const TOWER_FROM: f32 = 46.0
+const TOWER_TO: f32 = 17.0
+const TOWER_Z: f32 = -72.0
+const STREET_FROM: f32 = -70.0
+const STREET_TO: f32 = 650.0
 
 pub fn path_height(x: f32) -> f32 {
-    for cable in CABLES { if x > cable.from.x && x < cable.to.x { return cable.point(cable.along(x)).y - 3.6 } }
-    for block in route().blocks { if x < block.solid.max.x { return block.solid.max.y } }
-    -4.2
+    for cable in CABLES { if x > cable.from.x && x < cable.to.x { return cable.point(cable.along(x)).y - HOOK } }
+    for roof in ROOFS { if x < roof.to { return roof.top } }
+    ROOFS[ROOFS.len() - 1].top
 }
 
 /// The same without steps, for whatever goes along with it.
@@ -63,7 +67,7 @@ priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
 }
 
 /// How much of the evening has fallen here, from 0 in the sun to 1 when only the windows shine.
-pub fn evening(x: f32) -> f32 { smooth(190.0, 385.0, x) }
+pub fn evening(x: f32) -> f32 { smooth(270.0, 480.0, x) }
 
 /// From the last clear light through sunset to the blue hour.
 pub fn look(x: f32) -> engine.look.Look {
@@ -82,7 +86,7 @@ pub fn look(x: f32) -> engine.look.Look {
         sky_top: v(0.15, 0.17, 0.52), sky_horizon: v(0.84, 0.50, 0.68), sky_low: v(0.46, 0.38, 0.72), glow: v(0.98, 0.56, 0.50), glow_strength: 0.22,
         cloud: v(0.62, 0.50, 0.74), cloud_shade: v(0.28, 0.27, 0.56), bloom_from: 1.0, bloom: 0.5, ink: v(0.52, 0.42, 0.86), saturation: 1.06, ..sky_post.looks.of_area(5)
     }
-    let turning = late.towards(sunset, smooth(60.0, 215.0, x)).towards(dusk, evening(x))
+    let turning = late.towards(sunset, smooth(70.0, 290.0, x)).towards(dusk, evening(x))
     engine.look.Look { mist_from: height - 11.0, mist_to: height - 30.0, ..turning }
 }
 
@@ -127,6 +131,7 @@ pub struct Kit {
     lines: Vec<(u32, math.Vec3)>
     mailbox: sky_post.cast.Figure
     tower: House
+    dress: Dress
     paint: sky_post.picture.Paint
 }
 
@@ -191,7 +196,7 @@ priv fn eave(mut pen: engine.shape.Pen, cover: (math.Vec3, math.Vec3), half: f32
 }
 
 /// The top of a house they stand on. Its walls stand a little back under the tiles.
-priv fn terrace(size: math.Vec3, cover: (math.Vec3, math.Vec3), seed: u64) -> (engine.shape.Pen, engine.shape.Pen) {
+priv fn terrace(size: math.Vec3, cover: (math.Vec3, math.Vec3), seed: u64, has_attic: bool) -> (engine.shape.Pen, engine.shape.Pen) {
     let pen = engine.shape.Pen.new()
     let lit = engine.shape.Pen.new()
     let half = size.x * 0.5
@@ -203,6 +208,24 @@ priv fn terrace(size: math.Vec3, cover: (math.Vec3, math.Vec3), seed: u64) -> (e
     pen.paint(cover.1)
     let courses = (size.x / 2.6).to_u64()
     for c in 1..courses { pen.slab(v(-half + size.x * c.to_f32() / courses.to_f32(), -0.03, 0.0), v(0.07, 0.04, 3.9), 0.01) }
+    // Seams between the sheets, in turns, and here and there a sheet that was replaced.
+    let bay = size.x / courses.to_f32()
+    for c in 0..courses {
+        let x = -half + bay * (c.to_f32() + 0.5)
+        let rows: u64 = 3
+        for r in 0..rows {
+            let z = -2.6 + r.to_f32() * 2.6 + (if c % 2 == 0 { 0.0 } else { 1.2 })
+            pen.part(2)
+            pen.paint(cover.0.lerp(cover.1, 0.6))
+            pen.slab(v(x, -0.03, z), v(bay * 0.5 - 0.07, 0.035, 0.035), 0.01)
+            let is_mended = engine.shape.chance(seed * 131 + c * 17 + r * 5) < 0.24
+            if !is_mended { continue }
+            pen.part(7)
+            pen.paint(cover.0.lerp(if (c + r) % 2 == 0 { cover.1 } else { LIME }, 0.24))
+            let far = (z + 2.5).min(3.8)
+            pen.slab(v(x, -0.028, (z + far) * 0.5), v(bay * 0.5 - 0.09, 0.03, (far - z) * 0.5 - 0.05), 0.01)
+        }
+    }
     eave(mut pen, cover, half, -0.26, 3.86, 0.34)
     pen.part(5)
     pen.paint(WALLS[(seed * 3 + 1) % 7])
@@ -211,6 +234,7 @@ priv fn terrace(size: math.Vec3, cover: (math.Vec3, math.Vec3), seed: u64) -> (e
     pen.paint(LIME)
     pen.slab(v(0.0, -0.62, 3.74), v(half - 0.12, 0.13, 0.08), 0.03)
     windows(mut pen, mut lit, half - 0.6, 3.74, -2.3, 6, seed)
+    if has_attic { attic(mut pen, mut lit, half, cover, seed) }
     (pen, lit)
 }
 
@@ -317,7 +341,7 @@ priv fn chimney(size: math.Vec3, color: math.Vec3) -> engine.mesh.Mesh {
 
 /// The cloth and what holds it up. Green stripes mean that it bounces.
 priv fn awning() -> (engine.mesh.Mesh, engine.mesh.Mesh) {
-    let half = AWNING.extents().scale(0.5)
+    let half = AWNINGS[0].box().extents().scale(0.5)
     let cloth = engine.shape.Pen.new()
     let stripes: u64 = 9
     let wide = half.x * 2.0 / stripes.to_f32()
@@ -329,11 +353,14 @@ priv fn awning() -> (engine.mesh.Mesh, engine.mesh.Mesh) {
         cloth.ball(v(x, -0.12, half.z), v(wide * 0.5, 0.42, 0.07), 10)
     }
     let frame = engine.shape.Pen.new()
-    frame.paint(IRON)
+    frame.paint(CAST_IRON)
     for x in [-half.x, half.x] {
         for z in [-half.z, half.z] { frame.tube([v(x, 0.1, z), v(x, -30.0, z)], [0.09, 0.09], 7) }
         frame.tube([v(x, -0.12, -half.z), v(x, -0.12, half.z)], [0.07, 0.07], 7)
     }
+    frame.part(2)
+    frame.paint(BRASS)
+    for x in [-half.x, half.x] { for z in [-half.z, half.z] { frame.ball(v(x, 0.16, z), v(0.15, 0.17, 0.15), 8) } }
     (cloth.mesh, frame.mesh)
 }
 
@@ -375,12 +402,11 @@ priv fn washing(wide: f32, seed: u64) -> engine.mesh.Mesh {
 
 pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
     let roofs: Vec<(House, math.Vec3)> = []
-    let blocks = route().blocks
     let count: u64 = 0
-    for b in 0..blocks.len() {
-        let solid = blocks[b].solid
-        if solid.min == AWNING.min { continue }
-        let made = terrace(solid.extents(), COVERS[TERRACE_COVERS[count % TERRACE_COVERS.len()]], b)
+    for b in 0..ROOFS.len() + YARDS.len() {
+        let is_yard = b >= ROOFS.len()
+        let solid = (if is_yard { YARDS[b - ROOFS.len()] } else { ROOFS[b] }).box()
+        let made = terrace(solid.extents(), COVERS[TERRACE_COVERS[count % TERRACE_COVERS.len()]], b, !is_yard && b > 0)
         count += 1
         roofs.push((kept(made.0, made.1)?, v(solid.center().x, solid.max.y, 0.0)))
     }
@@ -428,14 +454,15 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     globe.paint(LAMPLIGHT)
     globe.ball(math.Vec3.ZERO, math.Vec3.splat(0.27), 12)
     let chimneys: Vec<(u32, math.Vec3)> = []
-    for spot in CHIMNEYS {
-        let obstacle = obstacle(spot)
+    for hurdle in HURDLES {
+        if hurdle.kind == .Sheet { continue }
+        let obstacle = obstacle(hurdle)
         let box = chimney_box(obstacle)
         chimneys.push((engine.Host.upload(chimney(v(box.extents().x, 30.0, box.extents().z), sky_post.actor.coat(obstacle.lane)))?, v(box.center().x, box.max.y, box.center().z)))
     }
     let grate = engine.shape.Pen.new()
     grate.paint(IRON)
-    let reach = VENT_REACH - 0.25
+    let reach: f32 = 1.0
     for side in [-1.0f32, 1.0] {
         grate.slab(v(side * reach, 0.0, 0.0), v(0.10, 0.05, reach), 0.02)
         grate.slab(v(0.0, 0.0, side * reach), v(reach, 0.05, 0.10), 0.02)
@@ -446,6 +473,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     let cloth = awning()
     let made = clock_tower()
     Kit {
+        dress: load_dress(paint)?,
         tower: kept(made.0, made.1)?,
         roofs, houses, spots, cables, pole: engine.Host.upload(pole.mesh)?, globe: engine.Host.upload(globe.mesh)?, chimneys, awning: engine.Host.upload(cloth.0)?, frame: engine.Host.upload(cloth.1)?,
         grate: engine.Host.upload(grate.mesh)?, puffs, lines, mailbox: sky_post.cast.upload(sky_post.models.prop(.Mailbox))?, paint,
@@ -524,13 +552,23 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
             next += 1
         }
     }
-    let cloth = v(AWNING.center().x, AWNING.max.y - 0.07, 0.0)
-    scene.add(kit.frame, engine.render.Instance.at(cloth, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
-    scene.add(kit.awning, engine.render.Instance.at(cloth.sub(v(0.0, dip(world.roofs.bounced) * 0.42, 0.0)), math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next + 1))
-    scene.add(kit.grate, engine.render.Instance.at(VENT.add(v(0.0, 0.03, 0.0)), math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next + 2))
-    next += 3
-    kit.smoke(mut scene, world.seconds)
-    kit.stand(mut scene, kit.tower, TOWER, 1.0, math.Vec3.ONE, engine.render.NO_OUTLINE)
+    for n in 0..AWNINGS.len() {
+        let at = v((AWNINGS[n].from + AWNINGS[n].to) * 0.5, AWNINGS[n].top - 0.07, 0.0)
+        let is_loaded = (awning_under(world.crew.bodies[0]) == .Some(n) && world.crew.carriers[0].bracing) || (awning_under(world.crew.bodies[1]) == .Some(n) && world.crew.carriers[1].bracing)
+        // Under someone planted it trembles, ready to throw.
+        let sag = if is_loaded { 0.10 + 0.03 * (time * 24.0).sin() } else { dip(world.roofs.bounced[n]) * 0.42 }
+        scene.add(kit.frame, engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
+        scene.add(kit.awning, engine.render.Instance.at(at.sub(v(0.0, sag, 0.0)), math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next + 1))
+        next += 2
+    }
+    for vent in VENTS {
+        scene.add(kit.grate, engine.render.Instance.at(vent.at.add(v(0.0, 0.03, 0.0)), math.Quat.IDENTITY, v(vent.reach - 0.25, 1.0, vent.reach - 0.25), math.Vec3.ONE, next))
+        next += 1
+    }
+    kit.smoke(mut scene, world, x)
+    let along = (x / END.x).clamp(0.0, 1.0)
+    kit.stand(mut scene, kit.tower, v(x + TOWER_FROM + (TOWER_TO - TOWER_FROM) * along, skyline_height(x) - 21.0 + 5.0 * along, TOWER_Z), 1.0 + 0.45 * along, math.Vec3.ONE, engine.render.NO_OUTLINE)
+    next = furnish(kit.dress, mut scene, world, kit.paint, x, time, next)
     kit.banks(mut scene, x, time)
     let raised = if world.delivered { ((world.seconds - world.letter_seconds) * 3.0).min(1.0) } else { 0.0 }
     let box = sky_post.models.prop_pose(.Mailbox, 0.0, 1.0 - raised)
@@ -556,19 +594,43 @@ priv fn Kit.banks(kit: Kit, mut scene: engine.render.Scene, x: f32, time: f32) {
     }
 }
 
-/// Every puff climbs from the grate and thins out. A wisp between puffs says more is coming.
-priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, seconds: f32) {
-    let count: u64 = 30
+/// Every puff climbs from its grate and thins out. A wisp between puffs says more is coming.
+priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, x: f32) {
     let life: f32 = 1.5
-    for n in 0..count {
-        let shifted = seconds + life * n.to_f32() / count.to_f32()
-        let age = (shifted / life).fract()
-        let born = seconds - age * life
-        let strength = if born < 0.0 { 0.0 } else { puff(born) }
-        let size = (0.75 + age * 1.75) * (0.16 + 0.84 * strength) * (1.0 - age * age * age * 0.8)
-        let turn = ((shifted / life).floor().to_u64() * 5 + n) * 3
-        let at = VENT.add(v((engine.shape.chance(turn) - 0.5) * 1.8, 0.3 + age * VENT_TALL, (engine.shape.chance(turn + 1) - 0.5) * 1.2 - 0.6))
-        let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 1.5, 1.0), SMOKE, engine.render.NO_OUTLINE)
-        scene.add_unshaded(kit.puffs[n % 4], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.30).painted(kit.paint.clouds))
+    for g in 0..VENTS.len() {
+        let vent = VENTS[g]
+        if (vent.at.x - x).abs() > 40.0 { continue }
+        let count: u64 = if vent.is_shared { 18 } else { 30 }
+        for n in 0..count {
+            let shifted = world.seconds + life * n.to_f32() / count.to_f32()
+            let age = (shifted / life).fract()
+            let born = world.seconds - age * life
+            let smoke = smoke_of(world, g, born)
+            let tall = if vent.is_shared { smoke.1.max(1.2) } else { vent.tall }
+            let strength = if born < 0.0 { 0.0 } else { smoke.0 }
+            let size = (0.75 + age * 1.75) * (0.16 + 0.84 * strength) * (1.0 - age * age * age * 0.8) * (vent.reach * 0.5)
+            let turn = ((shifted / life).floor().to_u64() * 5 + n) * 3 + g * 911
+            let at = vent.at.add(v((engine.shape.chance(turn) - 0.5) * 0.9 * vent.reach, 0.3 + age * tall, (engine.shape.chance(turn + 1) - 0.5) * 0.6 * vent.reach - 0.4))
+            kit.puff(mut scene, n, at, size)
+        }
     }
+    // Before a tall chimney smoke streams all the time, in the lane of whoever needs it.
+    for hurdle in HURDLES {
+        if hurdle.kind != .Tall || (hurdle.x - x).abs() > 40.0 { continue }
+        let z: f32 = if hurdle.lane == FRONT { LANE } else { -LANE }
+        let foot = feet_at(hurdle.x) - 4.0
+        for n in 0..34u64 {
+            let shifted = world.seconds + life * n.to_f32() / 34.0
+            let age = (shifted / life).fract()
+            let turn = ((shifted / life).floor().to_u64() * 7 + n) * 3
+            let across = hurdle.x - 0.6 - sky_post.cable.DRAFT_REACH * engine.shape.chance(turn)
+            let at = v(across, foot + age * 6.4, z - 0.35 + (engine.shape.chance(turn + 1) - 0.5) * 0.5)
+            kit.puff(mut scene, n, at, (0.5 + age * 1.1) * (1.0 - age * age * age * 0.8))
+        }
+    }
+}
+
+priv fn Kit.puff(kit: Kit, mut scene: engine.render.Scene, n: u64, at: math.Vec3, size: f32) {
+    let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 1.5, 1.0), SMOKE, engine.render.NO_OUTLINE)
+    scene.add_unshaded(kit.puffs[n % 4], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.30).painted(kit.paint.clouds))
 }

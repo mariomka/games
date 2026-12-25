@@ -1,0 +1,218 @@
+/// What helps on the roofs of the city: awnings that throw, smoke that lifts, a tray on a washing line
+/// and a neighbour with a kind heart. `city` says where each is.
+namespace sky_post.roofs
+
+const DT: f32 = sky_post.world.DT
+const HALF: f32 = 0.85
+
+/// Up from an awning, alone and with someone planted on it.
+const BOUNCE_SPEED: f32 = 18.4
+const DOUBLE_SPEED: f32 = 22.6
+
+const PUFF_PERIOD: f32 = 3.4
+const PUFF_SECONDS: f32 = 2.1
+const LIFT_SPEED: f32 = 7.4
+const LIFT_ACCEL: f32 = 80.0
+/// What is left of a column of smoke while its pipe has other ways out.
+const WEAK: f32 = 0.16
+const WISP: f32 = 0.4
+
+/// Metres per second that the tray goes, as a part of its way.
+const TRAY_RATE: f32 = 0.42
+/// How near its post someone must plant to pull the line.
+const POST_REACH: f32 = 1.5
+/// More rope for whoever is thrown, lifted or carried further than it reaches.
+const SPARE: f32 = 5.0
+
+/// After this long at the same place somebody lends a hand.
+const PATIENCE: f32 = 45.0
+const SHUTTER_SECONDS: f32 = 0.8
+
+/// The places that take two, with where each begins and ends.
+pub const PLACES: [(f32, f32); 4] = [(70.0, 78.0), (199.0, 208.4), (216.0, 234.0), (467.0, 474.4)]
+pub const AT_WALL: u64 = 0
+pub const AT_AWNING: u64 = 1
+pub const AT_TRAY: u64 = 2
+pub const AT_FLUE: u64 = 3
+
+priv fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
+
+/// The place that takes two where they are now, which lasts until both are past it.
+pub fn place_of(world: sky_post.world.World) -> Option<u64> {
+    let last = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+    for n in 0..PLACES.len() { if last > PLACES[n].0 && last < PLACES[n].1 { return .Some(n) } }
+    .None
+}
+
+/// Whether they have been here so long that help has come.
+pub fn has_help(world: sky_post.world.World, place: u64) -> bool { world.roofs.waited[place] > PATIENCE }
+
+// Awnings.
+
+/// The awning someone stands on.
+pub fn awning_under(body: engine.physics.Body) -> Option<u64> {
+    for n in 0..AWNINGS.len() {
+        let awning = AWNINGS[n]
+        let is_on = body.grounded && (feet(body) - awning.top).abs() < 0.12 && body.center.x > awning.from - 0.2 && body.center.x < awning.to + 0.2
+        if is_on { return .Some(n) }
+    }
+    .None
+}
+
+/// Whoever plants on an awning stays down in it, and then it throws the other one much higher.
+priv fn bounce(mut world: sky_post.world.World, i: u64, intents: [engine.input.Intent; 2]) -> bool {
+    let .Some(n) = awning_under(world.crew.bodies[i]) else { return false }
+    if intents[i].brace_held { return true }
+    let is_loaded = awning_under(world.crew.bodies[1 - i]) == .Some(n) && world.crew.carriers[1 - i].bracing
+    let has_help = AWNINGS[n].needs_two && has_help(world, AT_AWNING)
+    let is_double = is_loaded || has_help
+    world.crew.bodies[i].velocity.y = if is_double { DOUBLE_SPEED } else { BOUNCE_SPEED }
+    world.crew.bodies[i].grounded = false
+    if is_double { pay_out(mut world) }
+    world.roofs.bounced[n] = 0.0
+    world.tell(.Bounced(i))
+    true
+}
+
+priv fn pay_out(mut world: sky_post.world.World) { world.crew.rope.length = world.crew.rope.length.max(sky_post.tuning.FULL_LENGTH + SPARE) }
+
+// Smoke.
+
+/// How hard the smoke of a grate that puffs by itself blows, from 0 to 1.
+pub fn puff(seconds: f32) -> f32 {
+    let at = (seconds / PUFF_PERIOD).fract() * PUFF_PERIOD
+    (at / 0.2).min((PUFF_SECONDS - at) / 0.2).clamp(0.0, 1.0)
+}
+
+pub fn is_over(center: math.Vec3, vent: Vent) -> bool {
+    math.Vec2.new(center.x - vent.at.x, center.z - vent.at.z).length() < vent.reach && center.y > vent.at.y && center.y < vent.at.y + vent.tall
+}
+
+/// Whether someone stands planted on a grate, so that nothing gets out.
+pub fn is_covered(world: sky_post.world.World, n: u64) -> bool {
+    for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        let is_on = world.crew.carriers[i].bracing && is_over(body.center, VENTS[n]) && feet(body) < VENTS[n].at.y + 0.2
+        if is_on { return true }
+    }
+    false
+}
+
+/// How hard a grate blows, and how high.
+pub fn smoke_of(world: sky_post.world.World, n: u64, seconds: f32) -> (f32, f32) {
+    let vent = VENTS[n]
+    if !vent.is_shared { return (puff(seconds + vent.phase * PUFF_PERIOD), vent.tall) }
+    if is_covered(world, n) { return (0.0, 0.0) }
+    let is_forced = for other in FLUE..VENTS.len() { if other != n && is_covered(world, other) { break true } } else { has_help(world, AT_FLUE) }
+    if is_forced { (1.0, vent.tall) } else { (WISP, vent.tall * WEAK) }
+}
+
+/// Whoever wants to plant comes down through the smoke first.
+priv fn lift(mut world: sky_post.world.World, i: u64, intent: engine.input.Intent) {
+    let body = world.crew.bodies[i]
+    if intent.brace_held { return }
+    for n in 0..VENTS.len() {
+        if !is_over(body.center, VENTS[n]) { continue }
+        let smoke = smoke_of(world, n, world.seconds)
+        let is_out = smoke.0 <= WISP || body.center.y > VENTS[n].at.y + smoke.1
+        if is_out { continue }
+        let speed = body.velocity.y.max(2.4) + LIFT_ACCEL * smoke.0 * DT
+        world.crew.bodies[i].velocity.y = speed.min(LIFT_SPEED).max(body.velocity.y)
+        world.crew.bodies[i].grounded = false
+        if VENTS[n].is_shared && smoke.0 == 1.0 { pay_out(mut world) }
+    }
+}
+
+/// The first grate, which `map_cues` listens to.
+pub const VENT: math.Vec3 = math.Vec3 { x: 304.2, y: 12.6, z: 0.0 }
+
+// The tray.
+
+pub fn is_aboard(body: engine.physics.Body, out: f32) -> bool {
+    let box = tray_box(out)
+    let is_level = (feet(body) - box.max.y).abs() < 0.3
+    is_level && body.center.x > box.min.x - 0.25 && body.center.x < box.max.x + 0.25 && body.center.z.abs() < TRAY_HALF.z + 0.3
+}
+
+/// It holds still under a hop, so that whoever is on it comes down on it again.
+priv fn hops_on_tray(body: engine.physics.Body, out: f32) -> bool {
+    let box = tray_box(out)
+    let above = feet(body) - box.max.y
+    !body.grounded && above > 0.0 && above < 2.6 && body.center.x > box.min.x && body.center.x < box.max.x && body.center.z.abs() < TRAY_HALF.z
+}
+
+/// Whether someone holds the line at the post on this side.
+pub fn is_pulling(world: sky_post.world.World, side: u64) -> bool {
+    for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        let is_there = math.Vec2.new(body.center.x - TRAY.posts[side], body.center.z - POST_Z).length() < POST_REACH
+        if is_there && world.crew.carriers[i].bracing && (feet(body) - TRAY.top).abs() < 0.3 { return true }
+    }
+    false
+}
+
+priv fn move_tray(mut world: sky_post.world.World) {
+    let old = world.roofs.tray
+    let is_ridden = is_aboard(world.crew.bodies[0], old) || is_aboard(world.crew.bodies[1], old)
+    let is_hopped = hops_on_tray(world.crew.bodies[0], old) || hops_on_tray(world.crew.bodies[1], old)
+    // Empty, it stays at home, so nobody has to mind when they start to pull.
+    let is_pulled = is_ridden && (is_pulling(world, 0) || is_pulling(world, 1) || has_help(world, AT_TRAY))
+    // It waits at the far side for whoever has not got off yet.
+    let is_leaving = old > 0.8 && is_ridden
+    tip(mut world, is_ridden || is_hopped)
+    let change = TRAY_RATE * DT
+    let next = if is_pulled { (old + change).min(1.0) } else if is_leaving || is_hopped { old } else { (old - change).max(0.0) }
+    if is_ridden { pay_out(mut world) }
+    if next == old { return }
+    let was_still = old == 0.0 || old == 1.0
+    if was_still { world.tell(.Hooked) }
+    world.roofs.tray = next
+    if !world.roofs.is_tipped { world.carry(world.roofs.tray_solid, [tray_box(next)]) }
+}
+
+/// Far below everything.
+const AWAY: f32 = -200.0
+
+/// Empty, it gives way to whoever hangs below it, so that they can be pulled up past it.
+priv fn tip(mut world: sky_post.world.World, is_ridden: bool) {
+    let is_below = for body in world.crew.bodies { if hangs_below_tray(body) { break true } } else { false }
+    let wanted = is_below && !is_ridden
+    if wanted == world.roofs.is_tipped { return }
+    world.roofs.is_tipped = wanted
+    let box = tray_box(world.roofs.tray)
+    let away = v(0.0, if wanted { AWAY } else { 0.0 }, 0.0)
+    world.solids[world.roofs.tray_solid] = math.Aabb.new(box.min.add(away), box.max.add(away))
+}
+
+priv fn hangs_below_tray(body: engine.physics.Body) -> bool {
+    let is_in_gap = body.center.x > TRAY.from - 0.5 && body.center.x < TRAY.to + 0.5
+    is_in_gap && feet(body) < TRAY.top - 0.25 && feet(body) > TRAY.top - 9.0
+}
+
+/// A neighbour opens a shutter for a pair that cannot get up the wall.
+priv fn open_shutter(mut world: sky_post.world.World) {
+    let wanted: f32 = if has_help(world, AT_WALL) { 1.0 } else { 0.0 }
+    let is_moving = world.roofs.shutter != wanted
+    if !is_moving { return }
+    if world.roofs.shutter == 0.0 { world.tell(.Opened) }
+    let change = DT / SHUTTER_SECONDS
+    world.roofs.shutter = if wanted > 0.0 { (world.roofs.shutter + change).min(1.0) } else { 0.0 }
+    world.solids[world.roofs.shutter_solid] = shutter_box(world.roofs.shutter)
+}
+
+/// Shut, it lies in the wall.
+pub fn shutter_box(open: f32) -> math.Aabb {
+    let away = v((1.0 - open) * 2.0, 0.0, 0.0)
+    math.Aabb.new(SHUTTER.min.add(away), SHUTTER.max.add(away))
+}
+
+/// Counts how long they have been at a place that takes two.
+priv fn wait(mut world: sky_post.world.World) {
+    let here = place_of(world)
+    let last = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+    for n in 0..PLACES.len() {
+        // What has come stays through a fall, until both are past it.
+        let are_past = last > PLACES[n].1 + 2.0
+        if are_past { world.roofs.waited[n] = 0.0 } else if here == .Some(n) { world.roofs.waited[n] += DT }
+    }
+}
