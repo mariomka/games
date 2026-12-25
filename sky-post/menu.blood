@@ -14,8 +14,8 @@ pub enum Place {
     Controls
     /// Who to play alone, and from where.
     Solo
-    /// Which test stretch to play.
-    Stretches
+    /// Which map to play, and with whom.
+    Maps
     /// One letter at a time.
     Letters
     Album
@@ -29,9 +29,11 @@ pub enum Item {
     From
     AsPia
     AsOlmo
-    /// The test stretch to play.
-    Stretch
-    /// Two people from a chosen checkpoint or stretch, for testing.
+    /// Leads to the page of maps.
+    Maps
+    /// The map to play.
+    Map
+    /// Two people on a chosen map, or from a chosen checkpoint in tests.
     Together
     Continue
     Resume
@@ -56,6 +58,8 @@ pub enum Order {
     Start(Option<u64>)
     Continue
     Resume
+    /// Open the page of maps, or show another map behind it.
+    Maps
     ToTitle
     Quit
     FullScreen
@@ -97,18 +101,28 @@ pub struct Menu {
     pub start: u64 = 0
     pub last_start: u64 = 0
     pub is_testing: bool = false
-    /// Which of `sky_post.maps.STRETCHES` the page of stretches points at, and whether one is on.
-    pub stretch: u64 = 0
-    pub is_stretch: bool = false
+    /// Which of `sky_post.maps.STORY` the page of maps points at.
+    pub map: u64 = 0
+    /// Whether the map being played is not the first one.
+    pub is_away: bool = false
+    /// How many letters and stamps the map being played has.
+    pub letters: u64 = sky_post.level.AREAS
+    pub stamps: u64 = 10
     held: Buttons = Buttons {}
 }
 
 pub fn Menu.items(menu: Menu) -> Vec<Item> {
     match menu.place {
-        .Title => if menu.can_continue { [.Continue, .Play, .Solo, .Letters, .Album, .Options, .Controls, .Quit] } else { [.Play, .Solo, .Options, .Controls, .Quit] }
+        .Title => if menu.can_continue { [.Continue, .Play, .Solo, .Maps, .Letters, .Album, .Options, .Controls, .Quit] } else { [.Play, .Solo, .Maps, .Options, .Controls, .Quit] }
         .Solo => if menu.is_testing { [.From, .AsPia, .AsOlmo, .Together, .Back] } else { [.From, .AsPia, .AsOlmo, .Back] }
-        .Stretches => if menu.can_continue { [.Stretch, .Continue, .Together, .AsPia, .AsOlmo, .Options, .Controls, .Quit] } else { [.Stretch, .Together, .AsPia, .AsOlmo, .Options, .Controls, .Quit] }
-        .Pause => if menu.is_stretch { [.Resume, .Options, .Controls, .ToTitle] } else { [.Resume, .Letters, .Album, .Options, .Controls, .ToTitle] }
+        .Maps => if menu.can_continue { [.Map, .Continue, .Together, .AsPia, .AsOlmo, .Back] } else { [.Map, .Together, .AsPia, .AsOlmo, .Back] }
+        .Pause => {
+            let items: Vec<Item> = [.Resume]
+            if menu.letters > 0 { items.push(.Letters) }
+            if menu.stamps > 0 { items.push(.Album) }
+            for item in [Item.Options, .Controls, .ToTitle] { items.push(item) }
+            items
+        }
         .Options => [.Music, .Effects, .FullScreen, .Meter, .Back]
         _ => []
     }
@@ -124,7 +138,7 @@ pub fn Menu.open(mut menu: Menu, root: Place) {
 
 /// The checkpoint a game alone starts from.
 pub fn Menu.checkpoint(menu: Menu) -> u64 {
-    if menu.is_stretch { return 0 }
+    if menu.is_away { return 0 }
     if menu.is_testing { return menu.start }
     if menu.start == 0 { return 0 }
     // The one before an area may stand a little ahead of its border.
@@ -182,21 +196,20 @@ pub fn Menu.update(mut menu: Menu, now: Buttons) -> Option<Order> {
         return .Some(.Resume)
     }
     let items = menu.items()
-    let is_first_page = menu.place == .Title || menu.place == .Stretches
-    let is_leaving_title = is_first_page && (back || pause)
+    let is_leaving_title = menu.place == .Title && (back || pause)
     if is_leaving_title {
         let last = items.len() - 1
         if menu.row == last { return .Some(.Quit) }
         menu.row = last
         return .None
     }
-    let is_page = !is_first_page && menu.place != .Pause
-    if is_page && (back || pause) {
+    if menu.place == .Maps && (back || pause) { return .Some(.ToTitle) }
+    if back || pause {
         menu.leave()
         return .None
     }
     if menu.place == .Letters {
-        let last = sky_post.level.AREAS - 1
+        let last = menu.letters - 1
         if right || accept { menu.letter = if menu.letter == last { 0 } else { menu.letter + 1 } }
         if left { menu.letter = if menu.letter == 0 { last } else { menu.letter - 1 } }
         return .None
@@ -214,9 +227,11 @@ pub fn Menu.update(mut menu: Menu, now: Buttons) -> Option<Order> {
             let count = menu.last_start + 1
             if left { menu.start = (menu.start + count - 1) % count } else if right || accept { menu.start = (menu.start + 1) % count }
         }
-        .Stretch => {
-            let count = sky_post.maps.STRETCHES.len()
-            if left { menu.stretch = (menu.stretch + count - 1) % count } else if right || accept { menu.stretch = (menu.stretch + 1) % count }
+        .Map => {
+            let count = sky_post.maps.STORY.len()
+            let was = menu.map
+            if left { menu.map = (was + count - 1) % count } else if right || accept { menu.map = (was + 1) % count }
+            if menu.map != was { return .Some(.Maps) }
         }
         .Effects => menu.settings.effects = turned(menu.settings.effects, left, right || accept)
         .Meter => if left || right || accept { menu.settings.meter = !menu.settings.meter }
@@ -257,9 +272,11 @@ priv fn Menu.choose(mut menu: Menu, item: Item) -> Option<Order> {
     }
     match item {
         .Back => {
+            if menu.place == .Maps { return .Some(.ToTitle) }
             menu.leave()
             .None
         }
+        .Maps => .Some(.Maps)
         .ToTitle => .Some(.ToTitle)
         .Quit => .Some(.Quit)
         .Play => {
@@ -281,6 +298,7 @@ priv fn Menu.choose(mut menu: Menu, item: Item) -> Option<Order> {
 }
 
 priv fn Menu.start_with(mut menu: Menu, hero: Option<u64>) -> Option<Order> {
+    if menu.place == .Maps { menu.start = 0 }
     menu.place = .Closed
     .Some(.Start(hero))
 }
