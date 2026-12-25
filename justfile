@@ -69,6 +69,12 @@ sweep-desert:
     blood build sky_post.desert_sweep.main --release -o build/sweep-desert
     for party in 0 1 2; do for half in 0 1; do ./build/sweep-desert $party $half 2>&1 & done; done; wait
 
+# Scripted people of every kind at the bottom of the sea, as text: two, and each carrier alone
+sweep-sea:
+    mkdir -p build
+    blood build sky_post.sea.sweep.main --release -o build/sweep-sea
+    for party in 0 1 2; do for part in whole stops; do ./build/sweep-sea $party $part 2>&1 & done; done; wait
+
 # Scripted people of every kind through the giant forest, as text: two, and each carrier alone
 sweep-forest:
     mkdir -p build
