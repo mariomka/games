@@ -2,6 +2,9 @@
 /// and it is the demo.
 namespace sky_post.bot
 
+/// How near the companion counts as having come along.
+const COMPANY: f32 = 4.0
+
 @derive(Copy)
 pub enum Act {
     Rest
@@ -46,15 +49,17 @@ pub enum Until {
 }
 
 @derive(Copy)
-struct Beat {
-    acts: [Act; 2]
-    until: Until
+pub struct Beat {
+    pub acts: [Act; 2]
+    pub until: Until
 }
 
 @derive(Copy)
 pub struct Bot {
     pub script: Script = .Route
     pub beat: u64 = 0
+    /// The only carrier it plays, next to the companion, or nothing when it plays both.
+    pub seat: Option<u64> = .None
     waited: f32 = 0.0
 }
 
@@ -66,15 +71,6 @@ pub enum Script { Route, Meadow, Lamps }
 const MEADOW: [Beat; 1] = [
     Beat { acts: [.Run(20.4, -1.0), .Run(18.6, 1.0)], until: .Both },
 ]
-
-/// The beat it is at, until the script ends.
-priv fn Bot.now(bot: Bot) -> Option<Beat> {
-    match bot.script {
-        .Route => nth(BEATS, bot.beat)
-        .Meadow => nth(MEADOW, bot.beat)
-        .Lamps => nth(LAMPS, bot.beat)
-    }
-}
 
 /// Light the dark lamp and leap on as soon as the leaves open.
 const LAMPS: [Beat; 4] = [
@@ -213,22 +209,33 @@ const BEATS: [Beat; 108] = [
 ]
 
 /// What both carriers do for the next step.
-pub fn Bot.play(mut bot: Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
-    let is_done = bot.now() is .Some(beat) && bot.is_done(beat, world)
+pub fn Bot.play(mut bot: Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] { sky_post.maps.play(mut bot, world) }
+
+pub fn Bot.follow_route(mut bot: Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    match bot.script {
+        .Route => bot.follow(world, BEATS)
+        .Meadow => bot.follow(world, MEADOW)
+        .Lamps => bot.follow(world, LAMPS)
+    }
+}
+
+/// Plays one beat after another.
+pub fn Bot.follow(mut bot: Bot, world: sky_post.world.World, beats: [Beat]) -> [engine.input.Intent; 2] {
+    let is_done = nth(beats, bot.beat) is .Some(beat) && bot.is_done(beat, world)
     if is_done {
         bot.beat += 1
         bot.waited = 0.0
     }
     bot.waited += sky_post.world.DT
-    let .Some(beat) = bot.now() else { return [engine.input.Intent {}, engine.input.Intent {}] }
+    let .Some(beat) = nth(beats, bot.beat) else { return [engine.input.Intent {}, engine.input.Intent {}] }
     let acts = beat.acts
     [performed(world, 0, acts[0]), performed(world, 1, acts[1])]
 }
 
 priv fn Bot.is_done(bot: Bot, beat: Beat, world: sky_post.world.World) -> bool {
     match beat.until {
-        .There(i) => has_arrived(beat, world, i)
-        .Both => has_arrived(beat, world, 0) && has_arrived(beat, world, 1)
+        .There(i) => bot.has_arrived(beat, world, i)
+        .Both => bot.has_arrived(beat, world, 0) && bot.has_arrived(beat, world, 1)
         .Above(i, height) => world.crew.bodies[i].grounded && world.crew.bodies[i].center.y > height
         .Aloft(i, height) => world.crew.bodies[i].center.y > height
         .Unlocked => world.gate_open == 1.0
@@ -240,7 +247,9 @@ priv fn Bot.is_done(bot: Bot, beat: Beat, world: sky_post.world.World) -> bool {
     }
 }
 
-priv fn has_arrived(beat: Beat, world: sky_post.world.World, i: u64) -> bool {
+priv fn Bot.has_arrived(bot: Bot, beat: Beat, world: sky_post.world.World, i: u64) -> bool {
+    // The companion goes where it likes. Being near is enough.
+    if bot.seat == .Some(1 - i) { return world.crew.bodies[i].grounded && world.crew.bodies[0].center.distance(world.crew.bodies[1].center) < COMPANY }
     let goal: Option<(f32, f32)> = match beat.acts[i] {
         .Run(x, z) => .Some((x, z))
         .Leave(_, x, z) => .Some((x, z))
@@ -262,7 +271,7 @@ pub fn performed(world: sky_post.world.World, i: u64, act: Act) -> engine.input.
         .Rest => engine.input.Intent {}
         .Run(x, z) => {
             // Stand fast while the wind blows, and before it does.
-            let is_windy = sky_post.world.gust_at(body.center.x).is_some() && (world.gust_warning() > 0.0 || world.gust_strength() > 0.0)
+            let is_windy = world.gust_at(body.center.x).is_some() && (world.gust_warning() > 0.0 || world.gust_strength() > 0.0)
             if body.grounded && is_windy { return engine.input.Intent { brace_held: true } }
             let run = steer(body, x, z)
             let jumps = if body.grounded { is_blocked(world, body, run) } else { body.velocity.y > 0.0 && !world.crew.carriers[i].hanging }
