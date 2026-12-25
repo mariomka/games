@@ -113,14 +113,23 @@ priv fn Ambience.drip(mut air: Ambience, mut mixer: engine.mixer.Mixer, water: W
     }
 }
 
-pub fn gust(world: sky_post.world.World) -> f32 {
-    let exposed = false
+@derive(Copy)
+struct Wind { strength: f32, side: f32 }
+
+/// Leaves warn from upwind, then the rush crosses the carriers in the direction of the push.
+priv fn gust(world: sky_post.world.World, yaw: f32) -> Wind {
+    let flow = math.Vec3.ZERO
     for body in world.crew.bodies {
         if sky_post.world.gust_at(body.center.x) is .Some(zone) {
-            exposed = exposed || !world.is_sheltered(body.center, zone.push)
+            if !world.is_sheltered(body.center, zone.push) { flow = flow.add(zone.push) }
         }
     }
-    if exposed { world.gust_warning() * 0.32 + world.gust_strength() * 0.68 } else { 0.0 }
+    if flow == math.Vec3.ZERO { return Wind { strength: 0.0, side: 0.0 } }
+    let direction = flow.normalize_or_zero()
+    let across = direction.x * yaw.cos() - direction.z * yaw.sin()
+    let warning = world.gust_warning()
+    let blowing = world.gust_strength()
+    Wind { strength: warning * 0.32 + blowing * 0.68, side: across * (blowing - warning * 0.58) }
 }
 
 /// A canvas pass for each quarter-turn of the four-bladed mills drawn in picture.blood.
@@ -166,19 +175,21 @@ priv fn Sounds.call(mut sounds: Sounds, area: sky_post.music.Area) {
 
 pub fn Sounds.ambience(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
     let area = sounds.score.wanted.area
-    let wind = gust(session.world)
+    let wind = gust(session.world, session.rig.yaw)
     let base: f32 = match area { .Hollow => 0.052, .Wind => 0.19, .Sunset => 0.10, _ => 0.125 }
     let water = sounds.air.cascades(session)
     for ear in 0..2u64 {
         let side: f32 = if ear == 0 { -1.0 } else { 1.0 }
+        let spread = 0.75 - wind.side.abs() * 0.28
+        let gust_gain = wind.strength * (0.29 + wind.side * side * 0.068)
         sounds.mixer.loop_sound(sounds.air.wind[ear], engine.mixer.Play {
-            bus: .Ambience, gain: base + wind * 0.29, pan: 0.75 * side, rate: 0.91 + wind * 0.26,
+            bus: .Ambience, gain: base + gust_gain, pan: spread * side + wind.side * 0.46, rate: 0.91 + wind.strength * 0.26,
         })
         sounds.mixer.loop_sound(sounds.air.water[ear], engine.mixer.Play {
             bus: .Ambience, gain: water.gain, pan: water.position + side * 0.34,
         })
     }
-    sounds.air.mills(mut sounds.mixer, session, wind)
+    sounds.air.mills(mut sounds.mixer, session, wind.strength)
     let paused = session.menu.is_open() && session.stage == .Playing
     if paused || session.world.delivered { return }
     let wet = area == .Hollow && water.gain >= 0.012
