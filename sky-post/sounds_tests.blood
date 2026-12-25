@@ -1,0 +1,216 @@
+namespace sky_post.sounds
+
+priv fn peak(samples: [f32]) -> f32 {
+    let loudest: f32 = 0.0
+    for sample in samples { loudest = loudest.max(sample.abs()) }
+    loudest
+}
+
+test "a menu tick is short, confirm and back have different answers, and all use effects volume" {
+    let sounds = load()
+    let tick = Vec.filled<f32>(22050, 0.0)
+    let yes = Vec.filled<f32>(22050, 0.0)
+    let no = Vec.filled<f32>(22050, 0.0)
+    let silence = Vec.filled<f32>(22050, 0.0)
+    sounds.menu(.Move)
+    sounds.mixer.render(sounds.levels, mut tick)
+    assert peak(tick) > 0.01 && peak(tick.view_of()[11026..22050]) == 0.0
+    sounds.menu(.Confirm)
+    sounds.mixer.render(sounds.levels, mut yes)
+    sounds.mixer.render(sounds.levels, mut silence)
+    sounds.menu(.Back)
+    sounds.mixer.render(sounds.levels, mut no)
+    assert peak(yes) > peak(tick) && peak(no) > peak(tick)
+    assert yes != no
+    sounds.levels.effects = 0.0
+    sounds.mixer.render(sounds.levels, mut silence)
+    sounds.menu(.Confirm)
+    sounds.mixer.render(sounds.levels, mut silence)
+    assert peak(silence) == 0.0
+}
+
+test "one held menu press makes one tick and no pressure plate" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    let down = engine.input.Snapshot { width: 1280, height: 720 }
+    sounds.update(session, [], 0.016)
+    assert sounds.touches == 0
+    down.keys[0] = 1 << engine.input.LEFT_HAND.down
+    for _ in 0..5u64 {
+        session.advance(down, 1.0 / 60.0)
+        let moments = session.take_moments()
+        assert moments.is_empty()
+        sounds.update(session, moments, 0.016)
+    }
+    assert sounds.touches == 1
+}
+
+test "the saved sliders reach the mix and pause lowers the bed except when adjusting music" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    session.menu.settings = sky_post.menu.Settings { music: 4, effects: 7 }
+    sounds.update(session, [], 0.016)
+    assert sounds.levels.music == 0.4 && sounds.levels.effects == 0.7 && sounds.levels.ambience == 0.7
+    session.menu.open(.Pause)
+    sounds.update(session, [], 0.016)
+    assert sounds.levels.music < 0.4 && sounds.levels.ambience < 0.7
+    session.menu.place = .Options
+    session.menu.settings.effects = 0
+    sounds.update(session, [], 0.016)
+    assert sounds.levels.music == 0.4 && sounds.levels.effects == 0.0 && sounds.levels.ambience == 0.0
+}
+
+test "soles read what the carrier stands on, including moving decks and temporary tiles" {
+    let sounds = load()
+    let world = sky_post.world.World.new()
+    let blocks = sky_post.level.blocks()
+    for block in blocks {
+        let at = block.solid.center()
+        at.y = block.solid.max.y + sky_post.crew.TUNING.half_height()
+        assert sounds.cues.ground(world, at) == block.ground
+    }
+    world.solids[world.first_leaf] = sky_post.level.leaves()[0].solid
+    for n in [world.first_slab, world.first_barge, world.first_moving, world.first_leaf] {
+        let solid = world.solids[n]
+        let at = solid.center()
+        at.y = solid.max.y + sky_post.crew.TUNING.half_height()
+        let wanted: sky_post.level.Ground = if n == world.first_slab { .Tile } else if n == world.first_leaf { .Grass } else { .Wood }
+        assert sounds.cues.ground(world, at) == wanted
+    }
+}
+
+test "running triggers one contact per half stride, standing still and pause trigger none" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let run = engine.input.Snapshot { width: 1280, height: 720 }
+    run.keys[0] = 1 << engine.input.LEFT_HAND.right
+    for _ in 0..42u64 {
+        session.advance(run, 1.0 / 60.0)
+        let moments = session.take_moments()
+        sounds.actions(session, moments, 1.0 / 60.0)
+    }
+    let contacts = sounds.cues.walkers[0].contacts
+    assert contacts >= 2 && contacts == (session.actors[0].stride / std.f32.PI).to_u64()
+    assert sounds.cues.walkers[1].contacts == 0
+    session.menu.open(.Pause)
+    for _ in 0..30u64 { sounds.actions(session, [], 1.0 / 60.0) }
+    assert sounds.cues.walkers[0].contacts == contacts
+}
+
+priv fn landing(height: f32) -> f32 {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    session.world.crew.bodies[0].center.y += height
+    sounds.actions(session, [], 0.02)
+    session.world.crew.bodies[0].center.y -= height
+    session.world.crew.bodies[0].grounded = true
+    sounds.actions(session, [.Landed(0)], 0.02)
+    let out = Vec.filled<f32>(22050, 0.0)
+    sounds.mixer.render(sounds.levels, mut out)
+    let energy: f32 = 0.0
+    for s in out { energy += s * s }
+    energy
+}
+
+test "a long fall lands heavier than a hop" {
+    assert landing(5.5) > 2.0 * landing(0.42)
+}
+
+test "the rope only creaks under load, the reel answers a pull and one catch cannot chatter" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let out = Vec.filled<f32>(44100, 0.0)
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) == 0.0
+    session.world.crew.bodies[1].center.x -= sky_post.tuning.FULL_LENGTH
+    sounds.actions(session, [], 0.016)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) > 0.01
+    session.world.crew.carriers[0].bracing = true
+    session.world.crew.rope.length -= 0.07
+    sounds.actions(session, [], 0.016)
+    assert sounds.cues.hits == 1
+    for _ in 0..6u64 { sounds.actions(session, [.Snapped], 0.016) }
+    assert sounds.cues.hits == 2
+}
+
+test "a released partner makes one rush of air and cloth, even if they fly for many frames" {
+    let sounds = load()
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    session.world.crew.carriers[0].bracing = true
+    session.world.crew.carriers[1].hanging = true
+    session.world.crew.bodies[1].center.y += 2.0
+    let moments: Vec<sky_post.crew.Moment> = []
+    let rest = engine.input.Intent {}
+    session.world.crew.step([rest, rest], session.world.solids, sky_post.world.DT, mut moments)
+    assert session.world.crew.carriers[1].flying
+    for _ in 0..8u64 { sounds.actions(session, [], 0.016) }
+    assert sounds.cues.hits == 2
+}
+
+test "all world events have an audible response and the left player pans left" {
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let sounds = load()
+    let out = Vec.filled<f32>(44100, 0.0)
+    let events: Vec<sky_post.crew.Moment> = [
+        .Jumped(0), .Landed(1), .Braced(0), .Snapped, .Respawned(1), .Pressed, .Opened, .PickedUp, .Delivered, .Crumbled, .Stamped,
+        .Charged, .Kindled(1), .Rang(0), .Startled(1), .Posted(0), .Rested(1), .Clapped,
+    ]
+    for event in events {
+        sounds.actions(session, [event], 0.016)
+        sounds.mixer.render(sounds.levels, mut out)
+        assert peak(out) > 0.015
+        if event == .Jumped(0) {
+            let l: f32 = 0.0
+            let r: f32 = 0.0
+            for i in 0..22050u64 {
+                l += out[i * 2].abs()
+                r += out[i * 2 + 1].abs()
+            }
+            assert l > r
+        }
+        for _ in 0..8u64 { sounds.mixer.render(sounds.levels, mut out) }
+    }
+}
+
+test "a repeated bell recedes, a new bell speaks up, and the lamps carry sound across the gap" {
+    let session = sky_post.session.Session.new(false)
+    session.visit(52.6)
+    let sounds = load()
+    let out = Vec.filled<f32>(105840, 0.0)
+    sounds.actions(session, [.Rang(1)], 0.01)
+    sounds.mixer.render(sounds.levels, mut out)
+    let first = peak(out)
+    sounds.actions(session, [.Rang(1)], 1.21)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) < first * 0.6
+    sounds.actions(session, [.Rang(2)], 1.21)
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out) > first * 0.7
+    session.visit(338.6)
+    let before = sounds.cues.hits
+    sounds.actions(session, [.Kindled(1)], 0.03)
+    assert sounds.cues.hits == before + 2
+    sounds.mixer.render(sounds.levels, mut out)
+    assert peak(out.view_of()[44100..88200]) > 0.01
+}
+
+test "a source behind the carriers follows a camera turn and narrows as it backs away" {
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let at = session.shot.target.add(math.Vec3.new(0.0, 0.0, -8.0))
+    session.rig.yaw = 0.4
+    let near = pan(session, at)
+    assert near > 0.1
+    session.shot.distance *= 2.0
+    assert pan(session, at) < near
+    session.rig.yaw = -0.4
+    assert pan(session, at) < 0.0
+}

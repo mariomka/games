@@ -1,0 +1,108 @@
+/// A small acoustic ensemble. Synthesize the open notes once, then finger them at playback.
+namespace sky_post.instruments
+
+const TURN: f32 = 2.0 * std.f32.PI
+
+@derive(Copy, Eq)
+pub enum Voice { Guitar, Mallet, Whistle, Reed, Bell }
+
+@derive(Copy)
+pub struct Band {
+    bass: u64
+    treble: u64
+    mallet: u64
+    whistle: u64
+    reed: u64
+    bell: u64
+}
+
+pub fn Band.new(mut mixer: engine.mixer.Mixer) -> Band {
+    Band {
+        bass: mixer.add(string(47)), treble: mixer.add(string(64)),
+        mallet: mixer.add(struck(67, false)), bell: mixer.add(struck(79, true)),
+        whistle: mixer.add(breath(74, false)), reed: mixer.add(breath(62, true)),
+    }
+}
+
+pub fn Band.note(band: Band, mut mixer: engine.mixer.Mixer, voice: Voice, key: u32, play: engine.mixer.Play) {
+    let open: (u64, u32) = match voice {
+        .Guitar if key < 56 => (band.bass, 47)
+        .Guitar => (band.treble, 64)
+        .Mallet => (band.mallet, 67)
+        .Whistle => (band.whistle, 74)
+        .Reed => (band.reed, 62)
+        .Bell => (band.bell, 79)
+    }
+    let rate = play.rate * engine.sound.pitch(key) / engine.sound.pitch(open.1)
+    mixer.play(open.0, engine.mixer.Play { rate, ..play })
+}
+
+/// Slightly stiff strings. The finger leaves a little noise and sets the body ringing.
+priv fn string(key: u32) -> Vec<f32> {
+    let samples = Vec.filled<f32>(132300, 0.0)
+    let hz = engine.sound.pitch(key)
+    let seed: u32 = 0xA721_0853 + key
+    let rub: f32 = 0.0
+    for i in 0..samples.len() {
+        let t = i.to_f32() / engine.sound.RATE
+        let pick = (-t * 58.0).exp()
+        let p = TURN * (hz * t + 0.014 * (1.0 - pick))
+        let core = p.sin() * 0.52 + (p * 2.0003 + 0.12).sin() * 0.24 * (-t * 1.8).exp()
+        let bright = (p * 3.001).sin() * 0.15 + (p * 4.003).sin() * 0.044 + (p * 6.01).sin() * 0.042
+        rub = rub.lerp(engine.sound.noise(mut seed), 0.32)
+        let body = (TURN * 106.0 * t).sin() * 0.062 + (TURN * 207.0 * t).sin() * 0.044
+        let tone = core * (-t * 2.5).exp() + bright * (-t * 9.0).exp() + body * (-t * 23.0).exp()
+        samples[i] = (tone + rub * pick * 0.16) * (t * 285.0).min(1.0)
+    }
+    samples
+}
+
+/// Felt on a tuned wooden bar, or the long, beating after-ring of a brass bell.
+priv fn struck(key: u32, brass: bool) -> Vec<f32> {
+    let samples = Vec.filled<f32>(132300, 0.0)
+    let hz = engine.sound.pitch(key)
+    for i in 0..samples.len() {
+        let t = i.to_f32() / engine.sound.RATE
+        let p = TURN * hz * t
+        if brass {
+            let body = p.sin() * 0.32 + (p * 1.0021).sin() * 0.13 + (p * 2.005).sin() * 0.13
+            let lip = (p * 2.69).sin() * 0.12 + (p * 4.04).sin() * 0.07 + (p * 5.43).sin() * 0.042
+            samples[i] = (body * (-t * 1.9).exp() + lip * (-t * 5.8).exp()) * (t * 210.0).min(1.0)
+        } else {
+            let body = p.sin() * 0.64 * (-t * 3.8).exp()
+            let strike = (p * 3.98).sin() * 0.16 * (-t * 16.0).exp() + (p * 9.7).sin() * 0.043 * (-t * 39.0).exp()
+            samples[i] = (body + strike) * (t * 155.0).min(1.0)
+        }
+    }
+    samples
+}
+
+/// A breath catches the note from below. Vibrato grows after the attack. The accordion
+/// has a second reed a few cents sharp and a slower swell than the whistle.
+priv fn breath(key: u32, reeds: bool) -> Vec<f32> {
+    let samples = Vec.filled<f32>(176400, 0.0)
+    let hz = engine.sound.pitch(key)
+    let seed: u32 = 0xB34C_6251
+    let air: f32 = 0.0
+    let phase: f32 = 0.0
+    for i in 0..samples.len() {
+        let t = i.to_f32() / engine.sound.RATE
+        let vibrato = (TURN * 5.1 * t + 0.38 * (TURN * 1.4 * t).sin()).sin() * (t * 2.8).min(1.0)
+        let catch = (-t * 28.0).exp()
+        let pitch = if reeds { 1.0 + 0.0007 * vibrato } else { 1.0 + 0.0026 * vibrato - 0.026 * catch }
+        phase = (phase + hz * pitch / engine.sound.RATE).fract()
+        let p = TURN * phase
+        air = air.lerp(engine.sound.noise(mut seed), 0.24)
+        let body = if reeds {
+            let neighbour = p + TURN * hz * 0.004 * t
+            p.sin() * 0.29 + neighbour.sin() * 0.13 + (2.0 * p).sin() * 0.115 +
+                (3.0 * p).sin() * 0.081 + (4.0 * neighbour).sin() * 0.041 + (5.0 * p).sin() * 0.025
+        } else {
+            p.sin() * 0.49 + (2.0 * p).sin() * 0.082 + (3.0 * p).sin() * 0.032 + air * (0.048 + catch * 0.25)
+        }
+        let attack = if reeds { (t * 10.0).min(1.0) } else { (t * 23.0).min(1.0) }
+        let swell = 0.83 + 0.12 * (TURN * 0.68 * t).sin() + 0.038 * vibrato
+        samples[i] = body * attack * swell * ((4.0 - t) * 3.0).min(1.0)
+    }
+    samples
+}

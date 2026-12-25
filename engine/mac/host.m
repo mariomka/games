@@ -19,7 +19,7 @@ enum {
     SAMPLES = 4,
     KEY_COUNT = 128,
     PAD_CAPACITY = 4,
-    VOICES = 24,
+    AUDIO_FRAMES = 3072,
     PAINTS = 48,
     SHADE_TEXELS = 4096,
     GLOWS = 6
@@ -46,10 +46,9 @@ static dispatch_semaphore_t freeFrames;
 static _Atomic uint64_t gpuNanoseconds;
 static NSMutableArray<GCController *> *fakePads;
 static AVAudioEngine *audio;
-static NSMutableArray<AVAudioPlayerNode *> *voices;
-static NSMutableArray<AVAudioPCMBuffer *> *sounds;
-static NSUInteger nextVoice;
-static NSMutableDictionary<NSNumber *, AVAudioPlayerNode *> *loops;
+static float stereo[AUDIO_FRAMES][2];
+static _Atomic uint64_t audioWritten, audioRead;
+static float audioRamp;
 static uint64_t nextAudioTry;
 static dispatch_queue_t pageQueue;
 static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
@@ -764,62 +763,61 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
     }
 }
 
-// A Mac without working sound output still plays the game, silently.
-static void openAudio(void) {
-    audio = [AVAudioEngine new];
-    voices = [NSMutableArray new];
-    sounds = [NSMutableArray new];
-    loops = [NSMutableDictionary new];
-    AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:1];
-    for (int i = 0; i < VOICES; i++) {
-        [voices addObject:[AVAudioPlayerNode new]];
-        [audio attachNode:voices[i]];
-        [audio connect:voices[i] to:audio.mainMixerNode format:mono];
+// The game writes interleaved frames. The device reads the two channels separately.
+// Only the consumer touches audioRamp. Ease into silence if a late frame drains the queue.
+static void readAudio(AVAudioFrameCount count, AudioBufferList *output) {
+    float *left = output->mBuffers[0].mData, *right = output->mBuffers[1].mData;
+    uint64_t at = atomic_load_explicit(&audioRead, memory_order_relaxed);
+    uint64_t end = atomic_load_explicit(&audioWritten, memory_order_acquire);
+    for (AVAudioFrameCount i = 0; i < count; ++i) {
+        if (at == end) {
+            left[i] = right[i] = audioRamp = 0;
+            continue;
+        }
+        audioRamp = fminf(1, fminf(audioRamp + 1.f / 96, (end - at) / 96.f));
+        left[i] = stereo[at % AUDIO_FRAMES][0] * audioRamp;
+        right[i] = stereo[at % AUDIO_FRAMES][1] * audioRamp;
+        ++at;
     }
+    atomic_store_explicit(&audioRead, at, memory_order_release);
 }
 
-uint32_t engine_host_load_sound(const float *samples, size_t count) {
-    if (!audio) openAudio();
-    AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:1];
-    AVAudioPCMBuffer *sound = [[AVAudioPCMBuffer alloc] initWithPCMFormat:mono frameCapacity:(uint32_t)count];
-    memcpy(sound.floatChannelData[0], samples, count * sizeof *samples);
-    sound.frameLength = (uint32_t)count;
-    [sounds addObject:sound];
-    return (uint32_t)sounds.count - 1;
+static void openAudio(void) {
+    audio = [AVAudioEngine new];
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:2];
+    AVAudioSourceNodeRenderBlock supply =
+        ^OSStatus(BOOL *silent, const AudioTimeStamp *time, AVAudioFrameCount count, AudioBufferList *output) {
+          (void)silent;
+          (void)time;
+          readAudio(count, output);
+          return 0;
+        };
+    AVAudioSourceNode *source = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:supply];
+    [audio attachNode:source];
+    [audio connect:source to:audio.mainMixerNode format:format];
 }
 
 // The engine stops by itself when headphones come or go. Without an output it tries again later.
-static BOOL audioRuns(void) {
-    if (audio.isRunning) return YES;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (now < nextAudioTry) return NO;
-    nextAudioTry = now + 2 * NSEC_PER_SEC;
-    if (![audio startAndReturnError:nil]) return NO;
-    for (AVAudioPlayerNode *loop in loops.allValues)
-        [loop play];
-    return YES;
-}
-
-void engine_host_play(uint32_t sound, float volume) {
-    if (!audioRuns()) return;
-    AVAudioPlayerNode *voice = voices[nextVoice++ % VOICES];
-    voice.volume = volume;
-    [voice scheduleBuffer:sounds[sound] atTime:nil options:AVAudioPlayerNodeBufferInterrupts completionHandler:nil];
-    [voice play];
-}
-
-void engine_host_loop(uint32_t sound, float volume) {
-    if (!audioRuns()) return;
-    AVAudioPlayerNode *loop = loops[@(sound)];
-    if (!loop) {
-        loop = [AVAudioPlayerNode new];
-        loops[@(sound)] = loop;
-        [audio attachNode:loop];
-        [audio connect:loop to:audio.mainMixerNode format:sounds[sound].format];
-        [loop scheduleBuffer:sounds[sound] atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
-        [loop play];
+uint64_t engine_host_audio_room(void) {
+    if (!audio) openAudio();
+    if (!audio.isRunning) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now < nextAudioTry) return 0;
+        nextAudioTry = now + 2 * NSEC_PER_SEC;
+        if (![audio startAndReturnError:nil]) return 0;
     }
-    loop.volume = volume;
+    return AUDIO_FRAMES - (atomic_load_explicit(&audioWritten, memory_order_relaxed) -
+                           atomic_load_explicit(&audioRead, memory_order_acquire));
+}
+
+void engine_host_write_audio(const float *samples, size_t count) {
+    uint64_t at = atomic_load_explicit(&audioWritten, memory_order_relaxed);
+    uint64_t read = atomic_load_explicit(&audioRead, memory_order_acquire);
+    size_t frames = MIN(count / 2, AUDIO_FRAMES - (at - read));
+    size_t start = at % AUDIO_FRAMES, first = MIN(frames, AUDIO_FRAMES - start);
+    memcpy(stereo + start, samples, first * sizeof *stereo);
+    memcpy(stereo, samples + first * 2, (frames - first) * sizeof *stereo);
+    atomic_store_explicit(&audioWritten, at + frames, memory_order_release);
 }
 
 void engine_host_toggle_fullscreen(void) { [window toggleFullScreen:nil]; }
