@@ -9,6 +9,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <os/lock.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <time.h>
 
@@ -192,7 +193,10 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
                                                             reason:@"playing"];
     (void)activity;
-    if (!staysBehind) [NSApp activate];
+    if (staysBehind) return;
+    // Busy apps in the background must not hold up a frame.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    [NSApp activate];
 }
 
 uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_t *shader, size_t shaderLength,
