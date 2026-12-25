@@ -1,0 +1,130 @@
+/// Plays the desert many times with people of every kind and prints how they got on, and where they fell.
+namespace sky_post.desert_sweep
+
+const LIMIT: f32 = 1200.0
+/// Nobody needs this long to get a step further.
+const STUCK_SECONDS: f32 = 400.0
+const SEEDS: u64 = 16
+const PARTIES: [str; 3] = ["two", "pia and companion", "olmo and companion"]
+const NAMES: [str; 4] = ["normal", "slow", "clumsy", "mashing"]
+const MANNERS: [sky_post.desert_walker.Manner; 4] = [.Normal, .Slow, .Clumsy, .Mashing]
+pub const STOPS: u64 = 9
+
+pub struct Played {
+    pub is_done: bool
+    pub seconds: f32
+    pub falls: u64
+    pub swallowed: u64
+    pub rejoins: u64
+    pub grains: f32
+    pub place: math.Vec3
+    /// Falls after each checkpoint.
+    pub fallen: Vec<u64>
+}
+
+/// Two people, or one of them and the companion, from a checkpoint on.
+pub fn play(stop: u64, manner: sky_post.desert_walker.Manner, party: u64, seed: u64) -> Played {
+    let world = sky_post.world.World.on(.Desert)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    let hero: Option<u64> = if party == 0 { .None } else { .Some(party - 1) }
+    let is_even = seed % 2 == 0
+    let people = [
+        sky_post.desert_walker.Walker { seat: 0, manner, seed, flies: is_even, leads: hero.is_some() },
+        sky_post.desert_walker.Walker { seat: 1, manner, seed: seed + 50, flies: if hero.is_some() { is_even } else { !is_even }, leads: hero.is_some() },
+    ]
+    let mate = sky_post.companion.Companion { seat: if hero == .Some(0) { 1 } else { 0 } }
+    let fallen = Vec.filled<u64>(STOPS, 0)
+    let furthest: f32 = -100.0
+    let since: f32 = 0.0
+    while !world.delivered && world.seconds < LIMIT && world.seconds - since < STUCK_SECONDS {
+        let intents: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+        for i in 0..2u64 { if hero.is_none() || hero == .Some(i) { intents[i] = people[i].press(world) } }
+        if hero is .Some(h) { intents[1 - h] = mate.play(mut world, intents[h]) }
+        let falls = world.falls
+        world.step(intents)
+        if world.falls > falls { fallen[world.checkpoint] += 1 }
+        let last = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+        if last > furthest + 1.0 {
+            furthest = last
+            since = world.seconds
+        }
+    }
+    Played { is_done: world.delivered, seconds: world.seconds, falls: world.falls, swallowed: world.desert.swallowed, rejoins: mate.rejoins, grains: world.desert.grains, place: world.crew.bodies[0].center, fallen }
+}
+
+/// Prints one flight from a checkpoint, a line every third of a second. The bot is party 3.
+priv fn trace(stop: u64, party: u64, seed: u64, manner: sky_post.desert_walker.Manner, fine: bool) needs { std.sys.Stdio } {
+    let world = sky_post.world.World.on(.Desert)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    let people = [sky_post.desert_walker.Walker { seat: 0, manner, seed, flies: seed % 2 == 0, leads: party > 0 }, sky_post.desert_walker.Walker { seat: 1, manner, seed: seed + 50, flies: if party == 0 { seed % 2 == 1 } else { seed % 2 == 0 }, leads: party > 0 }]
+    let mate = sky_post.companion.Companion { seat: if party == 1 { 1 } else { 0 } }
+    let bot = sky_post.bot.Bot {}
+    for n in 0..9600u64 {
+        let intents: [engine.input.Intent; 2] = [people[0].press(world), people[1].press(world)]
+        if party == 3 { intents = bot.play(world) }
+        let has_companion = party == 1 || party == 2
+        if has_companion { intents[2 - party] = mate.play(mut world, intents[party - 1]) }
+        world.step(intents)
+        let every: u64 = if fine { 5 } else { 40 }
+        if n % every != 0 { continue }
+        let line = "${(world.seconds * 10.0).round() / 10.0}"
+        for i in 0..2u64 {
+            let body = world.crew.bodies[i]
+            let how = if world.desert.kite.is_flying(i) { "KITE" } else if world.desert.slides[i] { "slide" } else if world.crew.carriers[i].bracing { "brace" } else if world.crew.carriers[i].hanging { "hang" } else if body.grounded { "ground" } else { "air" }
+            line = "$line | ${(body.center.x * 10.0).round() / 10.0} ${(feet(body) * 10.0).round() / 10.0} v ${body.velocity.x.round()} ${body.velocity.y.round()} $how d${(world.desert.bog.depth[i] * 10.0).round() / 10.0}"
+        }
+        std.sys.Stdio.eprintln("$line | rope ${(world.crew.rope.length * 10.0).round() / 10.0} t ${(world.crew.tension() * 10.0).round() / 10.0} cp ${world.checkpoint} falls ${world.falls}")
+        if world.delivered { return }
+    }
+}
+
+priv fn feet(body: engine.physics.Body) -> f32 { sky_post.desert.feet(body) }
+
+/// The arguments are the party, from 0 to 2, and which half of the seeds, so that six of these can
+/// run at once. `trace`, a checkpoint, the party, a seed and a manner follow one run closely.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 3 && args[0] == "trace" {
+        trace(number(args[1]), number(args[2]), number(args[3]), if args.len() > 4 { MANNERS[number(args[4])] } else { .Normal }, args.len() > 5)
+        return
+    }
+    let party = if args.len() > 0 { number(args[0]) } else { 0 }
+    let half = if args.len() > 1 { number(args[1]) } else { 0 }
+    let count = SEEDS / 2
+    for m in 0..NAMES.len() {
+        let done: u64 = 0
+        let seconds: f32 = 0.0
+        let longest: f32 = 0.0
+        let falls: u64 = 0
+        let swallowed: u64 = 0
+        let rejoins: u64 = 0
+        let grains: f32 = 0.0
+        let fallen = Vec.filled<u64>(STOPS, 0)
+        for n in 0..count {
+            let seed = half * count + n + 1
+            let played = play(0, MANNERS[m], party, seed)
+            if played.is_done { done += 1 } else { std.sys.Stdio.eprintln("  STUCK ${PARTIES[party]}, ${NAMES[m]}, seed $seed at ${played.place.x} ${played.place.y} ${played.place.z}") }
+            seconds += played.seconds
+            longest = longest.max(played.seconds)
+            falls += played.falls
+            swallowed += played.swallowed
+            rejoins += played.rejoins
+            grains += played.grains
+            for p in 0..STOPS { fallen[p] += played.fallen[p] }
+        }
+        std.sys.Stdio.eprintln("${PARTIES[party]}, ${NAMES[m]}: $done of $count arrive, ${(seconds / count.to_f32()).round()} s on average and ${longest.round()} at most, $falls falls ${fallen}, $swallowed swallowed, $rejoins put back, sand ${(grains / count.to_f32() * 100.0).round()}%")
+    }
+    let done: u64 = 0
+    for stop in 0..STOPS {
+        let played = play(stop, MANNERS[(stop + half * 2) % 4], party, half * 4 + stop)
+        if played.is_done { done += 1 } else { std.sys.Stdio.eprintln("  STUCK from $stop, ${PARTIES[party]} at ${played.place.x} ${played.place.y} ${played.place.z}") }
+    }
+    std.sys.Stdio.eprintln("${PARTIES[party]}, from every checkpoint: $done of $STOPS arrive")
+}
+
+priv fn number(text: str) -> u64 {
+    for n in 0..64u64 { if text == "$n" { return n } }
+    0
+}
