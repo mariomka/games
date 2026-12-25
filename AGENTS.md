@@ -31,7 +31,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 - Physics runs at a fixed 120 Hz. Never pass it the frame time.
 - Check visual changes with `just play --shots DIR` and look at the images.
 - In `sky-post`, every number that shapes the rope's feel is in `tuning.blood`. `bends.blood` decides where the rope bends over edges, `rope.blood` how it pulls and is drawn.
-- In `sky-post`, `level.blood` is the route and its collision, `scenery.blood` dresses it, `looks.blood` lights each area and `words.blood` holds all text, in Spanish. What people see must match where they can stand: `route_tests` checks it.
+- In `sky-post`, `level.blood` is the route and its collision, `props.blood` places lamps, signs, fences and rocks and makes them solid to bodies but not to the rope, `scenery.blood` dresses it all, `looks.blood` lights each area and `words.blood` holds all text, in Spanish. What people see must match where they can stand: `route_tests` checks it.
 - In `sky-post`, `models/` builds the carriers and props from code and `art/` holds the paintings. Both are original. No third-party assets.
 - In `sky-post`, the bot proves the route can be finished and `swing_tests` and `route_tests` that clumsy players can too. After changing the rope, the carriers or the level, run all three.
 
