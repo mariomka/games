@@ -1,0 +1,85 @@
+/// Every stamp of the ship can be fetched the way it is meant to be.
+namespace sky_post.storm
+
+/// Someone with a place to go to, who may jump on the way. The other one keeps their feet planted.
+@derive(Copy)
+struct Leg { x: f32, z: f32, jumps: bool, seconds: f32 }
+
+priv fn walk(x: f32, z: f32) -> Leg { Leg { x, z, jumps: false, seconds: 3.0 } }
+
+priv fn hop(x: f32, z: f32) -> Leg { Leg { x, z, jumps: true, seconds: 1.6 } }
+
+priv fn fetches(mut world: sky_post.world.World, i: u64, legs: [Leg], stamp: u64) -> bool {
+    for leg in legs {
+        let ticks: u64 = 0
+        while ticks.to_f32() < leg.seconds * 120.0 {
+            let me = world.crew.bodies[i].center
+            let way = math.Vec2.new(leg.x - me.x, leg.z - me.z)
+            if !leg.jumps && way.length() < 0.25 { break }
+            let intents: [engine.input.Intent; 2] = [engine.input.Intent { brace_held: true }, engine.input.Intent { brace_held: true }]
+            intents[i] = engine.input.Intent { run: way.scale((way.length() * 3.0).min(1.0) / way.length().max(0.01)), jump_held: leg.jumps && ticks > 1 }
+            world.step(intents)
+            ticks += 1
+        }
+        if world.stamps[stamp] { return true }
+    }
+    false
+}
+
+/// Both beside each other on the deck at `x`.
+priv fn pair_at(x: f32, first: f32, second: f32) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Storm)
+    let stop: u64 = 0
+    for n in 0..world.route.checkpoints.len() { if world.route.checkpoints[n].from < x { stop = n } }
+    world.checkpoint = stop
+    world.crew.place(0, sky_post.storm.ship.above(x, first, 0.95, world.seconds))
+    world.crew.place(1, sky_post.storm.ship.above(x, second, 0.95, world.seconds))
+    let still = engine.input.Intent { brace_held: true }
+    for _ in 0..20u64 { world.step([still, still]) }
+    world
+}
+
+test "the stamp behind the house is a walk round it" {
+    let world = sky_post.world.World.on(.Storm)
+    world.crew.place(0, math.Vec3.new(-6.8, 1.3, -6.4))
+    world.crew.place(1, math.Vec3.new(-5.6, 0.9, -3.4))
+    assert fetches(mut world, 0, [walk(-8.6, -6.6), walk(-8.6, -9.6)], 0)
+}
+
+test "the stamp in the lifeboat is a hop over the railing and back" {
+    let world = pair_at(55.5, -3.2, -1.6)
+    assert fetches(mut world, 0, [hop(55.5, -6.9)], 1)
+    fetches(mut world, 0, [hop(55.5, -2.8)], 1)
+    for _ in 0..60u64 { world.step([engine.input.Intent {}, engine.input.Intent {}]) }
+    assert world.falls == 0 && world.crew.bodies[0].center.z > -4.0
+}
+
+test "the stamp on the shelves is up by the crate" {
+    let world = pair_at(113.6, -1.9, 0.8)
+    assert fetches(mut world, 0, [hop(115.8, -1.9), hop(115.8, -3.7), walk(119.4, -3.7)], 2)
+}
+
+test "the stamp on the stack of crates takes a partner's shoulders, and a jump alone is not enough" {
+    let alone = pair_at(150.4, -1.4, 1.6)
+    assert !fetches(mut alone, 0, [hop(150.4, -3.0)], 3)
+    let world = pair_at(150.4, -1.4, 0.4)
+    world.crew.place(0, world.crew.bodies[1].center.add(math.Vec3.new(0.0, 1.75, 0.0)))
+    assert fetches(mut world, 0, [Leg { x: 150.4, z: -3.0, jumps: true, seconds: 2.0 }], 3)
+}
+
+test "the stamp on the perch is a hop from the pallet, and the pallet waits for whoever went" {
+    let world = pair_at(206.0, -2.75, -2.0)
+    let crane = sky_post.storm.ship.CRANES[1]
+    world.storm.ship.along[1] = crane.halt()
+    world.storm.ship.net_gone = 1.0
+    let still = engine.input.Intent { brace_held: true }
+    world.step([still, still])
+    let pallet = world.storm.ship.pallet(1, world.seconds)
+    world.crew.place(0, math.Vec3.new(pallet.middle(), pallet.top + 0.95, pallet.z))
+    assert fetches(mut world, 0, [hop(208.0, 4.8)], 4)
+    for _ in 0..240u64 { world.step([still, still]) }
+    assert world.crew.bodies[0].grounded
+    fetches(mut world, 0, [hop(world.storm.ship.pallet(1, world.seconds).middle(), 1.4)], 4)
+    for _ in 0..60u64 { world.step([still, still]) }
+    assert world.falls == 0 && world.storm.ship.rides(world.crew, world.solids, 1, 0)
+}
