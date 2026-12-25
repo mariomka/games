@@ -792,7 +792,7 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
 }
 
 // The game writes interleaved frames. The device reads the two channels separately.
-// Only the consumer touches audioRamp. Ease into silence if a late frame drains the queue.
+// While running, only the consumer touches audioRamp. Ease out if a late frame drains the queue.
 static void readAudio(AVAudioFrameCount count, AudioBufferList *output) {
     float *left = output->mBuffers[0].mData, *right = output->mBuffers[1].mData;
     uint64_t at = atomic_load_explicit(&audioRead, memory_order_relaxed);
@@ -810,29 +810,42 @@ static void readAudio(AVAudioFrameCount count, AudioBufferList *output) {
     atomic_store_explicit(&audioRead, at, memory_order_release);
 }
 
-static void openAudio(void) {
+static BOOL openAudio(void) {
     audio = [AVAudioEngine new];
     AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:2];
     AVAudioSourceNodeRenderBlock supply =
         ^OSStatus(BOOL *silent, const AudioTimeStamp *time, AVAudioFrameCount count, AudioBufferList *output) {
-          (void)silent;
           (void)time;
+          *silent = NO;
           readAudio(count, output);
           return 0;
         };
     AVAudioSourceNode *source = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:supply];
     [audio attachNode:source];
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000
+    return [audio connect:source to:audio.mainMixerNode format:format error:nil];
+#else
     [audio connect:source to:audio.mainMixerNode format:format];
+    return YES;
+#endif
 }
 
 // The engine stops by itself when headphones come or go. Without an output it tries again later.
-uint64_t engine_host_audio_room(void) {
-    if (!audio) openAudio();
+int64_t engine_host_audio_room(void) {
     if (!audio.isRunning) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now < nextAudioTry) return 0;
+        if (now < nextAudioTry) return -1;
         nextAudioTry = now + 2 * NSEC_PER_SEC;
-        if (![audio startAndReturnError:nil]) return 0;
+        [audio stop];
+        audioRead = audioWritten;
+        audioRamp = 0;
+        @try {
+            if (!openAudio() || ![audio startAndReturnError:nil]) return -1;
+        } @catch (NSException *exception) {
+            // AVAudioSourceNode raises an exception if the system audio component is unavailable.
+            audio = nil;
+            return -1;
+        }
     }
     return AUDIO_FRAMES - (atomic_load_explicit(&audioWritten, memory_order_relaxed) -
                            atomic_load_explicit(&audioRead, memory_order_acquire));
