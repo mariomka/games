@@ -881,6 +881,15 @@ void engine_host_write_audio(const float *samples, size_t count) {
 
 void engine_host_toggle_fullscreen(void) { [window toggleFullScreen:nil]; }
 
+void engine_host_stay_awake(uint32_t isWanted) {
+    static id<NSObject> kept;
+    if ((kept != nil) == (isWanted != 0)) return;
+    if (kept) [NSProcessInfo.processInfo endActivity:kept];
+    kept = isWanted ? [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityIdleDisplaySleepDisabled
+                                                                   reason:@"playing with a controller"]
+                    : nil;
+}
+
 uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t instanceCount, const Draw *draws,
                           size_t drawCount, Timing *timing) {
     @autoreleasepool {
