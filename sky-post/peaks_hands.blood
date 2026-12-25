@@ -1,0 +1,422 @@
+/// Who does what in the second half of the winter when nobody plays: scripted people, the bot and
+/// the companion. They see what a player sees: where the balls are, which ice is worn, which lights
+/// are on.
+namespace sky_post.peaks_hands
+
+const HALF: f32 = 0.85
+const FAR: f32 = sky_post.winter.FAR
+const UP: f32 = sky_post.peaks.UP
+const TOP: f32 = sky_post.peaks.TOP
+const RUN: f32 = 6.0
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+const PULL: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+
+priv fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
+
+priv fn go(world: sky_post.world.World, seat: u64, x: f32, z: f32) -> engine.input.Intent { sky_post.bot.performed(world, seat, .Run(x, z)) }
+
+priv fn flat(body: engine.physics.Body) -> math.Vec2 { math.Vec2.new(body.center.x, body.center.z) }
+
+priv fn is_near(body: engine.physics.Body, x: f32, z: f32, reach: f32) -> bool { flat(body).sub(math.Vec2.new(x, z)).length() < reach }
+
+/// Whether running there in a straight line at this speed meets no ball, and for how long it goes well.
+priv fn clear_for(world: sky_post.world.World, from: math.Vec3, way: math.Vec2, long: f32, speed: f32, seconds: f32) -> f32 {
+    for n in 0..((seconds / 0.08).to_u64() + 1) {
+        let t = n.to_f32() * 0.08
+        let gone = (speed * t).min(long)
+        let at = math.Vec3.new(from.x + way.x * gone, from.y, from.z + way.y * gone)
+        if sky_post.peaks.will_hit(world, at, t, 0.0) { return t }
+    }
+    seconds
+}
+
+/// Goes from one safe place to the next when nothing comes, and back to the last one if it has to.
+priv fn hop(world: sky_post.world.World, seat: u64, last: math.Vec2, next: math.Vec2, speed: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let way = next.sub(flat(me))
+    let long = way.length()
+    let seconds = long / speed + 0.3
+    if clear_for(world, me.center, way.normalize_or_zero(), long, speed, seconds) >= seconds { return go(world, seat, next.x, next.y) }
+    let is_safe = clear_for(world, me.center, math.Vec2.ZERO, 0.0, 0.0, 1.2) >= 1.2
+    if is_safe { return IDLE }
+    go(world, seat, last.x, last.y)
+}
+
+/// The same press, unless it leads into a ball or leaves someone in its way.
+pub fn careful(world: sky_post.world.World, seat: u64, intent: engine.input.Intent) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let has_choice = me.grounded && !intent.brace_held && world.winter.skating.whirl == .None
+    if !has_choice { return intent }
+    let ahead: f32 = 1.0
+    if clear_for(world, me.center, intent.run, 100.0, RUN, ahead) >= ahead { return intent }
+    let best = IDLE
+    let most = clear_for(world, me.center, math.Vec2.ZERO, 0.0, 0.0, ahead)
+    if most >= ahead { return best }
+    for way in [math.Vec2.new(-1.0, 0.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, 1.0)] {
+        let beyond = me.center.add(math.Vec3.new(way.x * 1.4, 0.0, way.y * 1.4))
+        let has_ground = engine.physics.ground_below(beyond, world.solids, sky_post.crew.TUNING) is .Some(top) && (top - feet(me)).abs() < 1.2
+        if !has_ground { continue }
+        let good = clear_for(world, me.center, way, 100.0, RUN, ahead)
+        if good > most {
+            most = good
+            best = engine.input.Intent { run: way }
+        }
+    }
+    best
+}
+
+/// The next plank or the bank after it, for someone who crosses a bridge of light.
+priv fn over(world: sky_post.world.World, seat: u64, n: u64) -> engine.input.Intent {
+    let road = sky_post.peaks.LOOMS[n].road
+    let me = world.crew.bodies[seat].center
+    let along = (me.x - road.from.x) / road.step.x
+    // The last ice ends in a bank of snow, which wants a hop.
+    let is_at_bank = n == sky_post.peaks.LOOMS.len() - 1 && me.x > road.from.x - 1.1 && me.x < road.from.x + 0.3
+    if is_at_bank { return engine.input.Intent { run: math.Vec2.new(1.0, (road.from.z - me.z) * 0.3), jump_held: world.crew.bodies[seat].grounded || world.crew.bodies[seat].velocity.y > 0.0 } }
+    if along < 0.0 { return go(world, seat, road.from.x + 0.6, road.from.z + road.step.z * 0.2) }
+    let next = road.from.add(road.step.scale(along + 0.7))
+    if along > road.count.to_f32() - 0.3 { return go(world, seat, me.x + 2.5, road.from.z + road.step.z * (road.count.to_f32() + 0.4)) }
+    go(world, seat, next.x, next.z)
+}
+
+/// The middle of the way over the lake.
+priv fn lake_lane(x: f32) -> f32 {
+    if x > 513.5 && x < 522.8 { return 2.2 }
+    if x >= 522.8 && x < 528.4 { return -2.2 }
+    0.0
+}
+
+priv fn is_on_lake(body: engine.physics.Body) -> bool { body.center.x > 480.6 && body.center.x < 528.4 && feet(body) > TOP - 1.0 }
+
+/// Whether the ice ahead has the other one on it, or is about to go.
+priv fn must_wait(world: sky_post.world.World, seat: u64, x: f32, z: f32) -> bool {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let own = sky_post.peaks.sheet_under(me)
+    for n in 0..sky_post.peaks.PLUG {
+        let sheet = world.winter.peaks.sheets[n]
+        let top = sheet.rest
+        let is_next = x > top.min.x - 0.1 && x < top.max.x + 0.1 && z > top.min.z - 0.1 && z < top.max.z + 0.1
+        if !is_next || own == .Some(n) { continue }
+        let is_taken = sky_post.peaks.is_on(you, top) || !you.grounded && you.center.x > top.min.x - 0.5 && you.center.x < top.max.x + 0.5
+        return is_taken || sheet.is_gone() || sheet.worn > 0.55
+    }
+    false
+}
+
+/// Over the lake one behind the other. Nobody waits on ice that is about to go.
+priv fn over_lake(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let ahead = me.center.x + 1.3
+    let z = lake_lane(ahead)
+    let has_to_leave = sky_post.peaks.sheet_under(me) is .Some(n) && world.winter.peaks.sheets[n].worn > 0.7
+    let is_turning_over = (me.center.z - z).abs() > 1.4 && me.center.x > 522.6
+    let target = if is_turning_over { me.center.x.min(523.6) } else { me.center.x + 2.4 }
+    let look_x = if is_turning_over { target } else { ahead }
+    if must_wait(world, seat, look_x, z) && !has_to_leave { return IDLE }
+    go(world, seat, target, z)
+}
+
+/// What a scripted person makes of it.
+@derive(Copy)
+pub struct Plan {
+    /// Whether they are the one who stays behind or plants.
+    pub plants: bool
+    /// Whether they go for the stamps, and whether anyone does.
+    pub fetches: bool
+    pub wants_stamps: bool
+    /// How fast they get over open ground.
+    pub speed: f32 = 5.4
+}
+
+/// Where the lanes leave room to wait on the way through the wood, on the ground of the first half and in the gully.
+const WOOD: [math.Vec2; 5] = [math.Vec2 { x: 358.0, y: 0.0 }, math.Vec2 { x: 365.0, y: 0.0 }, math.Vec2 { x: 371.9, y: 0.0 }, math.Vec2 { x: 378.4, y: 0.0 }, math.Vec2 { x: 381.6, y: 1.4 }]
+
+/// From one place to wait to the next one.
+priv fn through(world: sky_post.world.World, seat: u64, places: [math.Vec2], speed: f32) -> engine.input.Intent {
+    let me = flat(world.crew.bodies[seat])
+    let aside: f32 = if seat == 0 { 0.5 } else { -0.5 }
+    let last = math.Vec2.new(places[0].x - 1.0, places[0].y)
+    for place in places {
+        let spot = math.Vec2.new(place.x + aside, place.y + aside * 0.8)
+        if me.x < place.x - 0.8 { return hop(world, seat, last, spot, speed) }
+        last = spot
+    }
+    hop(world, seat, last, math.Vec2.new(me.x + 3.0, last.y), speed)
+}
+
+/// Whether a run through these places, one after the other, meets no ball.
+priv fn is_free(world: sky_post.world.World, seat: u64, way: [math.Vec2], speed: f32) -> bool {
+    let me = world.crew.bodies[seat]
+    let at = flat(me)
+    let t: f32 = 0.0
+    for place in way {
+        let leg = place.sub(at)
+        let steps = (leg.length() / speed / 0.08).to_u64() + 1
+        for k in 0..steps {
+            let spot = at.add(leg.scale(k.to_f32() / steps.to_f32()))
+            if sky_post.peaks.will_hit(world, math.Vec3.new(spot.x, me.center.y, spot.y), t + k.to_f32() * 0.08, 0.0) { return false }
+        }
+        t += leg.length() / speed
+        at = place
+    }
+    true
+}
+
+/// In the gully people run along here, close to the rocks.
+const BESIDE_ROCKS: f32 = 0.45
+
+/// From cove to cove, both at once. The rocks between them leave no way but the one the balls take.
+priv fn up_gully(world: sky_post.world.World, seat: u64, speed: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let coves = sky_post.peaks.COVES
+    let here: u64 = 0
+    for n in 0..coves.len() { if me.center.x > coves[n].x - 1.6 { here = n } }
+    let cove = coves[here]
+    let nook = math.Vec2.new(if seat == 0 { 0.25 } else { -0.7 }, if seat == 0 { -0.4 } else { 0.3 })
+    let next = if here + 1 < coves.len() { coves[here + 1].add(nook) } else { math.Vec2.new(471.6, nook.x) }
+    let out = math.Vec2.new(cove.x + 1.25, BESIDE_ROCKS)
+    let turn = math.Vec2.new(next.x - 0.9, BESIDE_ROCKS)
+    let is_leaving = me.center.x > cove.x + 0.9
+    if is_leaving { return if me.center.z < -0.2 && me.center.x < cove.x + 1.9 { go(world, seat, out.x, out.y + 0.4) } else { go(world, seat, turn.x + 0.5, turn.y) } }
+    let is_in = me.center.z < cove.y + 1.5
+    if !is_in { return go(world, seat, cove.x + nook.x, cove.y + nook.y) }
+    let is_other_near = you.grounded && you.center.x > cove.x - 1.8
+    let may_go = is_other_near && is_free(world, seat, [out, turn, next], speed)
+    if may_go { go(world, seat, cove.x + 1.35, -1.2) } else { go(world, seat, cove.x + nook.x, cove.y + nook.y) }
+}
+
+/// What someone presses above the post office. `None` leaves it to the rules of the first half.
+pub fn walk(world: sky_post.world.World, seat: u64, plan: Plan) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let x = me.center.x
+    if x < 351.0 { return .None }
+    let is_far_ahead = x > you.center.x + 4.2
+    if x < 390.6 && feet(me) < UP - 0.5 {
+        if at_nook(world, seat, plan) is .Some(intent) { return .Some(intent) }
+        if world.winter.peaks.caught[sky_post.peaks.STEP_LANE] is .Some(caught) { return if x > 377.6 { .Some(climb(world, seat, caught.at)) } else { .Some(through(world, seat, WOOD, plan.speed)) } }
+        if x > 380.4 && you.center.x > 377.6 { return .Some(stop_ball(world, seat, plan)) }
+        if is_far_ahead { return .Some(careful(world, seat, IDLE)) }
+        return .Some(through(world, seat, WOOD, plan.speed))
+    }
+    let is_partner_below = x < 392.0 && feet(you) < UP - 0.6 && you.center.x > 380.0
+    if is_partner_below { return .Some(IDLE) }
+    if x > 425.0 && x < 469.8 {
+        if sky_post.winter.gap_between(you, me).is_some() { return .Some(hold_bank(world, seat)) }
+        if x < 432.4 { return .Some(hop(world, seat, math.Vec2.new(427.0, 0.0), math.Vec2.new(433.2, if seat == 0 { 0.8 } else { -0.8 }), plan.speed)) }
+        return .Some(up_gully(world, seat, plan.speed))
+    }
+    if at_hut(world, seat, plan) is .Some(intent) { return .Some(intent) }
+    if is_on_lake(me) { return .Some(over_lake(world, seat)) }
+    if x > 528.0 && x < 556.8 { return .Some(through_hole(world, seat, plan)) }
+    if at_lights(world, seat, plan) is .Some(intent) { return .Some(intent) }
+    if x > 667.0 && x < 680.0 && feet(me) < TOP + 1.0 {
+        if sky_post.winter.gap_between(you, me).is_some() { return .Some(hold_bank(world, seat)) }
+        if is_far_ahead { return .Some(careful(world, seat, IDLE)) }
+        return .Some(hop(world, seat, math.Vec2.new(673.6, 0.0), math.Vec2.new(680.6, 0.0), plan.speed))
+    }
+    let fire = sky_post.peaks.BEACON
+    if x > 680.0 { return .Some(go(world, seat, fire.x + (if seat == 0 { 0.8 } else { -0.8 }), 0.4)) }
+    .None
+}
+
+/// Plants on the bank for the one who still has to come over, clear of the lane there.
+priv fn hold_bank(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let bank: f32 = if me.center.x < 500.0 { 426.0 } else { 668.0 }
+    let spot = bank + 1.0
+    let is_placed = me.center.x < spot + 0.5 && me.center.x > bank + 0.4
+    if is_placed || world.crew.carriers[seat].bracing && me.center.x < spot + 0.9 { return PLANT }
+    go(world, seat, spot, 0.0)
+}
+
+/// The stamp up the lane, for the one who likes to run.
+priv fn at_nook(world: sky_post.world.World, seat: u64, plan: Plan) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let is_wanted = plan.wants_stamps && !world.stamps[5]
+    let is_up_there = me.center.z < -4.6 && me.center.x > 366.0 && me.center.x < 374.0
+    let mouth = math.Vec2.new(369.6, -8.8)
+    let cove = math.Vec2.new(371.9, -1.4)
+    if is_up_there {
+        let is_beyond_rock = me.center.z < -7.9
+        if is_wanted { return .Some(if is_beyond_rock { go(world, seat, sky_post.peaks.NOOK.x, sky_post.peaks.NOOK.z) } else { go(world, seat, 369.6, -8.8) }) }
+        if me.center.z < -7.4 && me.center.x > 370.8 { return .Some(hop(world, seat, math.Vec2.new(371.9, -9.4), mouth, plan.speed)) }
+        return .Some(go(world, seat, if me.center.z < -4.8 { 369.6 } else { cove.x }, me.center.z + 2.0))
+    }
+    let are_there = is_wanted && me.center.x > 370.4 && me.center.x < 374.0 && you.center.x > 366.0
+    if !are_there { return .None }
+    if !plan.fetches { return .Some(careful(world, seat, go(world, seat, 372.4, -0.8))) }
+    // Up the lane and into the nook is a run of a second and a half.
+    let lane = sky_post.peaks.LANES[1]
+    for k in 0..24u64 {
+        let t = k.to_f32() * 0.1
+        let at = if t < 0.5 { math.Vec3.new(371.6 - t * 4.0, me.center.y, -3.4) } else { math.Vec3.new(369.6, me.center.y, (-3.4 - (t - 0.5) * plan.speed).max(-8.8)) }
+        if lane.hits_at(at, world.seconds + t) { return .Some(careful(world, seat, go(world, seat, cove.x, -3.4))) }
+    }
+    if me.center.z > -3.0 { return .Some(go(world, seat, 371.6, -3.5)) }
+    .Some(go(world, seat, 369.6, -6.4))
+}
+
+/// One on each side of the lane, planted, with the rope across.
+priv fn stop_ball(world: sky_post.world.World, seat: u64, plan: Plan) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let lane = sky_post.peaks.LANES[sky_post.peaks.STEP_LANE].path[0].x
+    let is_over = me.center.x > lane
+    // From the same side only one of them changes over.
+    let goes_over = if is_over == (you.center.x > lane) { !plan.plants } else { is_over }
+    let spot = sky_post.peaks.CATCHERS[if goes_over { 1 } else { 0 }]
+    let other = sky_post.peaks.CATCHERS[if goes_over { 0 } else { 1 }]
+    if is_near(me, spot.x, spot.y, 0.6) || world.crew.carriers[seat].bracing && is_near(me, spot.x, spot.y, 1.0) { return if is_near(you, other.x, other.y, 1.4) { PLANT } else { careful(world, seat, IDLE) } }
+    if goes_over != is_over && is_over { return hop(world, seat, sky_post.peaks.CATCHERS[1], spot, plan.speed) }
+    if goes_over && !is_over && !is_near(me, sky_post.peaks.CATCHERS[0].x, spot.y, 0.8) && me.center.x < 382.4 { return careful(world, seat, go(world, seat, sky_post.peaks.CATCHERS[0].x, spot.y)) }
+    hop(world, seat, sky_post.peaks.CATCHERS[0], spot, plan.speed)
+}
+
+/// Up on the ball that was stopped, and from there to the terrace.
+priv fn climb(world: sky_post.world.World, seat: u64, ball: math.Vec3) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let top = sky_post.peaks.LANES[sky_post.peaks.STEP_LANE].step(sky_post.avalanche.Caught { at: ball, since: 0.0 })
+    let is_over = me.center.x > top.min.x - 0.35 && me.center.z < top.max.z + 0.35 && me.center.z > top.min.z - 0.35
+    let is_up = feet(me) > top.max.y - 0.2 && is_over && !(me.center.x > top.max.x + 0.6 && me.center.z > 1.9)
+    if is_up { return engine.input.Intent { run: math.Vec2.new(388.0 - me.center.x, (ball.z - 0.5 - me.center.z) * 2.0).normalize_or_zero(), jump_held: me.grounded || me.velocity.y > 0.0 } }
+    let is_busy = feet(you) > top.max.y - 0.3 && you.center.x < 386.4
+    let way = math.Vec2.new(ball.x - me.center.x, ball.z - me.center.z)
+    let start = top.max.x - ball.x + 0.8
+    if is_busy && way.length() < start + 1.2 { return IDLE }
+    let jumps = way.length() < start + 0.5
+    engine.input.Intent { run: way.normalize_or_zero(), jump_held: (jumps && me.grounded) || !me.grounded && me.velocity.y > 0.0 }
+}
+
+/// The stamp at the angler's hut: one goes, the other waits on the shore.
+priv fn at_hut(world: sky_post.world.World, seat: u64, plan: Plan) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let is_out = me.center.z < -4.6 && me.center.x > 525.0 && me.center.x < 534.5
+    let pier = world.winter.peaks.sheets[sky_post.peaks.PIER]
+    let is_wanted = plan.wants_stamps && !world.stamps[6]
+    if is_out {
+        if is_wanted { return .Some(go(world, seat, 530.0, -11.6)) }
+        let may_go = me.center.z > -8.2 || !pier.is_gone() && pier.worn < 0.4
+        return .Some(if may_go { go(world, seat, 530.0, -2.6) } else { go(world, seat, 530.0, -9.6) })
+    }
+    let is_partner_out = you.center.z < -4.6 && you.center.x > 525.0 && you.center.x < 534.5
+    let is_here = me.center.x > 528.0 && me.center.x < 534.0 && feet(me) > TOP - 0.5
+    if is_here && is_partner_out { return .Some(go(world, seat, 531.4, -2.8)) }
+    if !is_here || !is_wanted || you.center.x < 527.9 { return .None }
+    .Some(if plan.fetches { go(world, seat, 530.0, if me.center.x < 531.6 && me.center.x > 528.7 { -11.6 } else { -2.6 }) } else { go(world, seat, 531.4, -2.6) })
+}
+
+/// Down through the thick ice, both at once, and out along the foot of the cliff.
+priv fn through_hole(world: sky_post.world.World, seat: u64, plan: Plan) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let aside: f32 = if seat == 0 { 0.7 } else { -0.7 }
+    if feet(me) > TOP - 1.0 && me.center.x < 545.0 {
+        if you.center.x < 527.9 { return go(world, seat, 531.0, aside) }
+        return go(world, seat, 536.0, aside)
+    }
+    if feet(you) > TOP - 1.0 && you.center.x < 540.0 { return go(world, seat, 536.4, 2.4) }
+    if me.center.x > you.center.x + 4.0 { return IDLE }
+    go(world, seat, me.center.x + 2.6, if me.center.x < 553.0 { 2.2 + aside * 0.7 } else { aside })
+}
+
+/// Whether someone stands on the island with the stamp, or is over the gap before it.
+priv fn is_on_isle(body: engine.physics.Body) -> bool {
+    let isle = sky_post.peaks.VIOLET_ISLE
+    let edge: f32 = if body.grounded { 0.2 } else { 2.4 }
+    body.center.z < isle.max.z + edge && body.center.x > isle.min.x - 0.4 && body.center.x < isle.max.x + 0.4
+}
+
+/// The ridge: over the lights once they are wound up, and the stamp at the end of the violet ones.
+priv fn at_lights(world: sky_post.world.World, seat: u64, plan: Plan) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[seat]
+    if is_on_isle(me) {
+        if plan.fetches && !world.stamps[8] { return .Some(go(world, seat, 636.0, -10.4)) }
+        return .Some(go(world, seat, 636.6, -2.6))
+    }
+    if sky_post.peaks.road_under(world, me) is .Some(n) { return .Some(over(world, seat, n)) }
+    let .Some(rink) = sky_post.winter.rink_of(me) else { return .None }
+    if rink == sky_post.peaks.LAST && sky_post.winter.gap_between(me, world.crew.bodies[1 - seat]).is_some() {
+        let last = sky_post.peaks.LOOMS.len() - 1
+        let bears = sky_post.peaks.bridge_from(world, rink).is_some() && world.winter.peaks.skeins[last].left(0) > 1.0
+        return if bears { .Some(over(world, seat, last)) } else { .None }
+    }
+    if rink >= sky_post.peaks.FIRST_LOOM && rink < sky_post.peaks.LAST { if sky_post.peaks.bridge_from(world, rink) is .Some(n) { return .Some(over(world, seat, n)) } }
+    .None
+}
+
+/// Whether whoever plants at a loom lets go now, for the road `wanted`.
+pub fn is_unwound(world: sky_post.world.World, rink: u64) -> bool {
+    for n in 0..sky_post.peaks.LOOMS.len() { if sky_post.peaks.LOOMS[n].rink == rink && sky_post.peaks.is_wound(world, n) { return true } }
+    false
+}
+
+/// Which way round someone should run on this patch, for the stamp or straight on.
+pub fn sense(world: sky_post.world.World, rink: u64, wants_stamps: bool) -> f32 { if rink == sky_post.peaks.FORKED && wants_stamps && !world.stamps[8] { -1.0 } else { 1.0 } }
+
+// The companion.
+
+/// The half of each place that the person leaves to it. `None` means that it follows them.
+pub fn mate(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    let x = you.center.x
+    if x < 351.0 { return .None }
+    if !me.grounded {
+        if world.crew.carriers[seat].hanging { return .None }
+        let is_climbing = me.center.x > 381.0 && me.center.x < 390.4 && feet(me) < UP + 1.4
+        if is_climbing { if world.winter.peaks.caught[sky_post.peaks.STEP_LANE] is .Some(caught) { return .Some(climb(world, seat, caught.at)) } }
+        let is_in_gully = me.center.x > 434.6 && me.center.x < 469.8
+        if is_in_gully { return .Some(up_gully(world, seat, RUN - 0.4)) }
+        let last = sky_post.peaks.LOOMS.len() - 1
+        let road = sky_post.peaks.LOOMS[last].road
+        let is_over_lights = me.center.x > road.from.x - 1.2 && me.center.x < road.from.x + road.step.x * road.count.to_f32() + 1.0 && me.center.z > -3.0 && feet(me) > TOP - 0.2
+        if is_over_lights && sky_post.peaks.is_wound(world, last) { return .Some(over(world, seat, last)) }
+        if is_on_isle(me) && you.center.z > -5.0 { return .Some(go(world, seat, 636.6, -2.6)) }
+        return if is_on_lake(me) { .Some(over_lake(world, seat)) } else { .None }
+    }
+    if x > 376.0 && me.center.x > 374.0 && me.center.x < 391.0 && feet(me) < UP - 0.5 {
+        if world.winter.peaks.caught[sky_post.peaks.STEP_LANE] is .Some(caught) { return if feet(you) > UP - 0.4 || feet(you) > FAR + 1.0 { .Some(climb(world, seat, caught.at)) } else { .None } }
+        let is_there = x > 379.2 && feet(you) < UP - 0.5
+        if is_there {
+            let lane = sky_post.peaks.LANES[sky_post.peaks.STEP_LANE].path[0].x
+            let spot = math.Vec2.new(sky_post.peaks.CATCHERS[if x < lane { 1 } else { 0 }].x, you.center.z.clamp(2.7, 3.8))
+            let is_placed = is_near(me, spot.x, spot.y, 0.7) || world.crew.carriers[seat].bracing && is_near(me, spot.x, spot.y, 1.3)
+            if is_placed { return .Some(if human.run == math.Vec2.ZERO && you.grounded { PLANT } else { careful(world, seat, IDLE) }) }
+            let is_same_side = (me.center.x < lane) == (spot.x < lane)
+            if is_same_side { return .Some(careful(world, seat, go(world, seat, spot.x, spot.y))) }
+            return .Some(hop(world, seat, math.Vec2.new(me.center.x, me.center.z), spot, RUN - 0.4))
+        }
+    }
+    let is_left_in_gully = me.center.x > 434.0 && me.center.x < 469.8 && x > me.center.x + 2.4
+    if is_left_in_gully { return .Some(up_gully(world, seat, RUN - 0.4)) }
+    let is_you_out = you.center.z < -4.6 && x > 525.0 && x < 534.5
+    if is_you_out && me.center.x > 527.0 { return .Some(go(world, seat, 531.4, -2.8)) }
+    if is_on_lake(me) || me.center.x > 480.0 && me.center.x < 482.0 {
+        let is_behind = x - me.center.x > 3.3 || you.center.x > 528.0 || feet(you) < TOP - 0.5
+        let is_worn = sky_post.peaks.sheet_under(me) is .Some(n) && world.winter.peaks.sheets[n].worn > 0.75
+        let is_ahead = me.center.x > x + 0.5 && sky_post.peaks.sheet_under(me).is_some()
+        return .Some(if is_behind || is_worn && you.grounded || is_ahead { over_lake(world, seat) } else { IDLE })
+    }
+    let is_before_hole = me.center.x > 527.8 && me.center.x < 538.2 && feet(me) > TOP - 0.5
+    if is_before_hole && x < 534.0 && feet(you) > TOP - 0.5 { return if me.center.x > 533.0 { .Some(go(world, seat, 532.0, you.center.z.clamp(-3.0, 3.0))) } else { .None } }
+    if is_before_hole {
+        let is_wanted = feet(you) < TOP - 0.5 || human.run == math.Vec2.ZERO
+        let aside: f32 = if you.center.z > 0.0 { you.center.z - 1.3 } else { you.center.z + 1.3 }
+        return .Some(if is_wanted { go(world, seat, 536.0, aside) } else { go(world, seat, 533.0, aside) })
+    }
+    if sky_post.peaks.road_under(world, me) is .Some(n) { return .Some(over(world, seat, n)) }
+    if sky_post.winter.rink_of(me) is .Some(rink) && rink >= sky_post.peaks.FIRST_LOOM {
+        let is_off = sky_post.peaks.road_under(world, you) is .Some(_) || x > sky_post.winter.RINKS[rink].ice.max.x - 1.2
+        let wants_over = sky_post.peaks.bridge_from(world, rink) is .Some(n) && (is_off || human.run.x > 0.3)
+        if wants_over { if sky_post.peaks.bridge_from(world, rink) is .Some(n) { return .Some(over(world, seat, n)) } }
+    }
+    if is_on_isle(me) && you.center.z > -5.0 { return .Some(go(world, seat, 636.6, -2.6)) }
+    .None
+}

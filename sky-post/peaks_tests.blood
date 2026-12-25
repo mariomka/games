@@ -1,0 +1,173 @@
+/// The rules of the wood, the lake and the ridge, one at a time.
+namespace sky_post.peaks_tests
+
+const STILL: engine.input.Intent = engine.input.Intent {}
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+
+/// Two people at these places, with the last checkpoint before them.
+priv fn at(first: math.Vec3, second: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Winter)
+    let stand = math.Vec3.new(0.0, 0.87, 0.0)
+    world.crew.place(0, first.add(stand))
+    world.crew.place(1, second.add(stand))
+    for n in 0..world.route.checkpoints.len() { if world.route.checkpoints[n].from < first.x.min(second.x) { world.checkpoint = n } }
+    world
+}
+
+priv fn on(place: math.Vec2, top: f32) -> math.Vec3 { math.Vec3.new(place.x, top, place.y) }
+
+priv fn catchers() -> sky_post.world.World { at(on(sky_post.peaks.CATCHERS[0], sky_post.winter.FAR), on(sky_post.peaks.CATCHERS[1], sky_post.winter.FAR)) }
+
+priv fn is_there(world: sky_post.world.World, box: math.Aabb) -> bool { for solid in world.solids { if solid == box { break true } } else { false } }
+
+test "two planted with the rope across stop a ball, and it stays as a step" {
+    let world = catchers()
+    for _ in 0..1200u64 { world.step([PLANT, PLANT]) }
+    let .Some(caught) = world.winter.peaks.caught[sky_post.peaks.STEP_LANE] else { assert false }
+    let step = sky_post.peaks.LANES[sky_post.peaks.STEP_LANE].step(caught)
+    assert is_there(world, step)
+    assert world.falls == 0
+}
+
+test "one planted alone does not stop a ball" {
+    let world = catchers()
+    for _ in 0..1200u64 { world.step([PLANT, STILL]) }
+    assert world.winter.peaks.caught[sky_post.peaks.STEP_LANE].is_none()
+}
+
+test "a ball throws whoever stands in its way" {
+    let lane = sky_post.peaks.LANES[0]
+    let world = at(math.Vec3.new(lane.path[0].x, sky_post.winter.FAR, 0.0), math.Vec3.new(lane.path[0].x - 3.6, sky_post.winter.FAR, 0.0))
+    let furthest: f32 = 0.0
+    for _ in 0..900u64 {
+        world.step([STILL, STILL])
+        furthest = furthest.max(world.crew.bodies[0].center.z)
+    }
+    assert furthest > 2.0
+}
+
+test "every place to wait in the wood and the gully is safe" {
+    let world = sky_post.world.World.on(.Winter)
+    for cove in sky_post.peaks.COVES {
+        let top: f32 = if cove.x > 453.4 { sky_post.peaks.TOP } else if cove.x > 447.4 { sky_post.peaks.UP + 2.0 } else if cove.x > 441.4 { sky_post.peaks.UP + 1.0 } else { sky_post.peaks.UP }
+        assert !sky_post.peaks.will_hit(world, on(cove, top + 0.85), 0.0, 20.0)
+    }
+    for point in world.route.checkpoints { for place in point.places { assert !sky_post.peaks.will_hit(world, place, 0.0, 20.0) } }
+    for bench in sky_post.winter.BENCHES { assert !sky_post.peaks.will_hit(world, bench.add(math.Vec3.new(0.0, 0.85, 0.8)), 0.0, 20.0) }
+}
+
+/// In front of it, out of the way of the balls.
+test "nobody gets up to the first terrace on a pair of shoulders" {
+    for start in [2.6f32, 2.8, 3.0] {
+        let world = at(math.Vec3.new(388.4, sky_post.winter.FAR, start), math.Vec3.new(388.4, sky_post.winter.FAR, start + 1.4))
+        for n in 0..2400u64 {
+            let me = world.crew.bodies[1]
+            let is_up = sky_post.partner.on_shoulders(me, world.crew.bodies[0])
+            world.step([PLANT, engine.input.Intent { run: math.Vec2.new(0.0, -1.0), jump_held: if me.grounded { n % 40 < 20 } else { is_up || me.velocity.y > 0.0 } }])
+            assert sky_post.winter.feet(world.crew.bodies[1]) < sky_post.peaks.UP - 0.05
+        }
+    }
+}
+
+priv fn seconds_until_gone(sheet: sky_post.brittle.Sheet, people: u64) -> f32 {
+    let left = sheet
+    for n in 0..1200u64 {
+        left.step(people, true, 0.01)
+        if left.is_gone() { return n.to_f32() * 0.01 }
+    }
+    100.0
+}
+
+test "thin ice bears one for a while and two for a blink, thick ice only gives way to two" {
+    let rest = sky_post.peaks.SHEETS[0]
+    let thin = sky_post.brittle.Sheet { rest }
+    assert seconds_until_gone(thin, 1) > 2.0 && seconds_until_gone(thin, 1) < 3.0
+    assert seconds_until_gone(thin, 2) < 0.7
+    let thick = sky_post.brittle.Sheet { rest, is_thick: true }
+    assert seconds_until_gone(thick, 1) == 100.0
+    assert seconds_until_gone(thick, 2) < 1.5
+}
+
+test "a broken sheet freezes over again, but the hole through the thick ice stays" {
+    for is_thick in [false, true] {
+        let sheet = sky_post.brittle.Sheet { rest: sky_post.peaks.SHEETS[0], is_thick }
+        for _ in 0..300u64 { if !sheet.is_gone() { sheet.step(2, true, 0.01) } }
+        assert sheet.is_gone()
+        for _ in 0..600u64 { sheet.step(0, true, 0.01) }
+        assert sheet.is_gone() == is_thick
+    }
+}
+
+test "both on the thick ice go down together, onto ground and not into the clouds" {
+    let world = at(math.Vec3.new(535.4, sky_post.peaks.TOP, 0.8), math.Vec3.new(536.6, sky_post.peaks.TOP, -0.8))
+    for _ in 0..480u64 { world.step([STILL, STILL]) }
+    assert world.falls == 0
+    for body in world.crew.bodies { assert body.grounded && (sky_post.winter.feet(body) - sky_post.peaks.DEEP).abs() < 0.1 }
+}
+
+/// Turns on a rink of the ridge until `seconds` have gone by, one way or the other.
+priv fn turned(rink: u64, sense: f32, seconds: f32) -> sky_post.world.World {
+    let spot = sky_post.winter.SPOTS[rink]
+    let world = at(spot, spot.add(math.Vec3.new(-3.0, 0.0, 0.0)))
+    for _ in 0..(seconds * 120.0).to_u64() { world.step([PLANT, engine.input.Intent { run: math.Vec2.new(0.0, -sense) }]) }
+    world
+}
+
+test "turning winds up a bridge that bears them and goes out" {
+    let world = turned(sky_post.peaks.FIRST_LOOM, 1.0, 9.0)
+    assert sky_post.peaks.is_wound(world, 0)
+    let first = sky_post.peaks.LOOMS[0].road.plank(0)
+    assert is_there(world, first)
+    // It waits for as long as they turn, and runs out only once they have let go.
+    for _ in 0..3600u64 { world.step([STILL, STILL]) }
+    assert !is_there(world, first)
+}
+
+test "which way they turn chooses which lights are wound" {
+    for sense in [1.0f32, -1.0] {
+        let world = turned(sky_post.peaks.FORKED, sense, 10.0)
+        let .Turning(turn) = world.winter.skating.whirl else { assert false }
+        assert sky_post.peaks.is_wound(world, 1) == (turn.sense > 0.0)
+        assert sky_post.peaks.is_wound(world, sky_post.peaks.VIOLET) == (turn.sense < 0.0)
+    }
+}
+
+test "a bridge that is not whole waits for more turns" {
+    let road = sky_post.peaks.LOOMS[0].road
+    let skein = sky_post.skein.Skein {}
+    for _ in 0..100u64 { skein.step(road, true, true, 0.01) }
+    assert skein.wound > 1.0 && !skein.is_whole(road)
+    for _ in 0..3000u64 { skein.step(road, false, false, 0.01) }
+    assert skein.left(0) > 0.0
+    for _ in 0..300u64 { skein.step(road, true, true, 0.01) }
+    assert skein.is_whole(road)
+    for _ in 0..3000u64 { skein.step(road, false, false, 0.01) }
+    assert skein.wound == 0.0
+}
+
+/// So nobody has to hurry over it: a run at half speed is enough.
+test "every bridge lasts long enough to walk over" {
+    for loom in sky_post.peaks.LOOMS {
+        let skein = sky_post.skein.Skein { wound: loom.road.count.to_f32() }
+        let long = loom.road.step.length()
+        for n in 0..loom.road.count { assert skein.left(n) > (n.to_f32() + 1.0) * long / 3.4 }
+    }
+}
+
+/// One flew ahead. The companion hops the bank of snow and comes over the light, without the rope.
+test "the companion comes over the last lights by itself" {
+    let last = sky_post.peaks.LOOMS.len() - 1
+    let road = sky_post.peaks.LOOMS[last].road
+    let world = at(math.Vec3.new(671.0, sky_post.peaks.TOP, 0.0), math.Vec3.new(656.5, sky_post.peaks.TOP, 0.6))
+    world.crew.rope.length = 15.0
+    world.winter.peaks.skeins[last] = sky_post.skein.Skein { wound: road.count.to_f32(), extra: 2.0 }
+    let companion = sky_post.companion.Companion { seat: 1 }
+    let has_walked = false
+    for _ in 0..600u64 {
+        let theirs = companion.play(mut world, STILL)
+        world.step([STILL, theirs])
+        has_walked = has_walked || sky_post.peaks.road_under(world, world.crew.bodies[1]).is_some()
+    }
+    assert has_walked && world.falls == 0
+    assert world.crew.bodies[1].center.x > 667.0
+}

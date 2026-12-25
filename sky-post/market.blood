@@ -1,0 +1,158 @@
+/// The night market of the city of roofs: lanterns that swing from one side of the cable to the
+/// other, and stall covers so old that they throw somebody once and tear.
+namespace sky_post.roofs
+
+/// A paper lantern on a long string over the cable. It is in the way of whoever's side it is on.
+@derive(Copy)
+pub struct Lantern {
+    pub x: f32
+    pub period: f32
+    pub phase: f32
+}
+
+pub const LANTERNS: [Lantern; 8] = [
+    Lantern { x: 838.0, period: 4.0, phase: 0.0 }, Lantern { x: 848.0, period: 4.0, phase: 0.5 }, Lantern { x: 857.0, period: 3.7, phase: 0.2 },
+    Lantern { x: 866.0, period: 3.7, phase: 0.7 }, Lantern { x: 874.5, period: 3.4, phase: 0.1 }, Lantern { x: 883.0, period: 3.4, phase: 0.6 },
+    Lantern { x: 963.5, period: 3.5, phase: 0.3 }, Lantern { x: 978.0, period: 3.5, phase: 0.0 },
+]
+const LANTERN_HALF: f32 = 0.40
+const LANTERN_SWAY: f32 = 1.0
+const LANTERN_GAP: f32 = 0.42
+
+/// How far to the front it hangs now.
+pub fn Lantern.sway(lantern: Lantern, seconds: f32) -> f32 { ((seconds / lantern.period + lantern.phase) * std.f32.TAU).sin() * LANTERN_SWAY }
+
+fn Lantern.obstacle(lantern: Lantern, seconds: f32) -> sky_post.cable.Obstacle {
+    let sway = lantern.sway(seconds)
+    let lane = if sway > 0.0 { FRONT } else { BACK }
+    // On its way from one side to the other it passes between them.
+    let is_between = sway.abs() < LANTERN_GAP
+    sky_post.cable.Obstacle { from: lantern.x - LANTERN_HALF, to: lantern.x + LANTERN_HALF, lane, top: if is_between { AWAY } else { feet_at(lantern.x) + RISE } }
+}
+
+/// Each lantern stands for the side it will be on when they come to it.
+priv fn swing_lanterns(mut world: sky_post.world.World) {
+    let start = HURDLES.len() + ONCOMING
+    let ride = world.roofs.ride
+    for n in 0..LANTERNS.len() {
+        let left = if ride is .Some(on) { on.seconds_to(LANTERNS[n].x - LANTERN_HALF - on.hook(CABLES).x - 0.7) } else { 0.0 }
+        world.roofs.obstacles[start + n] = sky_post.cable.Obstacle { misses: world.roofs.obstacles[start + n].misses, ..LANTERNS[n].obstacle(world.seconds + left) }
+    }
+}
+
+/// The cover of a stall, in the colour of whoever it is for.
+@derive(Copy)
+pub struct Cover {
+    pub x: f32
+    pub top: f32
+    pub lane: u64
+}
+
+pub const STALLS_FROM: f32 = 908.0
+pub const STALLS: [Cover; 12] = [
+    Cover { x: 911.0, top: 9.4, lane: FRONT }, Cover { x: 911.6, top: 9.4, lane: BACK },
+    Cover { x: 915.8, top: 10.0, lane: FRONT }, Cover { x: 916.6, top: 10.0, lane: BACK },
+    Cover { x: 920.6, top: 10.7, lane: FRONT }, Cover { x: 921.4, top: 10.7, lane: BACK },
+    Cover { x: 925.4, top: 11.4, lane: FRONT }, Cover { x: 926.2, top: 11.4, lane: BACK },
+    Cover { x: 930.2, top: 12.0, lane: FRONT }, Cover { x: 930.8, top: 12.0, lane: BACK },
+    Cover { x: 933.8, top: 12.3, lane: FRONT }, Cover { x: 934.0, top: 12.3, lane: BACK },
+]
+pub const COVER_HALF: f32 = 1.7
+const COVER_WIDE: f32 = 1.35
+pub const COVER_Z: f32 = 1.8
+const COVER_SPEED: f32 = 12.4
+/// It is gone this soon after it has thrown somebody, or after somebody has planted on it, and the
+/// stallkeeper hangs up another one after this long.
+const TEAR_SECONDS: f32 = 0.10
+const STRAIN_SECONDS: f32 = 0.55
+const MEND_SECONDS: f32 = 3.4
+const MISSES_TO_MEND: u64 = 3
+/// New cloth holds and reaches from one stall nearly to the next.
+const NEW_WIDER: f32 = 0.7
+
+pub fn Cover.box(cover: Cover, is_new: bool) -> math.Aabb {
+    let z: f32 = if cover.lane == FRONT { COVER_Z } else { -COVER_Z }
+    let more = if is_new { NEW_WIDER } else { 0.0 }
+    let half = v(COVER_HALF + more, 0.0, COVER_WIDE + more * 0.5)
+    math.Aabb.new(v(cover.x - half.x, cover.top - 0.2, z - half.z), v(cover.x + half.x, cover.top, z + half.z))
+}
+
+pub fn Market.has_new_cloth(market: Market) -> bool { market.misses >= MISSES_TO_MEND }
+
+/// Notices when they are put back from among the stalls to the roof before them.
+priv fn count_misses(mut world: sky_post.world.World) {
+    let last = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+    let is_out = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x) > STALLS_FROM + 0.5 && last < ROOFS[COVERS_END].from
+    let is_back = world.crew.bodies[0].grounded && world.crew.bodies[1].grounded && last > ROOFS[COVERS_END - 1].from && last < STALLS_FROM && !is_out
+    if is_back && world.roofs.market.was_out { world.roofs.market.misses += 1 }
+    world.roofs.market.was_out = is_out || (world.roofs.market.was_out && !is_back)
+}
+
+pub struct Market {
+    /// How long ago each cover began to tear, or 0 while it is whole.
+    pub torn: [f32; 12] = [0.0; 12]
+    /// How often both had to start over here. After a few times the stallkeepers hang up new cloth.
+    pub misses: u64 = 0
+    was_out: bool = false
+    first_solid: u64 = 0
+}
+
+priv fn start_market(mut world: sky_post.world.World) {
+    world.roofs.market = Market { first_solid: world.solids.len() }
+    for cover in STALLS { world.solids.push(cover.box(false)) }
+}
+
+/// The cover someone stands on.
+pub fn cover_under(world: sky_post.world.World, body: engine.physics.Body) -> Option<u64> {
+    for n in 0..STALLS.len() {
+        let box = STALLS[n].box(world.roofs.market.has_new_cloth())
+        let is_gone = world.roofs.market.torn[n] > TEAR_SECONDS
+        let is_on = body.grounded && (feet(body) - box.max.y).abs() < 0.12 && body.center.x > box.min.x - 0.3 && body.center.x < box.max.x + 0.3 && body.center.z > box.min.z - 0.3 && body.center.z < box.max.z + 0.3
+        if is_on && !is_gone { return .Some(n) }
+    }
+    .None
+}
+
+/// Throws whoever lands on a cover, and tears it.
+priv fn spring_covers(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
+    for i in 0..2u64 {
+        let .Some(n) = cover_under(world, world.crew.bodies[i]) else { continue }
+        let is_whole = world.roofs.market.torn[n] == 0.0
+        if is_whole { world.tell(.Crumbled) }
+        if intents[i].brace_held {
+            // Planted, it holds a moment longer.
+            if is_whole { world.roofs.market.torn[n] = DT - STRAIN_SECONDS }
+            continue
+        }
+        world.crew.bodies[i].velocity.y = COVER_SPEED
+        world.crew.bodies[i].grounded = false
+        if !world.roofs.market.has_new_cloth() { world.roofs.market.torn[n] = world.roofs.market.torn[n].max(DT) }
+        world.tell(.Bounced(i))
+    }
+}
+
+priv fn mend_covers(mut world: sky_post.world.World) {
+    count_misses(mut world)
+    let has_new = world.roofs.market.has_new_cloth()
+    for n in 0..STALLS.len() {
+        let age = world.roofs.market.torn[n]
+        let whole = STALLS[n].box(has_new)
+        if age == 0.0 {
+            let is_changed = world.solids[world.roofs.market.first_solid + n] != whole
+            if is_changed && world.is_clear(whole) { world.solids[world.roofs.market.first_solid + n] = whole }
+            continue
+        }
+        age += DT
+        // Not a moment of nothing between straining and torn.
+        if age == 0.0 { age = DT }
+        let box = whole
+        let is_ready = age > MEND_SECONDS && world.is_clear(box)
+        if is_ready { age = 0.0 }
+        world.roofs.market.torn[n] = age
+        let is_gone = age > TEAR_SECONDS
+        world.solids[world.roofs.market.first_solid + n] = if is_gone { away(box) } else { box }
+    }
+}
+
+/// Out of everybody's way.
+priv fn away(box: math.Aabb) -> math.Aabb { math.Aabb.new(box.min.add(v(0.0, AWAY, 0.0)), box.max.add(v(0.0, AWAY, 0.0))) }
