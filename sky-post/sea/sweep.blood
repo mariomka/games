@@ -1,0 +1,179 @@
+/// Plays the bottom of the sea many times with people of every kind and prints how they got on.
+namespace sky_post.sea.sweep
+
+const PATIENCE: f32 = 600.0
+pub const SEEDS: u64 = 10
+const PARTIES: [str; 3] = ["two", "pia and companion", "olmo and companion"]
+pub const MANNERS: [Manner; 5] = [.Normal, .Slow, .Clumsy, .Mashing, .Contrary]
+const NAMES: [str; 5] = ["normal", "slow", "clumsy", "mashing", "contrary"]
+/// How long someone keeps at what they decided.
+const THOUGHT: f32 = 0.22
+
+@derive(Copy, Eq)
+pub enum Manner {
+    /// Knows what to do and takes a moment to do it.
+    Normal
+    /// Half speed, with stops to look around.
+    Slow
+    /// Misses the spot, changes too early or too late and now and then goes the wrong way.
+    Clumsy
+    /// Hits every button all the time.
+    Mashing
+    /// Every now and then does the opposite for a while.
+    Contrary
+}
+
+@derive(Copy)
+pub struct Person {
+    pub seat: u64
+    pub manner: Manner
+    seed: u64
+    wish: sky_post.sea.hands.Wish = sky_post.sea.hands.Wish { goal: math.Vec2 { x: 0.0, y: 0.0 } }
+    age: f32 = 1.0
+    thoughts: u64 = 0
+}
+
+pub fn Person.new(seat: u64, manner: Manner, seed: u64) -> Person { Person { seat, manner, seed } }
+
+/// Luck that stays the same for `per` thoughts.
+priv fn Person.luck(person: Person, kind: u64, per: u64) -> f32 {
+    engine.shape.chance(person.seed * 7919 + kind * 104729 + person.thoughts / per * 31 + person.seat * 17)
+}
+
+pub fn Person.play(mut person: Person, world: sky_post.world.World) -> engine.input.Intent {
+    person.age += sky_post.world.DT
+    let pause = THOUGHT * (0.7 + person.luck(12, 1) * 0.8)
+    if person.age >= pause {
+        person.age = 0.0
+        person.thoughts += 1
+        person.wish = person.decide(world)
+    }
+    let me = world.crew.bodies[person.seat].center
+    let intent = person.wish.pressed(me)
+    match person.manner {
+        .Slow => engine.input.Intent { run: intent.run.scale(0.55), ..intent }
+        .Mashing => {
+            let taps = (person.age / 0.11).to_u64() % 2 == 0
+            let hits_jump = person.luck(3, 1) < 0.45
+            let hits_brace = person.luck(4, 1) < 0.30
+            engine.input.Intent { jump_held: (intent.jump_held || hits_jump) && taps, brace_held: intent.brace_held || hits_brace, only_jumps: person.luck(5, 1) < 0.5, ..intent }
+        }
+        _ => intent
+    }
+}
+
+priv fn Person.decide(person: Person, world: sky_post.world.World) -> sky_post.sea.hands.Wish {
+    let wish = sky_post.sea.hands.wishes(world)[person.seat]
+    let me = world.crew.bodies[person.seat].center
+    match person.manner {
+        .Normal => {
+            wish.goal.x += (person.luck(1, 9) - 0.5) * 0.7
+            wish
+        }
+        .Slow => if person.luck(1, 10) < 0.2 { sky_post.sea.hands.Wish { goal: math.Vec2.new(me.x, me.z) } } else { wish }
+        .Clumsy => {
+            if person.luck(1, 6) < 0.09 { wish.goal = math.Vec2.new(me.x + (person.luck(2, 6) - 0.5) * 6.0, me.z + (person.luck(5, 6) - 0.5) * 3.0) }
+            wish.goal.x += (person.luck(7, 8) - 0.5) * 2.0
+            // Too early, or not when it was called for.
+            if person.luck(6, 4) < 0.12 { wish.trades = true }
+            if person.luck(8, 4) < 0.25 {
+                wish.trades = false
+                wish.reels = false
+            }
+            wish
+        }
+        .Contrary => {
+            if person.luck(1, 14) < 0.13 { wish.goal.x = me.x - 5.0 }
+            wish
+        }
+        _ => wish
+    }
+}
+
+@derive(Copy)
+pub struct Played { pub is_done: bool, pub seconds: f32, pub falls: u64, pub stings: u64, pub drowned: u64, pub swaps: u64, pub checkpoint: u64 }
+
+/// Two people, or the one in seat `hero` and the companion, from a checkpoint on.
+pub fn play(stop: u64, manner: Manner, hero: Option<u64>, seed: u64) -> Played {
+    let unread: Vec<str> = []
+    traced(stop, manner, hero, seed, false, mut unread)
+}
+
+priv fn traced(stop: u64, manner: Manner, hero: Option<u64>, seed: u64, traces: bool, mut lines: Vec<str>) -> Played {
+    let world = sky_post.world.World.on(.Sea)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    // The jellyfish are somewhere else each time.
+    for _ in 0..(seed * 83) { world.step([engine.input.Intent {}, engine.input.Intent {}]) }
+    world.sea.gear.air = 1.0
+    let start = world.seconds
+    let people = [Person.new(0, manner, seed), Person.new(1, manner, seed + 100)]
+    let mate = sky_post.companion.Companion { seat: if hero == .Some(0) { 1 } else { 0 } }
+    let next: f32 = 0.0
+    while world.seconds - start < PATIENCE && !world.delivered {
+        let intents = [people[0].play(world), people[1].play(world)]
+        if hero is .Some(h) { intents[1 - h] = mate.play(mut world, intents[h]) }
+        world.step(intents)
+        if traces && world.seconds - start > next {
+            next += 0.5
+            lines.push(told(world))
+        }
+    }
+    Played { is_done: world.delivered, seconds: world.seconds - start, falls: world.falls, stings: world.sea.stings, drowned: world.sea.drowned, swaps: world.sea.gear.swaps, checkpoint: world.checkpoint }
+}
+
+/// One line about where they are.
+priv fn told(world: sky_post.world.World) -> str {
+    let low = world.sea.gear.lead
+    let boots = world.crew.bodies[low]
+    let bubble = world.crew.bodies[1 - low]
+    let on = if boots.grounded { "stands" } else { "falls" }
+    "${tenths(world.seconds)} s: boots $low $on ${tenths(boots.center.x)} ${tenths(boots.center.y)}, bubble ${tenths(bubble.center.x)} ${tenths(bubble.center.y)}, air ${tenths(world.sea.gear.air * 10.0)}, rope ${tenths(world.crew.rope.length)}, stop ${world.checkpoint}, falls ${world.falls}, stings ${world.sea.stings}"
+}
+
+priv fn tenths(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+pub fn hero_of(party: u64) -> Option<u64> { if party == 1 { .Some(0) } else if party == 2 { .Some(1) } else { .None } }
+
+priv fn number(args: [str], at: u64) -> u64 {
+    for n in 0..100u64 { if args.len() > at && args[at] == "${n}" { return n } }
+    0
+}
+
+/// The arguments are the party, from 0 to 2, and `whole` for the whole way, `stops` to start at every
+/// checkpoint, or `trace MANNER SEED STOP` for one game, half a second by half a second.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let party: u64 = for n in 0..PARTIES.len() { if args.len() > 0 && args[0] == "${n}" { break n } } else { 0 }
+    if args.len() > 1 && args[1] == "trace" {
+        let lines: Vec<str> = []
+        let played = traced(number(args, 4), MANNERS[number(args, 2)], hero_of(party), number(args, 3), true, mut lines)
+        for line in lines { std.sys.Stdio.eprintln(line) }
+        std.sys.Stdio.eprintln("done ${played.is_done} in ${played.seconds} s, ${played.falls} falls, ${played.stings} stings, ${played.drowned} drowned")
+        return
+    }
+    let is_whole = args.len() < 2 || args[1] != "stops"
+    let stops: u64 = if is_whole { 1 } else { sky_post.sea.reef.STOPS.len() }
+    for m in 0..NAMES.len() {
+        let done: u64 = 0
+        let runs: u64 = 0
+        let sum: f32 = 0.0
+        let longest: f32 = 0.0
+        let falls: u64 = 0
+        let stings: u64 = 0
+        let drowned: u64 = 0
+        for stop in 0..stops {
+            for seed in 0..(if is_whole { SEEDS } else { 3 }) {
+                let played = play(stop, MANNERS[m], hero_of(party), seed + stop * 5)
+                runs += 1
+                if played.is_done { done += 1 } else { std.sys.Stdio.eprintln("  stuck: ${NAMES[m]} seed ${seed + stop * 5} from $stop, reached ${played.checkpoint}") }
+                sum += played.seconds
+                longest = longest.max(played.seconds)
+                falls += played.falls
+                stings += played.stings
+                drowned += played.drowned
+            }
+        }
+        std.sys.Stdio.eprintln("${PARTIES[party]}, ${NAMES[m]}${if is_whole { "" } else { ", from every checkpoint" }}: $done of $runs arrive, ${(sum / runs.to_f32()).round()} s on average and ${longest.round()} at most, $falls falls ($drowned without air), $stings stings")
+    }
+}

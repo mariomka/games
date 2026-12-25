@@ -57,6 +57,12 @@ sweep-winter:
     blood build sky_post.winter_sweep.main --release -o build/sweep-winter
     for party in 0 1 2; do for half in 0 1; do ./build/sweep-winter $party $half 2>&1 & done; done; wait
 
+# Scripted people of every kind at the bottom of the sea, as text: two, and each carrier alone
+sweep-sea:
+    mkdir -p build
+    blood build sky_post.sea.sweep.main --release -o build/sweep-sea
+    for party in 0 1 2; do for part in whole stops; do ./build/sweep-sea $party $part 2>&1 & done; done; wait
+
 # Every sound on its own and the bot's way through every map, as files in DIR
 audition dir:
     mkdir -p build
