@@ -1,0 +1,238 @@
+/// When the second half of the city of roofs sounds: line 7, the market and the clock tower.
+namespace sky_post.sounds
+
+/// The carriages of both trains and the trams that come.
+const ROLLING: u64 = 7
+/// Metres of rail between two joints.
+const RAIL: f32 = 7.5
+const TRAM_SPEED: f32 = 5.0
+/// Those that come pass well below whoever hangs from the cable.
+const LOUD: [f32; 2] = [0.55, 0.95]
+/// A carriage that moves further than this in a frame was put somewhere else.
+const PUT_BACK: f32 = 1.5
+/// A hoist that slips is heard once for so many metres.
+const SLIP_TICK: f32 = 0.24
+/// The bell takes no other stroke this soon.
+const TOLL_REST: f32 = 2.6
+
+struct NightCues {
+    /// One voice for the trains, one for the trams that come.
+    trams: [u64; 2]
+    joint: u64
+    gong: u64
+    uncouple: u64
+    spring: u64
+    rip: u64
+    strain: u64
+    tooth: u64
+    slip: u64
+    sweep: u64
+    clout: u64
+    toll: u64
+    /// How things were a moment ago.
+    places: [f32; 7] = [0.0; 7]
+    speeds: [f32; 7] = [0.0; 7]
+    torn: [f32; 12] = [0.0; 12]
+    bobs: [f32; 3] = [0.0; 3]
+    at: f32 = 0.0
+    slipped: f32 = 0.0
+    since_toll: f32 = 100.0
+}
+
+pub fn NightCues.new(mut mixer: engine.mixer.Mixer) -> NightCues {
+    NightCues {
+        trams: [mixer.add(sky_post.foley.tram()), mixer.add(sky_post.foley.tram())], joint: mixer.add(sky_post.foley.joint()),
+        gong: mixer.add(sky_post.foley.gong()), uncouple: mixer.add(sky_post.foley.uncouple()),
+        spring: mixer.add(sky_post.foley.spring()), rip: mixer.add(sky_post.foley.rip()), strain: mixer.add(sky_post.foley.strain()),
+        tooth: mixer.add(sky_post.foley.tooth()), slip: mixer.add(sky_post.foley.slip()),
+        sweep: mixer.add(sky_post.foley.sweep()), clout: mixer.add(sky_post.foley.clout()), toll: mixer.add(sky_post.foley.toll()),
+    }
+}
+
+/// What moves by itself there.
+fn Sounds.night(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {
+    let is_here = playing && session.world.route.map == .Roofs
+    sounds.trams(session, is_here, dt)
+    sounds.cues.night.since_toll += dt
+    if !is_here { return }
+    sounds.covers(session)
+    sounds.pendulums(session)
+    sounds.slips(session)
+}
+
+/// The roof of a carriage: those of the trains first, then those that come.
+priv fn carriage(world: sky_post.world.World, n: u64) -> math.Vec3 {
+    let first = sky_post.roofs.TRAINS[0].cars
+    let own = first + sky_post.roofs.TRAINS[1].cars
+    if n >= own {
+        let x = sky_post.roofs.oncoming_x(n - own, world.seconds)
+        return math.Vec3.new(x, sky_post.roofs.track_top(x), 0.0)
+    }
+    let t: u64 = if n < first { 0 } else { 1 }
+    let k = if n < first { n } else { n - first }
+    let train = sky_post.roofs.TRAINS[t]
+    let out = world.roofs.trams.services[t].cars[k].out
+    math.Vec3.new(train.car_x(k, out), train.roof(out), 0.0)
+}
+
+/// Wheels under whichever carriage is nearest, and each joint of the rail they run over.
+priv fn Sounds.trams(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {
+    let loudest: [f32; 2] = [0.0; 2]
+    let places: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    let paces: [f32; 2] = [0.0; 2]
+    let joints: [bool; 2] = [false; 2]
+    let ear = session.shot.target
+    for n in 0..ROLLING {
+        let roof = carriage(session.world, n)
+        let before = sounds.cues.night.places[n]
+        let step = roof.x - before
+        let is_put_back = step.abs() > PUT_BACK
+        let speed = if is_put_back || dt <= 0.0 { 0.0 } else { step.abs() / dt }
+        // A frame may bring no step of the world, or two.
+        let smooth = sounds.cues.night.speeds[n].lerp(speed, 1.0 - (-dt / 0.09).exp())
+        sounds.cues.night.places[n] = roof.x
+        sounds.cues.night.speeds[n] = smooth
+        if !playing { continue }
+        let voice: u64 = if n < ROLLING - sky_post.roofs.ONCOMING { 0 } else { 1 }
+        // They are long: what counts is the nearest part.
+        let nearest = math.Vec3.new(ear.x.clamp(roof.x - sky_post.roofs.CAR_HALF, roof.x + sky_post.roofs.CAR_HALF), roof.y, 0.0)
+        let pace = (smooth / TRAM_SPEED).min(1.6)
+        let near = nearness(session, nearest)
+        let gain = near * near * pace.min(1.0)
+        if gain <= loudest[voice] { continue }
+        loudest[voice] = gain
+        places[voice] = nearest
+        paces[voice] = pace
+        joints[voice] = !is_put_back && (roof.x / RAIL).floor() != (before / RAIL).floor()
+    }
+    for voice in 0..2u64 {
+        let position = pan(session, places[voice])
+        sounds.mixer.loop_sound(sounds.cues.night.trams[voice], engine.mixer.Play { gain: LOUD[voice] * loudest[voice], rate: 0.72 + 0.30 * paces[voice], pan: position })
+        let is_heard = joints[voice] && loudest[voice] > 0.04
+        if is_heard { sounds.effect(sounds.cues.night.joint, 1.25 * LOUD[voice] * loudest[voice], position, 0.90 + 0.12 * paces[voice]) }
+    }
+}
+
+/// Whether a carriage has just come loose. The rope has nothing to do with that.
+fn Sounds.uncoupled(mut sounds: Sounds, session: sky_post.session.Session) -> bool {
+    let world = session.world
+    let is_carried = world.route.map != .Roofs || world.crew.is_carried
+    if is_carried { return false }
+    for t in 0..sky_post.roofs.TRAINS.len() {
+        let train = sky_post.roofs.TRAINS[t]
+        let service = world.roofs.trams.services[t]
+        for k in 0..train.cars {
+            let is_fresh = service.stage == .Going && service.cars[k].is_loose && service.seconds >= train.cuts[k] && service.seconds < train.cuts[k] + JUST_NOW
+            if !is_fresh { continue }
+            let end = train.car_x(k, service.cars[k].out) + sky_post.roofs.CAR_HALF
+            sounds.effect(sounds.cues.night.uncouple, 0.62, pan(session, math.Vec3.new(end, train.roof(service.cars[k].out), 0.0)), 1.0)
+            return true
+        }
+    }
+    false
+}
+
+/// What the world tells is heard within this long, however slow the frames.
+const JUST_NOW: f32 = 0.11
+
+/// A tram that sets off, or a hoist that goes up a tooth. False when it is only the rope.
+fn Sounds.set_off(mut sounds: Sounds, session: sky_post.session.Session) -> bool {
+    let world = session.world
+    if world.route.map != .Roofs { return false }
+    let clockwork = world.roofs.clockwork
+    let is_climbing = world.roofs.ride is .Some(ride) && sky_post.roofs.CABLES[ride.cable].is_hoist() && clockwork.since_notch < JUST_NOW
+    if is_climbing {
+        let hands = world.crew.bodies[0].center.lerp(world.crew.bodies[1].center, 0.5)
+        sounds.effect(sounds.cues.night.tooth, 0.60, pan(session, hands), if clockwork.notches % 2 == 0 { 0.95 } else { 1.05 })
+        let is_at_bell = world.roofs.ride is .Some(ride) && ride.cable == sky_post.roofs.BELL_HOIST
+        if is_at_bell && sounds.cues.night.since_toll > TOLL_REST {
+            sounds.cues.night.since_toll = 0.0
+            // The clapper needs a moment.
+            sounds.after(sounds.cues.night.toll, 0.71, pan(session, sky_post.roofs.BELL_AT), 1.0, 0.16)
+        }
+        return true
+    }
+    if world.crew.is_carried { return false }
+    for t in 0..sky_post.roofs.TRAINS.len() {
+        let service = world.roofs.trams.services[t]
+        let is_leaving = service.stage == .Going && service.seconds < JUST_NOW
+        if !is_leaving { continue }
+        let train = sky_post.roofs.TRAINS[t]
+        sounds.effect(sounds.cues.night.gong, 0.52, pan(session, math.Vec3.new(train.car_x(train.cars - 1, 0.0), train.top, 0.0)), 1.0)
+        return true
+    }
+    false
+}
+
+/// A cover tears when it has thrown somebody, or a while after somebody planted on it.
+priv fn Sounds.covers(mut sounds: Sounds, session: sky_post.session.Session) {
+    let market = session.world.roofs.market
+    for n in 0..market.torn.len() {
+        let before = sounds.cues.night.torn[n]
+        let now = market.torn[n]
+        sounds.cues.night.torn[n] = now
+        let place = pan(session, sky_post.roofs.STALLS[n].box(false).center())
+        let begins_to_strain = before == 0.0 && now < 0.0
+        if begins_to_strain { sounds.effect(sounds.cues.night.strain, 0.50, place, 1.0) }
+        let tears = before <= 0.0 && now > 0.0
+        if tears { sounds.effect(sounds.cues.night.rip, 0.50, place, if n % 2 == 0 { 1.05 } else { 0.94 }) }
+    }
+}
+
+/// Whether what crumbles is a cover, which `covers` hears by itself, or a board of the tower.
+fn Sounds.gave_in(mut sounds: Sounds, session: sky_post.session.Session) -> bool {
+    if session.world.route.map != .Roofs { return false }
+    for n in 0..sky_post.roofs.BOARD_COUNT {
+        let age = session.world.roofs.clockwork.stepped[n]
+        let is_fresh = age > 0.0 && age < JUST_NOW
+        if is_fresh { sounds.effect(sounds.cues.ship.split, 0.55, pan(session, sky_post.roofs.worn_board(n).center()), 1.1) }
+    }
+    true
+}
+
+/// Whether a cover of the market threw this one, and not an awning.
+fn is_on_stalls(session: sky_post.session.Session, player: u64) -> bool {
+    let x = session.world.crew.bodies[player].center.x
+    session.world.route.map == .Roofs && x > sky_post.roofs.STALLS_FROM && x < sky_post.roofs.GALLERY.from
+}
+
+/// Whether a pendulum hit this one.
+fn is_in_gallery(session: sky_post.session.Session, player: u64) -> bool {
+    let x = session.world.crew.bodies[player].center.x
+    session.world.route.map == .Roofs && x > sky_post.roofs.GALLERY.from && x < sky_post.roofs.GALLERY.to
+}
+
+/// Each time a bob goes over the walk.
+priv fn Sounds.pendulums(mut sounds: Sounds, session: sky_post.session.Session) {
+    for n in 0..sky_post.roofs.PENDULUMS.len() {
+        let bob = sky_post.roofs.PENDULUMS[n].bob(session.world.seconds + AHEAD)
+        let has_crossed = sounds.cues.night.bobs[n] * bob.z < 0.0
+        sounds.cues.night.bobs[n] = bob.z
+        let near = nearness(session, math.Vec3.new(bob.x, bob.y, 0.0))
+        if has_crossed && near > 0.0 { sounds.effect(sounds.cues.night.sweep, 0.75 * near, pan(session, bob), 1.08 - 0.07 * n.to_f32()) }
+    }
+}
+
+/// The sweep swells for this long before the bob is over the walk.
+const AHEAD: f32 = 0.25
+
+/// A worn hoist that loses what they have climbed.
+priv fn Sounds.slips(mut sounds: Sounds, session: sky_post.session.Session) {
+    let world = session.world
+    let .Some(ride) = world.roofs.ride else {
+        sounds.cues.night.slipped = 0.0
+        return
+    }
+    let lost = sounds.cues.night.at - ride.at
+    sounds.cues.night.at = ride.at
+    let is_slipping = sky_post.roofs.CABLES[ride.cable].is_hoist() && lost > 0.0 && lost < PUT_BACK
+    if !is_slipping {
+        if lost < 0.0 { sounds.cues.night.slipped = 0.0 }
+        return
+    }
+    sounds.cues.night.slipped += lost
+    if sounds.cues.night.slipped < SLIP_TICK { return }
+    sounds.cues.night.slipped = 0.0
+    let hands = world.crew.bodies[0].center.lerp(world.crew.bodies[1].center, 0.5)
+    sounds.effect(sounds.cues.night.slip, 0.36, pan(session, hands), 1.0)
+}
