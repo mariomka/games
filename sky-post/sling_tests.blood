@@ -1,0 +1,105 @@
+namespace sky_post.sling
+
+const DT: f32 = 1.0 / 120.0
+const HOLD: engine.input.Intent = engine.input.Intent { brace_held: true }
+const LOAD: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+const FREE: engine.input.Intent = engine.input.Intent {}
+
+struct Field {
+    crew: sky_post.crew.Crew
+    sling: Sling = Sling {}
+    solids: Vec<math.Aabb>
+}
+
+/// Two on a long floor, with Pía behind by `apart`.
+priv fn Field.new(apart: f32) -> Field {
+    let solids: Vec<math.Aabb> = [math.Aabb.new(math.Vec3.new(-20.0, -1.0, -20.0), math.Vec3.new(60.0, 0.0, 20.0))]
+    let stand: f32 = 0.86
+    Field { crew: sky_post.crew.Crew.new([math.Vec3.new(0.0, stand, 0.0), math.Vec3.new(apart, stand, 0.0)]), solids }
+}
+
+priv fn Field.step(mut field: Field, a: engine.input.Intent, b: engine.input.Intent) -> News {
+    let intents = [a, b]
+    let moments: Vec<sky_post.crew.Moment> = []
+    let news = field.sling.before(mut field.crew, mut intents, DT)
+    field.crew.step(intents, field.solids, DT, mut moments)
+    let ended = field.sling.after(mut field.crew)
+    if ended == .Nothing { news } else { ended }
+}
+
+priv fn Field.hold(mut field: Field, a: engine.input.Intent, b: engine.input.Intent, seconds: f32) {
+    for _ in 0..(seconds / DT).to_u64() { field.step(a, b) }
+}
+
+test "both planted feet and one pair of hands load the rope, and nobody moves" {
+    let field = Field.new(5.0)
+    field.hold(HOLD, HOLD, 0.2)
+    let before = field.crew.bodies[0].center
+    field.hold(LOAD, HOLD, 0.7)
+    assert field.sling.load > 0.4 && field.sling.load < 0.6
+    assert field.crew.tension() > 0.3
+    assert field.crew.bodies[0].center.distance(before) < 0.01
+    field.hold(LOAD, HOLD, 2.0)
+    assert field.sling.load == 1.0
+    assert field.crew.tension() < 1.0
+}
+
+test "whoever lets go flies over the other as far as the load says" {
+    for load in [0.35f32, 0.7, 1.0] {
+        let field = Field.new(4.0)
+        field.hold(HOLD, HOLD, 0.1)
+        while field.sling.load < load { field.step(LOAD, HOLD) }
+        let wanted = range(field.sling.load)
+        let aim = field.sling.aim(field.crew, 0)
+        let seen = traced(field.crew.bodies[0].center, aim, sky_post.tuning.CARRIER.half_height(), field.solids).1
+        assert field.step(FREE, HOLD) == .Launched(0)
+        let landed: f32 = 0.0
+        for _ in 0..400u64 { if field.step(FREE, HOLD) == .Landed(0) { landed = field.crew.bodies[0].center.x; break } }
+        assert (landed - wanted).abs() < 0.6
+        assert seen is .Some(place) && (place.x - landed).abs() < 0.6
+        assert field.crew.bodies[1].center.x.abs() > 3.9
+    }
+}
+
+test "the button that only jumps lets go too" {
+    let field = Field.new(4.0)
+    field.hold(HOLD, HOLD, 0.1)
+    field.hold(HOLD, LOAD, 1.0)
+    let hop = engine.input.Intent { brace_held: true, jump_held: true, only_jumps: true }
+    assert field.step(HOLD, hop) == .Launched(1)
+    field.hold(HOLD, FREE, 0.5)
+    assert field.crew.bodies[1].center.x < 0.0
+}
+
+test "a flight can be mended a little and not turned round" {
+    let ends: [f32; 2] = [0.0; 2]
+    for n in 0..2u64 {
+        let field = Field.new(4.0)
+        field.hold(HOLD, HOLD, 0.1)
+        field.hold(LOAD, HOLD, 2.0)
+        let run = if n == 0 { math.Vec2.new(0.0, 1.0) } else { math.Vec2.new(-1.0, 0.0) }
+        for _ in 0..400u64 { if field.step(engine.input.Intent { run }, HOLD) == .Landed(0) { break } }
+        ends[n] = if n == 0 { field.crew.bodies[0].center.z } else { field.crew.bodies[0].center.x }
+    }
+    assert ends[0] > 2.5 && ends[0] < 6.0
+    assert ends[1] > 9.0
+}
+
+test "an unloaded rope lets both step away as always" {
+    let field = Field.new(5.0)
+    field.hold(HOLD, HOLD, 1.0)
+    assert field.step(FREE, HOLD) == .Nothing
+    field.hold(FREE, FREE, 0.5)
+    assert field.sling.launches == 0 && field.crew.bodies[0].grounded
+}
+
+test "nobody hangs in the air for ever when both let go at once" {
+    let field = Field.new(4.0)
+    field.hold(HOLD, HOLD, 0.1)
+    field.hold(LOAD, LOAD, 1.0)
+    field.step(FREE, FREE)
+    field.hold(FREE, FREE, 3.0)
+    assert field.sling.flight.is_none()
+    assert field.crew.bodies[0].grounded && field.crew.bodies[1].grounded
+    assert field.crew.grips[0] == .Firm && field.crew.grips[1] == .Firm
+}
