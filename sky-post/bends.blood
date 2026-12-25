@@ -410,10 +410,7 @@ pub fn cleared(move points: Vec<math.Vec3>, solids: [math.Aabb]) -> Vec<math.Vec
         let point = points[n]
         let tied = n == 0 || n + 1 == points.len()
         if !tied {
-            for solid in boxes {
-                let box = grown(solid, SKIN)
-                if box.contains(point) { point = outside(point, box) }
-            }
+            point = cleared_sample(point, boxes)
         }
         if n > 0 {
             let last = out[out.len() - 1]
@@ -446,18 +443,27 @@ priv fn clear_tip(from: math.Vec3, to: math.Vec3, boxes: [math.Aabb]) -> Option<
         for axis in 0..3u64 {
             for side in 0..4u64 {
                 let edge = Edge { solid: s, axis, first_high: side % 2 == 1, second_high: side >= 2 }
-                let point = edge.at(edge.ideal(from, to, box), box)
-                let cost = from.distance(point) + point.distance(to)
-                if cost >= shortest { continue }
-                let blocked = for other in boxes {
-                    let touched = grown(other, TOUCH)
-                    if engine.physics.crosses(from, point, touched) || engine.physics.crosses(point, to, touched) {
-                        break true
+                // A taller neighbour can cover the ideal approach. Try a turn
+                // square to either sample before going over the taller step.
+                let ideal = edge.ideal(from, to, box)
+                for along in [ideal, lane(from, axis), lane(to, axis)] {
+                    let point = edge.at(along, box)
+                    let cost = from.distance(point) + point.distance(to)
+                    if cost >= shortest {
+                        if along == ideal { break }
+                        continue
                     }
-                } else { false }
-                if !blocked {
-                    shortest = cost
-                    best = .Some(point)
+                    let blocked = for other in boxes {
+                        let touched = grown(other, TOUCH)
+                        if engine.physics.crosses(from, point, touched) || engine.physics.crosses(point, to, touched) {
+                            break true
+                        }
+                    } else { false }
+                    if !blocked {
+                        shortest = cost
+                        best = .Some(point)
+                        if along == ideal { break }
+                    }
                 }
             }
         }
@@ -465,21 +471,53 @@ priv fn clear_tip(from: math.Vec3, to: math.Vec3, boxes: [math.Aabb]) -> Option<
     best
 }
 
-priv fn outside(point: math.Vec3, box: math.Aabb) -> math.Vec3 {
-    let nearest = box.max.y - point.y
-    let best = math.Vec3 { y: box.max.y, ..point }
-    for candidate in [
-        math.Vec3 { y: box.min.y, ..point }, math.Vec3 { x: box.min.x, ..point },
-        math.Vec3 { x: box.max.x, ..point }, math.Vec3 { z: box.min.z, ..point },
-        math.Vec3 { z: box.max.z, ..point },
-    ] {
-        let distance = candidate.distance(point)
-        if distance < nearest {
+/// At a stair seam the two side faces are buried inside one another. A
+/// projection onto each in turn can bury the sample back in the first step.
+/// Keep the usual short diagonal correction at inside corners, but if that
+/// fails, choose the closest exposed face of the joined steps.
+priv fn cleared_sample(point: math.Vec3, boxes: [math.Aabb]) -> math.Vec3 {
+    let best = point
+    let adjusted = false
+    for solid in boxes {
+        let box = grown(solid, SKIN)
+        if !box.contains(best) { continue }
+        adjusted = true
+        let from = best
+        let nearest = std.f32.INFINITY
+        for candidate in faces(from, box) {
+            let distance = candidate.sub(from).length_sq()
+            if distance < nearest {
+                best = candidate
+                nearest = distance
+            }
+        }
+    }
+    if !adjusted || boxes.len() < 2 || !buried(best, boxes) { return best }
+    let nearest = std.f32.INFINITY
+    for solid in boxes {
+        for candidate in faces(point, grown(solid, SKIN)) {
+            let distance = candidate.sub(point).length_sq()
+            if distance >= nearest || buried(candidate, boxes) { continue }
             best = candidate
             nearest = distance
         }
     }
     best
+}
+
+priv fn buried(point: math.Vec3, boxes: [math.Aabb]) -> bool {
+    for solid in boxes {
+        if grown(solid, TOUCH).contains(point) { return true }
+    }
+    false
+}
+
+priv fn faces(point: math.Vec3, box: math.Aabb) -> [math.Vec3; 6] {
+    [
+        math.Vec3 { y: box.max.y, ..point }, math.Vec3 { y: box.min.y, ..point },
+        math.Vec3 { x: box.min.x, ..point }, math.Vec3 { x: box.max.x, ..point },
+        math.Vec3 { z: box.min.z, ..point }, math.Vec3 { z: box.max.z, ..point },
+    ]
 }
 
 priv fn lane(v: math.Vec3, axis: u64) -> f32 {
