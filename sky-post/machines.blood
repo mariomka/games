@@ -1,0 +1,193 @@
+/// What the route's machines remember: the pulleys, the lamps of the hollow and the small things
+/// along the way. Pure: `world` feeds it the carriers and gets back what is solid.
+namespace sky_post.machines
+
+/// A basket takes this long from level to the end of its rope.
+const HAUL_SECONDS: f32 = 1.9
+/// How long the rope glows after it leaves a lit lamp.
+pub const GLOW_SECONDS: f32 = 14.0
+pub const LEAF_SECONDS: f32 = 0.7
+const BELL_SECONDS: f32 = 1.2
+/// Birds take off when someone comes this near, and come back once everybody has been gone a while.
+const FRIGHT: f32 = 2.6
+const CALM_SECONDS: f32 = 14.0
+const PIPE_REACH: f32 = 0.6
+const BENCH_REACH: f32 = 1.5
+/// Sitting still together this long counts as a rest.
+const REST_SECONDS: f32 = 1.2
+/// Far enough down that nothing can touch a leaf that is still shut.
+const GONE_DEPTH: f32 = 400.0
+const HALF_HEIGHT: f32 = 0.85
+
+pub struct Machines {
+    /// For each pulley, 1 when the left basket is all the way down and -1 when the right one is.
+    pub tilts: [f32; 2]
+    pub lit: [bool; 7]
+    /// How long each lamp has burnt.
+    pub burning: [f32; 7]
+    /// How much light is left in the rope, 0 to 1.
+    pub glow: f32
+    /// How far each leaf has opened, 0 to 1.
+    pub open: Vec<f32>
+    /// Seconds since each bell was struck, or long ago.
+    pub rung: [f32; 7]
+    /// Seconds since each flock flew off, or negative while it pecks about.
+    pub flown: [f32; 8]
+    /// Seconds since each pipe fired.
+    pub puffed: [f32; 3]
+    /// The bench both sit at, and for how long.
+    pub bench: Option<u64>
+    pub rested: f32
+}
+
+pub fn Machines.new() -> Machines {
+    let machines = Machines {
+        tilts: [0.0, 0.0],
+        lit: [false; 7],
+        burning: [0.0; 7],
+        glow: 0.0,
+        open: Vec.filled<f32>(sky_post.level.leaves().len(), 0.0),
+        rung: [100.0; 7],
+        flown: [-1.0; 8],
+        puffed: [100.0; 3],
+        bench: .None,
+        rested: 0.0,
+    }
+    for n in 0..machines.lit.len() { machines.lit[n] = sky_post.level.LAMPS[n].is_source }
+    machines
+}
+
+/// Where paddles and baskets are, in the order `world` keeps them.
+pub fn Machines.moving(machines: Machines, seconds: f32) -> Vec<math.Aabb> {
+    let out: Vec<math.Aabb> = []
+    for wheel in sky_post.level.WHEELS {
+        for n in 0..sky_post.level.PADDLES { out.push(wheel.paddle(n, seconds)) }
+    }
+    for p in 0..machines.tilts.len() {
+        for basket in sky_post.level.PULLEYS[p].at(machines.tilts[p]) { out.push(basket) }
+    }
+    out
+}
+
+/// A shut leaf is out of everyone's way.
+pub fn Machines.leaf(machines: Machines, n: u64, leaf: sky_post.level.Leaf) -> math.Aabb {
+    if machines.open[n] == 1.0 { return leaf.solid }
+    sky_post.level.moved(leaf.solid, math.Vec3.new(0.0, -GONE_DEPTH, 0.0))
+}
+
+/// The baskets move only with someone in each. Bracing makes a carrier heavier. Otherwise they come
+/// back level, so nobody is left at the bottom. `riding[p][side]` counts who stands where.
+pub fn Machines.haul(mut machines: Machines, riding: [[bool; 2]; 2], heavy: [[bool; 2]; 2], dt: f32) {
+    let change = dt / HAUL_SECONDS
+    for p in 0..machines.tilts.len() {
+        let is_manned = riding[p][0] && riding[p][1]
+        let is_even = heavy[p][0] == heavy[p][1]
+        if is_manned && is_even { continue }
+        let goal: f32 = if !is_manned { 0.0 } else if heavy[p][0] { 1.0 } else { -1.0 }
+        machines.tilts[p] = nearer(machines.tilts[p], goal, change)
+    }
+}
+
+/// Light goes from lit lamps into the rope and from the rope into dark lamps.
+pub fn Machines.shine(mut machines: Machines, crew: sky_post.crew.Crew, dt: f32, mut moments: Vec<sky_post.crew.Moment>) {
+    let was_dark = machines.glow == 0.0
+    machines.glow = (machines.glow - dt / GLOW_SECONDS).max(0.0)
+    for n in 0..machines.lit.len() {
+        if machines.lit[n] { machines.burning[n] += dt }
+        let lamp = sky_post.level.LAMPS[n]
+        let is_near = crew.bodies[0].center.distance(lamp.flame) < lamp.reach || crew.bodies[1].center.distance(lamp.flame) < lamp.reach
+        if !is_near { continue }
+        if machines.lit[n] {
+            machines.glow = 1.0
+            if was_dark { moments.push(.Charged) }
+        } else if machines.glow > 0.0 {
+            machines.lit[n] = true
+            moments.push(.Kindled(n))
+        }
+    }
+    let leaves = sky_post.level.leaves()
+    for n in 0..leaves.len() {
+        if !machines.lit[leaves[n].lamp] || machines.open[n] == 1.0 { continue }
+        let grown = (machines.open[n] + dt / LEAF_SECONDS).min(1.0)
+        // The last bit waits for anyone who hangs in its place.
+        let is_blocked = grown == 1.0 && !sky_post.crew.is_free(crew.bodies[0].center, [leaves[n].solid]) || grown == 1.0 && !sky_post.crew.is_free(crew.bodies[1].center, [leaves[n].solid])
+        if !is_blocked { machines.open[n] = grown }
+    }
+}
+
+/// Bells, birds, benches and pipes. None of them is ever needed.
+pub fn Machines.amuse(mut machines: Machines, mut crew: sky_post.crew.Crew, dt: f32, mut moments: Vec<sky_post.crew.Moment>) {
+    for n in 0..machines.rung.len() {
+        machines.rung[n] += dt
+        let is_struck = is_anyone_near(crew, sky_post.level.BELLS[n], sky_post.level.BELL_REACH) && machines.rung[n] > BELL_SECONDS
+        if is_struck {
+            machines.rung[n] = 0.0
+            moments.push(.Rang(n))
+        }
+    }
+    for n in 0..machines.flown.len() {
+        let is_away = machines.flown[n] >= 0.0
+        if is_away {
+            machines.flown[n] += dt
+            let is_calm = machines.flown[n] > CALM_SECONDS && !is_anyone_near(crew, sky_post.level.FLOCKS[n], FRIGHT * 4.0)
+            if is_calm { machines.flown[n] = -1.0 }
+        } else if is_anyone_near(crew, sky_post.level.FLOCKS[n], FRIGHT) {
+            machines.flown[n] = 0.0
+            moments.push(.Startled(n))
+        }
+    }
+    for n in 0..machines.puffed.len() {
+        machines.puffed[n] += dt
+        for i in 0..2u64 {
+            if !crew.bodies[i].grounded || !is_in_mouth(crew.bodies[i].center, sky_post.level.PIPES[n]) { continue }
+            crew.bodies[i].velocity = math.Vec3.new(0.0, sky_post.level.PIPE_SPEED, 0.0)
+            crew.bodies[i].grounded = false
+            machines.puffed[n] = 0.0
+            moments.push(.Posted(n))
+        }
+    }
+    let bench: Option<u64> = .None
+    for n in 0..sky_post.level.BENCHES.len() {
+        if is_resting(crew.bodies[0], sky_post.level.BENCHES[n]) && is_resting(crew.bodies[1], sky_post.level.BENCHES[n]) { bench = .Some(n) }
+    }
+    if bench != machines.bench || bench.is_none() { machines.rested = 0.0 }
+    machines.bench = bench
+    if bench is .Some(n) {
+        let was_resting = machines.rested >= REST_SECONDS
+        machines.rested += dt
+        if !was_resting && machines.rested >= REST_SECONDS { moments.push(.Rested(n)) }
+    }
+}
+
+/// The bench both have settled on.
+pub fn Machines.resting(machines: Machines) -> Option<u64> { if machines.rested >= REST_SECONDS { machines.bench } else { .None } }
+
+/// How brightly the hollow shines, 0 with only its first lamps lit and 1 with all of them.
+pub fn Machines.brightness(machines: Machines) -> f32 {
+    let bright: f32 = 0.0
+    let dark: f32 = 0.0
+    for n in 0..machines.lit.len() {
+        if sky_post.level.LAMPS[n].is_source { continue }
+        dark += 1.0
+        bright += machines.burning[n].min(1.0)
+    }
+    bright / dark
+}
+
+priv fn is_resting(body: engine.physics.Body, bench: math.Vec3) -> bool {
+    let is_beside = body.center.sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0)).distance(bench) < BENCH_REACH
+    is_beside && body.grounded && body.velocity.length() < 0.5
+}
+
+priv fn is_in_mouth(center: math.Vec3, mouth: math.Vec3) -> bool {
+    let off = center.sub(mouth)
+    math.Vec2.new(off.x, off.z).length() < PIPE_REACH && (off.y - HALF_HEIGHT).abs() < 0.15
+}
+
+priv fn is_anyone_near(crew: sky_post.crew.Crew, place: math.Vec3, reach: f32) -> bool {
+    crew.bodies[0].center.distance(place) < reach || crew.bodies[1].center.distance(place) < reach
+}
+
+priv fn nearer(value: f32, goal: f32, change: f32) -> f32 {
+    if value < goal { (value + change).min(goal) } else { (value - change).max(goal) }
+}
