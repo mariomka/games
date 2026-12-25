@@ -14,7 +14,9 @@ const TOGETHER: f32 = 10.0
 const COMPANION_FORESIGHT: f32 = 1.5
 const BOT_FORESIGHT: f32 = 1.9
 /// Alone, someone who waits at the end of a cable is thinking. After this the companion jumps.
-const LEAP_PATIENCE: f32 = 3.0
+const LEAP_PATIENCE: f32 = 6.0
+/// After this many bumps against the same chimney the companion does both halves.
+const MISSES_TO_HELP: u64 = 2
 
 /// The houses under the roofs go on down to where nobody can see.
 const ROOF_DEEP: f32 = 13.0
@@ -66,6 +68,8 @@ const LIFT_ACCEL: f32 = 80.0
 const END: math.Vec3 = math.Vec3 { x: 420.0, y: -4.2, z: -0.6 }
 const LETTER: math.Vec3 = math.Vec3 { x: 210.0, y: 12.4, z: 0.0 }
 const STAMP: math.Vec3 = math.Vec3 { x: 188.8, y: 6.9, z: 0.0 }
+/// High on Pía's side, just before a chimney that wants Olmo up: take it, or be ready in time.
+const DARING_STAMP: math.Vec3 = math.Vec3 { x: 240.4, y: 10.3, z: 0.66 }
 
 /// What this map remembers in `World.roofs`.
 pub struct State {
@@ -123,7 +127,7 @@ pub fn route() -> sky_post.maps.Route {
         checkpoints: [checkpoint(0.0, 12.0), checkpoint(46.5, 9.0), checkpoint(55.2, 9.0), checkpoint(112.0, 4.5), checkpoint(174.5, 0.0), checkpoint(193.0, 4.6), checkpoint(206.2, 11.0), checkpoint(270.0, 5.0), checkpoint(322.5, 1.0), checkpoint(367.5, -2.1), checkpoint(406.0, -4.2)],
         borders: [-100.0],
         letters: [LETTER],
-        stamps: [STAMP],
+        stamps: [STAMP, DARING_STAMP],
         gusts: [],
         fall_depth: 10.0,
         finish: sky_post.maps.Finish { place: END.add(v(0.0, 0.85, 0.0)), reach: 3.6, needs_letter: true },
@@ -156,9 +160,10 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
     world.roofs.ride = .Some(ride)
     match news {
         .Nothing => ()
-        .Bumped(i) => {
+        .Bumped(n) => {
             world.roofs.bumps += 1
-            world.tell(.Bumped(i))
+            world.roofs.obstacles[n].misses += 1
+            world.tell(.Bumped(world.roofs.obstacles[n].lane))
         }
         .Leapt => world.tell(.Unhooked)
         .Caught => world.tell(.Hooked)
@@ -270,7 +275,7 @@ pub enum Hint { Throw, Balance, Leap, Awning, Smoke }
 pub fn Hint.text(hint: Hint, jump: str, brace: str) -> str {
     match hint {
         .Throw => "Saltad  $jump  hacia el cable y la cuerda se engancha sola"
-        .Balance => "El que se planta  $brace  baja y el otro sube. Con  $jump  trepáis"
+        .Balance => "Que suba el del color de la chimenea: trepa  $jump  y el otro se planta  $brace"
         .Leap => "Se acabó el cable. ¡Saltad  $jump  al siguiente!"
         .Awning => "Ese toldo tiene muelle. ¡De cabeza!"
         .Smoke => "Poneos en la rejilla y esperad a que suelte humo"
@@ -280,7 +285,7 @@ pub fn Hint.text(hint: Hint, jump: str, brace: str) -> str {
 pub fn Hint.solo_text(hint: Hint, jump: str, brace: str, other: str) -> str {
     match hint {
         .Throw => "Salta  $jump  hacia el cable. $other se engancha contigo"
-        .Balance => "Plántate  $brace  y bajas mientras $other sube. Con  $jump  trepas tú"
+        .Balance => "Trepa  $jump  en las chimeneas de tu color. $other se encarga de las suyas"
         .Leap => "Se acabó el cable. ¡Salta  $jump  al siguiente!"
         .Awning => "Ese toldo tiene muelle. ¡De cabeza!"
         .Smoke => "Ponte en la rejilla y espera a que suelte humo"
@@ -343,8 +348,11 @@ pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.i
     for i in 0..2u64 {
         if world.roofs.ride is .Some(ride) {
             out[i] = rider(world, ride, i, BOT_FORESIGHT)
+            // Showing off is for two.
+            let goes_for_stamp = !world.stamps[1] && bot.seat.is_none() && ride.cable == 4 && world.crew.bodies[0].center.x > 236.0 && world.crew.bodies[0].center.x < DARING_STAMP.x
+            if goes_for_stamp { out[i] = sky_post.cable.pressed_for(i, -1.0) }
             // A moment to look before the leap.
-            if ride.waiting > 0.3 { out[i] = engine.input.Intent { jump_held: i == 0 } }
+            if ride.waiting > 0.3 { out[i] = engine.input.Intent { jump_held: i == (bot.seat ?? 0) } }
         } else if soaring(world, i) is .Some(intent) { out[i] = intent }
     }
     out
@@ -353,7 +361,17 @@ pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.i
 pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
     let .Some(ride) = world.roofs.ride else { return soaring(world, seat) }
     if ride.waiting > LEAP_PATIENCE { return .Some(engine.input.Intent { jump_held: true }) }
-    .Some(rider(world, ride, seat, COMPANION_FORESIGHT))
+    .Some(shared(world, ride, seat, human))
+}
+
+/// The companion climbs over the chimneys of its own colour. On those of the person it waits for them to
+/// climb, or to find out that they should have, and then plants to lift them further.
+priv fn shared(world: sky_post.world.World, ride: sky_post.cable.Ride, seat: u64, human: engine.input.Intent) -> engine.input.Intent {
+    let .Some(obstacle) = ride.ahead(CABLES, world.roofs.obstacles, COMPANION_FORESIGHT) else { return engine.input.Intent {} }
+    let is_mine = obstacle.lane == seat
+    // Both climbing would let go of the rope.
+    if is_mine { return engine.input.Intent { jump_held: !human.jump_held } }
+    engine.input.Intent { brace_held: human.jump_held || obstacle.misses >= MISSES_TO_HELP }
 }
 
 pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
