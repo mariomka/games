@@ -1,0 +1,339 @@
+/// Two carriers hang from one rope thrown over a cable, one on each side, and slide down it as each
+/// other's counterweight. Whoever plants goes down and lifts the other. Whoever climbs goes up and
+/// lowers the other. Pure: `roofs` feeds it what they press and puts the carriers where it says.
+namespace sky_post.cable
+
+/// Rope from the cable to each waist when they balance, and how far one can drop below that.
+const HANG: f32 = 2.40
+const TRAVEL: f32 = 1.35
+/// Pía hangs at the front and a little ahead, Olmo at the back, so nobody hides anybody.
+const LANES: [f32; 2] = [0.66, -0.66]
+const AHEAD: [f32; 2] = [0.36, -0.36]
+const FEET: f32 = 0.85
+const RADIUS: f32 = 0.40
+
+/// How much of the travel one carrier's weight gets, alone against a partner who does nothing.
+const ALONE: f32 = 0.78
+/// How quickly the balance answers, for one and for both together, per second.
+const ANSWER: f32 = 5.2
+const ANSWER_BOTH: f32 = 7.5
+
+/// Metres per second along the cable, what leaning forward or back changes, and both planting.
+const CRUISE: f32 = 5.0
+const LEAN: f32 = 1.3
+const HEAVY: f32 = 1.6
+const PICK_UP: f32 = 4.5
+
+/// Reaching the cable: this far below it with the waist, and this far to each side.
+const REACH_DOWN: f32 = 3.0
+const REACH_SIDE: f32 = 4.2
+/// Nobody catches this close to the end, where they would only get off again.
+const TOO_LATE: f32 = 5.0
+const BOARD_SECONDS: f32 = 0.40
+/// How quickly someone is drawn into their place under the cable, per second.
+const DRAW_IN: f32 = 9.0
+/// The balance has no room this close to either end, where a roof may be, and all of it this much further on.
+const OVERHANG: f32 = 3.0
+const APPROACH: f32 = 4.0
+
+/// Feet this far below the top of something still skate over it, up a ramp this long.
+const SKATE: f32 = 0.38
+const RAMP: f32 = 0.75
+/// How fast it takes them up, in metres per second.
+const SKATE_SPEED: f32 = 7.0
+const RECOIL: f32 = 2.3
+/// Each bump helps the balance the right way this much, so nobody can stay stuck behind one.
+const HELP: f32 = 0.34
+const HELP_SECONDS: f32 = 2.6
+
+/// Both holding jump this long let go.
+const LET_GO_SECONDS: f32 = 0.7
+const LEAP_SECONDS: f32 = 0.85
+const LEAP_HEIGHT: f32 = 1.5
+/// Where on the next cable a leap ends.
+const LANDS_AT: f32 = 1.0
+/// Room for the balance in the air.
+const AIR_ROOM: f32 = 0.35
+
+@derive(Copy)
+pub struct Cable {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    pub sag: f32 = 0.5
+    /// Whether it ends in the air, where they leap on to the next one in the list.
+    pub leads_on: bool = false
+}
+
+/// Something that stands in the way of one of them, who must be up to pass.
+@derive(Copy)
+pub struct Obstacle {
+    pub from: f32
+    pub to: f32
+    /// The carrier in its way.
+    pub lane: u64
+    pub top: f32
+}
+
+@derive(Copy)
+struct Flight { from: math.Vec3, to: math.Vec3, seconds: f32 = 0.0 }
+
+/// What has just happened, for sounds and for whoever puts the carriers down.
+@derive(Copy, Eq)
+pub enum News {
+    Nothing
+    Bumped(u64)
+    Leapt
+    Caught
+    /// The cable is over and they stand above a roof.
+    Arrived
+    LetGo
+}
+
+@derive(Copy)
+pub struct Ride {
+    pub cable: u64
+    /// Metres along it, and how fast that grows.
+    pub at: f32
+    pub speed: f32 = 0.0
+    /// The balance: 1 with Pía all the way down, -1 with Olmo.
+    pub tip: f32 = 0.0
+    tip_speed: f32 = 0.0
+    /// What is left of the way from where each was caught to their place under the cable.
+    off: [math.Vec3; 2]
+    off_speed: [math.Vec3; 2]
+    /// How far they swing behind, in radians.
+    sway: f32 = 0.0
+    sway_speed: f32 = 0.0
+    pub aboard: f32 = 0.0
+    help: f32 = 0.0
+    /// Time since the last bump.
+    pub since_bump: f32 = 100.0
+    letting_go: f32 = 0.0
+    flight: Option<Flight> = .None
+    /// How long they have waited at an end that leads on.
+    pub waiting: f32 = 0.0
+}
+
+pub fn Cable.length(cable: Cable) -> f32 { cable.from.distance(cable.to) }
+
+/// The point `at` metres along it.
+pub fn Cable.point(cable: Cable, at: f32) -> math.Vec3 {
+    let t = (at / cable.length()).clamp(0.0, 1.0)
+    cable.from.lerp(cable.to, t).sub(math.Vec3.Y.scale(cable.sag * 4.0 * t * (1.0 - t)))
+}
+
+/// How far along someone at `x` is.
+pub fn Cable.along(cable: Cable, x: f32) -> f32 {
+    ((x - cable.from.x) / (cable.to.x - cable.from.x)).clamp(0.0, 1.0) * cable.length()
+}
+
+/// Whether someone in the air here gets the rope over it. Generous: a jump anywhere near will do.
+pub fn Cable.catches(cable: Cable, center: math.Vec3) -> bool {
+    let is_along = center.x > cable.from.x - 0.8 && center.x < cable.to.x
+    let at = cable.along(center.x)
+    if !is_along || at > cable.length() - TOO_LATE { return false }
+    let above = cable.point(at)
+    let below = above.y - center.y
+    below > -0.5 && below < REACH_DOWN && (center.z - above.z).abs() < REACH_SIDE
+}
+
+/// Takes both along, from wherever each of them is.
+pub fn Ride.new(cables: [Cable], cable: u64, bodies: [engine.physics.Body; 2], catcher: u64) -> Ride {
+    let at = cables[cable].along(bodies[catcher].center.x).max(0.4)
+    let ride = Ride { cable, at, off: [math.Vec3.ZERO; 2], off_speed: [math.Vec3.ZERO; 2] }
+    let places = ride.places(cables)
+    for i in 0..2u64 {
+        ride.off[i] = bodies[i].center.sub(places[i])
+        ride.off_speed[i] = bodies[i].velocity
+    }
+    ride
+}
+
+pub fn Ride.is_flying(ride: Ride) -> bool { ride.flight.is_some() }
+
+/// Where the rope hangs from: a point on the cable, or in the air during a leap.
+pub fn Ride.hook(ride: Ride, cables: [Cable]) -> math.Vec3 {
+    if ride.flight is .Some(flight) {
+        let t = (flight.seconds / LEAP_SECONDS).min(1.0)
+        return flight.from.lerp(flight.to, t).add(math.Vec3.Y.scale(LEAP_HEIGHT * 4.0 * t * (1.0 - t)))
+    }
+    cables[ride.cable].point(ride.at)
+}
+
+/// Where the rope is drawn over the cable. It flies up there from between them.
+pub fn Ride.loop_point(ride: Ride, cables: [Cable], centers: [math.Vec3; 2]) -> math.Vec3 {
+    let hook = ride.hook(cables)
+    let t = (ride.aboard / BOARD_SECONDS).min(1.0)
+    let hands = centers[0].lerp(centers[1], 0.5).add(math.Vec3.Y.scale(0.9))
+    hands.lerp(hook, t * (2.0 - t))
+}
+
+/// How much room the balance has this far from an end that has a roof.
+priv fn opening(near: f32) -> f32 {
+    let t = ((near - OVERHANG) / APPROACH).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much room the balance has here, from 0 at the ends to 1.
+priv fn Ride.room(ride: Ride, cables: [Cable]) -> f32 {
+    if ride.flight is .Some(flight) { return AIR_ROOM + (opening(LANDS_AT) - AIR_ROOM) * (flight.seconds / LEAP_SECONDS).min(1.0) }
+    let cable = cables[ride.cable]
+    let room = opening(ride.at.min(cable.length() - ride.at))
+    // Over open air an end needs no such care.
+    if cable.leads_on && ride.at > cable.length() * 0.5 { room.max(AIR_ROOM) } else { room }
+}
+
+/// Where both waists belong.
+priv fn Ride.places(ride: Ride, cables: [Cable]) -> [math.Vec3; 2] {
+    let hook = ride.hook(cables)
+    let share = ride.tip * ride.room(cables)
+    let out: [math.Vec3; 2] = [hook; 2]
+    for i in 0..2u64 {
+        let down = HANG + TRAVEL * share * (if i == 0 { 1.0 } else { -1.0 })
+        out[i] = hook.add(math.Vec3.new(AHEAD[i] - ride.sway.sin() * down, -ride.sway.cos() * down, LANES[i]))
+    }
+    out
+}
+
+pub fn Ride.centers(ride: Ride, cables: [Cable]) -> [math.Vec3; 2] {
+    let places = ride.places(cables)
+    [places[0].add(ride.off[0]), places[1].add(ride.off[1])]
+}
+
+/// Which way each carrier's weight goes: 1 down, -1 up.
+priv fn weight(intent: engine.input.Intent) -> f32 {
+    if intent.brace_held { 1.0 } else if intent.jump_held { -1.0 } else { 0.0 }
+}
+
+/// One step. `pressed` says who has just pressed jump.
+pub fn Ride.step(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], intents: [engine.input.Intent; 2], pressed: [bool; 2], dt: f32) -> News {
+    ride.aboard += dt
+    ride.since_bump += dt
+    for i in 0..2u64 {
+        // The exact step of a critically damped spring: never past the goal, at any speed.
+        let push = ride.off_speed[i].add(ride.off[i].scale(DRAW_IN))
+        let fade = (-DRAW_IN * dt).exp()
+        ride.off[i] = ride.off[i].add(push.scale(dt)).scale(fade)
+        ride.off_speed[i] = ride.off_speed[i].sub(push.scale(DRAW_IN * dt)).scale(fade)
+    }
+    ride.balance(intents, dt)
+    if ride.flight is .Some(old) { return ride.fly(cables, old, dt) }
+    let cable = cables[ride.cable]
+    let length = cable.length()
+
+    let is_settled = ride.aboard > BOARD_SECONDS
+    let lean = (intents[0].run.x + intents[1].run.x).clamp(-1.0, 1.0) * LEAN
+    let is_heavy = intents[0].brace_held && intents[1].brace_held
+    let wanted = if is_settled { CRUISE + lean + (if is_heavy { HEAVY } else { 0.0 }) } else { 0.0 }
+    let left = length - ride.at
+    // It runs out gently where the next cable is a leap away.
+    let goal = if cable.leads_on { wanted.min((left * 3.2).max(0.0)) } else { wanted }
+    let before = ride.speed
+    ride.speed += (goal - ride.speed).clamp(-14.0 * dt, PICK_UP * dt)
+    ride.at = (ride.at + ride.speed * dt).max(0.0)
+    let news = ride.meet(cables, obstacles, dt)
+    ride.swing((ride.speed - before) / dt, dt)
+
+    let both_climb = intents[0].jump_held && intents[1].jump_held && !intents[0].brace_held && !intents[1].brace_held
+    ride.letting_go = if both_climb && is_settled { ride.letting_go + dt } else { 0.0 }
+    let is_at_end = left < 0.35
+    if cable.leads_on && is_at_end {
+        ride.waiting += dt
+        ride.letting_go = 0.0
+        if pressed[0] || pressed[1] {
+            ride.flight = .Some(Flight { from: cable.point(ride.at), to: cables[ride.cable + 1].point(LANDS_AT) })
+            return .Leapt
+        }
+    }
+    if ride.letting_go > LET_GO_SECONDS { return .LetGo }
+    if !cable.leads_on && ride.at >= length { return .Arrived }
+    news
+}
+
+priv fn Ride.balance(mut ride: Ride, intents: [engine.input.Intent; 2], dt: f32) {
+    let pull = weight(intents[0]) - weight(intents[1])
+    let is_joint = pull.abs() > 1.5
+    if ride.since_bump > HELP_SECONDS { ride.help *= (-3.0 * dt).exp() }
+    let goal = (pull * ALONE + ride.help).clamp(-1.0, 1.0)
+    let rate = if is_joint { ANSWER_BOTH } else { ANSWER }
+    let off = ride.tip - goal
+    let push = (ride.tip_speed + rate * off) * dt
+    let fade = (-rate * dt).exp()
+    ride.tip_speed = (ride.tip_speed - rate * push) * fade
+    ride.tip = goal + (off + push) * fade
+}
+
+priv fn Ride.swing(mut ride: Ride, gain: f32, dt: f32) {
+    let pull = gain.clamp(-60.0, 60.0) * 0.38 - ride.sway * 14.0
+    ride.sway_speed = (ride.sway_speed + pull * dt) / (1.0 + 2.6 * dt)
+    ride.sway = (ride.sway + ride.sway_speed * dt).clamp(-0.6, 0.6)
+}
+
+/// How high feet at `x` must be to pass, on the ramp in front of it or on top.
+priv fn Obstacle.floor(obstacle: Obstacle, x: f32) -> Option<f32> {
+    let front = x + RADIUS
+    let is_near = front > obstacle.from - RAMP && x - RADIUS < obstacle.to
+    if !is_near { return .None }
+    let climbed = ((front - obstacle.from + RAMP) / RAMP).clamp(0.0, 1.0)
+    .Some(obstacle.top - SKATE * (1.0 - climbed))
+}
+
+/// Skates over what is only just too high, and bounces softly off the rest.
+priv fn Ride.meet(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], dt: f32) -> News {
+    let room = ride.room(cables).max(0.05)
+    for obstacle in obstacles {
+        let i = obstacle.lane
+        let place = ride.places(cables)[i]
+        let .Some(floor) = obstacle.floor(place.x) else { continue }
+        let short = floor - (place.y - FEET)
+        if short <= 0.0 { continue }
+        let up: f32 = if i == 0 { -1.0 } else { 1.0 }
+        if short < SKATE {
+            ride.tip += up * short.min(SKATE_SPEED * dt) / (TRAVEL * room)
+            if ride.tip_speed * up < 0.0 { ride.tip_speed = 0.0 }
+            continue
+        }
+        if ride.speed <= 0.0 { continue }
+        ride.speed = -RECOIL
+        ride.at = (ride.at - RECOIL * dt).max(0.0)
+        ride.help += up * HELP
+        ride.since_bump = 0.0
+        return .Bumped(i)
+    }
+    .Nothing
+}
+
+priv fn Ride.fly(mut ride: Ride, cables: [Cable], old: Flight, dt: f32) -> News {
+    let flight = Flight { seconds: old.seconds + dt, ..old }
+    ride.swing(0.0, dt)
+    if flight.seconds < LEAP_SECONDS {
+        ride.flight = .Some(flight)
+        return .Nothing
+    }
+    ride.flight = .None
+    ride.cable += 1
+    ride.at = LANDS_AT
+    ride.speed = 3.0
+    ride.waiting = 0.0
+    .Caught
+}
+
+/// Which way the balance should go for what comes next, 1 or -1, once it is this many seconds away.
+/// 0 when nothing does.
+pub fn Ride.wanted(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f32) -> f32 {
+    if ride.is_flying() { return 0.0 }
+    let hook = ride.hook(cables).x
+    for obstacle in obstacles {
+        let x = hook + AHEAD[obstacle.lane]
+        let is_ahead = x - RADIUS < obstacle.to && obstacle.from - x < seconds * CRUISE
+        if is_ahead { return if obstacle.lane == 0 { -1.0 } else { 1.0 } }
+    }
+    0.0
+}
+
+/// What the carrier in `seat` presses to send the balance that way.
+pub fn pressed_for(seat: u64, way: f32) -> engine.input.Intent {
+    if way == 0.0 { return engine.input.Intent {} }
+    let goes_down = (way > 0.0) == (seat == 0)
+    engine.input.Intent { brace_held: goes_down, jump_held: !goes_down }
+}

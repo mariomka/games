@@ -1,0 +1,153 @@
+/// Scripted people on the cables of the city of roofs, from careful to hopeless, two of them or one
+/// next to the companion. `just sweep` prints how each does.
+namespace sky_post.ride_sweep
+
+const DT: f32 = sky_post.world.DT
+
+@derive(Copy, Eq)
+pub enum Manner {
+    Normal
+    /// Sees everything late.
+    Slow
+    /// Often takes the wrong key, and stops on the way for no reason.
+    Clumsy
+    /// Hits any key at any time.
+    Mashing
+    /// Touches nothing while on a cable.
+    Idle
+}
+
+pub const MANNERS: [Manner; 5] = [.Normal, .Slow, .Clumsy, .Mashing, .Idle]
+
+@derive(Copy)
+struct Hands {
+    seat: u64
+    manner: Manner
+    seed: u64
+    ticks: u64 = 0
+    chosen: engine.input.Intent = engine.input.Intent {}
+    left: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Outcome {
+    pub seconds: f32 = 0.0
+    pub falls: u64 = 0
+    pub bumps: u64 = 0
+    pub rejoins: u64 = 0
+    /// The longest time without getting any further.
+    pub stall: f32 = 0.0
+    pub has_finished: bool = false
+    /// The largest jump of a carrier in one step that nobody was put back for, in metres.
+    pub jolt: f32 = 0.0
+    pub stalled_at: f32 = 0.0
+    pub jolt_at: f32 = 0.0
+}
+
+priv fn Hands.luck(mut hands: Hands) -> f32 {
+    hands.ticks += 1
+    engine.shape.chance(hands.seed * 7919 + hands.ticks * 31)
+}
+
+priv fn Hands.play(mut hands: Hands, world: sky_post.world.World, able: engine.input.Intent) -> engine.input.Intent {
+    hands.left -= DT
+    let is_due = hands.left <= 0.0
+    let ride = world.roofs.ride
+    match hands.manner {
+        .Normal => able
+        .Slow => if ride is .Some(on) { if on.waiting > 1.5 { able } else { sky_post.cable.pressed_for(hands.seat, on.wanted(sky_post.roofs.CABLES, world.roofs.obstacles, 0.45)) } } else { able }
+        .Idle => if ride is .Some(on) && on.waiting < 4.0 { engine.input.Intent {} } else { able }
+        .Clumsy => {
+            if is_due {
+                let luck = hands.luck()
+                hands.left = 0.3 + hands.luck() * 0.9
+                hands.chosen = if luck < 0.12 { engine.input.Intent { brace_held: true } } else if luck < 0.24 { engine.input.Intent { jump_held: true } } else if luck < 0.34 { engine.input.Intent {} } else { engine.input.Intent { run: math.Vec2.ONE } }
+            }
+            // Leaning both ways at once stands for doing the right thing.
+            if hands.chosen.run == math.Vec2.ONE { able } else { hands.chosen }
+        }
+        .Mashing => {
+            if is_due {
+                hands.left = 0.06 + hands.luck() * 0.25
+                let luck = hands.luck()
+                hands.chosen = engine.input.Intent { run: math.Vec2.new(if luck < 0.7 { 1.0 } else { -0.4 }, (hands.luck() - 0.5) * 0.6), jump_held: hands.luck() < 0.5, brace_held: hands.luck() < 0.25 }
+            }
+            hands.chosen
+        }
+    }
+}
+
+/// Plays the stretch to the end or until `limit` seconds. With `hero` the companion moves the other.
+pub fn played(manners: [Manner; 2], hero: Option<u64>, seed: u64, limit: f32) -> Outcome {
+    let world = sky_post.world.World.on(.Roofs)
+    // Nobody waits for a masher to stand on a spot.
+    let bot = sky_post.bot.Bot { seat: if manners[1] == .Mashing && manners[0] != .Mashing { .Some(0) } else { hero } }
+    let hands: [Hands; 2] = [Hands { seat: 0, manner: manners[0], seed }, Hands { seat: 1, manner: manners[1], seed: seed + 500 }]
+    let companion = sky_post.companion.Companion { seat: if hero is .Some(seat) { 1 - seat } else { 1 } }
+    let out = Outcome {}
+    let furthest: f32 = -100.0
+    let since: f32 = 0.0
+    while !world.delivered && world.seconds < limit {
+        // Whoever came back earlier on the route takes up the script from there.
+        bot.beat = sky_post.roofs.beat_at(world, bot.beat)
+        let able = bot.play(world)
+        let intents = able
+        for i in 0..2u64 { intents[i] = hands[i].play(world, able[i]) }
+        if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
+        let before = [world.crew.bodies[0].center, world.crew.bodies[1].center]
+        world.step(intents)
+        let was_put = for moment in world.take_moments() { if moment is .Respawned(_) { break true } } else { false }
+        for i in 0..2u64 { if !was_put { let moved = world.crew.bodies[i].center.distance(before[i]); if moved > out.jolt { out.jolt = moved; out.jolt_at = world.crew.bodies[i].center.x } } }
+        let x = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+        since += DT
+        if x > furthest + 0.5 {
+            furthest = x
+            since = 0.0
+        }
+        if since > out.stall {
+            out.stall = since
+            out.stalled_at = x
+        }
+    }
+    Outcome { seconds: world.seconds, falls: world.falls, bumps: world.roofs.bumps, rejoins: companion.rejoins, has_finished: world.delivered, ..out }
+}
+
+priv fn called(manner: Manner) -> str {
+    match manner { .Normal => "normal ", .Slow => "slow   ", .Clumsy => "clumsy ", .Mashing => "mashing", .Idle => "idle   " }
+}
+
+priv fn line(who: str, manners: [Manner; 2], hero: Option<u64>, seeds: u64) needs { std.sys.Stdio } {
+    let done: u64 = 0
+    let falls: u64 = 0
+    let bumps: u64 = 0
+    let rejoins: u64 = 0
+    let seconds: f32 = 0.0
+    let slowest: f32 = 0.0
+    let stall = Outcome {}
+    let jolt: f32 = 0.0
+    let jolt_at: f32 = 0.0
+    for seed in 0..seeds {
+        let one = played(manners, hero, seed + 1, 600.0)
+        if one.has_finished { done += 1 }
+        falls += one.falls
+        bumps += one.bumps
+        rejoins += one.rejoins
+        seconds += one.seconds
+        slowest = slowest.max(one.seconds)
+        if one.jolt > jolt { jolt = one.jolt; jolt_at = one.jolt_at }
+        if one.stall > stall.stall { stall = one }
+    }
+    let n = seeds.to_f32()
+    std.sys.Stdio.eprintln("$who ${called(manners[0])} ${called(manners[1])} finished $done/$seeds  mean ${(seconds / n).round()} s  slowest ${slowest.round()} s  falls ${falls.to_f32() / n}  bumps ${bumps.to_f32() / n}  rejoins ${rejoins.to_f32() / n}  longest stall ${stall.stall.round()} s at ${stall.stalled_at.round()}  jolt $jolt at ${jolt_at.round()}")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let seeds: u64 = 12
+    for manner in MANNERS { line("two       ", [manner, manner], .None, if manner is .Normal | .Slow | .Idle { 1 } else { seeds }) }
+    line("two       ", [.Normal, .Mashing], .None, seeds)
+    line("two       ", [.Clumsy, .Idle], .None, seeds)
+    for hero in [0u64, 1] {
+        for manner in MANNERS { line(if hero == 0 { "alone pia " } else { "alone olmo" }, [manner, manner], .Some(hero), if manner is .Normal | .Slow | .Idle { 1 } else { seeds }) }
+    }
+    0
+}
