@@ -14,8 +14,8 @@ priv fn feet(body: engine.physics.Body) -> f32 { sky_post.winter.feet(body) }
 priv fn toward(run: math.Vec2) -> engine.input.Intent { engine.input.Intent { run } }
 
 /// Swings the partner round, or runs round them. Whoever plants lets go in time for landing place `goal`,
-/// or never when there is none.
-pub fn spin(world: sky_post.world.World, seat: u64, rink: u64, is_anchor: bool, goal: Option<u64>) -> engine.input.Intent {
+/// or never when there is none. The one who runs goes round this way: 1 or -1.
+pub fn spin(world: sky_post.world.World, seat: u64, rink: u64, is_anchor: bool, goal: Option<u64>, sense: f32) -> engine.input.Intent {
     let me = world.crew.bodies[seat].center
     let you = world.crew.bodies[1 - seat].center
     let skating = world.winter.skating
@@ -38,15 +38,19 @@ pub fn spin(world: sky_post.world.World, seat: u64, rink: u64, is_anchor: bool, 
             if gap < 1.6 { return toward(if gap < 0.1 { math.Vec2.new(-1.0, 0.0) } else { out.scale(1.0 / gap) }) }
             if !world.crew.carriers[1 - seat].bracing { return if gap > 3.5 { toward(out.scale(-0.7 / gap)) } else { IDLE } }
             if gap > 6.0 { return toward(out.scale(-1.0 / gap)) }
-            toward(math.Vec2.new(-out.y / gap, out.x / gap))
+            toward(math.Vec2.new(-out.y / gap, out.x / gap).scale(sense))
         }
     }
 }
 
 /// Whether a release now flies straight to landing place `n`.
 pub fn is_time(world: sky_post.world.World, turn: sky_post.rink.Turn, n: u64) -> bool {
+    if sky_post.winter.RINKS[turn.rink].is_loom { return sky_post.peaks_hands.is_unwound(world, turn.rink) }
+    let is_early = turn.rink == sky_post.peaks.LAST && !sky_post.peaks_hands.is_unwound(world, turn.rink)
+    if is_early { return false }
+    if sky_post.winter.RINKS[turn.rink].place(n) is .Some(place) && sky_post.peaks.is_crossed(world, place) { return false }
     let .Some(left) = world.winter.skating.moment(world.crew, sky_post.winter.RINKS, n) else { return false }
-    let enough = if turn.rink != sky_post.winter.THIN { sky_post.rink.READY_SPEED + 2.0 } else if n == 1 { sky_post.winter.FAR_SPEED } else { sky_post.rink.READY_SPEED + 0.3 }
+    let enough = if sky_post.winter.RINKS[turn.rink].far_speed.is_none() { sky_post.rink.READY_SPEED + 2.0 } else if n == 1 { sky_post.winter.FAR_SPEED } else { sky_post.rink.READY_SPEED + 0.3 }
     turn.speed >= enough && left.abs() < 0.15
 }
 
@@ -151,6 +155,7 @@ pub fn wanted(world: sky_post.world.World, rink: u64) -> u64 {
         sky_post.winter.CROSSROADS => world.stamps[0]
         sky_post.winter.FORK => world.stamps[2]
         sky_post.winter.THIN => world.stamps[4]
+        sky_post.peaks.LAST => world.stamps[9]
         _ => true
     }
     if has_it { 0 } else { 1 }
@@ -182,13 +187,16 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     match world.winter.skating.whirl {
         .None => ()
         // When to let go is always for the person to say: planted by letting go, going round by jumping off.
-        .Turning(turn) => return .Some(spin(world, seat, turn.rink, turn.anchor == seat, .None))
+        .Turning(turn) => return .Some(spin(world, seat, turn.rink, turn.anchor == seat, .None, 1.0))
         .Flying(_) => return .Some(IDLE)
     }
+    if sky_post.peaks_hands.mate(world, seat, human) is .Some(intent) { return .Some(intent) }
     if leap(world, seat) is .Some(leaping) { return .Some(leaping) }
     if !me.grounded { return .None }
-    if sky_post.winter.shared_rink(world) is .Some(rink) && you.grounded {
-        return .Some(spin(world, seat, rink, !human.brace_held, .Some(0)))
+    if sky_post.winter.shared_rink(world) is .Some(rink) && you.grounded && sky_post.peaks.bridge_from(world, rink).is_none() {
+        // Planted, the person points where the lights should go.
+        let sense: f32 = if rink == sky_post.peaks.FORKED && human.run.y < -0.3 { -1.0 } else { 1.0 }
+        return .Some(spin(world, seat, rink, !human.brace_held, .Some(0), sense))
     }
     if is_at_ball(world, you) && sky_post.winter.is_on_track(world, me) {
         let ball = world.winter.ball
@@ -205,18 +213,20 @@ pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.W
     let me = world.crew.bodies[seat]
     let you = world.crew.bodies[1 - seat]
     let holds = world.crew.carriers[1 - seat].bracing
-    let fire = sky_post.winter.BRAZIER
-    if you.center.distance(math.Vec3.new(fire.x, FAR + HALF, 0.0)) < 2.6 { return .Some(.At(fire.x - 1.0, if you.center.z > 0.0 { -0.7 } else { 0.9 })) }
+    let fire = sky_post.peaks.BEACON
+    if you.center.distance(math.Vec3.new(fire.x, fire.y + HALF, 0.0)) < 2.6 { return .Some(.At(fire.x - 1.0, if you.center.z > 0.0 { -0.7 } else { 0.9 })) }
     if sky_post.winter.islet_of(me) is .Some(islet) { return .Some(.At(islet.home.x + 1.2, islet.home.y)) }
-    if sky_post.winter.islet_of(you) is .Some(islet) { return .Some(if islet.stamp == 0 { .At(islet.home.x + 1.6, islet.home.y) } else { .At(313.0, 0.4) }) }
+    if sky_post.winter.islet_of(you) is .Some(islet) { return .Some(if islet.stamp == 0 { .At(islet.home.x + 1.6, islet.home.y) } else if islet.stamp == 9 { .At(657.0, 0.4) } else { .At(313.0, 0.4) }) }
     if up_wall(world, seat) is .Some(wish) { return .Some(wish) }
     if up_north(world, seat, human) is .Some(wish) { return .Some(wish) }
     if sky_post.winter.gap_between(me, you) is .Some(gap) && you.grounded { return .Some(if holds { .Leap } else { .At(gap.lip - 1.6, 0.4) }) }
     if sky_post.winter.gap_between(you, me) is .Some(gap) {
         if world.crew.carriers[1 - seat].hanging { return .Some(.Reel) }
         let is_coming = !you.grounded || you.center.x > gap.lip - 5.0 && human.run.x > 0.0
-        let is_placed = me.center.x < gap.bank + 3.6
-        return .Some(if is_placed && is_coming { .Brace } else { .At(gap.bank + 1.8, 0.0) })
+        // Clear of the lane where balls come down.
+        let is_short = gap.rink == sky_post.winter.CROSSED
+        let is_placed = me.center.x < gap.bank + (if is_short { 1.6 } else { 3.6 })
+        return .Some(if is_placed && is_coming { .Brace } else { .At(gap.bank + (if is_short { 1.0 } else { 1.8 }), 0.0) })
     }
     if you.grounded && over_stone(world, me, you) is .Some(wish) { return .Some(wish) }
     if you.grounded && at_gate(companion, world) is .Some(wish) { return .Some(wish) }
