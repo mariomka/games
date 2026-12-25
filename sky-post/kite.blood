@@ -9,6 +9,8 @@ namespace sky_post.kite
 pub const ROPE: f32 = 11.0
 const PAY_OUT: f32 = 3.0
 const TAKE_IN: f32 = 6.0
+/// What a storm pulls out, whichever way, and hot air as well.
+const BLOWN_OUT: f32 = 6.5
 const SHORTEST: f32 = 2.2
 /// The cloth fills once they rise no faster than this.
 const FILLS_BELOW: f32 = 1.5
@@ -19,8 +21,12 @@ pub const GLIDE: f32 = 4.0
 const AIR_GRIP: f32 = 1.7
 /// Falling with the cloth open and nobody pulling.
 const SINK: f32 = 2.8
+/// How much of that the wind takes over at its kindest, and for how long it then keeps the cloth open
+/// without a hand on it.
+const LENDS: f32 = 0.8
+const FORGIVES: f32 = 0.6
 /// Speed over ground that starts to lift, and metres per second of climb for each one beyond.
-const LIFTS_FROM: f32 = 2.0
+const LIFTS_FROM: f32 = 1.5
 const LIFT: f32 = 1.3
 const BEST_LIFT: f32 = 8.0
 /// Climb in the middle of hot air.
@@ -38,6 +44,17 @@ const SHARED: f32 = 0.7
 const SWINGS: f32 = 0.35
 /// How much of the weight of someone who hangs below the cloth it bears.
 const BEARS: f32 = 0.90
+/// The plant button tucks the cloth in: how fast they drop, how firmly the air lets them, and how much
+/// of the drop they get back as a climb when they let go of it. Tucked in, the cloth pulls nobody.
+const DROP: f32 = 10.5
+const DROP_HOLD: f32 = 5.0
+const SWOOP: f32 = 8.5
+const FULL_SWOOP_SECONDS: f32 = 0.45
+const TUCKED: f32 = 0.42
+/// The share of a wind's speed that the cloth takes on.
+const CARRIED: f32 = 0.85
+/// After hitting a rock the cloth stays shut for this long.
+const DAZED_SECONDS: f32 = 0.7
 /// Hot air under somebody without the cloth.
 const WARM: f32 = 0.42
 /// The partner feels light when the cloth is at least this far above them and the rope hangs no more
@@ -52,6 +69,14 @@ pub struct Kite {
     /// How long they have, and how far the cloth has opened, from 0 to 1.
     pub seconds: f32 = 0.0
     pub spread: f32 = 0.0
+    /// Whether they dive, and for how long they have.
+    pub dives: bool = false
+    pub diving: f32 = 0.0
+    /// How much the wind helps those who have fallen a lot, from 0 to 1.
+    pub mercy: f32 = 0.0
+    /// For how long the one who flies has not held on.
+    slipped: f32 = 0.0
+    dazed: [f32; 2] = [0.0; 2]
     /// The last one who had it, for the eye.
     pub last: u64 = 0
     aloft: [f32; 2] = [0.0; 2]
@@ -63,7 +88,7 @@ pub fn Kite.is_flying(kite: Kite, i: u64) -> bool { kite.who == .Some(i) }
 /// Whether the cloth of the partner takes weight off carrier `i`.
 pub fn Kite.lightens(kite: Kite, crew: sky_post.crew.Crew, i: u64) -> bool {
     let is_above = crew.bodies[1 - i].center.y - crew.bodies[i].center.y > ABOVE
-    kite.is_flying(1 - i) && is_above && crew.rope.stretch(crew.bodies[0].center, crew.bodies[1].center) > -LOOSE
+    kite.is_flying(1 - i) && !kite.dives && is_above && crew.rope.stretch(crew.bodies[0].center, crew.bodies[1].center) > -LOOSE
 }
 
 priv fn hangs_below(crew: sky_post.crew.Crew, i: u64) -> bool {
@@ -74,24 +99,40 @@ priv fn hangs_below(crew: sky_post.crew.Crew, i: u64) -> bool {
 priv fn Kite.may_open(kite: Kite, crew: sky_post.crew.Crew, i: u64, intent: engine.input.Intent) -> bool {
     let body = crew.bodies[i]
     let is_falling = !body.grounded && body.velocity.y < FILLS_BELOW && kite.aloft[i] > TAKE_OFF_SECONDS
-    intent.jump_held && is_falling && !hangs_below(crew, i) && !crew.carriers[i].mantling()
+    intent.jump_held && kite.dazed[i] == 0.0 && is_falling && !hangs_below(crew, i) && !crew.carriers[i].mantling()
 }
 
-/// Runs before `Crew.step`. `drafts` says how strongly hot air rises around each of them.
-pub fn Kite.before(mut kite: Kite, mut crew: sky_post.crew.Crew, mut intents: [engine.input.Intent; 2], drafts: [f32; 2], dt: f32) {
+/// Whoever hits a rock with the cloth open loses it for a moment.
+pub fn Kite.trip(mut kite: Kite, i: u64) {
+    kite.who = .None
+    kite.dives = false
+    kite.dazed[i] = DAZED_SECONDS
+}
+
+/// Runs before `Crew.step`. `drafts` says how strongly hot air rises around each of them and `winds`
+/// what blows there, in metres a second.
+pub fn Kite.before(mut kite: Kite, mut crew: sky_post.crew.Crew, mut intents: [engine.input.Intent; 2], drafts: [f32; 2], winds: [math.Vec3; 2], dt: f32) {
     for i in 0..2u64 {
+        kite.dazed[i] = (kite.dazed[i] - dt).max(0.0)
         kite.aloft[i] = if crew.bodies[i].grounded { 0.0 } else { kite.aloft[i] + dt }
         kite.has_popped[i] = kite.has_popped[i] && !crew.bodies[i].grounded
     }
     let had = kite.who
     if kite.who is .Some(i) {
-        let holds_on = intents[i].jump_held && !crew.bodies[i].grounded && !hangs_below(crew, i)
+        kite.slipped = if intents[i].jump_held { 0.0 } else { kite.slipped + dt }
+        let holds_on = kite.slipped <= kite.mercy * FORGIVES && !crew.bodies[i].grounded && !hangs_below(crew, i)
         if !holds_on { kite.who = .None }
     }
     for i in 0..2u64 { if kite.who.is_none() && kite.may_open(crew, i, intents[i]) { kite.who = .Some(i) } }
     let has_opened = kite.who.is_some() && kite.who != had
     kite.seconds = if kite.who.is_none() || has_opened { 0.0 } else { kite.seconds + dt }
-    kite.spread = if kite.who.is_some() { (kite.spread + dt * 7.0).min(1.0) } else { (kite.spread - dt * 6.0).max(0.0) }
+    let did_dive = kite.dives
+    kite.dives = kite.who is .Some(i) && !has_opened && (intents[i].brace_held || intents[i].reel_held)
+    let has_swooped = did_dive && !kite.dives && kite.who.is_some()
+    let swoop = if has_swooped { (kite.diving / FULL_SWOOP_SECONDS).min(1.0) * SWOOP } else { 0.0 }
+    kite.diving = if kite.dives { kite.diving + dt } else { 0.0 }
+    let full: f32 = if kite.who.is_none() { 0.0 } else if kite.dives { TUCKED } else { 1.0 }
+    kite.spread = if kite.spread < full { (kite.spread + dt * 7.0).min(full) } else { (kite.spread - dt * 6.0).max(full) }
     for i in 0..2u64 {
         let is_warm = drafts[i] > 0.0 && !crew.bodies[i].grounded && kite.who.is_none()
         if is_warm { crew.bodies[i].velocity.y += sky_post.crew.TUNING.gravity * WARM * drafts[i] * dt }
@@ -102,22 +143,26 @@ pub fn Kite.before(mut kite: Kite, mut crew: sky_post.crew.Crew, mut intents: [e
             kite.has_popped[i] = true
             crew.bodies[i].velocity.y = crew.bodies[i].velocity.y.max(POP)
         }
-        kite.fly(mut crew, i, mut intents, drafts[i], dt)
+        if swoop > 0.0 { crew.bodies[i].velocity.y = crew.bodies[i].velocity.y.max(swoop) }
+        kite.fly(mut crew, i, mut intents, drafts[i], winds[i], dt)
     }
 }
 
-priv fn Kite.fly(kite: Kite, mut crew: sky_post.crew.Crew, i: u64, mut intents: [engine.input.Intent; 2], draft: f32, dt: f32) {
+priv fn Kite.fly(kite: Kite, mut crew: sky_post.crew.Crew, i: u64, mut intents: [engine.input.Intent; 2], draft: f32, wind: math.Vec3, dt: f32) {
     let other = 1 - i
     let taut = crew.tension() > 0.0
-    let has_load = taut && !crew.bodies[other].grounded && crew.bodies[other].center.y < crew.bodies[i].center.y
+    let has_load = taut && !kite.dives && !crew.bodies[other].grounded && crew.bodies[other].center.y < crew.bodies[i].center.y
     let velocity = crew.bodies[i].velocity
     let along = math.Vec2.new(velocity.x, velocity.z)
     let wanted = if intents[i].run.length() > 0.2 { intents[i].run.normalize_or_zero().scale(GLIDE) } else { math.Vec2.ZERO }
-    let change = wanted.sub(along).scale(1.0 - (-AIR_GRIP * dt).exp())
+    let blows = math.Vec2.new(wind.x, wind.z)
+    let change = wanted.add(blows.scale(CARRIED)).sub(along).scale(1.0 - (-AIR_GRIP * dt).exp())
     let next = along.add(change)
-    let lift = ((along.length() - LIFTS_FROM) * LIFT).clamp(0.0, BEST_LIFT) * (if has_load { SHARED } else { 1.0 })
-    let climb = lift - SINK + draft * UPDRAFT - (if has_load { LOAD } else { 0.0 })
-    let push = ((climb - velocity.y) * HOLD).clamp(-sky_post.crew.TUNING.gravity, HARDEST)
+    // A partner who runs makes the wind, and so does a wind against one who holds.
+    let speed = along.length().max(along.sub(blows).length())
+    let lift = ((speed - LIFTS_FROM) * LIFT).clamp(0.0, BEST_LIFT) * (if has_load { SHARED } else { 1.0 })
+    let climb = lift - SINK * (1.0 - kite.mercy * LENDS) + draft * UPDRAFT - (if has_load { LOAD } else { 0.0 })
+    let push = if kite.dives { ((-DROP - velocity.y) * DROP_HOLD).clamp(-sky_post.crew.TUNING.gravity * 1.4, HARDEST) } else { ((climb - velocity.y) * HOLD).clamp(-sky_post.crew.TUNING.gravity, HARDEST) }
     crew.grips[i] = .Carried
     crew.bodies[i].velocity = math.Vec3.new(next.x, velocity.y + push * dt, next.y)
     if has_load {
@@ -128,12 +173,14 @@ priv fn Kite.fly(kite: Kite, mut crew: sky_post.crew.Crew, i: u64, mut intents: 
     let span = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center)
     let overhead = ((crew.bodies[i].center.y - crew.bodies[other].center.y) / span.max(1.0)).clamp(0.0, 1.0)
     let is_anchored = crew.carriers[other].bracing
+    // A wind takes the line even from someone who plants, or the kite would never get up.
+    let is_blown = blows.length() > 3.0 && !intents[other].reels()
     crew.rope.length = if is_anchored && intents[other].reels() {
         (crew.rope.length.min(span) - sky_post.tuning.REEL_SPEED * dt).max(SHORTEST)
-    } else if is_anchored || !crew.bodies[other].grounded {
+    } else if is_anchored && !is_blown || !crew.bodies[other].grounded {
         crew.rope.length
     } else if taut {
-        (crew.rope.length + PAY_OUT * overhead * overhead * dt).min(ROPE.max(crew.rope.length))
+        (crew.rope.length + (if is_blown && is_anchored || draft > 0.1 { BLOWN_OUT } else { PAY_OUT * overhead * overhead }) * dt).min(ROPE.max(crew.rope.length))
     } else {
         (crew.rope.length - TAKE_IN * dt).max(span.max(SHORTEST)).min(crew.rope.length)
     }
