@@ -61,6 +61,7 @@ pub struct Paint {
 pub struct Kit {
     pub actors: sky_post.actor.Kit
     pub scenery: sky_post.scenery.Scenery
+    rigging: sky_post.rigging.Kit
     rope: u32
     slab: u32
     rafts: Vec<u32>
@@ -80,6 +81,7 @@ pub struct Kit {
     cup: u32
     /// Turned by `sky_post.models.prop_pose`.
     mill: sky_post.cast.Figure
+    far_mill: sky_post.cast.Figure
     birds: [u32; 3]
     /// One card for each quarter of a picture.
     quarters: Vec<u32>
@@ -151,6 +153,7 @@ pub fn load(paint: Paint) -> Kit needs { engine.Host } fails { engine.HostError 
     Kit {
         actors: sky_post.actor.load()?,
         scenery: sky_post.scenery.load(paint)?,
+        rigging: sky_post.rigging.load(paint.wood)?,
         rope: engine.Host.upload(rope)?,
         slab,
         rafts,
@@ -168,6 +171,7 @@ pub fn load(paint: Paint) -> Kit needs { engine.Host } fails { engine.HostError 
         pear: engine.Host.upload(pear.mesh)?,
         cup: engine.Host.upload(cup.mesh)?,
         mill: sky_post.cast.upload(sky_post.models.prop(.Windmill))?,
+        far_mill: sky_post.cast.upload(sky_post.models.far_prop(.Windmill))?,
         birds: [engine.Host.upload(sky_post.flora.bird(1.0))?, engine.Host.upload(sky_post.flora.bird(0.15))?, engine.Host.upload(sky_post.flora.bird(-0.7))?],
         quarters: petals,
         puff: engine.Host.upload(puff.mesh)?,
@@ -198,6 +202,7 @@ pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot)
 /// Draws one thing and moves on to the next outline group.
 @derive(Copy)
 struct Easel {
+    x: f32
     group: u64
     time: f32
 }
@@ -219,16 +224,17 @@ pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, k
     let x = session.shot.target.x
     scene.only_near(x, SEEN)
     kit.scenery.draw(mut scene, x)
-    let easel = Easel { group: 2, time: session.clock_seconds }
+    let easel = Easel { x, group: 2, time: session.clock_seconds }
     let centers = session.shown_centers()
     for i in 0..2u64 {
-        session.actors[i].draw(mut scene, kit.actors, i, centers[i], easel.group)
+        session.actors[i].draw(mut scene, kit.actors, i, centers[i], easel.group, session.shot.distance)
         easel.group += sky_post.cast.GROUPS
     }
     easel.rope(mut scene, session, centers, kit)
     easel.machines(mut scene, world, session.blend_seconds(), kit)
     easel.finds(mut scene, world, centers, kit)
     easel.group = sky_post.wonders.draw(mut scene, world, kit.wonders, easel.time, x, easel.group)
+    easel.group = kit.rigging.draw(mut scene, world, kit.wonders.bell.near, x, easel.group)
     easel.air(mut scene, session, kit)
 }
 
@@ -388,15 +394,19 @@ priv fn Easel.machines(mut easel: Easel, mut scene: engine.render.Scene, world: 
     let bars: u64 = 11
     let width = gate.extents().z / bars.to_f32()
     let wood = math.Vec3.new(0.70, 0.43, 0.28)
-    for p in 0..bars {
-        let is_post = p == 0 || p + 1 == bars
-        let height = gate.extents().y - (if is_post { -0.25 } else if p % 2 == 0 { 0.0 } else { 0.16 })
-        let at = math.Vec3.new(gate.center().x, gate.min.y + height * 0.5, gate.min.z + (p.to_f32() + 0.5) * width)
-        easel.put(mut scene, kit.plank, at, flat, math.Vec3.new(if is_post { 0.62 } else { 0.30 }, height, if is_post { 0.62 } else { 0.27 }), wood.scale(0.9 + engine.shape.chance(p + 3) * 0.25))
-        easel.put(mut scene, kit.spike, math.Vec3.new(at.x, gate.min.y + height, at.z), flat, math.Vec3.splat(if is_post { 1.7 } else { 1.0 }), BRASS)
-    }
-    for y in [0.7f32, 1.7, 2.7, 3.6] {
-        easel.put(mut scene, kit.plank, math.Vec3.new(gate.center().x, gate.min.y + y, gate.center().z), flat, math.Vec3.new(0.42, 0.24, gate.extents().z), wood.scale(1.12))
+    // Once down it would stick out under the island.
+    let is_showing = world.gate_open < 1.0
+    if is_showing {
+        for p in 0..bars {
+            let is_post = p == 0 || p + 1 == bars
+            let height = gate.extents().y - (if is_post { -0.25 } else if p % 2 == 0 { 0.0 } else { 0.16 })
+            let at = math.Vec3.new(gate.center().x, gate.min.y + height * 0.5, gate.min.z + (p.to_f32() + 0.5) * width)
+            easel.put(mut scene, kit.plank, at, flat, math.Vec3.new(if is_post { 0.62 } else { 0.30 }, height, if is_post { 0.62 } else { 0.27 }), wood.scale(0.9 + engine.shape.chance(p + 3) * 0.25))
+            easel.put(mut scene, kit.spike, math.Vec3.new(at.x, gate.min.y + height, at.z), flat, math.Vec3.splat(if is_post { 1.7 } else { 1.0 }), BRASS)
+        }
+        for y in [0.7f32, 1.7, 2.7, 3.6] {
+            easel.put(mut scene, kit.plank, math.Vec3.new(gate.center().x, gate.min.y + y, gate.center().z), flat, math.Vec3.new(0.42, 0.24, gate.extents().z), wood.scale(1.12))
+        }
     }
     let step = sky_post.level.STEP.at(world.step_open)
     easel.put(mut scene, kit.step, math.Vec3.new(step.center().x, step.max.y, step.center().z), flat, WHITE, WHITE)
@@ -448,15 +458,22 @@ priv fn Easel.machines(mut easel: Easel, mut scene: engine.render.Scene, world: 
         }
         // Small clouds hold it up.
         for p in 0..3u64 {
-            let off = math.Vec3.new((p.to_f32() - 1.0) * 0.8, -1.30 + (easel.time * 1.7 + p.to_f32()).sin() * 0.06, 1.4 - p.to_f32() * 1.3)
-            let cloud = engine.render.Instance.at(at.add(off), flat, math.Vec3.new(2.5, 2.3, 1.0), WHITE, engine.render.NO_OUTLINE)
+            let off = math.Vec3.new((p.to_f32() - 1.0) * 0.5, -1.30 + (easel.time * 1.7 + p.to_f32()).sin() * 0.06, 1.4 - p.to_f32() * 1.3)
+            let cloud = engine.render.Instance.at(at.add(off), flat, math.Vec3.new(1.6, 1.8, 1.0), WHITE, engine.render.NO_OUTLINE)
             scene.add_unshaded(kit.quarters[2 + p % 2], cloud.made_of(engine.render.PUFF, 0.0, 0.0).glowing(1.0).painted(kit.paint.clouds))
         }
         easel.group += 1
     }
     for m in 0..MILLS.len() {
+        let distance = (MILLS[m].x - easel.x).abs()
+        if distance >= SEEN { continue }
         let pose = sky_post.models.prop_pose(.Windmill, easel.time * 1.7 + m.to_f32(), 0.0)
-        kit.mill.draw(mut scene, pose.parts, MILLS[m], math.Quat.from_rotation_y(0.18), MILL_SIZE, engine.render.BUILT, easel.group, kit.paint.wood)
+        let turn = math.Quat.from_rotation_y(0.18)
+        if distance < 19.0 {
+            kit.mill.draw(mut scene, pose.parts, MILLS[m], turn, MILL_SIZE, engine.render.BUILT, easel.group, kit.paint.wood)
+        } else {
+            kit.far_mill.draw(mut scene, pose.parts, MILLS[m], turn, MILL_SIZE, engine.render.BUILT, easel.group, kit.paint.wood)
+        }
         easel.group += sky_post.cast.GROUPS
     }
 }
