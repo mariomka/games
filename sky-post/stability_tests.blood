@@ -1,0 +1,60 @@
+namespace sky_post.stability
+
+priv fn placed(index: u64, phase: f32, places: [math.Vec3; 2]) -> sky_post.world.World {
+    let world = sky_post.world.World.new()
+    world.checkpoint = index
+    world.seconds = phase
+    for i in 0..2u64 { world.crew.place(i, places[i]) }
+    world
+}
+
+priv fn agrees(a: sky_post.world.World, b: sky_post.world.World) -> bool {
+    if a.crew.bodies != b.crew.bodies || a.crew.carriers != b.crew.carriers || a.falls != b.falls { return false }
+    if a.crew.rope.bends != b.crew.rope.bends || a.crew.tension() != b.crew.tension() || a.crew.rope.length != b.crew.rope.length { return false }
+    for i in 0..2u64 {
+        let body = a.crew.bodies[i]
+        if !body.center.is_finite() || !body.velocity.is_finite() || body.velocity.length() > 45.0 { return false }
+        let cloth = a.reactions.cloth[i].points
+        if cloth != b.reactions.cloth[i].points { return false }
+        for knot in cloth { if !knot.is_finite() { return false } }
+    }
+    for i in 0..a.cargo.boxes.len() {
+        let box = a.cargo.boxes[i]
+        if box.foot != b.cargo.boxes[i].foot || !box.foot.is_finite() || !box.velocity.is_finite() { return false }
+    }
+    for i in 0..a.planks.len() {
+        if !a.planks[i].dip.is_finite() || a.planks[i].dip != b.planks[i].dip { return false }
+    }
+    true
+}
+
+test "two independent random replays agree step for step at every checkpoint" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let points = sky_post.level.checkpoints()
+    for n in 0..points.len() {
+        let phase = tape.pick(2400).to_f32() * sky_post.world.DT
+        let first = placed(n, phase, points[n].places)
+        let again = placed(n, phase, points[n].places)
+        for _ in 0..16u64 {
+            let intents: [engine.input.Intent; 2] = [engine.input.Intent {}; 2]
+            for intent in mut intents {
+                let x = tape.pick(3).to_f32() - 1.0
+                let z = tape.pick(3).to_f32() - 1.0
+                intent.run = math.Vec2.new(x, z).normalize_or_zero()
+                intent.jump_held = tape.pick(3) == 1
+                intent.brace_held = tape.pick(5) == 0
+            }
+            for _ in 0..24u64 {
+                first.step(intents)
+                again.step(intents)
+                assert agrees(first, again)
+            }
+            assert first.take_moments() == again.take_moments()
+            let a = first.crew.bodies[0].center
+            let b = first.crew.bodies[1].center
+            let line = first.crew.rope.curve(a, b, first.solids)
+            assert line == again.crew.rope.curve(a, b, again.solids)
+            for point in line { assert point.is_finite() }
+        }
+    }
+}
