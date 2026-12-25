@@ -24,6 +24,7 @@ const ENDING_SECONDS: f32 = 1.5
 
 pub struct World {
     pub crew: sky_post.crew.Crew
+    pub reactions: sky_post.reactions.Reactions
     /// What the carriers can touch now: the blocks, the crumbling slabs, the barges, the paddles and
     /// the baskets, the leaves, the gate, the step.
     pub solids: Vec<math.Aabb>
@@ -45,6 +46,7 @@ pub struct World {
     /// When a letter was picked up or delivered, whichever came last.
     pub letter_seconds: f32
     pub falls: u64
+    suspended: f32 = 0.0
     /// What happened since the last `take_moments`.
     moments: Vec<sky_post.crew.Moment>
     jump_was_held: bool
@@ -72,8 +74,10 @@ pub fn World.new() -> World {
     solids.push(sky_post.level.STEP.at(1.0))
     let crew = sky_post.crew.Crew.new(sky_post.level.checkpoints()[0].places)
     crew.props = sky_post.props.solids()
+    let reactions = sky_post.reactions.Reactions.new(crew.bodies)
     World {
         crew,
+        reactions,
         solids,
         gate_open: 0.0,
         step_open: 1.0,
@@ -107,7 +111,7 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     world.seconds += DT
 
     let mine: [engine.input.Intent; 2] = if world.delivered { [engine.input.Intent {}, engine.input.Intent {}] } else { intents }
-    world.haul()
+    world.haul(mine)
     world.sail()
     world.blow()
     world.crumble()
@@ -118,10 +122,13 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     world.move_lifts()
     world.shine()
     world.gather()
+    let gust = world.gust_strength()
+    world.reactions.step(world.crew.bodies, world.seconds, gust)
+    world.reactions.fittings(world.crew.bodies, world.machines.rung)
 }
 
 /// Weighs who stands in the baskets.
-priv fn World.haul(mut world: World) {
+priv fn World.haul(mut world: World, intents: [engine.input.Intent; 2]) {
     let riding: [[bool; 2]; 2] = [[false, false], [false, false]]
     let heavy = riding
     let first_basket = world.first_moving + sky_post.level.WHEELS.len() * sky_post.level.PADDLES
@@ -135,6 +142,20 @@ priv fn World.haul(mut world: World) {
         }
     }
     world.machines.haul(riding, heavy, DT)
+    // Let out the spare coil as the two decks separate. Otherwise the high
+    // basket's lip takes the whole free span before its rider can step ashore.
+    // The usual reel takes the spare back as the baskets come level again.
+    for intent in intents {
+        if intent.brace_held && intent.jump_held { return }
+    }
+    if world.crew.rope.length < sky_post.tuning.FULL_LENGTH { return }
+    for p in 0..sky_post.level.PULLEYS.len() {
+        let tilt = world.machines.tilts[p]
+        let low: u64 = if tilt > 0.0 { 0 } else { 1 }
+        if !riding[p][low] { continue }
+        let spare = (sky_post.level.PULLEYS[p].travel * tilt.abs()).min(sky_post.tuning.SPARE_LENGTH)
+        world.crew.rope.length = world.crew.rope.length.max(sky_post.tuning.FULL_LENGTH + spare)
+    }
 }
 
 /// Lamps, the rope's glow and the leaves they open.
@@ -157,10 +178,14 @@ priv fn World.sail(mut world: World) {
             if world.rides(i, old) { carried[i] = moving[n].min.sub(old.min) }
         }
     }
+    // Test both contacts before moving either carrier. On a descending deck even
+    // one tick of separation is enough to unseat the upper passenger.
     for i in 0..2u64 {
-        let is_on_partner = carried[i] == math.Vec3.ZERO && world.stands_on_partner(i)
-        let by = if is_on_partner { carried[1 - i] } else { carried[i] }
-        world.crew.bodies[i].center = world.crew.bodies[i].center.add(by)
+        if world.stands_on_partner(i) { carried[i] = carried[1 - i] }
+    }
+    for i in 0..2u64 {
+        world.crew.bodies[i].center = world.crew.bodies[i].center.add(carried[i])
+        world.crew.deck_velocity[i] = carried[i].scale(1.0 / DT)
     }
 }
 
@@ -174,8 +199,7 @@ priv fn World.rides(world: World, i: u64, solid: math.Aabb) -> bool {
 }
 
 priv fn World.stands_on_partner(world: World, i: u64) -> bool {
-    let gap = world.crew.bodies[i].center.sub(world.crew.bodies[1 - i].center)
-    world.crew.bodies[i].grounded && gap.y > 1.2 && gap.y < 2.0 && math.Vec2.new(gap.x, gap.z).length() < 0.8
+    sky_post.partner.on_shoulders(world.crew.bodies[i], world.crew.bodies[1 - i])
 }
 
 /// How hard a gust blows now, 0 to 1.
@@ -261,9 +285,17 @@ pub fn World.take_moments(mut world: World) -> Vec<sky_post.crew.Moment> {
 
 /// Carriers who fell come back beside their partner, or both at the last checkpoint.
 priv fn World.rescue(mut world: World) {
+    let both_aloft = !world.crew.bodies[0].grounded && !world.crew.bodies[1].grounded
+    let caught = both_aloft && world.crew.rope.bends.len() > 0 && world.crew.tension() > 0.0
+    // Two ends dangling over the same box have no anchor and cannot reel in.
+    // A moment of slack while the box moves should not restart the whole wait.
+    if !both_aloft { world.suspended = 0.0 }
+    if caught { world.suspended += DT }
+    let stranded = world.suspended >= sky_post.tuning.STRANDED_SECONDS
     for i in 0..2u64 {
         let has_fallen = world.crew.bodies[i].center.y < world.fall_limit()
-        if !has_fallen && !world.is_lost(i) { continue }
+        if !stranded && !has_fallen && !world.is_lost(i) { continue }
+        world.suspended = 0.0
         world.falls += 1
         world.moments.push(.Respawned(i))
         if world.place_beside_partner(i) is .Some(place) {
@@ -271,6 +303,7 @@ priv fn World.rescue(mut world: World) {
         } else {
             let places = sky_post.level.checkpoints()[world.checkpoint].places
             for p in 0..2u64 { world.crew.place(p, places[p]) }
+            return
         }
     }
 }
@@ -294,10 +327,19 @@ priv fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
     if !partner.grounded { return .None }
     let feet = partner.center.y - sky_post.crew.TUNING.half_height()
     for offset in [math.Vec3.new(-1.2, 0.0, 0.0), math.Vec3.new(1.2, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.2), math.Vec3.new(0.0, 0.0, -1.2)] {
-        let place = partner.center.add(offset).add(math.Vec3.new(0.0, 0.05, 0.0))
-        let ground = engine.physics.ground_below(place, world.solids, sky_post.crew.TUNING) ?? std.f32.NEG_INFINITY
-        let is_level = (ground - feet).abs() < 0.1
-        if is_level && sky_post.crew.is_free(place, world.solids) { return .Some(place) }
+        let place = partner.center.add(offset)
+        let margin = sky_post.tuning.RESPAWN_MARGIN
+        for n in 0..world.solids.len() {
+            let is_loose = n >= world.first_slab && n < world.first_barge
+            let solid = world.solids[n]
+            let is_level = (solid.max.y - feet).abs() < 0.1
+            if is_loose || !is_level { continue }
+            let is_inside = place.x > solid.min.x + margin && place.x < solid.max.x - margin
+                && place.z > solid.min.z + margin && place.z < solid.max.z - margin
+            if !is_inside { continue }
+            let safe = math.Vec3 { y: solid.max.y + sky_post.crew.TUNING.half_height() + 0.02, ..place }
+            if sky_post.crew.is_free(safe, world.solids) && sky_post.crew.is_free(safe, world.crew.props) { return .Some(safe) }
+        }
     }
     .None
 }
@@ -326,8 +368,25 @@ priv fn World.move_lifts(mut world: World) {
     world.gate_open = towards(world.gate_open, world.gate_unlocked, change)
     world.step_open = towards(world.step_open, !world.pressed[2], change)
     let last = world.solids.len() - 1
-    world.solids[last - 1] = sky_post.level.GATE.at(world.gate_open)
-    world.solids[last] = sky_post.level.STEP.at(world.step_open)
+    world.lower_or_raise(last - 1, sky_post.level.GATE.at(world.gate_open))
+    world.lower_or_raise(last, sky_post.level.STEP.at(world.step_open))
+}
+
+/// A lift may sink through the floor. Its passengers stop at the first floor they reach.
+priv fn World.lower_or_raise(mut world: World, index: u64, next: math.Aabb) {
+    let old = world.solids[index]
+    if old == next { return }
+    world.solids[index] = next
+    let half = sky_post.crew.TUNING.half_height()
+    for i in 0..2u64 {
+        if !world.rides(i, old) { continue }
+        let center = world.crew.bodies[i].center
+        let floor = engine.physics.ground_below(center, world.solids, sky_post.crew.TUNING) ?? next.max.y
+        let change = floor.max(next.max.y) - (center.y - half)
+        let on_top = world.stands_on_partner(1 - i)
+        world.crew.bodies[i].center.y += change
+        if on_top { world.crew.bodies[1 - i].center.y += change }
+    }
 }
 
 priv fn World.stands_on(world: World, plate: math.Vec3) -> bool {

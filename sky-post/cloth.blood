@@ -1,0 +1,75 @@
+/// Short chains, pinned at the collar. An abrupt respawn drops the previous pose.
+namespace sky_post.cloth
+
+const DT: f32 = sky_post.world.DT
+
+pub struct Cloth {
+    /// Collar, two intermediate knots and the hem, in world space.
+    pub points: [math.Vec3; 4]
+    pub force: math.Vec3 = math.Vec3.ZERO
+    pub link: f32
+    previous: [math.Vec3; 4]
+}
+
+priv fn back(body: engine.physics.Body) -> math.Vec3 {
+    math.Vec3.new(-body.yaw.sin(), 0.0, -body.yaw.cos())
+}
+
+priv fn collar(body: engine.physics.Body) -> math.Vec3 {
+    body.center.add(math.Vec3.Y.scale(0.39)).add(back(body).scale(0.19))
+}
+
+pub fn Cloth.new(body: engine.physics.Body, link: f32) -> Cloth {
+    let root = collar(body)
+    let down = back(body).scale(0.25).sub(math.Vec3.Y).normalize_or_zero().scale(link)
+    let points: [math.Vec3; 4] = [root, root.add(down), root.add(down.scale(2.0)), root.add(down.scale(3.0))]
+    Cloth { points, previous: points, link }
+}
+
+/// Zero at rest and one with the hem flying level with the shoulders.
+pub fn Cloth.bend(cloth: Cloth) -> f32 {
+    let drop = cloth.points[0].y - cloth.points[3].y
+    (1.0 - drop / (cloth.link * 3.0)).clamp(0.0, 1.0)
+}
+
+pub fn Cloth.step(mut cloth: Cloth, body: engine.physics.Body, wind: math.Vec3) {
+    let root = collar(body)
+    if root.distance(cloth.points[0]) > sky_post.tuning.CLOTH_RESET {
+        cloth = Cloth.new(body, cloth.link)
+        return
+    }
+    let air = wind.sub(body.velocity)
+    let flow = math.Vec3.new(air.x, 0.0, air.z)
+    let gravity = sky_post.tuning.CLOTH_GRAVITY - flow.length().min(12.0) * sky_post.tuning.CLOTH_LIFT
+    // A streaming scarf presents a smaller area to the flow.
+    let drag = sky_post.tuning.CLOTH_DRAG * (1.0 - sky_post.tuning.CLOTH_STREAMLINING * cloth.bend())
+    cloth.force = wind.scale(drag).sub(math.Vec3.Y.scale(gravity))
+    let tail = back(body)
+    let kept = 1.0 - drag * DT
+    cloth.points[0] = root
+    for i in 1..4u64 {
+        let at = cloth.points[i]
+        let drift = at.sub(cloth.previous[i]).scale(kept)
+        cloth.previous[i] = at
+        cloth.points[i] = at.add(drift).add(cloth.force.scale(DT * DT))
+    }
+    // Share stretch between adjacent knots first. The last pass pins every
+    // length exactly and keeps fabric from crossing the wearer's back on turns.
+    for _ in 0..3u64 {
+        for i in [3u64, 2, 1] {
+            let d = cloth.points[i].sub(cloth.points[i - 1])
+            let error = d.sub(d.normalize_or_zero().scale(cloth.link))
+            let part = if i == 1 { 0.0 } else { 0.5 }
+            cloth.points[i - 1] = cloth.points[i - 1].add(error.scale(part))
+            cloth.points[i] = cloth.points[i].sub(error.scale(1.0 - part))
+        }
+    }
+    for i in 1..4u64 {
+        let ahead = root.sub(cloth.points[i]).dot(tail).max(0.0)
+        let to = cloth.points[i].add(tail.scale(ahead))
+        let start = cloth.points[i - 1]
+        let d = to.sub(start)
+        let direction = if d.length_sq() < 0.000001 { tail } else { d.normalize_or_zero() }
+        cloth.points[i] = start.add(direction.scale(cloth.link))
+    }
+}

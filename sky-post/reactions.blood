@@ -1,0 +1,172 @@
+/// Secondary motion belongs to the fixed step, including the wind seen by the renderer.
+namespace sky_post.reactions
+
+const DT: f32 = sky_post.world.DT
+const TRAIL: u64 = 8
+/// Low bell posts on the wide shoulders of the path. Only these take the rope.
+pub const POSTS: [math.Vec3; 2] = [
+    math.Vec3 { x: 25.8, y: 0.6, z: 2.25 },
+    math.Vec3 { x: 85.6, y: 1.8, z: 2.4 },
+]
+
+@derive(Copy)
+pub struct Swing {
+    pub angle: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub struck: bool = false
+    touched: bool = false
+}
+
+/// Backward Euler keeps the spring dissipative even on the first step of a hard hit.
+pub fn Swing.step(mut swing: Swing, torque: f32, spring: f32, drag: f32) {
+    let speed = (swing.speed + (torque - spring * swing.angle) * DT) / (1.0 + (drag + spring * DT) * DT)
+    let angle = swing.angle + speed * DT
+    swing.angle = angle.clamp(-sky_post.tuning.SWING_LIMIT, sky_post.tuning.SWING_LIMIT)
+    swing.speed = if swing.angle == angle { speed } else { 0.0 }
+}
+
+pub fn Swing.ring(mut swing: Swing, struck: bool, direction: f32) {
+    swing.struck = struck
+    if struck {
+        let sign = if direction < 0.0 { -1.0 } else { 1.0 }
+        swing.speed = sign * sky_post.tuning.BELL_KICK
+    }
+    swing.step(0.0, sky_post.tuning.BELL_SPRING, sky_post.tuning.BELL_DRAG)
+}
+
+@derive(Copy)
+struct Track {
+    at: math.Vec3 = math.Vec3.ZERO
+    force: math.Vec3 = math.Vec3.ZERO
+    life: f32 = 0.0
+}
+
+struct Wake {
+    tracks: [Track; 8] = [Track {}; 8]
+    newest: u64 = 0
+}
+
+priv fn Wake.step(mut wake: Wake, body: engine.physics.Body) {
+    for track in mut wake.tracks { track.life = (track.life - DT / sky_post.tuning.WAKE_SECONDS).max(0.0) }
+    if !body.grounded { return }
+    let feet = body.center.sub(math.Vec3.Y.scale(sky_post.tuning.CARRIER.half_height()))
+    let last = wake.tracks[wake.newest]
+    let another = last.at.distance(feet) > sky_post.tuning.WAKE_SPACING
+    if another { wake.newest = (wake.newest + 1) % TRAIL }
+    let at = if another || last.life == 0.0 { feet } else { last.at }
+    let force = math.Vec3.new(body.velocity.x, -sky_post.tuning.CARRIER.run_speed, body.velocity.z)
+    wake.tracks[wake.newest] = Track { at, force: force.scale(1.0 / sky_post.tuning.CARRIER.run_speed), life: 1.0 }
+}
+
+pub struct Reactions {
+    pub cloth: [sky_post.cloth.Cloth; 2]
+    pub signs: Vec<Swing>
+    pub lanterns: Vec<Swing>
+    pub bells: Vec<Swing>
+    pub lamps: Vec<Swing>
+    pub chimes: [Swing; 2] = [Swing {}; 2]
+    wakes: [Wake; 2]
+    breeze: math.Vec3 = math.Vec3.ZERO
+    gust: f32 = 0.0
+}
+
+pub fn Reactions.new(bodies: [engine.physics.Body; 2]) -> Reactions {
+    Reactions {
+        cloth: [sky_post.cloth.Cloth.new(bodies[0], sky_post.tuning.CAPE_LINK), sky_post.cloth.Cloth.new(bodies[1], sky_post.tuning.SCARF_LINK)],
+        signs: Vec.filled<Swing>(sky_post.props.SIGNS.len(), Swing {}),
+        lanterns: Vec.filled<Swing>(sky_post.props.LAMPS.len(), Swing {}),
+        bells: Vec.filled<Swing>(sky_post.level.BELLS.len(), Swing {}),
+        lamps: Vec.filled<Swing>(sky_post.level.LAMPS.len(), Swing {}),
+        wakes: [Wake {}, Wake {}],
+    }
+}
+
+/// The map owns when a bell sounds. Its pendulum starts on that same tick.
+pub fn Reactions.fittings(mut state: Reactions, bodies: [engine.physics.Body; 2], rung: [f32]) {
+    for n in 0..state.bells.len() {
+        let hit = rung[n] == 0.0
+        let direction = if hit { passing(bodies, sky_post.level.BELLS[n]) } else { 0.0 }
+        state.bells[n].ring(hit, direction)
+    }
+    for n in 0..state.lamps.len() {
+        let lamp = sky_post.level.LAMPS[n]
+        if sky_post.props.stands(lamp) { continue }
+        let load = state.wind(lamp.flame).x + passing(bodies, lamp.flame)
+        state.lamps[n].step(load, sky_post.tuning.LAMP_SPRING, sky_post.tuning.LAMP_DRAG)
+    }
+}
+
+pub fn Reactions.wind(state: Reactions, at: math.Vec3) -> math.Vec3 {
+    if state.gust > 0.0 && sky_post.world.gust_at(at.x) is .Some(gust) {
+        return state.breeze.add(gust.push.scale(state.gust))
+    }
+    state.breeze
+}
+
+/// Horizontal bend and negative vertical compression at the base of a tuft.
+pub fn Reactions.grass(state: Reactions, at: math.Vec3) -> math.Vec3 {
+    let force = state.wind(at).scale(0.15)
+    for wake in state.wakes {
+        let closest: f32 = 0.0
+        let by = math.Vec3.ZERO
+        for track in wake.tracks {
+            if track.life <= 0.0 { continue }
+            let distance = at.distance(track.at) / sky_post.tuning.WAKE_RADIUS
+            let weight = (1.0 - distance * distance) * track.life
+            if weight <= closest { continue }
+            closest = weight
+            by = track.force.scale(weight)
+        }
+        force = force.add(by)
+    }
+    force.clamp(math.Vec3.splat(-1.0), math.Vec3.ONE)
+}
+
+/// The blade shader takes one centre per footfall. A moving foot leaves the
+/// deepest part of the depression a little behind it while the blades spring up.
+pub fn Reactions.imprint(state: Reactions, feet: math.Vec3) -> math.Vec3 {
+    let force = state.grass(feet)
+    let by = math.Vec3.new(force.x, 0.0, force.z).scale(force.y * sky_post.tuning.WAKE_LAG)
+    feet.add(by)
+}
+
+/// A passing carrier shoves a hanging object in the direction of travel.
+pub fn passing(bodies: [engine.physics.Body; 2], at: math.Vec3) -> f32 {
+    let torque: f32 = 0.0
+    for body in bodies {
+        let delta = body.center.sub(at)
+        if delta.x.abs() > sky_post.tuning.PASS_REACH { continue }
+        let proximity = (1.0 - delta.length() / sky_post.tuning.PASS_REACH).max(0.0)
+        torque += sky_post.tuning.PASS_FORCE * proximity * (body.velocity.x + delta.x * body.velocity.y)
+    }
+    torque
+}
+
+pub fn Reactions.step(mut state: Reactions, bodies: [engine.physics.Body; 2], seconds: f32, gust: f32) {
+    state.gust = gust
+    state.breeze = math.Vec3.new(0.48 * (seconds * 1.73).sin(), 0.0, 0.32 * (seconds * 2.21).cos())
+    for i in 0..2u64 {
+        let wind = state.wind(bodies[i].center)
+        state.cloth[i].step(bodies[i], wind)
+        state.wakes[i].step(bodies[i])
+    }
+    for n in 0..state.signs.len() {
+        let sign = sky_post.props.SIGNS[n]
+        let at = math.Vec3.new(sign.0, sign.1 + 1.32, sky_post.props.SIGN_Z)
+        let load = state.wind(at).x + passing(bodies, at)
+        state.signs[n].step(load, sky_post.tuning.SIGN_SPRING, sky_post.tuning.SIGN_DRAG)
+    }
+    for n in 0..state.lanterns.len() {
+        let lamp = sky_post.props.LAMPS[n]
+        let at = math.Vec3.new(lamp.0, lamp.1 + 1.85, lamp.2)
+        let load = state.wind(at).x + passing(bodies, at)
+        state.lanterns[n].step(load, sky_post.tuning.LAMP_SPRING, sky_post.tuning.LAMP_DRAG)
+    }
+    for n in 0..POSTS.len() {
+        let at = POSTS[n].add(math.Vec3.Y)
+        let near = bodies[0].center.distance(at) < sky_post.tuning.BELL_TOUCH || bodies[1].center.distance(at) < sky_post.tuning.BELL_TOUCH
+        let hit = near && !state.chimes[n].touched
+        state.chimes[n].touched = near
+        state.chimes[n].ring(hit, passing(bodies, at))
+    }
+}

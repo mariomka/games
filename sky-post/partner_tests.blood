@@ -1,0 +1,139 @@
+namespace sky_post.partner
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const LEFT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: -1.0, y: 0.0 } }
+const JUMP: engine.input.Intent = engine.input.Intent { jump_held: true }
+const FLOOR: math.Aabb = math.Aabb { min: math.Vec3 { x: -40.0, y: -3.0, z: -6.0 }, max: math.Vec3 { x: 40.0, y: 0.0, z: 6.0 } }
+
+priv fn step(mut crew: sky_post.crew.Crew, intents: [engine.input.Intent; 2]) {
+    let moments: Vec<sky_post.crew.Moment> = []
+    crew.step(intents, [FLOOR], sky_post.world.DT, mut moments)
+}
+
+test "a shoulder nudge moves an idle carrier gently, never a braced one" {
+    for braces in [false, true] {
+        let crew = sky_post.crew.Crew.new([math.Vec3.new(-2.0, 0.85, 0.0), math.Vec3.new(0.0, 0.85, 0.0)])
+        let partner = if braces { BRACE } else { IDLE }
+        for _ in 0..156u64 {
+            step(mut crew, [RIGHT, partner])
+            assert crew.bodies[1].center.x - crew.bodies[0].center.x >= 0.799
+            assert crew.bodies[1].velocity.x < 2.0
+        }
+        let distance = crew.bodies[1].center.x
+        if braces { assert distance == 0.0 } else { assert distance > 0.75 && distance < 1.8 }
+        for _ in 0..40u64 { step(mut crew, [IDLE, IDLE]) }
+        assert crew.bodies[1].center.x - distance < 0.08
+    }
+}
+
+test "pushing together head-on keeps the middle fixed" {
+    let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.5, 0.85, 0.0), math.Vec3.new(1.5, 0.85, 0.0)])
+    for _ in 0..240u64 {
+        step(mut crew, [RIGHT, LEFT])
+        assert (crew.bodies[0].center.x + crew.bodies[1].center.x).abs() < 0.001
+        assert crew.bodies[1].center.x - crew.bodies[0].center.x >= 0.799
+    }
+}
+
+test "shoulders carry an offset passenger through starts, stops and reversals" {
+    for base in 0..2u64 {
+        let crew = sky_post.crew.Crew.new([math.Vec3.new(0.0, 0.85, 0.0), math.Vec3.new(0.0, 0.85, 0.0)])
+        crew.place(1 - base, math.Vec3.new(0.25, 4.0, 0.0))
+        for _ in 0..90u64 { step(mut crew, [IDLE, IDLE]) }
+        let initial = crew.bodies[1 - base].center.sub(crew.bodies[base].center)
+        assert initial.y > 1.6
+        for run in [RIGHT, IDLE, LEFT, RIGHT] {
+            let inputs: [engine.input.Intent; 2] = [IDLE, IDLE]
+            inputs[base] = run
+            for _ in 0..90u64 {
+                step(mut crew, inputs)
+                let offset = crew.bodies[1 - base].center.sub(crew.bodies[base].center)
+                assert offset.distance(initial) < 0.02
+                assert crew.bodies[1 - base].grounded && crew.bodies[base].grounded
+            }
+        }
+        for _ in 0..32u64 { step(mut crew, [IDLE, IDLE]) }
+        let dismount: [engine.input.Intent; 2] = [IDLE, IDLE]
+        dismount[1 - base] = RIGHT
+        for _ in 0..80u64 { step(mut crew, dismount) }
+        assert crew.bodies[1 - base].center.y < 0.86
+    }
+}
+
+test "only a planted partner gives a shoulder jump extra lift" {
+    for braces in [false, true] {
+        let crew = sky_post.crew.Crew.new([math.Vec3.new(0.0, 0.85, 0.0), math.Vec3.new(0.0, 4.5, 0.0)])
+        let base = if braces { BRACE } else { IDLE }
+        for _ in 0..100u64 { step(mut crew, [base, IDLE]) }
+        let start = crew.bodies[1].center.y
+        let peak: f32 = 0.0
+        for _ in 0..120u64 {
+            step(mut crew, [base, JUMP])
+            peak = peak.max(crew.bodies[1].center.y - start)
+            if crew.bodies[1].velocity.y > 0.1 { assert crew.carriers[1].boosted == braces }
+        }
+        if braces { assert peak > 2.6 && peak < 2.9 } else { assert peak > 2.1 && peak < 2.2 }
+        assert crew.bodies[1].grounded && crew.bodies[0].grounded
+    }
+}
+
+test "a stack rides a horizontal barge and a vertical lift without sliding" {
+    for n in 0..2u64 {
+        let world = sky_post.world.World.new()
+        let index = world.first_barge + n
+        let deck = world.solids[index]
+        let start = math.Vec3.new(deck.center().x, deck.max.y + 0.85, deck.center().z)
+        world.crew.place(0, start)
+        world.crew.place(1, start.add(math.Vec3.new(0.0, 1.7, 0.18)))
+        for i in 0..1440u64 {
+            world.step([BRACE, IDLE])
+            if i < 10 { continue }
+            let now = world.solids[index]
+            let base = world.crew.bodies[0]
+            let top = world.crew.bodies[1]
+            assert on_shoulders(top, base)
+            assert (base.center.x - now.center().x).abs() < 0.002
+            assert (base.center.y - now.max.y - 0.85).abs() < 0.002
+            assert (top.center.z - base.center.z - 0.18).abs() < 0.001
+        }
+        assert world.falls == 0
+    }
+}
+
+test "a last-second brace arrests a fall and can reel the partner up" {
+    let ledge = math.Aabb.new(math.Vec3.new(-5.0, -6.0, -4.0), math.Vec3.new(0.0, 0.0, 4.0))
+    let crew = sky_post.crew.Crew.new([math.Vec3.new(-1.5, 0.85, 0.0), math.Vec3.new(0.75, -4.4, 0.0)])
+    crew.bodies[0].grounded = true
+    crew.bodies[1].velocity = math.Vec3.new(0.0, -16.0, 0.0)
+    let moments: Vec<sky_post.crew.Moment> = []
+    for _ in 0..240u64 {
+        crew.step([BRACE, IDLE], [ledge], sky_post.world.DT, mut moments)
+        assert crew.bodies[0].center.x == -1.5
+        assert crew.bodies[1].center.y > -8.0
+        assert crew.bodies[1].velocity.length() < 17.0
+    }
+    assert crew.carriers[1].hanging
+    assert moments.contains(.Snapped)
+    for _ in 0..360u64 { crew.step([engine.input.Intent { brace_held: true, jump_held: true }, IDLE], [ledge], sky_post.world.DT, mut moments) }
+    assert crew.bodies[1].grounded && crew.bodies[1].center.y > 0.8
+}
+
+test "a lifting basket carries a jump and a braced rider can take back the spare" {
+    for pulley in sky_post.level.PULLEYS {
+        let world = sky_post.world.World.new()
+        for i in 0..2u64 {
+            let basket = pulley.baskets[i]
+            world.crew.place(i, math.Vec3.new(basket.center().x, basket.max.y + 0.85, 0.0))
+        }
+        for _ in 0..160u64 { world.step([BRACE, IDLE]) }
+        let paid = world.crew.rope.length
+        assert paid > sky_post.tuning.FULL_LENGTH + 1.8
+        for _ in 0..8u64 { world.step([engine.input.Intent { brace_held: true, jump_held: true }, IDLE]) }
+        assert world.crew.rope.length < paid - 0.6
+        world.step([BRACE, JUMP])
+        assert world.crew.bodies[1].velocity.y > sky_post.tuning.CARRIER.jump_speed + 1.0
+        assert world.crew.bodies[1].velocity.y < sky_post.tuning.CARRIER.jump_speed + sky_post.tuning.LIFT_BOOST
+    }
+}
