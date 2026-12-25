@@ -1,0 +1,87 @@
+/// The ship's propellers blow columns of air upwards. They lift whoever is off the ground and nobody
+/// else, so a flight always begins with somebody's own jump. Pure.
+namespace sky_post.storm.fans
+
+@derive(Copy)
+pub enum Drive {
+    Always
+    /// Blows for `blows` out of every `period` seconds.
+    Pulses { period: f32, blows: f32, ahead: f32 }
+    /// Turns while a circuit feeds it, and runs down slowly.
+    Charged
+    /// Stands still until the storm has fed the engine.
+    Engine
+}
+
+@derive(Copy)
+pub struct Fan {
+    pub x: f32
+    pub z: f32
+    pub radius: f32
+    /// Where its blades are.
+    pub low: f32
+    /// Where it holds the feet of whoever floats in it.
+    pub high: f32
+    pub drive: Drive
+}
+
+pub const FANS: [Fan; 6] = [
+    Fan { x: 355.6, z: 0.0, radius: 1.5, low: 26.4, high: 33.0, drive: .Always },
+    Fan { x: 375.0, z: 0.0, radius: 1.6, low: 28.6, high: 35.7, drive: .Charged },
+    Fan { x: 390.3, z: 0.0, radius: 1.5, low: 31.0, high: 37.2, drive: .Pulses { period: 5.6, blows: 3.5, ahead: 0.0 } },
+    Fan { x: 397.9, z: 0.0, radius: 1.5, low: 32.6, high: 39.2, drive: .Pulses { period: 5.6, blows: 3.5, ahead: 0.5 } },
+    Fan { x: 383.4, z: 6.7, radius: 1.5, low: 31.0, high: 36.6, drive: .Always },
+    Fan { x: 455.6, z: 0.0, radius: 2.0, low: 37.4, high: 47.8, drive: .Engine },
+]
+pub const CHARGED: u64 = 1
+pub const ENGINE: u64 = 5
+
+const RISE: f32 = 6.0
+const SINK: f32 = 3.0
+/// How hard it slows people down near where it holds them.
+const HOLDS: f32 = 3.0
+const LIFT: f32 = 95.0
+/// Turning slower than this it carries nobody.
+pub const WEAK: f32 = 0.35
+/// How long one takes to get going and to run down.
+const START_SECONDS: f32 = 0.5
+const STOP_SECONDS: f32 = 0.7
+const CHARGE_SECONDS: f32 = 1.6
+const DRAIN_SECONDS: f32 = 9.0
+const ENGINE_SECONDS: f32 = 2.0
+
+/// Seconds of wind left in a pulse, or 0 between two.
+pub fn wind_left(fan: Fan, seconds: f32) -> f32 {
+    let .Pulses { period, blows, ahead } = fan.drive else { return 0.0 }
+    (blows - (seconds / period + ahead).fract() * period).max(0.0)
+}
+
+/// How fast it turns after one step, from 0 to 1.
+pub fn spun(fan: Fan, power: f32, is_fed: bool, seconds: f32, dt: f32) -> f32 {
+    match fan.drive {
+        .Always => 1.0
+        .Pulses { .. } => if wind_left(fan, seconds) > 0.0 { (power + dt / START_SECONDS).min(1.0) } else { (power - dt / STOP_SECONDS).max(0.0) }
+        .Charged => if is_fed { (power + dt / CHARGE_SECONDS).min(1.0) } else { (power - dt / DRAIN_SECONDS).max(0.0) }
+        .Engine => if is_fed { (power + dt / ENGINE_SECONDS).min(1.0) } else { power }
+    }
+}
+
+/// How much longer it carries people, as far as it can be told.
+pub fn lasts(fan: Fan, power: f32, seconds: f32) -> f32 {
+    if power < WEAK { return 0.0 }
+    match fan.drive {
+        .Pulses { .. } => wind_left(fan, seconds)
+        .Charged => (power - WEAK) * DRAIN_SECONDS
+        _ => 100.0
+    }
+}
+
+pub fn Fan.is_over(fan: Fan, at: math.Vec3) -> bool { math.Vec2.new(at.x - fan.x, at.z - fan.z).length() < fan.radius }
+
+/// How fast somebody goes up or down after one step in the column. Gravity still has its say after this.
+pub fn lifted(fan: Fan, power: f32, at: math.Vec3, feet: f32, rising: f32, gravity: f32, dt: f32) -> f32 {
+    let is_in_it = fan.is_over(at) && feet > fan.low - 0.4 && feet < fan.high + 1.5
+    if power < WEAK || !is_in_it { return rising }
+    let wanted = ((fan.high - feet) * HOLDS).clamp(-SINK, RISE) + gravity * dt
+    if rising >= wanted { rising } else { (rising + LIFT * dt).min(wanted) }
+}

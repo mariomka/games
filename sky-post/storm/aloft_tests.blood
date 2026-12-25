@@ -1,0 +1,195 @@
+/// The upper half of the ship: propellers, rods, lamps and mooring lines.
+namespace sky_post.storm
+
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const JUMP: engine.input.Intent = engine.input.Intent { jump_held: true }
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+const PULL: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+const STILL: engine.input.Intent = engine.input.Intent {}
+
+/// Both on the ship, at a place along the way and across it each.
+priv fn both_at(a: math.Vec2, b: math.Vec2) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Storm)
+    let last = a.x.min(b.x)
+    for n in 0..world.route.checkpoints.len() { if world.route.checkpoints[n].from < last { world.checkpoint = n } }
+    world.crew.place(0, sky_post.storm.ship.above(a.x, a.y, 0.92, world.seconds))
+    world.crew.place(1, sky_post.storm.ship.above(b.x, b.y, 0.92, world.seconds))
+    for _ in 0..12u64 { world.step([PLANT, PLANT]) }
+    world
+}
+
+priv fn sky_post.world.World.go(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) -> Vec<sky_post.storm.machines.News> {
+    let heard: Vec<sky_post.storm.machines.News> = []
+    for _ in 0..(seconds * 120.0).to_u64() {
+        world.step(intents)
+        for moment in world.take_moments() { if moment is .Stormed(news) { heard.push(news) } }
+    }
+    heard
+}
+
+priv fn count(heard: [sky_post.storm.machines.News], news: sky_post.storm.machines.News) -> u64 {
+    let count: u64 = 0
+    for one in heard { if one == news { count += 1 } }
+    count
+}
+
+test "a propeller leaves whoever stands on it alone and carries whoever jumps to where it holds them" {
+    let fan = sky_post.storm.fans.FANS[0]
+    let world = both_at(math.Vec2.new(fan.x, 0.0), math.Vec2.new(fan.x - 1.8, 0.0))
+    world.go([STILL, PLANT], 1.0)
+    assert world.crew.bodies[0].grounded
+    world.go([JUMP, PLANT], 2.5)
+    let feet = world.crew.bodies[0].center.y - HALF
+    assert (feet - fan.high).abs() < 0.4
+    // There they float without a tremor.
+    let low = feet
+    let high = feet
+    for _ in 0..120u64 {
+        world.step([JUMP, PLANT])
+        let now = world.crew.bodies[0].center.y - HALF
+        low = low.min(now)
+        high = high.max(now)
+    }
+    assert high - low < 0.05
+}
+
+test "a propeller that blows in turns lets go in between" {
+    let fan = sky_post.storm.fans.FANS[2]
+    let least: f32 = 1.0
+    let most: f32 = 0.0
+    let power: f32 = 0.0
+    for n in 0..1400u64 {
+        power = sky_post.storm.fans.spun(fan, power, false, n.to_f32() / 120.0, 1.0 / 120.0)
+        if n > 700 { least = least.min(power); most = most.max(power) }
+    }
+    assert least == 0.0 && most == 1.0
+}
+
+test "the charged propeller turns long enough to run there and fly, also for someone slow" {
+    let discs = sky_post.storm.ship.DISCS[0]
+    let world = both_at(discs[0], discs[1])
+    let heard = world.go([PLANT, PLANT], 2.4)
+    assert count(heard, .Spun) == 1
+    let fan = sky_post.storm.fans.FANS[sky_post.storm.fans.CHARGED]
+    assert sky_post.storm.fans.lasts(fan, 1.0, 0.0) > 5.0
+}
+
+test "the rope takes the strike between two rods, once, and nobody is hurt" {
+    for n in 0..sky_post.storm.ship.ROD_PLATES.len() {
+        let discs = sky_post.storm.ship.DISCS[1 + n]
+        let world = both_at(discs[0], discs[1])
+        for r in 0..n { world.storm.ship.wound[sky_post.storm.machines.ROD + r] = 1.0 }
+        let heard = world.go([PLANT, PLANT], 9.0)
+        assert count(heard, .Caught) == 1
+        assert count(heard, .Thrown(0)) + count(heard, .Thrown(1)) == 0
+        assert world.storm.ship.is_tamed(sky_post.storm.ship.ROD_PLATES[n])
+        assert count(heard, .Struck(sky_post.storm.ship.ROD_PLATES[n])) == 0
+    }
+}
+
+test "one alone at a rod catches nothing" {
+    let discs = sky_post.storm.ship.DISCS[1]
+    let world = both_at(discs[0], discs[0].add(math.Vec2.new(0.0, 2.2)))
+    assert count(world.go([PLANT, PLANT], 9.0), .Caught) == 0
+}
+
+test "light goes from lamp to lamp and calls the rafts, one by one" {
+    let lamps = sky_post.storm.ship.LANTERNS
+    let world = both_at(lamps[1], lamps[2])
+    // The one before the first pair is dark, so this pair stays dark too.
+    world.go([PLANT, PLANT], 1.5)
+    assert world.storm.ship.burns(2) == 0.0
+    world.crew.place(0, sky_post.storm.ship.above(lamps[0].x, lamps[0].y, 0.92, world.seconds))
+    world.crew.place(1, sky_post.storm.ship.above(lamps[1].x, lamps[1].y, 0.92, world.seconds))
+    world.go([PLANT, PLANT], 1.5)
+    assert world.storm.ship.burns(1) == 1.0
+    assert sky_post.storm.loads.is_gone(world.storm.ship.cracks[sky_post.storm.loads.RAFT])
+    world.crew.place(0, sky_post.storm.ship.above(lamps[1].x, lamps[1].y, 0.92, world.seconds))
+    world.crew.place(1, sky_post.storm.ship.above(lamps[2].x, lamps[2].y, 0.92, world.seconds))
+    world.go([PLANT, PLANT], 1.5)
+    assert world.storm.ship.burns(2) == 1.0
+    assert !sky_post.storm.loads.is_gone(world.storm.ship.cracks[sky_post.storm.loads.RAFT])
+    assert sky_post.storm.loads.is_gone(world.storm.ship.cracks[sky_post.storm.loads.RAFT + 1])
+}
+
+test "the quay comes nearer only while both pull, and stays where it is when they stop" {
+    let cleats = sky_post.storm.ship.CLEATS
+    let world = both_at(cleats[0], cleats[1])
+    world.go([PULL, PLANT], 2.0)
+    assert world.storm.ship.moored == 0.0
+    world.go([PULL, PULL], 2.0)
+    let half = world.storm.ship.moored
+    assert half > 0.2 && half < 0.6
+    world.go([STILL, STILL], 2.0)
+    assert world.storm.ship.moored == half
+    assert count(world.go([PULL, PULL], 6.0), .Moored) == 1
+}
+
+test "whoever goes over the side at the mooring lines can be pulled up again" {
+    let cleat = sky_post.storm.ship.CLEATS[1]
+    let world = both_at(cleat, cleat.add(math.Vec2.new(0.0, 1.2)))
+    let out = engine.input.Intent { run: math.Vec2 { x: 0.0, y: 1.0 } }
+    world.go([PLANT, out], 1.2)
+    assert !world.crew.bodies[1].grounded
+    world.go([PULL, engine.input.Intent { run: math.Vec2 { x: 0.0, y: -1.0 } }], 5.0)
+    assert world.crew.bodies[1].grounded && world.falls == 0
+}
+
+test "the far door of the refuge waits for both" {
+    let world = both_at(math.Vec2.new(334.0, 0.6), math.Vec2.new(328.6, 0.6))
+    world.go([PLANT, PLANT], 3.0)
+    assert world.storm.ship.end_gone == 0.0
+    world.go([PLANT, RIGHT], 1.0)
+    world.go([PLANT, PLANT], 3.0)
+    assert world.storm.ship.end_gone == 1.0
+}
+
+test "the charged propeller turns for whoever is left behind" {
+    let world = both_at(math.Vec2.new(372.0, 0.6), math.Vec2.new(379.0, 0.6))
+    world.crew.rope.length = 8.5
+    world.go([PLANT, PLANT], 4.0)
+    assert world.storm.ship.fans[sky_post.storm.fans.CHARGED] == 1.0
+}
+
+test "whoever climbs up from under a deck comes out beside it, though they push the wrong way" {
+    for x in [343.0f32, 425.0, 446.9, 470.0] {
+        let world = both_at(math.Vec2.new(x, -1.9), math.Vec2.new(x, 3.4))
+        let out = engine.input.Intent { run: math.Vec2 { x: 0.0, y: 1.0 } }
+        world.go([PLANT, out], 1.4)
+        assert !world.crew.bodies[1].grounded
+        world.go([PLANT, engine.input.Intent { run: math.Vec2 { x: 0.0, y: -1.0 }, ..PULL }], 7.0)
+        assert world.crew.bodies[1].grounded && world.falls == 0
+    }
+}
+
+test "whoever hangs outside the railing climbs over it, wherever the partner stands" {
+    for n in [1u64, 3, 9, 12, 13, 15, 17, 19, 21] {
+        let deck = sky_post.storm.ship.DECKS[n]
+        let x = deck.from + (deck.to - deck.from) * 0.3
+        for inner in [0.4f32, 2.6] {
+            let world = both_at(math.Vec2.new(x, inner - deck.wide), math.Vec2.new(x, -deck.wide - 0.55))
+            world.go([PLANT, STILL], 1.0)
+            assert world.crew.bodies[1].center.y < deck.height(x, world.seconds)
+            for _ in 0..600u64 { if !world.crew.bodies[1].grounded { world.step([PLANT, engine.input.Intent { run: math.Vec2 { x: 0.0, y: 1.0 }, reel_held: true }]) } }
+            assert world.crew.bodies[1].grounded && world.crew.bodies[1].center.z > -deck.wide - 0.2 && world.falls == 0
+        }
+    }
+}
+
+test "whoever is pulled up onto a partner's head can step off it" {
+    let world = both_at(math.Vec2.new(364.0, 0.0), math.Vec2.new(364.0, 1.6))
+    world.crew.bodies[1].center = world.crew.bodies[0].center.add(math.Vec3.new(0.0, 2.0, 0.0))
+    world.crew.rope.length = 1.3
+    world.go([PLANT, RIGHT], 1.5)
+    assert world.crew.bodies[1].grounded && world.crew.bodies[1].center.x > 366.0
+}
+
+test "a rope wound under the net lets go once both stand above it" {
+    let net = sky_post.storm.loads.LOADS[15]
+    let world = both_at(math.Vec2.new(net.at.x, 0.0), math.Vec2.new(net.at.x + 0.9, 0.0))
+    let box = net.box(world.seconds)
+    let low = box.min.y - 0.02
+    world.crew.rope.bends = [sky_post.bends.in_the_air(math.Vec3.new(box.min.x - 0.02, low, 0.0)), sky_post.bends.in_the_air(math.Vec3.new(box.max.x + 0.02, low, 0.0))]
+    world.step([PLANT, PLANT])
+    assert world.crew.rope.bends.len() == 0
+}
