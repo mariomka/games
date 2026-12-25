@@ -106,7 +106,15 @@ priv fn frame(camera: Camera, snapshot: engine.input.Snapshot, time: f32) -> eng
     engine.render.Frame { view_projection: engine.render.columns(projection.mul(view)), eye: engine.mesh.lanes(eye, time), ..frame }
 }
 
+priv const ORIGINAL_PROPS: u64 = 14
+
+priv fn sheet_count() -> u64 { SHEETS.len() + sky_post.models.PROPS.len() - ORIGINAL_PROPS }
+
 priv fn sheet(mut scene: engine.render.Scene, gallery: Gallery, page: u64, time: f32, yaw: f32) -> Camera {
+    if page >= SHEETS.len() {
+        let i = page - SHEETS.len() + ORIGINAL_PROPS
+        return scenery(mut scene, gallery, i + 13, time, yaw)
+    }
     if page >= 27 { return diorama(mut scene, gallery, page, time, yaw) }
     if page >= 10 { return scenery(mut scene, gallery, page, time, yaw) }
     let camera = Camera {}
@@ -208,6 +216,7 @@ priv fn scenic_camera(kind: sky_post.models.Prop) -> Camera {
         .Lantern => Camera { height: 1.42, target: 0.50, pitch: 0.24 }
         .Crate => Camera { height: 1.66, target: 0.43, pitch: 0.34 }
         .Bridge => Camera { height: 7.72, target: 0.20, pitch: 0.48 }
+        .Barge => Camera { height: 5.86, target: -0.47, pitch: 0.37 }
     }
 }
 
@@ -396,17 +405,28 @@ priv fn horizon(mut scene: engine.render.Scene, clouds: u32, camera: Camera) {
     }
 }
 
+priv fn sheet_number(value: str) -> u64 needs { std.sys.Stdio } {
+    std.num.parse_u64(value) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Invalid sheet number '$value'")
+            0
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    let save = args.len() == 2 && args[0] == "--shots"
-    let invalid = !args.is_empty() && !save
+    let save = (args.len() == 2 || args.len() == 4) && args[0] == "--shots"
+    let first = if args.len() == 4 { sheet_number(args[2]) } else { 1u64 }
+    let last = if args.len() == 4 { sheet_number(args[3]) } else { sheet_count() }
+    let invalid = (!args.is_empty() && !save) || first == 0 || last < first || last > sheet_count()
     if invalid {
-        std.sys.Stdio.eprintln("usage: sky-models [--shots EXISTING_DIRECTORY]")
+        std.sys.Stdio.eprintln("usage: sky-models [--shots DIRECTORY [FIRST LAST]]")
         return 2
     }
     provide { engine.MacHost, engine.Host.Mac } {
         try {
-            view(if save { args[1].clone() } else { "" })?
+            view(if save { args[1].clone() } else { "" }, first - 1, last)?
             0
         } catch {
             engine.HostError { message } => {
@@ -417,7 +437,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     }
 }
 
-priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
+priv fn view(directory: str, start: u64, end: u64) needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
     engine.Host.open("Sky Post    /    A D turn    W S tilt    arrows browse    space pause    Esc close", engine.WindowSize { width: 1600, height: 900 })?
     let props: Vec<Asset> = []
     for kind in sky_post.models.PROPS { props.push(upload(sky_post.models.prop(kind), "$kind")?) }
@@ -433,7 +453,7 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
     }
     let scene = engine.render.Scene.new()
     let save = !directory.is_empty()
-    let page: u64 = 0
+    let page = start
     let yaw: f32 = 0.0
     let pitch: f32 = 0.0
     let time: f32 = 0.53
@@ -456,8 +476,8 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
             let next = input.is_down(engine.input.RIGHT_HAND.right)
             let previous = input.is_down(engine.input.RIGHT_HAND.left)
             let pause = input.is_down(keys.jump)
-            if !held && next { page = (page + 1) % SHEETS.len() }
-            if !held && previous { page = (page + SHEETS.len() - 1) % SHEETS.len() }
+            if !held && next { page = (page + 1) % sheet_count() }
+            if !held && previous { page = (page + sheet_count() - 1) % sheet_count() }
             if !held && pause { paused = !paused }
             held = next || previous || pause
         }
@@ -465,12 +485,19 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
         scene.clear()
         let camera = sheet(mut scene, gallery, page, time, yaw)
         camera.pitch += pitch
-        if page >= 29 { horizon(mut scene, gallery.clouds, camera) }
-        if save { engine.Host.save_next("$directory/${SHEETS[page]}.png") }
+        if page >= 29 && page < SHEETS.len() { horizon(mut scene, gallery.clouds, camera) }
+        if save {
+            if page < SHEETS.len() {
+                engine.Host.save_next("$directory/${SHEETS[page]}.png")
+            } else {
+                let kind = sky_post.models.PROPS[page - SHEETS.len() + ORIGINAL_PROPS]
+                engine.Host.save_next("$directory/${page + 1}-$kind.png")
+            }
+        }
         let _ = engine.Host.draw(frame(camera, input, time), scene)?
         if save {
             page += 1
-            if page == SHEETS.len() { break }
+            if page == end { break }
         }
     }
 }
