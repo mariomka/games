@@ -123,10 +123,11 @@ priv fn line(who: str, manners: [Manner; 2], hero: Option<u64>, seeds: u64) need
     let seconds: f32 = 0.0
     let slowest: f32 = 0.0
     let stall = Outcome {}
+    let stalled_seed: u64 = 0
     let jolt: f32 = 0.0
     let jolt_at: f32 = 0.0
     for seed in 0..seeds {
-        let one = played(manners, hero, seed + 1, 600.0)
+        let one = played(manners, hero, seed + 1, 1500.0)
         if one.has_finished { done += 1 }
         falls += one.falls
         bumps += one.bumps
@@ -134,20 +135,20 @@ priv fn line(who: str, manners: [Manner; 2], hero: Option<u64>, seeds: u64) need
         seconds += one.seconds
         slowest = slowest.max(one.seconds)
         if one.jolt > jolt { jolt = one.jolt; jolt_at = one.jolt_at }
-        if one.stall > stall.stall { stall = one }
+        if one.stall > stall.stall { stall = one; stalled_seed = seed + 1 }
     }
     let n = seeds.to_f32()
-    std.sys.Stdio.eprintln("$who ${called(manners[0])} ${called(manners[1])} finished $done/$seeds  mean ${(seconds / n).round()} s  slowest ${slowest.round()} s  falls ${falls.to_f32() / n}  bumps ${bumps.to_f32() / n}  rejoins ${rejoins.to_f32() / n}  longest stall ${stall.stall.round()} s at ${stall.stalled_at.round()}  jolt $jolt at ${jolt_at.round()}")
+    std.sys.Stdio.eprintln("$who ${called(manners[0])} ${called(manners[1])} finished $done/$seeds  mean ${(seconds / n).round()} s  slowest ${slowest.round()} s  falls ${falls.to_f32() / n}  bumps ${bumps.to_f32() / n}  rejoins ${rejoins.to_f32() / n}  longest stall ${stall.stall.round()} s at ${stall.stalled_at.round()} with seed $stalled_seed  jolt $jolt at ${jolt_at.round()}")
 }
 
 /// Plays on from a checkpoint and prints where both are and what happens to them.
-priv fn traced(point: u64, hero: Option<u64>, manner: Manner, seed: u64) needs { std.sys.Stdio } {
+priv fn traced(point: u64, hero: Option<u64>, manners: [Manner; 2], seed: u64) needs { std.sys.Stdio } {
     let world = sky_post.world.World.on(.Roofs)
     world.checkpoint = point
     for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[point].places[i]) }
     world.letters[0] = true
-    let bot = sky_post.bot.Bot { seat: hero }
-    let hands: [Hands; 2] = [Hands { seat: 0, manner, seed }, Hands { seat: 1, manner, seed: seed + 500 }]
+    let bot = sky_post.bot.Bot { seat: if manners[1] == .Mashing && manners[0] != .Mashing { .Some(0) } else { hero } }
+    let hands: [Hands; 2] = [Hands { seat: 0, manner: manners[0], seed }, Hands { seat: 1, manner: manners[1], seed: seed + 500 }]
     let companion = sky_post.companion.Companion { seat: if hero is .Some(seat) { 1 - seat } else { 1 } }
     let next: f32 = 0.0
     while !world.delivered && world.seconds < TRACE_SECONDS {
@@ -170,31 +171,39 @@ priv fn traced(point: u64, hero: Option<u64>, manner: Manner, seed: u64) needs {
     std.sys.Stdio.eprintln("${if world.delivered { "delivered" } else { "NOT delivered" }} after ${tenths(world.seconds)} s, falls ${world.falls}, bumps ${world.roofs.bumps}, rejoins ${companion.rejoins}")
 }
 
-const TRACE_SECONDS: f32 = 500.0
+const TRACE_SECONDS: f32 = 1500.0
 const TRACE_EVERY: f32 = 1.0
 
 priv fn tenths(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
 
 priv fn picked(text: str) -> u64 { for n in 0..100u64 { if text == "$n" { break n } } else { 0 } }
 
-/// Which party to play: 0 and 1 are two people, 2 and 3 someone alone as Pía or as Olmo. With a
-/// checkpoint, a party and a manner it traces one game from there.
+/// Which party to play: 0 and 1 are two people, 2 and 3 someone alone as Pía or as Olmo, and after it
+/// which manner, or all. With a
+/// checkpoint, a party, a manner and maybe a seed it traces one game from there. There party 1 is a
+/// careful one next to that manner.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() >= 3 {
         let party = picked(args[1])
-        traced(picked(args[0]), if party >= 2 { .Some(party - 2) } else { .None }, MANNERS[picked(args[2]) % MANNERS.len()], 1)
+        let manner = MANNERS[picked(args[2]) % MANNERS.len()]
+        let seed: u64 = if args.len() > 3 { picked(args[3]) } else { 1 }
+        traced(picked(args[0]), if party >= 2 { .Some(party - 2) } else { .None }, if party == 1 { [.Normal, manner] } else { [manner, manner] }, seed)
         return 0
     }
     let party: u64 = for n in 0..4u64 { if args.len() > 0 && args[0] == "${n}" { break n } } else { 0 }
     let seeds: u64 = 12
-    match party {
-        0 => for manner in MANNERS { line("two       ", [manner, manner], .None, runs(manner, seeds)) }
-        1 => {
-            line("two       ", [.Normal, .Mashing], .None, seeds)
-            line("two       ", [.Clumsy, .Idle], .None, seeds)
+    // One row alone, so that several can run side by side.
+    let row = if args.len() == 2 { Option<u64>.Some(picked(args[1])) } else { Option<u64>.None }
+    for n in 0..MANNERS.len() {
+        let is_wanted = row.is_none() || row == .Some(n)
+        if !is_wanted { continue }
+        let manner = MANNERS[n]
+        match party {
+            0 => line("two       ", [manner, manner], .None, runs(manner, seeds))
+            1 => if n == 0 { line("two       ", [.Normal, .Mashing], .None, seeds) } else if n == 1 { line("two       ", [.Clumsy, .Idle], .None, seeds) }
+            _ => line(if party == 2 { "alone pia " } else { "alone olmo" }, [manner, manner], .Some(party - 2), runs(manner, seeds))
         }
-        _ => for manner in MANNERS { line(if party == 2 { "alone pia " } else { "alone olmo" }, [manner, manner], .Some(party - 2), runs(manner, seeds)) }
     }
     0
 }

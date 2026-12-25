@@ -77,7 +77,7 @@ types:
 sweep:
     mkdir -p build
     blood build --release sky_post.ride_sweep.main -o build/sweep
-    for party in 0 1 2 3; do ./build/sweep $party 2>&1 & done; wait
+    for party in 0 1 2 3; do for manner in 0 1 2 3 4; do echo $party $manner; done; done | xargs -P 8 -L 1 ./build/sweep 2>&1
 
 # One of those games from a checkpoint, second by second. Party 0 is two, 2 Pía alone, 3 Olmo alone. Manner 0 normal, 1 slow, 2 clumsy, 3 mashing, 4 idle
 sweep-from checkpoint party manner:
