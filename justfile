@@ -49,7 +49,7 @@ rehearse *args:
 sweep-storm:
     mkdir -p build
     blood build sky_post.storm.sweep.main --release -o build/sweep-storm
-    for party in 0 1 2 3; do ./build/sweep-storm $party 2>&1 & done; wait
+    for party in 0 1 2 3; do for part in whole stops; do ./build/sweep-storm $party $part 2>&1 & done; done; wait
 
 # Every sound on its own and the bot's way through every map, as files in DIR
 audition dir:
