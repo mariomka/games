@@ -37,6 +37,8 @@ pub enum Stage {
     /// Flying down to the carriers.
     Landing
     Playing
+    /// A scene of the story.
+    Telling
 }
 
 /// Raised advice steps to the side of someone in its place, or waits when neither side is free.
@@ -86,6 +88,12 @@ pub struct Session {
     pub progress: sky_post.save.Progress = sky_post.save.Progress {}
     /// The same for each map in `sky_post.maps.STORY`. The one being played is out of date.
     pub shelf: [sky_post.save.Progress; 4] = [sky_post.save.Progress {}; 4]
+    /// How far the story has got.
+    pub story: sky_post.save.Story = sky_post.save.Story {}
+    /// The tale on show, while there is one.
+    pub telling: Option<Telling> = .None
+    /// Whether someone wants to go on after the end of the map.
+    is_leaving: bool = false
     /// How long a word about an older save still shows.
     pub notice_seconds: f32 = 0.0
     /// What only the program can do: leave, or change the window.
@@ -147,9 +155,9 @@ pub fn Session.begin(mut session: Session) {
 }
 
 /// A map with a view of its own starts from there.
-priv fn Session.show_map(mut session: Session) { if sky_post.maps.arrival(session.world).is_some() { session.take_off() } }
+fn Session.show_map(mut session: Session) { if sky_post.maps.arrival(session.world).is_some() { session.take_off() } }
 
-priv fn Session.start_playing(mut session: Session) {
+fn Session.start_playing(mut session: Session) {
     session.stage = .Playing
     session.stage_seconds = 0.0
     session.menu.place = .Closed
@@ -159,8 +167,9 @@ priv fn Session.start_playing(mut session: Session) {
 
 /// Moves the game to the start of another map, with what was saved of it.
 pub fn Session.go_to(mut session: Session, map: sky_post.maps.Map) {
+    let settings = session.menu.settings
     session.shelf[sky_post.maps.chapter(session.world.route.map)] = session.progress
-    session.progress = session.shelf[sky_post.maps.chapter(map)]
+    session.progress = sky_post.save.Progress { settings, ..session.shelf[sky_post.maps.chapter(map)] }
     session.menu.can_continue = session.progress.has_game()
     session.menu.is_away = map != .Islands
     session.world = fresh_world(map)
@@ -268,6 +277,7 @@ pub fn Session.show_page(mut session: Session, name: str) {
         "controls" => .Controls
         "letters" => .Letters
         "album" => .Album
+        "keepsakes" => .Keepsakes
         _ => .Pause
     }
     let is_on_title = session.menu.place == .Title || session.menu.place == .Solo
@@ -278,12 +288,30 @@ pub fn Session.show_page(mut session: Session, name: str) {
 pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) {
     session.progress = progress
     session.menu.settings = progress.settings
-    session.menu.can_continue = progress.has_game()
+    let is_older = progress.has_game() && !session.story.has_begun
+    if is_older { session.story = sky_post.save.Story { map: .Islands, has_begun: true, ..session.story } }
+    session.menu.can_continue = session.story.has_begun
+    session.menu.seen = session.story.seen
     session.menu.last_start = sky_post.level.area_at(progress.reached.to_f32() / 10.0 + 6.0)
 }
 
-/// Goes on from the last checkpoint reached, with what that game had found.
+/// What to keep of every map. All share the same settings.
+pub fn Session.kept(session: Session) -> [sky_post.save.Progress; 4] {
+    let shelf = session.shelf
+    shelf[sky_post.maps.chapter(session.world.route.map)] = session.progress
+    for n in 0..shelf.len() { shelf[n].settings = session.menu.settings }
+    shelf
+}
+
+/// Goes on from the last checkpoint reached, with what that game had found, or starts a map the story
+/// had only just come to.
 priv fn Session.go_on(mut session: Session) {
+    if !session.progress.has_game() {
+        session.play_as(session.progress.hero)
+        session.begin()
+        session.curtain.closed = 1.0
+        return
+    }
     let x = session.progress.place.to_f32() / 10.0 + 0.1
     session.world = fresh_world(session.world.route.map)
     session.world.letters = session.progress.run_letters
@@ -321,7 +349,10 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
     }
     if order is .Some(wanted) {
         match wanted {
-            .Play => {
+            .Play => if !session.story.seen[0] {
+                session.play_as(.None)
+                session.tell(.Intro, .GoOn)
+            } else {
                 session.play_as(.None)
                 session.started = 0
                 session.world = fresh_world(session.world.route.map)
@@ -332,29 +363,41 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
             }
             .Start(hero) => {
                 session.play_as(hero)
-                session.start_at(session.menu.checkpoint())
-                session.show_map()
+                let is_new_game = before.place == .Solo && !session.menu.is_testing && session.menu.start == 0 && !session.story.seen[0]
+                if is_new_game { session.tell(.Intro, .GoOn) } else {
+                    session.start_at(session.menu.checkpoint())
+                    session.show_map()
+                }
             }
-            .Continue => session.go_on()
+            .Continue => {
+                if before.place == .Title { session.go_to(session.story.map) }
+                session.go_on()
+            }
+            .Tell => session.tell(sky_post.tale.TALES[session.menu.tale], .Return)
             .Resume => ()
             .Maps => session.choose_map()
-            .ToTitle => if session.menu.is_away && before.place == .Pause {
+            .ToTitle => if session.menu.is_away && before.place == .Pause && session.telling.is_none() {
                 session.menu.map = sky_post.maps.chapter(session.world.route.map)
                 session.choose_map()
-            } else {
-                session.play_as(.None)
-                session.go_to(.Islands)
-                if !session.menu.is_testing { session.menu.last_start = sky_post.level.area_at(session.progress.reached.to_f32() / 10.0 + 6.0) }
-                session.stage = .Title
-                session.stage_seconds = 0.0
-                session.menu.open(.Title)
-                session.curtain.closed = 1.0
-            }
+            } else { session.open_title() }
             .Quit => session.wish = order
             .FullScreen => session.wish = order
         }
     }
     session.menu.is_open()
+}
+
+fn Session.open_title(mut session: Session) {
+    session.telling = .None
+    session.play_as(.None)
+    session.go_to(.Islands)
+    if !session.menu.is_testing { session.menu.last_start = sky_post.level.area_at(session.progress.reached.to_f32() / 10.0 + 6.0) }
+    session.menu.can_continue = session.story.has_begun
+    session.menu.seen = session.story.seen
+    session.stage = .Title
+    session.stage_seconds = 0.0
+    session.menu.open(.Title)
+    session.curtain.closed = 1.0
 }
 
 pub fn Session.take_wish(mut session: Session) -> Option<sky_post.menu.Order> {
@@ -370,8 +413,16 @@ priv fn Session.take_off(mut session: Session) {
         session.rig = view.1
         session.stage_seconds = -ARRIVAL_SECONDS
     }
-    session.takeoff = session.shot
-    session.takeoff_rig = session.rig
+    let shot = session.shot
+    let rig = session.rig
+    session.take_off_from(shot, rig)
+}
+
+fn Session.take_off_from(mut session: Session, shot: engine.camera.Shot, rig: engine.camera.Rig) {
+    session.shot = shot
+    session.rig = rig
+    session.takeoff = shot
+    session.takeoff_rig = rig
     session.stage = .Landing
 }
 
@@ -438,6 +489,7 @@ priv fn Session.keep_progress(mut session: Session) {
         session.progress.run_letters = session.world.letters
         session.progress.run_stamps = session.world.stamps
         session.progress.is_rebuilt = false
+        session.story = sky_post.save.Story { map: session.world.route.map, has_begun: true, ..session.story }
     }
     for n in 0..session.world.letters.len() { if session.world.letters[n] { session.progress.letters[n] = true } }
     for n in 0..session.world.stamps.len() { if session.world.stamps[n] { session.progress.stamps[n] = true } }
@@ -448,7 +500,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     session.clock_seconds += dt
     if snapshot.is_commanded(engine.input.KEY_P) { session.menu.settings.meter = !session.menu.settings.meter }
     let was_open = session.menu.is_open()
-    let is_paused = session.attend(snapshot) && session.stage == .Playing
+    let is_paused = session.attend(snapshot) && (session.stage == .Playing || session.stage == .Telling)
     let moving_dt: f32 = if is_paused { 0.0 } else { dt }
     session.stage_seconds += moving_dt
     let last_x = session.world.crew.bodies[0].center.x.min(session.world.crew.bodies[1].center.x)
@@ -489,11 +541,17 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
     }
     let steps: u64 = if is_paused { 0 } else { session.clock.advance(elapsed) }
-    for _ in 0..steps { if is_playing { session.step(held) } }
+    let is_telling = session.stage == .Telling && !is_paused
+    for _ in 0..steps { if is_playing || is_telling { session.step(held) } }
+    if is_telling { session.tell_on(held[0].jump_held || held[1].jump_held, dt) }
+    if session.is_leaving {
+        session.is_leaving = false
+        session.move_on()
+    }
     if is_playing { session.advise(dt) }
     // A letter once put away stays away, even if they turn back.
     if sky_post.words.open_letter(session.world).is_none() { session.world.reading = .None }
-    if is_playing && session.bot.is_none() { session.keep_progress() }
+    if is_playing && session.stage == .Playing && session.bot.is_none() { session.keep_progress() }
     session.progress.settings = session.menu.settings
 
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
@@ -509,7 +567,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let closed = session.curtain.closed
     session.curtain.closed = (closed - dt * 0.9).max(0.0)
     let dim = session.curtain.dim
-    session.curtain.dim = dim.lerp(sky_post.pages.dim(session.menu.place), 1.0 - (-9.0 * dt).exp())
+    session.curtain.dim = dim.lerp(sky_post.pages.dim(session.menu.place).max(session.tale_dim()), 1.0 - (-9.0 * dt).exp())
     session.curtain.text = (session.curtain.text + dt * 4.0).min(1.0)
 }
 
@@ -568,6 +626,11 @@ priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
                 session.stage_seconds = 0.0
             }
         }
+        .Telling => if session.telling is .Some(telling) {
+            let view = session.tale_view(telling, aspect)
+            session.shot = view.0
+            session.rig = view.1
+        }
         .Playing => session.shot = session.film.follow(mut session.rig, session.shot, session.world, take)
     }
 }
@@ -589,37 +652,45 @@ pub fn Session.blend_seconds(session: Session) -> f32 {
 priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
     let intents = held
     // A tap shorter than a frame still counts once.
-    for i in 0..2u64 { intents[i].jump_held = session.latches[i].take() || held[i].jump_held }
-    if session.bot is .Some(playing) {
-        let bot = playing
-        intents = bot.play(session.world)
-        session.bot = .Some(bot)
-        let is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > CURTAIN_SECONDS
-        if is_over {
-            session.world = fresh_world(session.world.route.map)
-            session.bot = .Some(sky_post.bot.Bot { seat: bot.seat })
+    let has_pressed = false
+    for i in 0..2u64 {
+        let is_new = session.latches[i].take()
+        has_pressed = has_pressed || is_new
+        intents[i].jump_held = is_new || held[i].jump_held
+    }
+    if session.telling is .Some(old) {
+        let telling = old
+        intents = telling.scene().play.press(mut telling.bot, session.world)
+        session.telling = .Some(telling)
+    } else {
+        if session.bot is .Some(playing) {
+            let bot = playing
+            intents = bot.play(session.world)
+            session.bot = .Some(bot)
+            let is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > CURTAIN_SECONDS
+            if is_over {
+                session.world = fresh_world(session.world.route.map)
+                session.bot = .Some(sky_post.bot.Bot { seat: bot.seat })
+            }
+        }
+        if session.walker is .Some(playing) {
+            let walker = playing
+            intents[walker.seat] = walker.play(session.world)
+            session.walker = .Some(walker)
+        }
+        if session.solo is .Some(playing) {
+            let solo = playing
+            solo.complete(mut session.world, mut intents)
+            session.solo = .Some(solo)
+        }
+        if session.world.delivered && session.bot.is_none() {
+            // People go on to what comes next. Only the demo plays the same map again.
+            if has_pressed && session.world.can_restart() { session.is_leaving = true }
+            intents = [engine.input.Intent {}, engine.input.Intent {}]
         }
     }
-    if session.walker is .Some(playing) {
-        let walker = playing
-        intents[walker.seat] = walker.play(session.world)
-        session.walker = .Some(walker)
-    }
-    if session.solo is .Some(playing) {
-        let solo = playing
-        solo.complete(mut session.world, mut intents)
-        session.solo = .Some(solo)
-    }
     session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
-    let seconds = session.world.seconds
     session.world.step(intents)
-    // The press that starts over must not also be a jump.
-    let has_restarted = session.world.seconds < seconds
-    if has_restarted {
-        session.is_muted = [true, true]
-        session.started = 0
-        session.play_as(if session.solo is .Some(solo) { .Some(solo.hero) } else { .None })
-    }
     for i in 0..2u64 {
         let center = session.world.crew.bodies[i].center
         if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }

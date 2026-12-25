@@ -1,0 +1,251 @@
+namespace sky_post.session
+
+const TICK: f64 = 1.0 / 60.0
+const QUIET: engine.input.Snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+
+priv fn holding(keys: [u64]) -> engine.input.Snapshot {
+    let snapshot = QUIET
+    for key in keys { snapshot.keys[key / 64] |= 1 << (key % 64) }
+    snapshot
+}
+
+priv fn pass(mut session: Session, snapshot: engine.input.Snapshot, seconds: f32) {
+    for _ in 0..(seconds * 60.0).round().to_u64() { session.advance(snapshot, TICK) }
+}
+
+priv fn tap(mut session: Session, key: u64) {
+    pass(mut session, holding([key]), 0.034)
+    pass(mut session, QUIET, 0.034)
+}
+
+/// Watches a tale to its end.
+priv fn watch(mut session: Session) {
+    let limit: f32 = 60.0
+    while session.telling.is_some() && limit > 0.0 {
+        session.advance(QUIET, TICK)
+        limit -= TICK.to_f32()
+    }
+}
+
+/// A person's game that has just reached the end of `map`.
+priv fn at_end(map: sky_post.maps.Map) -> Session {
+    let session = Session.new(false)
+    session.go_to(map)
+    session.start_playing()
+    session.world.checkpoint = session.world.route.checkpoints.len() - 1
+    let places = session.world.route.checkpoints[session.world.checkpoint].places
+    for i in 0..2u64 { session.world.crew.place(i, places[i]) }
+    session.world.finish()
+    pass(mut session, QUIET, 2.0)
+    session
+}
+
+test "every tale is as long as it should be and has something to say in each scene" {
+    for tale in sky_post.tale.TALES {
+        let seconds: f32 = 0.0
+        for n in 0..sky_post.tale.count(tale) { seconds += sky_post.tale.scene(tale, n).seconds }
+        let is_long = tale == .Intro || tale == .Ending
+        assert seconds >= if is_long { 25.0f32 } else { 10.0 }
+        assert seconds <= if is_long { 45.0f32 } else { 20.0 }
+        assert sky_post.tale.named(sky_post.tale.name(tale)) == .Some(tale)
+        for n in 0..sky_post.tale.count(tale) {
+            let line = sky_post.tale.line(tale, n)
+            assert line.len() > 10 && line.len() < 84
+        }
+    }
+}
+
+test "every tale plays to its end without a fall, with both in the picture, and leads to the start of its map" {
+    for tale in sky_post.tale.TALES {
+        let session = Session.new(false)
+        session.tell(tale, .GoOn)
+        let falls: u64 = 0
+        while session.telling is .Some(telling) {
+            session.advance(QUIET, TICK)
+            falls = std.num.max(falls, session.world.falls)
+            let is_bare = telling.scene().over == .Nothing && telling.scene().lens != .Arrival
+            if !is_bare || telling.seconds == 0.0 || session.telling.is_none() { continue }
+            let view = session.rig.view_projection(session.shot, 1280.0 / 720.0)
+            for center in session.shown_centers() {
+                let clip = view.mul_vec4(center.extend(1.0))
+                assert clip.x.abs() < clip.w && clip.y.abs() < clip.w
+            }
+        }
+        assert falls == 0
+        assert session.story.seen[sky_post.tale.number(tale)]
+        pass(mut session, QUIET, 5.0)
+        let .Some(map) = sky_post.tale.leads_to(tale) else {
+            assert session.stage == .Title
+            continue
+        }
+        assert session.stage == .Playing && session.world.route.map == map
+        assert session.world.checkpoint == 0 && !session.world.delivered
+        assert session.world.crew.bodies[0].grounded && session.world.crew.bodies[1].grounded
+        assert session.world.crew.bodies[0].center.distance(session.world.route.checkpoints[0].places[0]) < 2.0
+    }
+}
+
+test "in the intro one falls and is pulled up, and one climbs on the other and gets up the wall" {
+    let session = Session.new(false)
+    session.tell(.Intro, .GoOn)
+    let deepest: f32 = 100.0
+    let has_come_up = false
+    let has_climbed = false
+    let is_dragged = false
+    let start: f32 = 0.0
+    while session.telling is .Some(telling) {
+        session.advance(QUIET, TICK)
+        let olmo = session.world.crew.bodies[1]
+        match telling.scene().play {
+            .Catch => {
+                deepest = deepest.min(olmo.center.y)
+                has_come_up = has_come_up || deepest < 3.0 && olmo.grounded && olmo.center.y > 4.4
+            }
+            .Dash => {
+                if telling.seconds < 0.5 { start = olmo.center.x }
+                is_dragged = is_dragged || olmo.center.x > start + 1.0
+            }
+            .Shoulders => has_climbed = has_climbed || session.world.crew.bodies[0].grounded && session.world.crew.bodies[0].center.y > 3.5
+            _ => ()
+        }
+    }
+    assert has_come_up && has_climbed && is_dragged
+}
+
+test "a new game tells the intro once, from the first press to the first step" {
+    let session = Session.new(false)
+    // The press that starts the game goes on for long, and must not skip anything.
+    pass(mut session, holding([engine.input.LEFT_HAND.jump]), 2.0)
+    assert session.telling is .Some(telling) && telling.tale == .Intro
+    pass(mut session, QUIET, 0.1)
+    watch(mut session)
+    assert session.stage == .Landing
+    pass(mut session, QUIET, 4.0)
+    assert session.stage == .Playing && session.world.route.map == .Islands
+    session.open_title()
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.telling.is_none() && session.stage != .Title
+}
+
+test "a held button leaves a tale, from any hand or controller, and a tap does not" {
+    let pad = QUIET
+    pad.pad_count = 1
+    pad.pads[0] = engine.input.Pad { id: 7, buttons: engine.input.PAD_A }
+    for held in [holding([engine.input.LEFT_HAND.jump]), holding([engine.input.RIGHT_HAND.jump]), pad] {
+        let session = Session.new(false)
+        session.tell(.ToWinter, .GoOn)
+        pass(mut session, QUIET, 0.2)
+        pass(mut session, held, 0.3)
+        assert session.telling is .Some(telling) && telling.sheet().held > 0
+        pass(mut session, QUIET, 0.5)
+        assert session.telling is .Some(telling) && telling.sheet().held == 0
+        pass(mut session, held, 0.9)
+        assert session.telling.is_none() && session.story.seen[1]
+        assert session.world.route.map == .Winter
+        // Whoever goes on holding does not jump.
+        pass(mut session, held, 0.5)
+        assert session.stage == .Playing && session.world.crew.bodies[0].grounded && session.world.crew.bodies[1].grounded
+    }
+}
+
+test "the pause stops a tale, and the title is still one choice away" {
+    let session = Session.new(false)
+    session.tell(.Intro, .GoOn)
+    pass(mut session, QUIET, 1.0)
+    tap(mut session, engine.input.KEY_ESCAPE)
+    assert session.menu.place == .Pause
+    let .Some(stopped) = session.telling else { return }
+    pass(mut session, QUIET, 6.0)
+    assert session.telling is .Some(telling) && telling.seconds == stopped.seconds && telling.n == stopped.n
+    tap(mut session, engine.input.KEY_ESCAPE)
+    pass(mut session, QUIET, 0.5)
+    assert session.telling is .Some(telling) && telling.seconds > stopped.seconds
+    tap(mut session, engine.input.KEY_ESCAPE)
+    tap(mut session, engine.input.LEFT_HAND.up)
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.stage == .Title && session.telling.is_none() && session.menu.place == .Title
+    assert !session.story.seen[0]
+}
+
+test "the end of a map leads through its tale to the next one, and the second time straight there" {
+    for leg in [(sky_post.maps.Map.Islands, sky_post.maps.Map.Winter), (sky_post.maps.Map.Winter, sky_post.maps.Map.Storm), (sky_post.maps.Map.Storm, sky_post.maps.Map.Roofs)] {
+        let session = at_end(leg.0)
+        session.play_as(.Some(1))
+        tap(mut session, engine.input.LEFT_HAND.jump)
+        assert session.telling is .Some(telling) && sky_post.tale.leads_to(telling.tale) == .Some(leg.1)
+        watch(mut session)
+        assert session.world.route.map == leg.1 && session.story.map == leg.1 && session.story.has_begun
+        assert session.solo is .Some(solo) && solo.hero == 1
+        let again = at_end(leg.0)
+        again.story = session.story
+        tap(mut again, engine.input.LEFT_HAND.jump)
+        assert again.telling.is_none() && again.world.route.map == leg.1
+    }
+    let last = at_end(.Roofs)
+    tap(mut last, engine.input.LEFT_HAND.jump)
+    assert if sky_post.tale.HAS_ENDING { last.telling.is_some() } else { last.stage == .Title }
+}
+
+test "going on from the title finds the map and the place, even before its first checkpoint" {
+    let session = at_end(.Islands)
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    pass(mut session, holding([engine.input.LEFT_HAND.jump]), 1.0)
+    pass(mut session, QUIET, 0.1)
+    session.open_title()
+    assert session.menu.can_continue && session.world.route.map == .Islands
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.world.route.map == .Winter && session.world.checkpoint == 0 && session.telling.is_none()
+    let points = session.world.route.checkpoints.clone()
+    session.world.checkpoint = 2
+    pass(mut session, QUIET, 6.0)
+    let kept = session.kept()
+    let restarted = Session.new(false)
+    restarted.shelf = kept
+    restarted.story = sky_post.save.parsed_story(session.story.text())
+    restarted.remember(kept[0])
+    tap(mut restarted, engine.input.LEFT_HAND.jump)
+    assert restarted.world.route.map == .Winter && restarted.world.checkpoint == 2
+    assert (restarted.world.crew.bodies[0].center.x - points[2].places[0].x).abs() < 2.0
+}
+
+test "jumping between maps mixes up neither their games nor the one to go on with" {
+    let session = Session.new(false)
+    session.shelf[sky_post.maps.chapter(.Winter)] = sky_post.save.Progress { place: 324, reached: 324 }
+    session.remember(sky_post.save.Progress { place: 960, reached: 960 })
+    session.menu.map = sky_post.maps.chapter(.Roofs)
+    session.choose_map()
+    session.start_at(0)
+    session.menu.place = .Closed
+    pass(mut session, QUIET, 0.5)
+    // Only looking at a map changes nothing.
+    assert session.story.map == .Islands
+    session.world.checkpoint = 1
+    pass(mut session, QUIET, 0.1)
+    assert session.story.map == .Roofs
+    let kept = session.kept()
+    assert kept[0].place == 960 && kept[1].place == 324 && kept[3].place > 0
+    // A scene seen again from the title touches no game either.
+    session.open_title()
+    session.tell(.ToStorm, .Return)
+    watch(mut session)
+    assert session.menu.place == .Keepsakes && session.stage == .Title
+    assert session.kept() == kept && session.story.map == .Roofs
+}
+
+test "what lies over a scene stays inside windows of every shape" {
+    let icons: [u32; 14] = [1; 14]
+    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [1; 10], mount: 1, pictures: [1; 6], logo: 1, bough: 1, fence: 1, board: 1, postcards: [1; 7], journey: 1, marks: [1; 4], icons }
+    for size in [(1600.0f32, 900.0f32), (1024.0, 768.0), (900.0, 1200.0), (2560.0, 1080.0)] {
+        for tale in sky_post.tale.TALES { for n in 0..sky_post.tale.count(tale) {
+            let session = Session.new(false)
+            session.tell(tale, .GoOn)
+            let sheet = Sheet { tale, n, over: sky_post.tale.scene(tale, n).over, drawn: MARK_LANDS + DOTS, held: SKIP_STEPS }
+            let page = sky_post.words.page(sky_post.words.Shown { sheet: .Some(sheet), ..sky_post.words.shown(session) }, art, size.0, size.1)
+            assert page.labels.len() > 1
+            for label in page.labels {
+                let rect = label.rect.to_array()
+                assert rect[0] >= 0.0 && rect[1] >= 0.0 && rect[0] + rect[2] <= size.0 && rect[1] + rect[3] <= size.1
+            }
+        } }
+    }
+}
