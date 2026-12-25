@@ -34,9 +34,10 @@ priv fn Trial.wait(mut trial: Trial, intents: [engine.input.Intent; 2], seconds:
 
 priv fn Trial.step(mut trial: Trial, intents: [engine.input.Intent; 2]) {
     trial.seconds += DT
-    trial.storm.step(mut trial.crew, mut trial.solids, trial.seconds, DT)
+    let pressed = intents
+    trial.storm.step(mut trial.crew, mut trial.solids, mut pressed, trial.seconds, DT)
     let moments: Vec<sky_post.crew.Moment> = []
-    trial.crew.step(intents, trial.solids, DT, mut moments)
+    trial.crew.step(pressed, trial.solids, DT, mut moments)
 }
 
 priv fn at(x: f32, z: f32) -> math.Vec2 { math.Vec2.new(x, z) }
@@ -200,32 +201,85 @@ test "a pallet without current drifts back with whoever is on it, one or two" {
     }
 }
 
-test "a strike throws whoever stands on its plate back onto the deck, and not whoever is planted" {
+/// Both on a plate at their distance from the middle, just before it is struck.
+priv fn waiting_on(n: u64, a: f32, b: math.Vec2) -> Trial {
+    let plate = sky_post.storm.ship.PLATES[n]
+    let start = (sky_post.storm.weather.until_plate(n, 0.0) - 0.4).rem_euclid(sky_post.storm.weather.ROUND)
+    aboard(at(plate, a), b, start)
+}
+
+/// Runs on until the first one has been hit and has landed. Tells where, and how many times.
+priv fn Trial.struck(mut trial: Trial, intents: [engine.input.Intent; 2]) -> u64 {
+    let hits: u64 = 0
+    for _ in 0..240u64 {
+        trial.step(intents)
+        for news in std.mem.take(mut trial.storm.news) { if news == .Thrown(0) { hits += 1 } }
+    }
+    hits
+}
+
+test "a strike throws whoever stands on its plate two strips back, and planted feet halve it" {
     for n in 0..sky_post.storm.ship.PLATES.len() {
         let plate = sky_post.storm.ship.PLATES[n]
-        let trial = aboard(at(plate, -1.0), at(plate, 1.0), 0.0)
-        let has_flown = false
-        for _ in 0..720u64 {
-            trial.step([IDLE, BRACE])
-            has_flown = has_flown || !trial.crew.bodies[0].grounded
-            assert trial.crew.bodies[1].grounded
+        for x in [plate - 1.4, plate, plate + 1.4] {
+            let loose = waiting_on(n, 0.5, at(sky_post.storm.hands.PADS[n + 1], 0.0))
+            loose.crew.place(0, sky_post.storm.ship.above(x, 0.5, 0.9, loose.seconds))
+            assert loose.struck([IDLE, IDLE]) == 1
+            let far = x - loose.crew.bodies[0].center.x
+            assert loose.crew.bodies[0].grounded && far > 5.0 && far < 10.0
+            let planted = waiting_on(n, 0.5, at(sky_post.storm.hands.PADS[n], 0.0))
+            planted.crew.place(0, sky_post.storm.ship.above(x, 0.5, 0.9, planted.seconds))
+            assert planted.struck([BRACE, IDLE]) == 1
+            assert planted.crew.bodies[0].grounded
+            assert (planted.crew.bodies[0].center.x - sky_post.storm.hands.PADS[n]).abs() < 0.9
         }
-        assert has_flown
-        assert trial.crew.bodies[0].grounded
-        assert trial.crew.bodies[0].center.x > sky_post.storm.ship.DECKS[5].from
     }
 }
 
-test "running straight on over the bridge gets across from any moment" {
+test "someone who was thrown lies dazed for a second and then gets up, whatever they press" {
+    let trial = waiting_on(2, 0.4, at(sky_post.storm.hands.PADS[3], 0.0))
+    let helpless: f32 = 0.0
+    for _ in 0..480u64 {
+        trial.step([RIGHT, IDLE])
+        if trial.storm.jolts[0].is_helpless() { helpless += DT }
+    }
+    assert helpless > 1.4 && helpless < 2.6
+    assert !trial.storm.jolts[0].is_helpless()
+}
+
+test "a partner who is planted holds the rope and shortens the flight" {
+    let ahead = sky_post.storm.hands.PADS[3]
+    let free = waiting_on(2, 0.4, at(ahead, 0.0))
+    free.struck([IDLE, IDLE])
+    let held = waiting_on(2, 0.4, at(ahead, 0.0))
+    held.struck([IDLE, BRACE])
+    assert held.crew.bodies[0].center.x > free.crew.bodies[0].center.x + 1.0
+}
+
+test "near the side a strike throws them overboard, where a planted partner holds them and pulls them up" {
+    let trial = waiting_on(1, 2.9, at(sky_post.storm.hands.PADS[1], 1.6))
+    assert trial.struck([IDLE, BRACE]) == 1
+    let floor = sky_post.storm.ship.DECKS[sky_post.storm.ship.BRIDGE].top
+    assert trial.crew.bodies[0].center.y < floor && trial.crew.carriers[0].hanging
+    let reel = engine.input.Intent { brace_held: true, jump_held: true }
+    let took: f32 = 0.0
+    while !trial.crew.bodies[0].grounded && took < 8.0 {
+        trial.step([IDLE, reel])
+        took += DT
+    }
+    assert took < 6.0 && trial.crew.bodies[0].center.y > floor
+}
+
+test "running straight on over the bridge costs a few throws and still gets across" {
     for start in 0..14u64 {
         let trial = aboard(at(91.6, -0.8), at(91.2, 0.8), start.to_f32() * 0.4)
         let took: f32 = 0.0
-        while trial.crew.bodies[0].center.x.min(trial.crew.bodies[1].center.x) < 110.8 && took < 20.0 {
+        while trial.crew.bodies[0].center.x.min(trial.crew.bodies[1].center.x) < 110.8 && took < 40.0 {
             // Stops at the far end, or they would run off it.
             trial.step([if trial.crew.bodies[0].center.x < 111.0 { RIGHT } else { IDLE }, if trial.crew.bodies[1].center.x < 111.0 { RIGHT } else { IDLE }])
             took += DT
         }
-        assert took < 9.0
+        assert took < 30.0
     }
 }
 
