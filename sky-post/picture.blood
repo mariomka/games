@@ -100,6 +100,7 @@ pub struct Kit {
     /// Below whoever is in the air.
     spot: u32
     wonders: sky_post.wonders.Kit
+    props: sky_post.tale_props.Kit
     /// What the maps after the first one are drawn with.
     maps: sky_post.maps.Kit
 }
@@ -194,6 +195,7 @@ pub fn load(paint: Paint) -> Kit needs { engine.Host } fails { engine.HostError 
         ring: engine.Host.upload(ring.mesh)?,
         spot: engine.Host.upload(spot.mesh)?,
         wonders: sky_post.wonders.load(paint.wood, art("leaf-platform")?)?,
+        props: sky_post.tale_props.load()?,
         maps: sky_post.maps.load(paint)?,
     }
 }
@@ -202,7 +204,8 @@ pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot,
     let centers = session.shown_centers()
     let down = math.Vec3.new(0.0, -0.85, 0.0)
     let x = session.shot.target.x
-    let look = sky_post.maps.look(session.world, x, session.shot.distance)
+    let usual = sky_post.maps.look(session.world, x, session.shot.distance)
+    let look = if session.is_at_dawn() { sky_post.looks.dawn() } else { usual }
     let gust = if session.world.gust_at(x).is_some() { session.world.gust_strength() * 1.8 } else { 0.0 }
     let windy = engine.look.Look { wind: look.wind + gust, ..look }
     windy.frame(engine.look.View {
@@ -274,7 +277,9 @@ pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, k
         session.actors[i].draw(mut scene, kit.actors, i, centers[i], easel.group, session.shot.distance)
         easel.group += sky_post.cast.GROUPS
     }
-    easel.rope(mut scene, session, centers, kit)
+    let props = session.props()
+    if sky_post.tale_props.is_tied(props) { easel.rope(mut scene, session, centers, kit) }
+    if session.telling is .Some(telling) { easel.group = kit.props.draw(mut scene, props, world, telling.foot, kit.rope, easel.group) }
     if has_islands { easel.machines(mut scene, world, session.blend_seconds(), kit) }
     easel.finds(mut scene, world, centers, kit)
     if has_islands {
@@ -402,16 +407,8 @@ priv fn rounded(points: Vec<math.Vec3>) -> Vec<math.Vec3> {
     out
 }
 
-/// The shader draws the strands, so each piece knows how far along the rope it starts.
-priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, session: sky_post.session.Session, centers: [math.Vec3; 2], kit: Kit) {
-    let world = session.world
-    let tension = world.crew.rope.tension(centers[0], centers[1])
-    let glow = sky_post.maps.rope_glow(world, centers[0].lerp(centers[1], 0.5).x)
-    let bare = rope_color(world.crew.rope, centers)
-    // Over a cable it is always short and never in danger, so its colour has nothing to warn of.
-    let color = (if world.crew.is_carried { CREAM } else if world.route.map == .Islands { against_dusk(bare, centers[0].x) } else { bare }).lerp(sky_post.maps.rope_light(world.route.map), glow)
-    let width: f32 = 0.084 - 0.008 * tension
-    let points = led(session, centers)
+/// A rope along `points`. The shader draws its strands, so each piece knows how far along it starts.
+pub fn strand(mut scene: engine.render.Scene, mesh: u32, points: [math.Vec3], width: f32, color: math.Vec3, glow: f32, group: u64) {
     let along: f32 = 0.0
     // The twist goes from piece to piece, so the strands run on without a break.
     let way = math.Vec3.Y
@@ -426,10 +423,22 @@ priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, session: sk
         let middle = points[p].lerp(points[p - 1], 0.5)
         let overlap = width * 0.35
         let size = math.Vec3.new(width, length + overlap, width)
-        let piece = engine.render.Instance.at(middle, turn, size, color, easel.group).made_of(engine.render.ROPE, length + overlap, along - overlap * 0.5)
-        scene.add(kit.rope, piece.glowing(tension * 0.35 + glow * sky_post.maps.rope_shine(world.route.map)))
+        let piece = engine.render.Instance.at(middle, turn, size, color, group).made_of(engine.render.ROPE, length + overlap, along - overlap * 0.5)
+        scene.add(mesh, piece.glowing(glow))
         along += length
     }
+}
+
+priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, session: sky_post.session.Session, centers: [math.Vec3; 2], kit: Kit) {
+    let world = session.world
+    let tension = world.crew.rope.tension(centers[0], centers[1])
+    let glow = sky_post.maps.rope_glow(world, centers[0].lerp(centers[1], 0.5).x)
+    let bare = rope_color(world.crew.rope, centers)
+    // Over a cable it is always short and never in danger, so its colour has nothing to warn of.
+    let color = (if world.crew.is_carried { CREAM } else if world.route.map == .Islands { against_dusk(bare, centers[0].x) } else { bare }).lerp(sky_post.maps.rope_light(world.route.map), glow)
+    let width: f32 = 0.084 - 0.008 * tension
+    let points = led(session, centers)
+    strand(mut scene, kit.rope, points, width, color, tension * 0.35 + glow * sky_post.maps.rope_shine(world.route.map), easel.group)
     // A knot on each belt ring.
     for knot in [points[0], points[points.len() - 1]] {
         scene.add(kit.puff, engine.render.Instance.at(knot, math.Quat.IDENTITY, math.Vec3.splat(width * 1.35), color, easel.group))
