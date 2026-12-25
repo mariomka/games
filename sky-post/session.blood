@@ -8,6 +8,9 @@ const TELEPORT: f32 = 2.0
 const CURTAIN_SECONDS: f32 = 14.0
 /// Advice stays at least this long.
 const TIP_SECONDS: f32 = 1.4
+/// How far down the picture feet are when advice makes room, and when it comes back, from 0 to 1.
+const TOO_LOW: f32 = 0.82
+const HIGH_ENOUGH: f32 = 0.66
 /// How far the title view turns to look along the route, in radians.
 const OPENING_YAW: f32 = -0.42
 /// The opening flight, from choosing to play until the carriers can move.
@@ -42,6 +45,8 @@ pub struct Session {
     /// The advice on show, and for how long. It stays long enough to be read.
     pub tip: sky_post.words.Hint = .None
     tip_seconds: f32 = 0.0
+    /// Whether a carrier stands or hangs low in the picture.
+    pub is_someone_low: bool = false
     pub actors: [sky_post.actor.Actor; 2]
     pub effects: sky_post.effects.Effects
     pub curtain: engine.look.Curtain
@@ -53,7 +58,7 @@ pub struct Session {
     /// What only the program can do: leave, or change the window.
     wish: Option<sky_post.menu.Order> = .None
     /// The press that closed a menu must not make anyone jump.
-    is_muted: bool = false
+    is_muted: [bool; 2] = [false, false]
     /// Where the opening flight starts.
     takeoff: engine.camera.Shot
     takeoff_rig: engine.camera.Rig
@@ -179,7 +184,7 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
     let before = session.menu.at_rest()
     let order = session.menu.update(buttons)
     let has_changed = session.menu.at_rest() != before
-    if has_changed { session.is_muted = true }
+    if has_changed { session.is_muted = [true, true] }
     if order is .Some(wanted) {
         match wanted {
             .Play => {
@@ -232,6 +237,17 @@ priv fn Session.advise(mut session: Session, dt: f32) {
     }
 }
 
+/// Advice makes room when someone is low in the picture, and comes back once they are well above.
+priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32) {
+    let view = session.rig.view_projection(session.shot, aspect)
+    let lowest: f32 = 0.0
+    for center in shown {
+        let feet = view.mul_vec4(center.sub(math.Vec3.new(0.0, 1.0, 0.0)).extend(1.0))
+        lowest = lowest.max(0.5 - 0.5 * feet.y / feet.w)
+    }
+    session.is_someone_low = lowest > if session.is_someone_low { HIGH_ENOUGH } else { TOO_LOW }
+}
+
 /// Notes what this game has found so far.
 priv fn Session.keep_progress(mut session: Session) {
     let points = sky_post.level.checkpoints()
@@ -261,9 +277,10 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         engine.input.intent(snapshot, session.seats, 1),
     ]
     for i in 0..2u64 { if engine.input.touches_pad(snapshot, session.seats, i) { session.uses_pad[i] = true } else if engine.input.touches_keys(snapshot, i) { session.uses_pad[i] = false } }
-    let is_any_jump_held = held[0].jump_held || held[1].jump_held
-    session.is_muted = session.is_muted && (is_any_jump_held || is_paused)
-    if session.is_muted { for i in 0..2u64 { held[i].jump_held = false } }
+    for i in 0..2u64 {
+        session.is_muted[i] = session.is_muted[i] && (held[i].jump_held || is_paused)
+        if session.is_muted[i] { held[i].jump_held = false }
+    }
     let is_playing = session.stage == .Playing && !is_paused
     if is_playing {
         for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
@@ -271,14 +288,17 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let steps: u64 = if is_paused { 0 } else { session.clock.advance(elapsed) }
     for _ in 0..steps { if is_playing { session.step(held) } }
     if is_playing { session.advise(dt) }
+    // A letter once put away stays away, even if they turn back.
+    if sky_post.words.open_letter(session.world).is_none() { session.world.reading = .None }
     if is_playing && session.bot.is_none() { session.keep_progress() }
     session.progress.settings = session.menu.settings
 
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let shown = session.shown_centers()
-    session.shoot(aspect, moving_dt)
     let news = session.world.take_moments()
     for moment in news { if moment is .Respawned(_) { session.film.has_respawn = true } }
+    session.shoot(aspect, moving_dt)
+    session.look_down(shown, aspect)
     session.effects.answer(session.world, news)
     for moment in news { session.moments.push(moment) }
     session.effects.update(session.world, session.shot.target, moving_dt)
@@ -370,7 +390,7 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
     session.world.step(intents)
     // The press that starts over must not also be a jump.
     let has_restarted = session.world.seconds < seconds
-    if has_restarted { session.is_muted = true }
+    if has_restarted { session.is_muted = [true, true] }
     for i in 0..2u64 {
         let center = session.world.crew.bodies[i].center
         if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }
