@@ -13,7 +13,7 @@
 
 #include "types.h"
 
-enum { FRAMES_IN_FLIGHT = 3, SAMPLES = 4, KEY_COUNT = 128, PAD_CAPACITY = 4, VOICES = 12 };
+enum { FRAMES_IN_FLIGHT = 3, SAMPLES = 4, KEY_COUNT = 128, PAD_CAPACITY = 4, VOICES = 12, PAINTS = 4 };
 
 static NSWindow *window;
 static CAMetalLayer *layer;
@@ -23,6 +23,8 @@ static id<MTLRenderPipelineState> scenePipeline, compositePipeline;
 static id<MTLDepthStencilState> depthState;
 static id<MTLTexture> colorTarget, surfaceTarget, depthTarget, sceneColor, overlay;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
+static NSMutableArray<NSImage *> *pictures;
+static NSMutableArray<id<MTLTexture>> *paints;
 static id<MTLBuffer> instanceRing[FRAMES_IN_FLIGHT];
 static NSUInteger ringIndex;
 static dispatch_semaphore_t freeFrames;
@@ -145,6 +147,48 @@ uint32_t engine_host_upload(const Vertex *vertices, size_t vertexCount, const ui
     [vertexBuffers addObject:v];
     [indexBuffers addObject:i];
     return (uint32_t)vertexBuffers.count;
+}
+
+static id<MTLTexture> paintFrom(CGImageRef image) {
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
+    CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+    MTLTextureDescriptor *wanted = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:YES];
+    id<MTLTexture> paint = [device newTextureWithDescriptor:wanted];
+    [paint replaceRegion:MTLRegionMake2D(0, 0, width, height)
+             mipmapLevel:0
+               withBytes:CGBitmapContextGetData(context)
+             bytesPerRow:width * 4];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit generateMipmapsForTexture:paint];
+    [blit endEncoding];
+    [commands commit];
+    CGContextRelease(context);
+    CGColorSpaceRelease(space);
+    return paint;
+}
+
+// Image ids start at 1 too.
+uint32_t engine_host_load_image(const uint8_t *path, size_t length) {
+    @autoreleasepool {
+        NSString *name = text(path, length);
+        NSImage *picture = [[NSImage alloc] initWithContentsOfFile:name];
+        CGImageRef pixels = [picture CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!pixels) return failed([@"cannot read " stringByAppendingString:name], nil);
+        if (!pictures) {
+            pictures = [NSMutableArray new];
+            paints = [NSMutableArray new];
+        }
+        [pictures addObject:picture];
+        [paints addObject:paintFrom(pixels)];
+        return (uint32_t)pictures.count;
+    }
 }
 
 static void setKey(unsigned short key, BOOL isDown) {
@@ -281,6 +325,15 @@ static NSColor *colorFrom(const blood_f32x4 *c) {
 
 static void drawLabel(const Label *label, NSString *words) {
     NSRect box = NSMakeRect(label->rect[0], label->rect[1], label->rect[2], label->rect[3]);
+    if (label->picture > 0) {
+        [pictures[label->picture - 1] drawInRect:box
+                                        fromRect:NSZeroRect
+                                       operation:NSCompositingOperationSourceOver
+                                        fraction:1
+                                  respectFlipped:YES
+                                           hints:nil];
+        return;
+    }
     [colorFrom(&label->panel) setFill];
     if (label->panel[3] > 0) [[NSBezierPath bezierPathWithRoundedRect:box xRadius:16 yRadius:16] fill];
     NSFont *plain = [NSFont systemFontOfSize:label->size weight:NSFontWeightSemibold];
@@ -397,6 +450,8 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         [encoder setCullMode:MTLCullModeBack];
         [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
         [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
+        for (NSUInteger p = 0; p < MIN(paints.count, PAINTS); p++)
+            [encoder setFragmentTexture:paints[p] atIndex:p];
         encodeDraws(encoder, instancesForFrame(instances, instanceCount), draws, drawCount);
         [encoder endEncoding];
 
@@ -461,9 +516,12 @@ void engine_host_move_fake_pad(uint32_t slot, float x, float y, uint32_t jump) {
 
 // Queues a genuine key event, handled the same way as a person typing. Needs an open window.
 void engine_host_type_key(uint32_t key, uint32_t down) {
-    NSEvent *event = [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp
+    NSUInteger shift = key == 56 ? NX_DEVICELSHIFTKEYMASK : key == 60 ? NX_DEVICERSHIFTKEYMASK : 0;
+    NSEvent *event = [NSEvent keyEventWithType:shift  ? NSEventTypeFlagsChanged
+                                               : down ? NSEventTypeKeyDown
+                                                      : NSEventTypeKeyUp
                                       location:NSZeroPoint
-                                 modifierFlags:0
+                                 modifierFlags:down ? shift : 0
                                      timestamp:0
                                   windowNumber:0
                                        context:nil

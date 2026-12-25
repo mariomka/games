@@ -1,0 +1,277 @@
+/// Turns the world into draws. Everything is a box, a ball or a cylinder.
+namespace sky_post.picture
+
+const INK: math.Vec3 = math.Vec3 { x: 0.09, y: 0.08, z: 0.16 }
+const WHITE: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+const CREAM: math.Vec3 = math.Vec3 { x: 0.99, y: 0.95, z: 0.82 }
+const SKIN: math.Vec3 = math.Vec3 { x: 0.98, y: 0.80, z: 0.66 }
+const NAVY: math.Vec3 = math.Vec3 { x: 0.17, y: 0.22, z: 0.42 }
+const LEATHER: math.Vec3 = math.Vec3 { x: 0.58, y: 0.36, z: 0.20 }
+const GOLD: math.Vec3 = math.Vec3 { x: 0.99, y: 0.78, z: 0.25 }
+const WOOD: math.Vec3 = math.Vec3 { x: 0.78, y: 0.56, z: 0.34 }
+const RED: math.Vec3 = math.Vec3 { x: 0.90, y: 0.25, z: 0.22 }
+const LEAF: math.Vec3 = math.Vec3 { x: 0.36, y: 0.62, z: 0.32 }
+const PEAR: math.Vec3 = math.Vec3 { x: 0.88, y: 0.85, z: 0.30 }
+const LIT: math.Vec3 = math.Vec3 { x: 0.55, y: 0.90, z: 0.45 }
+const AMBER: math.Vec3 = math.Vec3 { x: 0.98, y: 0.60, z: 0.18 }
+/// Pía is coral, Olmo is teal.
+pub const COATS: [math.Vec3; 2] = [
+    math.Vec3 { x: 0.97, y: 0.45, z: 0.38 },
+    math.Vec3 { x: 0.16, y: 0.68, z: 0.70 },
+]
+const OUTLINE_PIXELS: f32 = 3.0
+const GRASS_DEPTH: f32 = 0.35
+const CLOUDS: [math.Vec3; 7] = [
+    math.Vec3 { x: -8.0, y: -9.0, z: -20.0 },
+    math.Vec3 { x: 9.0, y: -13.0, z: -14.0 },
+    math.Vec3 { x: 24.0, y: -8.0, z: -26.0 },
+    math.Vec3 { x: 44.0, y: -12.0, z: -13.0 },
+    math.Vec3 { x: 60.0, y: -9.0, z: -24.0 },
+    math.Vec3 { x: 76.0, y: -13.0, z: -12.0 },
+    math.Vec3 { x: 96.0, y: -9.0, z: -22.0 },
+]
+
+@derive(Copy)
+pub struct Kit {
+    pub box: u32
+    pub ball: u32
+    pub cylinder: u32
+    pub capsule: u32
+    pub grass: u32
+    pub rock: u32
+}
+
+/// Hands out outline groups as things are drawn.
+@derive(Copy)
+struct Easel {
+    kit: Kit
+    group: u64
+}
+
+/// Where a carrier stands and faces. `at` turns their own right, up and forward into the world.
+@derive(Copy)
+struct Pose {
+    feet: math.Vec3
+    turn: math.Quat
+}
+
+priv fn Pose.at(pose: Pose, x: f32, y: f32, z: f32) -> math.Vec3 {
+    pose.feet.add(pose.turn.mul_vec3(math.Vec3.new(x, y, z)))
+}
+
+pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot) -> engine.render.Frame {
+    let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
+    let centers = session.shown_centers()
+    engine.render.Frame {
+        view_projection: engine.render.columns(session.rig.view_projection(session.shot, aspect)),
+        light: engine.mesh.lanes(math.Vec3.new(-0.45, 0.8, 0.4).normalize_or_zero(), 0.0),
+        outline_color: engine.mesh.lanes(INK, 1.0),
+        sky_top: engine.mesh.lanes(math.Vec3.new(0.42, 0.68, 0.90), 1.0),
+        sky_horizon: engine.mesh.lanes(math.Vec3.new(0.86, 0.92, 0.90), 1.0),
+        viewport: std.simd.f32x4.from_array([
+            snapshot.width.to_f32(), snapshot.height.to_f32(), OUTLINE_PIXELS, 260.0,
+        ]),
+        shadows: [shadow(session.world, centers[0]), shadow(session.world, centers[1])],
+    }
+}
+
+pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, blocks: [sky_post.level.Block], kit: Kit) {
+    scene.clear()
+    let world = session.world
+    let easel = Easel { kit, group: engine.render.FIRST_GROUP }
+    for block in blocks { easel.block(mut scene, block) }
+    easel.lifts(mut scene, world)
+    easel.sights(mut scene, world)
+    let centers = session.shown_centers()
+    for i in 0..2u64 { easel.carrier(mut scene, world, i, centers) }
+    easel.rope(mut scene, world, centers)
+    for place in CLOUDS { easel.cloud(mut scene, place) }
+}
+
+priv fn shadow(world: sky_post.world.World, center: math.Vec3) -> simd<f32, 4> {
+    let ground = engine.physics.ground_below(center, world.solids, sky_post.crew.TUNING) ?? -1000.0
+    std.simd.f32x4.from_array([center.x, ground, center.z, sky_post.crew.TUNING.radius])
+}
+
+priv fn Easel.next(mut easel: Easel) { easel.group += 1 }
+
+priv fn Easel.put(easel: Easel, mut scene: engine.render.Scene, mesh: u32, at: math.Vec3, size: math.Vec3, color: math.Vec3) {
+    scene.add(mesh, engine.render.Instance.at(at, math.Quat.IDENTITY, size, color, easel.group))
+}
+
+priv fn Easel.slab(easel: Easel, mut scene: engine.render.Scene, solid: math.Aabb, color: math.Vec3, image: u32) {
+    let instance = engine.render.Instance.at(solid.center(), math.Quat.IDENTITY, solid.extents(), color, easel.group)
+    scene.add(easel.kit.box, instance.painted(image))
+}
+
+priv fn Easel.block(mut easel: Easel, mut scene: engine.render.Scene, block: sky_post.level.Block) {
+    let solid = block.solid
+    if block.ground == .Wood {
+        easel.slab(mut scene, solid, WOOD, 0)
+        easel.next()
+        return
+    }
+    let seam = math.Vec3 { y: solid.max.y - GRASS_DEPTH, ..solid.max }
+    easel.slab(mut scene, math.Aabb.new(math.Vec3 { y: seam.y, ..solid.min }, solid.max), WHITE, easel.kit.grass)
+    easel.next()
+    easel.slab(mut scene, math.Aabb.new(solid.min, seam), WHITE, easel.kit.rock)
+    easel.next()
+    // The island narrows underneath, so it reads as floating.
+    let size = solid.extents()
+    for n in 0..2u64 {
+        let inset = 0.7 + n.to_f32() * 0.9
+        let is_wide = size.x > inset * 2.5
+        if !is_wide || block.ground == .Stone { continue }
+        let low = solid.min.y - 1.6 * (n + 1).to_f32()
+        let tip = math.Aabb.new(
+            math.Vec3.new(solid.min.x + inset, low, solid.min.z + inset),
+            math.Vec3.new(solid.max.x - inset, low + 1.6, solid.max.z - inset),
+        )
+        easel.slab(mut scene, tip, math.Vec3.splat(0.86 - n.to_f32() * 0.12), easel.kit.rock)
+        easel.next()
+    }
+}
+
+priv fn Easel.lifts(mut easel: Easel, mut scene: engine.render.Scene, world: sky_post.world.World) {
+    let gate = sky_post.level.GATE.at(world.gate_open)
+    let planks: u64 = 8
+    let width = gate.extents().z / planks.to_f32()
+    for p in 0..planks {
+        let z = gate.min.z + (p.to_f32() + 0.5) * width
+        let height = gate.extents().y - (p % 2).to_f32() * 0.25
+        let at = math.Vec3.new(gate.center().x, gate.min.y + height * 0.5, z)
+        easel.put(mut scene, easel.kit.box, at, math.Vec3.new(0.6, height, width * 0.86), WOOD)
+        easel.next()
+    }
+    easel.slab(mut scene, sky_post.level.STEP.at(world.step_open), AMBER, 0)
+    easel.next()
+    let waiting: [math.Vec3; 3] = [RED, RED, AMBER]
+    for p in 0..3u64 {
+        let is_lit = world.pressed[p] || (p < 2 && world.gate_unlocked)
+        let height: f32 = if is_lit { 0.04 } else { 0.12 }
+        let at = sky_post.level.PLATES[p].add(math.Vec3.new(0.0, height * 0.5, 0.0))
+        easel.put(mut scene, easel.kit.cylinder, at, math.Vec3.new(1.7, height, 1.7), if is_lit { LIT } else { waiting[p] })
+        easel.next()
+    }
+}
+
+/// The letter waiting to be found, the mailbox and the pear tree.
+priv fn Easel.sights(mut easel: Easel, mut scene: engine.render.Scene, world: sky_post.world.World) {
+    if world.letter.is_none() {
+        let bob = (world.seconds * 2.5).sin() * 0.12
+        let turn = math.Quat.from_rotation_y((world.seconds * 1.2).sin() * 0.5)
+        easel.envelope(mut scene, sky_post.level.LETTER.add(math.Vec3.new(0.0, bob, 0.0)), turn, 1.0)
+    }
+    let foot = sky_post.level.MAILBOX
+    easel.put(mut scene, easel.kit.box, foot.add(math.Vec3.new(0.0, 0.6, 0.0)), math.Vec3.new(0.18, 1.2, 0.18), WOOD)
+    easel.next()
+    easel.put(mut scene, easel.kit.box, foot.add(math.Vec3.new(0.0, 1.5, 0.0)), math.Vec3.new(1.0, 0.7, 0.7), RED)
+    easel.next()
+    let slot = foot.add(math.Vec3.new(0.0, 1.6, 0.36))
+    easel.put(mut scene, easel.kit.box, slot, math.Vec3.new(0.6, 0.1, 0.04), INK)
+    easel.next()
+    let flag = if world.delivered { 2.15 } else { 1.55 }
+    easel.put(mut scene, easel.kit.box, foot.add(math.Vec3.new(0.58, flag, 0.0)), math.Vec3.new(0.08, 0.6, 0.28), GOLD)
+    easel.next()
+
+    let root = sky_post.level.TREE
+    easel.put(mut scene, easel.kit.cylinder, root.add(math.Vec3.new(0.0, 1.3, 0.0)), math.Vec3.new(0.6, 2.6, 0.6), LEATHER)
+    easel.next()
+    for leaf in [(0.0f32, 3.8f32, 0.0f32, 3.2f32), (-1.1, 3.1, 0.3, 2.2), (1.1, 3.2, 0.2, 2.3)] {
+        easel.put(mut scene, easel.kit.ball, root.add(math.Vec3.new(leaf.0, leaf.1, leaf.2)), math.Vec3.splat(leaf.3), LEAF)
+    }
+    easel.next()
+    for pear in [(-1.2f32, 2.9f32, 1.35f32), (0.2, 3.6, 1.65), (1.3, 3.0, 1.3), (-0.5, 4.4, 1.4), (0.8, 4.3, 1.4)] {
+        easel.put(mut scene, easel.kit.ball, root.add(math.Vec3.new(pear.0, pear.1, pear.2)), math.Vec3.new(0.32, 0.42, 0.32), PEAR)
+    }
+    easel.next()
+}
+
+priv fn Easel.envelope(mut easel: Easel, mut scene: engine.render.Scene, at: math.Vec3, turn: math.Quat, size: f32) {
+    scene.add(easel.kit.box, engine.render.Instance.at(at, turn, math.Vec3.new(1.1, 0.75, 0.08).scale(size), CREAM, easel.group))
+    easel.next()
+    let seal = at.add(turn.mul_vec3(math.Vec3.new(0.0, 0.0, 0.06 * size)))
+    scene.add(easel.kit.ball, engine.render.Instance.at(seal, turn, math.Vec3.new(0.26, 0.26, 0.1).scale(size), RED, easel.group))
+    easel.next()
+}
+
+/// Postal cap, coat, satchel. Bracing crouches with feet apart, hanging reaches up the rope.
+priv fn Easel.carrier(mut easel: Easel, mut scene: engine.render.Scene, world: sky_post.world.World, i: u64, centers: [math.Vec3; 2]) {
+    let body = world.crew.bodies[i]
+    let state = world.crew.carriers[i]
+    let turn = math.Quat.from_rotation_y(body.yaw)
+    let feet = centers[i].sub(math.Vec3.new(0.0, 0.85, 0.0))
+    let crouch: f32 = if state.bracing { 0.14 } else { 0.0 }
+    let speed = math.Vec2.new(body.velocity.x, body.velocity.z).length()
+    let is_running = body.grounded && speed > 0.5
+    let stride = if is_running { ((centers[i].x + centers[i].z) * 3.2).sin() * 0.26 } else if body.grounded { 0.0 } else { 0.18 }
+    let spread: f32 = if state.bracing { 0.26 } else { 0.15 }
+    let pose = Pose { feet, turn }
+    // Heads turn towards the camera, or a side view would never show a face.
+    let is_facing_away = body.yaw.abs() > 2.0
+    let head = Pose { feet, turn: math.Quat.from_rotation_y(if is_facing_away { body.yaw } else { body.yaw * 0.45 }) }
+
+    for side in [-1.0f32, 1.0] {
+        let shoe = pose.at(side * spread, 0.13 + (stride * side).max(0.0) * 0.5, 0.06 + stride * side)
+        scene.add(easel.kit.ball, engine.render.Instance.at(shoe, turn, math.Vec3.new(0.24, 0.24, 0.38), INK, easel.group))
+    }
+    easel.next()
+    let coat = COATS[i]
+    scene.add(easel.kit.capsule, engine.render.Instance.at(pose.at(0.0, 0.62 - crouch, 0.0), turn, math.Vec3.new(1.0, 0.95, 0.9), coat, easel.group))
+    easel.next()
+
+    let to_partner = centers[1 - i].sub(centers[i]).normalize_or_zero()
+    let grips = state.bracing || state.hanging
+    for side in [-1.0f32, 1.0] {
+        let resting = pose.at(side * 0.4, 0.62 - crouch, stride * -side * 0.8)
+        let hand = if grips { centers[i].add(to_partner.scale(0.42 + side * 0.09)).add(math.Vec3.new(0.0, 0.05 - crouch, 0.0)) } else { resting }
+        easel.put(mut scene, easel.kit.ball, hand, math.Vec3.splat(0.2), CREAM)
+        easel.next()
+    }
+
+    scene.add(easel.kit.ball, engine.render.Instance.at(head.at(0.0, 1.27 - crouch, 0.0), head.turn, math.Vec3.splat(0.72), SKIN, easel.group))
+    easel.next()
+    for side in [-1.0f32, 1.0] {
+        let eye = head.at(side * 0.13, 1.25 - crouch, 0.335)
+        scene.add(easel.kit.ball, engine.render.Instance.at(eye, head.turn, math.Vec3.new(0.08, 0.13, 0.05), INK, engine.render.NO_OUTLINE))
+    }
+    scene.add(easel.kit.cylinder, engine.render.Instance.at(head.at(0.0, 1.52 - crouch, -0.03), head.turn, math.Vec3.new(0.62, 0.14, 0.62), NAVY, easel.group))
+    scene.add(easel.kit.cylinder, engine.render.Instance.at(head.at(0.0, 1.62 - crouch, -0.06), head.turn, math.Vec3.new(0.7, 0.08, 0.7), NAVY, easel.group))
+    easel.next()
+    scene.add(easel.kit.cylinder, engine.render.Instance.at(head.at(0.0, 1.46 - crouch, 0.22), head.turn, math.Vec3.new(0.48, 0.04, 0.42), INK, easel.group))
+    easel.next()
+    scene.add(easel.kit.ball, engine.render.Instance.at(head.at(0.0, 1.55 - crouch, 0.29), head.turn, math.Vec3.new(0.13, 0.13, 0.06), GOLD, engine.render.NO_OUTLINE))
+
+    scene.add(easel.kit.box, engine.render.Instance.at(pose.at(-0.42, 0.55 - crouch, -0.05), turn, math.Vec3.new(0.2, 0.36, 0.46), LEATHER, easel.group))
+    easel.next()
+    let has_letter = !world.delivered && (world.letter ?? 2) == i
+    if has_letter { easel.envelope(mut scene, pose.at(-0.44, 0.84 - crouch, -0.05), turn.mul(math.Quat.from_rotation_y(1.57)), 0.36) }
+    if state.bracing {
+        easel.put(mut scene, easel.kit.cylinder, feet.add(math.Vec3.new(0.0, 0.03, 0.0)), math.Vec3.new(1.25, 0.05, 1.25), coat)
+        easel.next()
+    }
+}
+
+/// Thick and pale when slack, thin and red when it can stretch no further.
+priv fn Easel.rope(mut easel: Easel, mut scene: engine.render.Scene, world: sky_post.world.World, centers: [math.Vec3; 2]) {
+    let tension = world.crew.rope.tension(centers[0], centers[1])
+    let color = if tension < 0.5 { CREAM.lerp(AMBER, tension * 2.0) } else { AMBER.lerp(RED, tension * 2.0 - 1.0) }
+    let width: f32 = 0.15 - 0.06 * tension
+    let points = world.crew.rope.curve(centers[0], centers[1], world.solids)
+    for p in 1..points.len() {
+        let span = points[p].sub(points[p - 1])
+        let length = span.length()
+        let turn = math.Quat.from_rotation_arc(math.Vec3.Y, span.normalize_or_zero())
+        let middle = points[p].lerp(points[p - 1], 0.5)
+        let size = math.Vec3.new(width, length + width * 0.4, width)
+        scene.add(easel.kit.cylinder, engine.render.Instance.at(middle, turn, size, color, easel.group))
+    }
+    easel.next()
+}
+
+priv fn Easel.cloud(easel: Easel, mut scene: engine.render.Scene, place: math.Vec3) {
+    for puff in [(0.0f32, 0.0f32, 5.0f32), (-3.2, -0.5, 3.6), (3.0, -0.6, 3.8), (5.4, -1.0, 2.2)] {
+        let at = place.add(math.Vec3.new(puff.0, puff.1, 0.0))
+        scene.add(easel.kit.ball, engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.new(puff.2, puff.2 * 0.6, puff.2), WHITE, engine.render.NO_OUTLINE))
+    }
+}

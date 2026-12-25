@@ -1,0 +1,109 @@
+/// Runs the world in real time: devices or the bot in, smooth positions and a camera out.
+namespace sky_post.session
+
+/// A carrier who moves further than this in one step was put somewhere else, not moved.
+const TELEPORT: f32 = 2.0
+/// Beyond this the camera cuts instead of travelling.
+const CUT: f32 = 20.0
+/// Where the camera may stand, sideways from the carriers, best first. The island runs to the
+/// right, so it shows a little more of that side unless a wall would hide someone.
+const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
+/// How long the demo admires the ending before it starts again.
+const CURTAIN_SECONDS: f32 = 5.0
+
+pub struct Session {
+    pub world: sky_post.world.World
+    pub shot: engine.camera.Shot
+    pub rig: engine.camera.Rig
+    /// Plays instead of people in the demo.
+    pub bot: Option<sky_post.bot.Bot>
+    previous: [math.Vec3; 2]
+    latches: [engine.input.JumpLatch; 2]
+    seats: engine.input.Seats
+    clock: engine.clock.FixedClock
+}
+
+pub fn Session.new(is_demo: bool) -> Session {
+    let world = sky_post.world.World.new()
+    let rig = engine.camera.Rig {}
+    let places: [math.Vec3; 2] = [world.crew.bodies[0].center, world.crew.bodies[1].center]
+    Session {
+        world,
+        shot: rig.frame_pair(places[0], places[1], 1.6),
+        rig,
+        bot: if is_demo { .Some(sky_post.bot.Bot {}) } else { .None },
+        previous: places,
+        latches: [engine.input.JumpLatch {}, engine.input.JumpLatch {}],
+        seats: engine.input.Seats {},
+        clock: engine.clock.FixedClock.at_hz(sky_post.world.STEP_HZ),
+    }
+}
+
+pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, elapsed: f64) {
+    session.seats = session.seats.update(snapshot)
+    let held: [engine.input.Intent; 2] = [
+        engine.input.intent(snapshot, session.seats, 0),
+        engine.input.intent(snapshot, session.seats, 1),
+    ]
+    for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
+    for _ in 0..session.clock.advance(elapsed) { session.step(held) }
+
+    let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
+    let shown = session.shown_centers()
+    let goal = session.clear_shot(shown, aspect)
+    let is_far = session.shot.target.distance(goal.target) > CUT
+    let shot = if is_far { goal } else { session.rig.follow(session.shot, goal, elapsed.to_f32()) }
+    session.shot = session.rig.holding(shot, shown[0], shown[1], aspect)
+}
+
+/// The first shot that sees both carriers in full, or the usual one when none does.
+priv fn Session.clear_shot(session: Session, shown: [math.Vec3; 2], aspect: f32) -> engine.camera.Shot {
+    for sidestep in SIDESTEPS {
+        let shot = session.shot_from(shown, sidestep, aspect)
+        if session.sees_both(shot, shown) { return shot }
+    }
+    session.shot_from(shown, SIDESTEPS[0], aspect)
+}
+
+priv fn Session.shot_from(session: Session, shown: [math.Vec3; 2], sidestep: f32, aspect: f32) -> engine.camera.Shot {
+    let close = session.rig.frame_pair(shown[0], shown[1], aspect)
+    let moved = engine.camera.Shot { target: close.target.add(math.Vec3.new(sidestep, 0.0, 0.0)), distance: close.distance }
+    session.rig.holding(moved, shown[0], shown[1], aspect)
+}
+
+pub fn Session.sees_both(session: Session, shot: engine.camera.Shot, shown: [math.Vec3; 2]) -> bool {
+    let eye = session.rig.eye(shot)
+    let solids = session.world.solids
+    engine.camera.sees(eye, shown[0], sky_post.crew.TUNING, solids) && engine.camera.sees(eye, shown[1], sky_post.crew.TUNING, solids)
+}
+
+/// Carrier centres blended between the last two steps, so motion is smooth at any refresh rate.
+pub fn Session.shown_centers(session: Session) -> [math.Vec3; 2] {
+    let blend = session.clock.blend()
+    [
+        session.previous[0].lerp(session.world.crew.bodies[0].center, blend),
+        session.previous[1].lerp(session.world.crew.bodies[1].center, blend),
+    ]
+}
+
+priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
+    let intents = held
+    // A tap shorter than a frame still counts once.
+    for i in 0..2u64 { intents[i].jump_held = session.latches[i].take() || held[i].jump_held }
+    if session.bot is .Some(playing) {
+        let bot = playing
+        intents = bot.play(session.world)
+        session.bot = .Some(bot)
+        let is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > CURTAIN_SECONDS
+        if is_over {
+            session.world = sky_post.world.World.new()
+            session.bot = .Some(sky_post.bot.Bot {})
+        }
+    }
+    session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+    session.world.step(intents)
+    for i in 0..2u64 {
+        let center = session.world.crew.bodies[i].center
+        if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }
+    }
+}

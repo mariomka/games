@@ -1,2 +1,127 @@
 namespace sky_post
-pub fn main() {}
+
+const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--frames N] [--mute]"
+const SCRIPT_FRAME: f64 = 1.0 / 60.0
+
+struct Options {
+    /// A bot plays both carriers.
+    demo: bool = false
+    /// Where the demo saves its pictures, or empty.
+    shots: str = ""
+    /// Stop after this many frames and print frame times, or 0 to run until closed.
+    frames: u64 = 0
+    mute: bool = false
+}
+
+@derive(Copy)
+struct BadUsage {}
+
+priv fn parse(args: [str]) -> Options fails { BadUsage } {
+    let options = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--demo" => options.demo = true
+            "--mute" => options.mute = true
+            "--shots" => {
+                i += 1
+                options.demo = true
+                options.shots = value(args, i)?
+            }
+            "--frames" => {
+                i += 1
+                let count = value(args, i)?
+                options.frames = std.num.parse_u64(count) catch { _ => fail BadUsage {} }
+            }
+            _ => fail BadUsage {}
+        }
+        i += 1
+    }
+    options
+}
+
+priv fn value(args: [str], i: u64) -> str fails { BadUsage } {
+    if i >= args.len() { fail BadUsage {} }
+    args[i].clone()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { engine.MacHost, engine.Host.Mac } {
+        try {
+            play(parse(std.os.args())?)?
+            0
+        } catch {
+            BadUsage {} => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
+            engine.HostError { message } => {
+                std.sys.Stdio.eprintln("sky-post: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn play(options: Options) needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
+    engine.Host.open("Correo del cielo", engine.WindowSize { width: 1280, height: 720 })?
+    let kit = sky_post.picture.Kit {
+        box: engine.Host.upload(engine.mesh.unit_box())?,
+        ball: engine.Host.upload(engine.mesh.capsule(0.5, 0.0, 24, 8))?,
+        cylinder: engine.Host.upload(engine.mesh.unit_cylinder(20))?,
+        capsule: engine.Host.upload(engine.mesh.capsule(0.36, 0.2, 24, 8))?,
+        grass: engine.Host.load_image("sky-post/art/grass.png")?,
+        rock: engine.Host.load_image("sky-post/art/rock.png")?,
+    }
+    let letter = engine.Host.load_image("sky-post/art/letter.png")?
+    // macOS unpacks an image the first time it draws it. Do that now rather than mid-game.
+    engine.Host.write(sky_post.words.page(.Letter, letter, 1280.0, 720.0))
+    let sounds = sky_post.sounds.load()
+    let session = sky_post.session.Session.new(options.demo)
+    let blocks = sky_post.level.blocks()
+    let scene = engine.render.Scene.new()
+    let report = engine.report.Report.new()
+    let is_scripted = options.shots.len() > 0
+    let shots_taken: u64 = 0
+    let fullscreen_was_held = false
+    let written: Option<(sky_post.words.Shown, u32, u32)> = .None
+    let last = std.perf.now_ns()
+
+    loop {
+        let start = std.perf.now_ns()
+        let measured = (start - last).to_f64() / 1_000_000_000.0
+        last = start
+        let snapshot = engine.Host.poll()
+        let wants_out = snapshot.close_requested != 0 || snapshot.is_down(engine.input.KEY_ESCAPE)
+        if wants_out { break }
+        let fullscreen_is_held = snapshot.is_down(engine.input.KEY_F)
+        if fullscreen_is_held && !fullscreen_was_held { engine.Host.toggle_fullscreen() }
+        fullscreen_was_held = fullscreen_is_held
+
+        let polled = std.perf.now_ns()
+        session.advance(snapshot, if is_scripted { SCRIPT_FRAME } else { measured })
+        sky_post.picture.draw(mut scene, session, blocks, kit)
+        let game_ns = std.perf.now_ns() - polled
+
+        let moments = session.world.take_moments()
+        if !options.mute { sounds.play(moments) }
+        let wanted = (sky_post.words.shown(session.world), snapshot.width, snapshot.height)
+        let is_stale = written != .Some(wanted)
+        if is_stale {
+            engine.Host.write(sky_post.words.page(wanted.0, letter, snapshot.width.to_f32(), snapshot.height.to_f32()))
+            written = .Some(wanted)
+        }
+
+        let shot_is_due = is_scripted && sky_post.shots.is_due(shots_taken, session.world)
+        if shot_is_due {
+            engine.Host.save_next("${options.shots}/${sky_post.shots.name(shots_taken)}")
+            shots_taken += 1
+        }
+        let timing = engine.Host.draw(sky_post.picture.frame(session, snapshot), scene)?
+        report.add(measured, game_ns, std.perf.now_ns() - start, timing)
+
+        let is_finished = report.frames() == options.frames || shots_taken == sky_post.shots.COUNT
+        if is_finished { break }
+    }
+    std.sys.Stdio.eprintln(report.summary())
+}

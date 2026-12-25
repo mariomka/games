@@ -118,7 +118,7 @@ typedef struct Label {
     float size;
     uint32_t start;
     uint32_t length;
-    uint32_t reserved;
+    uint32_t picture;
 } Label;
 _Static_assert(sizeof(Label) == 64, "Label: size");
 _Static_assert(_Alignof(Label) == 16, "Label: align");
@@ -128,6 +128,6 @@ _Static_assert(offsetof(Label, panel) == 32, "Label.panel: offset");
 _Static_assert(offsetof(Label, size) == 48, "Label.size: offset");
 _Static_assert(offsetof(Label, start) == 52, "Label.start: offset");
 _Static_assert(offsetof(Label, length) == 56, "Label.length: offset");
-_Static_assert(offsetof(Label, reserved) == 60, "Label.reserved: offset");
+_Static_assert(offsetof(Label, picture) == 60, "Label.picture: offset");
 
 #endif

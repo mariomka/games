@@ -30,6 +30,7 @@ pub struct Instance {
     pub scale: simd<f32, 4>
     /// Unit quaternion.
     pub rotation: simd<f32, 4>
+    /// Colour, then the image painted over it, or 0.
     pub color: simd<f32, 4>
 }
 
@@ -83,8 +84,15 @@ pub fn Instance.at(position: math.Vec3, rotation: math.Quat, scale: math.Vec3, c
         placement: engine.mesh.lanes(position, group.to_f32()),
         scale: engine.mesh.lanes(scale, 0.0),
         rotation: std.simd.f32x4.from_array([rotation.x, rotation.y, rotation.z, rotation.w]),
-        color: engine.mesh.lanes(color, 1.0),
+        color: engine.mesh.lanes(color, 0.0),
     }
+}
+
+/// Repeats an image from `engine.Host.load_image` over the surface, tinted by the colour. Only the
+/// first four images loaded can be used here.
+pub fn Instance.painted(instance: Instance, image: u32) -> Instance {
+    let color = std.simd.f32x4.to_array(instance.color)
+    Instance { color: std.simd.f32x4.from_array([color[0], color[1], color[2], image.to_f32()]), ..instance }
 }
 
 pub fn columns(m: math.Mat4) -> [simd<f32, 4>; 4] {
@@ -119,6 +127,7 @@ struct Varying {
     float3 normal;
     float3 color [[flat]];
     uint surface [[flat]];
+    uint paint [[flat]];
 };
 
 struct Painted {
@@ -141,13 +150,23 @@ vertex Varying cel_vertex(uint v [[vertex_id]], uint i [[instance_id]],
              + frame.view_projection[2] * out.world.z + frame.view_projection[3];
     out.normal = turned(vertices[v].normal.xyz / inst.scale.xyz, inst.rotation);
     out.color = inst.color.rgb;
+    out.paint = uint(inst.color.w);
     uint group = uint(inst.placement.w);
     out.surface = group < 2 ? group : group * 8 + uint(vertices[v].normal.w);
     return out;
 }
 
-fragment Painted cel_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
+fragment Painted cel_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]],
+                              array<texture2d<float>, 4> paints [[texture(0)]]) {
     float3 normal = normalize(in.normal);
+    float3 facing = abs(normal);
+    float2 uv = facing.y > 0.7 ? in.world.xz : facing.x > facing.z ? in.world.zy : in.world.xy;
+    uv = float2(uv.x, facing.y > 0.7 ? uv.y : -uv.y) / 5.0;
+    float2 across = dfdx(uv), down = dfdy(uv);
+    if (in.paint > 0) {
+        constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
+        in.color *= paints[in.paint - 1].sample(repeating, uv, gradient2d(across, down)).rgb;
+    }
     float lit = dot(normal, frame.light.xyz);
     float soft = max(fwidth(lit), 0.001);
     float band = 0.55 * smoothstep(-soft, soft, lit - 0.05) + 0.45 * smoothstep(-soft, soft, lit - 0.6);

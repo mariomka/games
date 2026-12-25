@@ -28,10 +28,15 @@ test *target:
 
 build:
     mkdir -p build
+    blood build sky_post.main -o build/sky-post
     blood build sandbox.main -o build/sandbox
 
-# Play. Options: --demo, --shots DIR, --frames N, --crowd N
-run *args: build
+# Play the game. Options: --demo, --shots DIR, --frames N, --mute
+play *args: build
+    ./build/sky-post {{ args }}
+
+# Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
+sandbox *args: build
     ./build/sandbox {{ args }}
 
 # Rewrite engine/mac/types.h after changing a struct shared with C
