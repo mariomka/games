@@ -1,0 +1,79 @@
+/// What lightning does to somebody: it throws them far back in a tumble, over the side when they
+/// stand near it, and leaves them lying dazed for a moment. Pure.
+namespace sky_post.storm.jolt
+
+/// How long a throw is in the air when it comes down as high as it began.
+const FLIGHT_SECONDS: f32 = 0.86
+/// Planted feet take half of it.
+const PLANTED_SECONDS: f32 = 0.60
+/// After this long in the air it is a fall like any other.
+const LONGEST: f32 = 1.5
+pub const DAZED_SECONDS: f32 = 1.0
+/// The last part of that they spend getting up.
+const RISE_SECONDS: f32 = 0.4
+/// Nobody is thrown again this soon.
+const SPARED: f32 = 2.6
+/// How much further to the side they land for each metre they stood off the middle.
+const SIDEWAYS: f32 = 1.7
+/// Rope for the flight, unless the other one holds it.
+const SPARE: f32 = 5.0
+const GRAVITY: f32 = sky_post.tuning.CARRIER.gravity
+/// How long their hair and cap smoke.
+pub const SMOKES: f32 = 3.4
+
+@derive(Copy)
+pub struct Jolt {
+    /// Seconds since the strike, or long ago.
+    pub since: f32 = 100.0
+    pub is_flying: bool = false
+    /// What is left of lying there.
+    pub dazed: f32 = 0.0
+    /// Which way along the ship they went, 1 or -1.
+    pub way: f32 = -1.0
+}
+
+pub fn Jolt.can_be_hit(jolt: Jolt) -> bool { jolt.since > SPARED }
+
+/// Whether they can do nothing for now.
+pub fn Jolt.is_helpless(jolt: Jolt) -> bool { jolt.is_flying || jolt.dazed > 0.0 }
+
+/// Throws someone so that they come down at `x`, on a floor `rise` higher than the one they stood on.
+pub fn throw(mut crew: sky_post.crew.Crew, i: u64, x: f32, rise: f32) -> Jolt {
+    let body = crew.bodies[i]
+    let time = if crew.carriers[i].bracing { PLANTED_SECONDS } else { FLIGHT_SECONDS }
+    let far = x - body.center.x
+    crew.bodies[i].velocity = math.Vec3.new(far / time, rise / time + 0.5 * GRAVITY * time, body.center.z * SIDEWAYS / time)
+    crew.bodies[i].grounded = false
+    crew.bodies[i].pinned = false
+    if !crew.carriers[1 - i].bracing { crew.rope.length = crew.rope.length.max(sky_post.tuning.FULL_LENGTH + SPARE) }
+    Jolt { since: 0.0, is_flying: true, way: if far < 0.0 { -1.0 } else { 1.0 } }
+}
+
+/// One fixed step. Whoever is helpless presses nothing.
+pub fn Jolt.step(jolt: Jolt, mut crew: sky_post.crew.Crew, i: u64, mut intents: [engine.input.Intent; 2], dt: f32) -> Jolt {
+    let next = Jolt { since: jolt.since + dt, dazed: (jolt.dazed - dt).max(0.0), ..jolt }
+    if jolt.is_flying {
+        let has_landed = crew.bodies[i].grounded && next.since > 0.1
+        // Below the deck the rope stops them, if the other one holds it.
+        let is_held = crew.carriers[1 - i].bracing && crew.tension() > 0.0 && crew.bodies[i].center.y < crew.bodies[1 - i].center.y - 0.6
+        let is_over = has_landed || is_held || next.since > LONGEST
+        if is_over {
+            next.is_flying = false
+            next.dazed = DAZED_SECONDS
+        }
+        crew.grips[i] = if is_over { .Firm } else { .Thrown }
+    }
+    if next.is_helpless() { intents[i] = engine.input.Intent {} }
+    next
+}
+
+/// How far they are turned over, in radians around the line across the ship: more than a whole turn
+/// in the air, flat on the deck, and then up again.
+pub fn Jolt.roll(jolt: Jolt) -> f32 {
+    let flat = std.f32.PI * 0.5
+    let turned = if jolt.is_flying { (jolt.since / FLIGHT_SECONDS).min(1.0) * (2.0 * std.f32.PI + flat) } else {
+        let t = (jolt.dazed / RISE_SECONDS).min(1.0)
+        flat * t * t * (3.0 - 2.0 * t)
+    }
+    -jolt.way * turned
+}
