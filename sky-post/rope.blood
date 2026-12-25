@@ -7,7 +7,14 @@ namespace sky_post.rope
 
 const SAMPLES: u64 = 24
 /// A step in which bends change the length of the way by more than this is a slip, not a slide.
-const SLIP: f32 = 0.25
+const SLIP: f32 = sky_post.tuning.SLIP_DISTANCE
+
+@derive(Copy)
+struct Sample {
+    place: math.Vec3
+    offset: math.Vec3 = math.Vec3.ZERO
+    speed: math.Vec3 = math.Vec3.ZERO
+}
 
 pub struct Rope {
     /// How much rope there is before it stretches.
@@ -17,9 +24,8 @@ pub struct Rope {
     lent: f32 = 0.0
     /// The length it is drawn with, which follows the real one.
     seen: f32 = sky_post.tuning.FULL_LENGTH
-    /// Where each sample belongs, and how far from it a slip still leaves it drawn.
-    places: Vec<math.Vec3> = []
-    slips: Vec<math.Vec3> = []
+    /// Only the drawn rope has inertia. Loose coils never pull on the carriers.
+    samples: Vec<Sample> = []
 }
 
 /// Lets everything that changed at once catch up. Once per step.
@@ -29,21 +35,36 @@ pub fn Rope.ease(mut rope: Rope, dt: f32) {
     rope.seen += (rope.length - rope.seen).clamp(-most, most)
 }
 
-/// Lets samples that jumped, because the rope slipped off something, fall into place. Once per step.
+/// A loose strand follows the moving supports like a damped spring. Slip from
+/// a change of edges bleeds off separately, so a long drop cannot wind it up.
 pub fn Rope.settle(mut rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb], dt: f32) {
-    let places = [rope.placed(n.to_f32() / SAMPLES.to_f32(), a, b, solids) for n in 0..(SAMPLES + 1)]
-    let is_fresh = rope.places.len() == 0
-    let jumps = [if is_fresh { math.Vec3.ZERO } else { rope.places[n].sub(places[n]) } for n in 0..places.len()]
-    let has_slipped = false
-    for jump in jumps { has_slipped = has_slipped || jump.length() > SLIP }
+    let bounds = math.Aabb.EMPTY.expand(a).expand(b)
+    for bend in rope.bends { bounds = bounds.expand(bend.point) }
+    let skin = math.Vec3.splat(sky_post.tuning.BEND_SKIN)
+    let near = math.Aabb.new(math.Vec3 { y: std.f32.NEG_INFINITY, ..bounds.min.sub(skin) }, bounds.max.add(skin))
+    let floors = [solid for solid in solids if near.intersects(solid)]
+    let slack = ((rope.seen - rope.span(a, b)) / sky_post.tuning.TAKE_UP).clamp(0.0, 1.0)
     let kept = 1.0 - (dt / sky_post.tuning.SLIP_SECONDS).min(1.0)
-    let slips: Vec<math.Vec3> = []
-    for n in 0..places.len() {
-        let slip = if is_fresh { math.Vec3.ZERO } else { rope.slips[n].scale(kept) }
-        slips.push(if has_slipped { slip.add(jumps[n]) } else { slip })
+    let spring = sky_post.tuning.WHIP_SPRING * dt
+    let drag = 1.0 / (1.0 + (sky_post.tuning.WHIP_DRAG + spring) * dt)
+    let is_fresh = rope.samples.len() == 0
+    for n in 0..(SAMPLES + 1) {
+        let u = n.to_f32() / SAMPLES.to_f32()
+        let place = rope.placed(u, a, b, floors)
+        if is_fresh {
+            rope.samples.push(Sample { place })
+            continue
+        }
+        let old = rope.samples[n]
+        let jump = old.place.sub(place)
+        let lag = if jump.length_sq() > SLIP * SLIP { 1.0 } else { slack * 4.0 * u * (1.0 - u) }
+        let offset = old.offset.add(jump.scale(lag))
+        let reach = sky_post.tuning.WHIP_REACH * slack
+        let active = offset.scale((reach / offset.length().max(0.00001)).min(1.0))
+        let speed = old.speed.sub(active.scale(spring)).scale(drag * slack)
+        let slip = offset.sub(active).scale(kept)
+        rope.samples[n] = Sample { place, offset: active.add(slip).add(speed.scale(dt)), speed }
     }
-    rope.places = places
-    rope.slips = slips
 }
 
 /// How far the rope is stretched. Negative when slack.
@@ -139,22 +160,25 @@ pub fn Rope.curve(rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -
             points.push(rope.drawn(next.to_f32() / SAMPLES.to_f32(), a, b, solids))
             next += 1
         }
-        points.push(rope.drawn(covered / span, a, b, solids))
+        points.push(bend.point)
     }
     while next <= SAMPLES {
         points.push(rope.drawn(next.to_f32() / SAMPLES.to_f32(), a, b, solids))
         next += 1
     }
-    points
+    sky_post.bends.cleared(move points, solids)
 }
 
 /// Where a share of the way along the rope is drawn.
 priv fn Rope.drawn(rope: Rope, share: f32, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
+    if share == 0.0 { return a }
+    if share == 1.0 { return b }
     let place = rope.placed(share, a, b, solids)
-    if rope.slips.len() == 0 { return place }
+    if rope.samples.len() == 0 { return place }
     let at = (share * SAMPLES.to_f32()).clamp(0.0, SAMPLES.to_f32() - 0.001)
     let n = at.to_u64()
-    place.add(rope.slips[n].lerp(rope.slips[n + 1], at - n.to_f32()))
+    let offset = rope.samples[n].offset.lerp(rope.samples[n + 1].offset, at - n.to_f32())
+    sky_post.bends.slid(place, offset, solids)
 }
 
 /// Where a share of the way along the rope belongs. Between two bends it hangs by itself, with its
@@ -169,7 +193,7 @@ priv fn Rope.placed(rope: Rope, share: f32, a: math.Vec3, b: math.Vec3, solids: 
         let leg = last.distance(corner)
         let is_here = left <= leg && leg > 0.0001
         if is_here {
-            let sag = (0.375 * leg.max(0.5) * spare * leg / span).sqrt()
+            let sag = spare * (0.375 * leg.max(0.5) * leg / (span * (spare + sky_post.tuning.TAKE_UP))).sqrt()
             return sagged(last.lerp(corner, left / leg), left / leg, sag, solids)
         }
         left -= leg
@@ -182,8 +206,9 @@ priv fn Rope.placed(rope: Rope, share: f32, a: math.Vec3, b: math.Vec3, solids: 
 priv fn sagged(taut: math.Vec3, along: f32, sag: f32, solids: [math.Aabb]) -> math.Vec3 {
     let height = taut.y - sag * 4.0 * along * (1.0 - along)
     for solid in solids {
-        let is_over = taut.x > solid.min.x && taut.x < solid.max.x && taut.z > solid.min.z && taut.z < solid.max.z
-        let rest = solid.max.y + 0.06
+        let skin = sky_post.tuning.BEND_SKIN
+        let is_over = taut.x > solid.min.x - skin && taut.x < solid.max.x + skin && taut.z > solid.min.z - skin && taut.z < solid.max.z + skin
+        let rest = solid.max.y + skin
         let is_through = is_over && taut.y >= solid.max.y && height < rest
         if is_through { height = rest }
     }

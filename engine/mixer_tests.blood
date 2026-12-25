@@ -1,0 +1,77 @@
+namespace engine.mixer
+
+test "a delayed one-shot starts on the requested frame and stays on its side" {
+    let mixer = Mixer.new()
+    let clip = mixer.add(Vec.filled<f32>(2205, 0.4))
+    mixer.play(clip, Play { gain: 1.0, pan: -1.0, delay: 0.01 })
+    let out = Vec.filled<f32>(6000, 0.0)
+    mixer.render(Levels {}, mut out)
+    for i in 0..441u64 { assert out[2 * i] == 0.0 }
+    assert out[882] > 0.0
+    for i in 0..3000u64 { assert out[2 * i + 1] == 0.0 }
+    assert out[5292] == 0.0
+    assert mixer.voices.is_empty()
+}
+
+test "buffer boundaries do not change playback, resampling, loops or reflections" {
+    let a = Mixer.new()
+    let b = Mixer.new()
+    let sound = engine.sound.render([engine.sound.Note { wave: .Pluck, from_hz: 380.0, to_hz: 365.0, seconds: 0.09, volume: 0.6 }])
+    let x = a.add(sound.clone())
+    let y = b.add(move sound)
+    let play = Play { bus: .Music, gain: 0.7, pan: 0.33, rate: 1.13 }
+    a.loop_sound(x, play)
+    b.loop_sound(y, play)
+    let whole = Vec.filled<f32>(20000, 0.0)
+    let pieces = Vec.filled<f32>(20000, 0.0)
+    a.render(Levels {}, mut whole)
+    let offset: u64 = 0
+    for end in [116u64, 4422, 9306, 11602, 20000] {
+        b.loop_sound(y, play)
+        b.render(Levels {}, mut pieces.slice_mut(offset, end))
+        offset = end
+    }
+    assert whole == pieces
+    assert b.voices.len() == 1
+}
+
+test "a cue clears the music and ambience without burying effects, then recovers" {
+    let mixer = Mixer.new()
+    let bed = mixer.add([0.3])
+    let cue = mixer.add([0.3])
+    mixer.loop_sound(bed, Play { bus: .Ambience, gain: 1.0, pan: -1.0 })
+    mixer.loop_sound(cue, Play { gain: 1.0, pan: 1.0 })
+    let out = Vec.filled<f32>(20000, 0.0)
+    mixer.render(Levels {}, mut out)
+    assert out[19998] > 0.29
+    mixer.duck_for(0.5)
+    mixer.render(Levels {}, mut out)
+    assert out[19998] < 0.15 && out[19999] > 0.29
+    for _ in 0..5u64 { mixer.render(Levels {}, mut out) }
+    assert out[19998] > 0.29
+}
+
+test "even simultaneous full-scale hits leave headroom and retain the pan" {
+    let mixer = Mixer.new()
+    let clip = mixer.add(Vec.filled<f32>(1000, -1.0))
+    for _ in 0..30u64 { mixer.play(clip, Play { gain: 1.0, pan: 0.6 }) }
+    let out = Vec.filled<f32>(2000, 0.0)
+    mixer.render(Levels {}, mut out)
+    for s in out { assert s.abs() <= 0.881 }
+    assert out[999] < -0.85
+    assert (out[999] - 2.0 * out[998]).abs() < 0.0001
+}
+
+test "starting muted stays silent and moving a fader ramps all sounding voices" {
+    let mixer = Mixer.new()
+    let clip = mixer.add([0.5])
+    mixer.loop_sound(clip, Play { gain: 1.0, pan: -1.0 })
+    let out = Vec.filled<f32>(12000, 0.0)
+    mixer.render(Levels { master: 0.0 }, mut out)
+    for s in out { assert s == 0.0 }
+    mixer.render(Levels {}, mut out)
+    assert out[0] < 0.002 && out[11998] > 0.45
+    mixer.render(Levels { effects: 0.0 }, mut out)
+    assert out[0] > 0.45 && out[11998] == 0.0
+    for i in 1..6000u64 { assert (out[i * 2] - out[i * 2 - 2]).abs() < 0.002 }
+}

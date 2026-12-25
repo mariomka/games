@@ -1,0 +1,257 @@
+/// Short sounds built out of impacts, resonances and bands of moving air.
+namespace sky_post.foley
+
+const RATE: f32 = engine.sound.RATE
+const TURN: f32 = 2.0 * std.f32.PI
+
+struct Take {
+    samples: Vec<f32>
+    seed: u32
+}
+
+priv fn Take.new(seconds: f32, seed: u32) -> Take {
+    Take { samples: Vec.filled<f32>((seconds * RATE).to_u64() + 1, 0.0), seed }
+}
+
+/// A resonant mode of an impact, often dropping in pitch as the weight comes off.
+priv fn Take.hit(mut take: Take, at: f32, life: f32, from: f32, to: f32, gain: f32) {
+    let start = (at * RATE).to_u64()
+    let count = (life * RATE).to_u64()
+    let phase: f32 = 0.0
+    for i in 0..count {
+        let t = i.to_f32() / count.to_f32()
+        phase = (phase + from.lerp(to, t) / RATE).fract()
+        let attack = (i.to_f32() / 82.0).min(1.0)
+        take.samples[start + i] += (TURN * phase).sin() * gain * attack * (1.0 - t) * (1.0 - t)
+    }
+}
+
+/// Difference of two low passes, with a second roll-off above the top edge.
+priv fn Take.rub(mut take: Take, at: f32, life: f32, rise: f32, low: f32, high: f32, gain: f32) {
+    let start = (at * RATE).to_u64()
+    let count = (life * RATE).to_u64()
+    let a = 1.0 - (-TURN * low / RATE).exp()
+    let b = 1.0 - (-TURN * high / RATE).exp()
+    let bottom: f32 = 0.0
+    let top: f32 = 0.0
+    let soft: f32 = 0.0
+    for i in 0..count {
+        let noise = engine.sound.noise(mut take.seed)
+        bottom = bottom.lerp(noise, a)
+        top = top.lerp(noise, b)
+        soft = soft.lerp(top - bottom, b)
+        let t = i.to_f32() / count.to_f32()
+        let attack = (i.to_f32() / (rise * RATE)).min(1.0)
+        take.samples[start + i] += soft * gain * attack * (1.0 - t) * (1.0 - t)
+    }
+}
+
+/// The heel goes down first, then the toe brushes the ground. Each surface rings differently.
+priv fn foot(ground: sky_post.level.Ground, seed: u32) -> Vec<f32> {
+    let take = Take.new(0.30, seed)
+    let grain = engine.shape.chance(seed.to_u64())
+    let toe = 0.031 + grain * 0.023
+    take.hit(0.0, 0.125, 141.0 + grain * 25.0, 61.0, 0.33)
+    take.rub(0.0, 0.092, 0.003, 110.0, 1100.0, 0.68)
+    match ground {
+        .Grass => {
+            take.rub(0.0, 0.18, 0.016, 310.0, 3100.0, 0.65)
+            for n in 0..7u64 {
+                let at = toe * engine.shape.chance(seed.to_u64() + n) * 2.7
+                take.rub(at, 0.042, 0.003, 1550.0, 5200.0, 0.25)
+            }
+        }
+        .Wood => {
+            let hz = 188.0 + grain * 27.0
+            take.hit(0.0, 0.26, hz, hz - 8.0, 0.25)
+            take.hit(0.0, 0.14, hz * 2.65, hz * 2.6, 0.14)
+            take.hit(toe, 0.093, hz * 1.56, hz * 1.49, 0.11)
+            take.rub(toe, 0.12, 0.003, 550.0, 2400.0, 0.47)
+        }
+        .Tile => {
+            take.hit(0.0, 0.15, 816.0, 799.0, 0.13)
+            take.hit(0.0, 0.083, 2056.0, 2054.0, 0.08)
+            take.rub(0.0, 0.055, 0.002, 700.0, 5900.0, 0.55)
+            take.hit(toe, 0.13, 468.0, 440.0, 0.13)
+        }
+        .Stone | .Shelter => {
+            take.hit(0.0, 0.087, 377.0, 325.0, 0.20)
+            take.rub(0.0, 0.078, 0.002, 310.0, 3650.0, 0.65)
+            take.rub(toe, 0.135, 0.004, 800.0, 4400.0, 0.43)
+        }
+    }
+    take.samples
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Land, Cloth, Brace, Stretch, Reel, Fling, Plate, Gate, Crumble, Paper, Stamp, Sail, Wing, Pipe, Clap, Light, Leaf }
+
+pub fn make(kind: Kind) -> Vec<f32> {
+    let seconds: f32 = match kind {
+        .Gate | .Crumble | .Sail | .Leaf | .Light => 0.90
+        .Fling | .Paper | .Pipe => 0.53
+        _ => 0.32
+    }
+    let take = Take.new(seconds, 0xD6B2_C381)
+    match kind {
+        .Land => {
+            take.hit(0.0, 0.275, 117.0, 45.0, 0.49)
+            take.hit(0.018, 0.19, 183.0, 92.0, 0.19)
+            take.rub(0.0, 0.25, 0.004, 45.0, 620.0, 1.18)
+        }
+        .Cloth => {
+            take.rub(0.0, 0.22, 0.044, 280.0, 2400.0, 0.86)
+            take.rub(0.085, 0.22, 0.016, 470.0, 4500.0, 0.57)
+        }
+        .Brace => {
+            take.rub(0.0, 0.31, 0.023, 120.0, 1850.0, 1.18)
+            take.hit(0.071, 0.19, 198.0, 94.0, 0.33)
+            take.hit(0.094, 0.105, 887.0, 836.0, 0.077)
+        }
+        .Stretch => {
+            take.rub(0.0, 0.17, 0.005, 320.0, 3100.0, 0.70)
+            take.hit(0.005, 0.29, 142.0, 246.0, 0.27)
+            take.hit(0.006, 0.20, 291.0, 429.0, 0.13)
+            take.hit(0.014, 0.14, 446.0, 607.0, 0.067)
+        }
+        .Reel => {
+            take.rub(0.0, 0.18, 0.022, 240.0, 2800.0, 1.18)
+            take.hit(0.013, 0.063, 382.0, 490.0, 0.135)
+            take.hit(0.061, 0.073, 430.0, 583.0, 0.10)
+            take.rub(0.092, 0.092, 0.005, 730.0, 3700.0, 0.48)
+        }
+        .Fling => {
+            take.rub(0.0, 0.47, 0.057, 50.0, 730.0, 2.5)
+            take.rub(0.063, 0.40, 0.040, 410.0, 3500.0, 0.62)
+            take.hit(0.015, 0.248, 265.0, 622.0, 0.118)
+            take.hit(0.0, 0.17, 166.0, 69.0, 0.21)
+        }
+        .Plate => {
+            take.hit(0.0, 0.22, 226.0, 179.0, 0.35)
+            take.rub(0.0, 0.078, 0.002, 400.0, 3900.0, 0.74)
+            take.hit(0.054, 0.20, 686.0, 685.0, 0.15)
+        }
+        .Gate => {
+            take.rub(0.0, 0.89, 0.099, 44.0, 490.0, 2.1)
+            take.rub(0.02, 0.68, 0.017, 640.0, 1900.0, 0.67)
+            take.hit(0.67, 0.20, 130.0, 55.0, 0.48)
+        }
+        .Crumble => {
+            take.rub(0.0, 0.78, 0.015, 65.0, 980.0, 1.45)
+            for n in 0..12u64 {
+                let at = engine.shape.chance(n * 7) * 0.57
+                let hz = 210.0 + engine.shape.chance(n * 11) * 1030.0
+                take.hit(at, 0.066, hz, hz * 0.81, 0.13)
+                take.rub(at, 0.095, 0.002, 610.0, 4700.0, 0.49)
+            }
+        }
+        .Paper => {
+            take.rub(0.0, 0.21, 0.048, 1100.0, 6800.0, 0.76)
+            take.rub(0.086, 0.34, 0.025, 340.0, 3900.0, 0.78)
+            for n in 0..6u64 {
+                let at = 0.025 + engine.shape.chance(n + 51) * 0.21
+                take.rub(at, 0.036, 0.003, 1520.0, 5800.0, 0.36)
+            }
+        }
+        .Stamp => {
+            take.hit(0.0, 0.16, 189.0, 93.0, 0.44)
+            take.hit(0.003, 0.11, 481.0, 424.0, 0.20)
+            take.rub(0.0, 0.10, 0.003, 320.0, 4400.0, 0.71)
+            take.rub(0.102, 0.115, 0.014, 900.0, 5400.0, 0.48)
+            take.hit(0.135, 0.10, 353.0, 411.0, 0.13)
+        }
+        .Sail => {
+            take.rub(0.0, 0.88, 0.21, 70.0, 865.0, 2.0)
+            take.rub(0.15, 0.52, 0.057, 270.0, 2300.0, 0.75)
+            take.hit(0.20, 0.28, 129.0, 85.0, 0.095)
+        }
+        .Wing => {
+            take.rub(0.0, 0.12, 0.027, 110.0, 1750.0, 1.24)
+            take.rub(0.019, 0.071, 0.008, 860.0, 4100.0, 0.54)
+            take.rub(0.135, 0.14, 0.018, 230.0, 2200.0, 0.92)
+        }
+        .Pipe => {
+            take.hit(0.0, 0.093, 131.0, 51.0, 0.43)
+            take.rub(0.008, 0.51, 0.035, 45.0, 1280.0, 1.62)
+            take.rub(0.047, 0.29, 0.009, 830.0, 3300.0, 0.55)
+            take.hit(0.033, 0.44, 178.0, 758.0, 0.24)
+            take.hit(0.041, 0.37, 363.0, 1510.0, 0.091)
+        }
+        .Clap => {
+            for hit in [0.0f32, 0.009, 0.025] {
+                take.rub(hit, 0.061, 0.0015, 530.0, 5400.0, 0.81)
+            }
+            take.hit(0.004, 0.074, 863.0, 654.0, 0.19)
+            take.rub(0.039, 0.256, 0.008, 370.0, 1800.0, 0.64)
+        }
+        .Light => {
+            take.rub(0.0, 0.79, 0.14, 390.0, 3200.0, 0.58)
+            take.hit(0.0, 0.64, 437.0, 444.0, 0.13)
+            take.hit(0.086, 0.73, 874.0, 890.0, 0.079)
+            take.hit(0.152, 0.69, 1320.0, 1320.0, 0.043)
+        }
+        .Leaf => {
+            take.rub(0.0, 0.76, 0.088, 165.0, 1400.0, 1.22)
+            for n in 0..8u64 {
+                let at = 0.034 + engine.shape.chance(n * 23) * 0.56
+                take.rub(at, 0.16, 0.017, 780.0, 4800.0, 0.43)
+            }
+            take.hit(0.68, 0.16, 234.0, 182.0, 0.16)
+        }
+    }
+    take.samples
+}
+
+/// A loaded rope gives in small, irregular slips. Its playback rate follows the strain.
+pub fn creak() -> Vec<f32> {
+    let take = Take.new(3.47, 0xB179_C308)
+    for n in 0..18u64 {
+        let at = 0.012 + n.to_f32() * 0.177 + 0.132 * engine.shape.chance(n)
+        let hz = 127.0 + engine.shape.chance(n + 71) * 123.0
+        let rise = 0.84 + engine.shape.chance(n * 73) * 0.55
+        take.rub(at, 0.221, 0.027, 170.0, 1670.0, 0.72)
+        take.hit(at, 0.202, hz, hz * rise, 0.088)
+        take.hit(at, 0.125, hz * 2.04, hz * 2.04 * rise, 0.054)
+    }
+    take.samples
+}
+
+/// One short birdsong, with a different number and contour of syllables for each caller.
+pub fn bird(caller: u64) -> Vec<f32> {
+    let take = Take.new(0.94, 0xC06D_430F)
+    let count = 2 + caller % 3
+    for n in 0..count {
+        let seed = 193 * caller + 47 * n
+        let start = ((n.to_f32() * 0.19 + engine.shape.chance(seed) * 0.052) * RATE).to_u64()
+        let length = ((0.082 + engine.shape.chance(seed + 12) * 0.084) * RATE).to_u64()
+        let base = 1640.0 + 850.0 * engine.shape.chance(seed + 19)
+        let turn: f32 = if (n + caller) % 2 == 0 { 560.0 } else { -330.0 }
+        let phase: f32 = 0.0
+        for i in 0..length {
+            let t = i.to_f32() / length.to_f32()
+            let arch = (t * std.f32.PI).sin()
+            let trill = (t * TURN * 3.6).sin() * 56.0
+            let hz = base + t * turn + arch * 293.0 + trill
+            phase = (phase + hz / RATE).fract()
+            take.samples[start + i] = ((phase * TURN).sin() * 0.43 + (phase * TURN * 2.0).sin() * 0.045) * arch * arch
+        }
+    }
+    take.samples
+}
+
+pub struct Shoes { pairs: Vec<[u64; 4]> }
+
+pub fn Shoes.new(mut mixer: engine.mixer.Mixer) -> Shoes {
+    let pairs: Vec<[u64; 4]> = []
+    for variant in 0..4u32 {
+        let seed = 0x9E37_7931 + variant * 121
+        pairs.push([mixer.add(foot(.Grass, seed)), mixer.add(foot(.Wood, seed + 3)),
+            mixer.add(foot(.Stone, seed + 7)), mixer.add(foot(.Tile, seed + 11))])
+    }
+    Shoes { pairs }
+}
+
+pub fn Shoes.step(shoes: Shoes, ground: sky_post.level.Ground, n: u64) -> u64 {
+    let index: u64 = match ground { .Grass => 0, .Wood => 1, .Stone | .Shelter => 2, .Tile => 3 }
+    shoes.pairs[n % shoes.pairs.len()][index]
+}

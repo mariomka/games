@@ -1,0 +1,135 @@
+namespace sky_post.rope_motion
+
+const DECK: math.Aabb = math.Aabb {
+    min: math.Vec3 { x: 0.0, y: -0.5, z: -4.0 },
+    max: math.Vec3 { x: 6.0, y: 0.0, z: 0.0 },
+}
+const DT: f32 = sky_post.world.DT
+
+priv fn clear(points: [math.Vec3], solids: [math.Aabb]) -> bool {
+    for i in 1..points.len() {
+        for solid in solids {
+            if engine.physics.crosses(points[i - 1], points[i], solid) { return false }
+        }
+    }
+    true
+}
+
+test "a bend moves with a deck in all three axes and lets go when the deck disappears" {
+    let bends: Vec<sky_post.bends.Bend> = []
+    let a = math.Vec3.new(2.0, 0.85, -1.0)
+    let b = math.Vec3.new(3.0, -3.0, 0.8)
+    let grip = sky_post.bends.Slide { reach: 0.0 }
+    sky_post.bends.follow(mut bends, a, b, [DECK], grip)
+    assert bends.len() == 1
+    let start = bends[0].point
+    for step in 0..900u64 {
+        let t = step.to_f32() * DT
+        let by = math.Vec3.new(t.sin() * 3.2, t.cos() * 0.65, (2.0 * t).sin() * 0.3)
+        let deck = sky_post.level.moved(DECK, by)
+        sky_post.bends.follow(mut bends, a.add(by), b.add(by), [deck], grip)
+        assert bends.len() == 1 && bends[0].point.distance(start.add(by)) < 0.001
+        assert clear([a.add(by), bends[0].point, b.add(by)], [deck])
+    }
+    sky_post.bends.follow(mut bends, a, b, [], grip)
+    assert bends.len() == 0
+    sky_post.bends.follow(mut bends, a, b, [DECK], grip)
+    let gone = sky_post.level.moved(DECK, math.Vec3.Y.scale(-400.0))
+    sky_post.bends.follow(mut bends, a, b, [gone], grip)
+    assert bends.len() == 0
+}
+
+test "slack slipping off a lip never draws through the wood between samples" {
+    let world = sky_post.world.World.new()
+    for back in [-3.0f32, -1.0] {
+        world.crew.place(0, math.Vec3.new(42.5, 4.65, back))
+        world.crew.place(1, math.Vec3.new(38.6, 1.45, 0.5))
+        for step in 0..240u64 {
+            let x = world.crew.bodies[1].center.x
+            let run = if step > 36 { math.Vec2.new(1.0, 0.0) } else { math.Vec2.ZERO }
+            let jump_held = x > 39.6 && x < 43.0
+            world.step([engine.input.Intent { brace_held: true }, engine.input.Intent { run, jump_held }])
+            let a = world.crew.bodies[0].center
+            let b = world.crew.bodies[1].center
+            let points = world.crew.rope.curve(a, b, world.solids)
+            assert points[0] == a && points[points.len() - 1] == b
+            assert clear(points, world.solids)
+        }
+    }
+}
+
+test "a bend shared by the wall and floor stays on the side it came from" {
+    let floor = math.Aabb.new(math.Vec3.new(-20.0, -10.0, -4.0), math.Vec3.new(0.0, 0.6, 4.0))
+    let wall = math.Aabb.new(math.Vec3.new(-3.6, -1.2, -4.0), math.Vec3.new(-0.4, 3.8, -0.6))
+    let rope = sky_post.rope.Rope {}
+    let previous: f32 = 0.0
+    for step in 0..720u64 {
+        let t = step.to_f32() * DT
+        let a = math.Vec3.new(-4.5 + (t * 1.8).min(4.6), 1.44, -0.2)
+        let b = math.Vec3.new(-4.5 + ((t - 3.0) * 0.9).max(0.0), -1.42, -4.4)
+        rope.follow(a, b, [floor, wall], .None, DT)
+        let span = rope.span(a, b)
+        if step > 0 { assert (span - previous).abs() < 0.06 }
+        previous = span
+        let path: Vec<math.Vec3> = [a]
+        for bend in rope.bends { path.push(bend.point) }
+        path.push(b)
+        assert clear(path, [floor, wall])
+    }
+    assert rope.bends.len() >= 2 && rope.bends[0].point.x < -3.59
+    for _ in 0..90u64 {
+        rope.follow(math.Vec3.new(0.1, 4.3, -0.2), math.Vec3.new(-2.0, 4.3, -4.4), [floor, wall], .None, DT)
+    }
+    assert rope.bends.len() == 0
+}
+
+test "a mid-ledge catch turns the leap over several steps without stopping it" {
+    for z in [-3.0f32, -1.0] {
+        let world = sky_post.world.World.new()
+        world.crew.place(0, math.Vec3.new(42.5, 4.65, z))
+        world.crew.place(1, math.Vec3.new(38.6, 1.45, 0.5))
+        let caught = false
+        let arc = false
+        for step in 0..240u64 {
+            let body = world.crew.bodies[1]
+            let run = if step > 36 { math.Vec2.new(1.0, 0.0) } else { math.Vec2.ZERO }
+            let jump_held = body.center.x > 39.6 && body.center.x < 43.0
+            world.step([engine.input.Intent { brace_held: true }, engine.input.Intent { run, jump_held }])
+            if !world.crew.carriers[1].hanging { continue }
+            let velocity = world.crew.bodies[1].velocity
+            assert velocity.distance(body.velocity) < 7.5
+            caught = true
+            arc = arc || velocity.x > 9.0 && velocity.y > 0.5
+        }
+        assert caught && arc && world.falls == 0
+    }
+}
+
+test "loose rope whips past rest, settles and never moves its tied ends" {
+    let rope = sky_post.rope.Rope {}
+    let a = math.Vec3.ZERO
+    let taut = math.Vec3.new(7.0, 0.0, 0.0)
+    let b = math.Vec3.new(5.5, 0.0, 0.0)
+    let rest = rope.curve(a, b, [])[12]
+    rope.settle(a, taut, [], DT)
+    let overshoot: f32 = 0.0
+    for step in 0..180u64 {
+        rope.settle(a, b, [], DT)
+        let points = rope.curve(a, b, [])
+        assert points[0] == a && points[24] == b && rope.tension(a, b) == 0.0
+        let y = points[12].y
+        if step == 0 { assert y > rest.y + 0.75 }
+        overshoot = overshoot.max(rest.y - y)
+        if step > 145 { assert points[12].distance(rest) < 0.005 }
+    }
+    assert overshoot > 0.06 && overshoot < 0.5
+}
+
+test "the last centimetre of slack lifts smoothly before the rope takes weight" {
+    let rope = sky_post.rope.Rope {}
+    let a = math.Vec3.ZERO
+    let last = rope.curve(a, math.Vec3.new(6.99, 0.0, 0.0), [])[12]
+    let early = rope.curve(a, math.Vec3.new(6.75, 0.0, 0.0), [])[12]
+    assert last.y > -0.035 && last.y < 0.0 && early.y < -0.35
+    assert rope.tension(a, math.Vec3.new(6.99, 0.0, 0.0)) == 0.0
+}

@@ -1,12 +1,9 @@
 /// The two carriers and the rope between them: jumping, bracing, hanging, reeling and vaulting.
 namespace sky_post.crew
 
-pub const TUNING: engine.physics.Tuning = engine.physics.Tuning {}
+pub const TUNING: engine.physics.Tuning = sky_post.tuning.CARRIER
 /// The rope follows its edges before, during and after each move.
 const FOLLOWS_PER_STEP: f32 = 3.0
-
-/// How far ahead a carrier who scrambles over an edge wants to stand.
-const VAULT_STEP: f32 = 0.9
 
 /// Something worth a sound or a puff, reported once.
 @derive(Copy, Eq)
@@ -37,6 +34,13 @@ pub enum Moment {
 }
 
 @derive(Copy, Eq)
+enum Jump {
+    None
+    Held
+    Released
+}
+
+@derive(Copy, Eq)
 pub struct Carrier {
     pub bracing: bool = false
     /// In the air on a taut rope whose other end is braced.
@@ -45,6 +49,13 @@ pub struct Carrier {
     pub climbing: bool = false
     coyote: f32 = 0.0
     buffer: f32 = 0.0
+    jump: Jump = .None
+    /// Weight on landing, from 1 on a hard landing to 0 standing normally.
+    pub landing: f32 = 0.0
+    /// Took this jump from a braced partner's shoulders.
+    pub boosted: bool = false
+    turning: f32 = 0.0
+    heading: math.Vec3 = math.Vec3.ZERO
     hung: f32 = 0.0
     vault_left: f32 = 0.0
     vault_toward: math.Vec2 = math.Vec2.ZERO
@@ -61,6 +72,8 @@ pub struct Carrier {
 
 pub struct Crew {
     pub bodies: [engine.physics.Body; 2]
+    /// Velocity of each support during this step, consumed on takeoff or landing.
+    pub deck_velocity: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
     pub carriers: [Carrier; 2]
     pub rope: sky_post.rope.Rope
     /// Lamps, rocks and the like: they stop bodies, but the rope passes them.
@@ -76,8 +89,10 @@ pub fn Crew.new(places: [math.Vec3; 2]) -> Crew {
 /// Puts one carrier somewhere else at rest, on a fresh rope.
 pub fn Crew.place(mut crew: Crew, player: u64, center: math.Vec3) {
     crew.bodies[player] = standing(center)
+    crew.deck_velocity[player] = math.Vec3.ZERO
     crew.carriers[player] = Carrier {}
     crew.rope = sky_post.rope.Rope {}
+    crew.was_taut = false
 }
 
 pub fn Crew.tension(crew: Crew) -> f32 {
@@ -93,29 +108,42 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     for i in 0..2u64 { crew.brace(i, intents[i], intents[1 - i], mut moments) }
     for i in 0..2u64 { crew.hold(i, intents[i], is_taut, dt) }
     for i in 0..2u64 { crew.hang(i, intents[i], is_taut, solids, dt) }
-    if has_snapped {
-        moments.push(.Snapped)
-        for i in 0..2u64 { crew.swing_out(i) }
-    }
+    if has_snapped { moments.push(.Snapped) }
+    for i in 0..2u64 { crew.swing_out(i, has_snapped, dt) }
     crew.reel(intents, solids, dt)
 
-    for i in 0..2u64 { crew.steer(i, intents[i], is_taut, dt, mut moments) }
+    let push = sky_post.partner.contact(crew.bodies, intents)
+    for i in 0..2u64 {
+        let is_pushed = push is .Some(contact) && contact.receiver == i
+        crew.steer(i, intents[i], is_taut, is_pushed, dt, mut moments)
+    }
     crew.rope.pull(mut crew.bodies, dt)
+    if push is .Some(contact) { contact.share(mut crew.bodies) }
     let falling: [f32; 2] = [-crew.bodies[0].velocity.y, -crew.bodies[1].velocity.y]
-    let was_grounded: [bool; 2] = [crew.bodies[0].grounded, crew.bodies[1].grounded]
+    let before = crew.bodies
     for body in mut crew.bodies { body = body.travelled(dt) }
+    for i in 0..2u64 {
+        if falling[i] < 0.0 || !sky_post.partner.on_shoulders(before[i], before[1 - i]) { continue }
+        let by = crew.bodies[1 - i].center.sub(before[1 - i].center)
+        crew.bodies[i].center = crew.bodies[i].center.add(math.Vec3.new(by.x, 0.0, by.z))
+    }
     crew.follow(solids, dt)
     crew.rope.limit(mut crew.bodies)
+    for i in 0..2u64 { crew.bodies[i] = sky_post.footing.walked(crew.bodies[i], before[i], solids, crew.props) }
     engine.physics.collide(mut crew.bodies, solids, TUNING)
     engine.physics.collide(mut crew.bodies, crew.props, TUNING)
     crew.follow(solids, dt)
     for i in 0..2u64 {
-        let has_landed = crew.bodies[i].grounded && !was_grounded[i]
+        let has_landed = crew.bodies[i].grounded && !before[i].grounded
         if has_landed && crew.carriers[i].flying {
             crew.carriers[i].flying = false
             crew.carriers[1 - i].hold = sky_post.tuning.LANDING_HOLD_SECONDS
         }
-        if has_landed && falling[i] > sky_post.tuning.LOUD_LANDING { moments.push(.Landed(i)) }
+        if has_landed && falling[i] > sky_post.tuning.LOUD_LANDING {
+            let impact = falling[i] - sky_post.tuning.LOUD_LANDING
+            crew.carriers[i].landing = (impact / (sky_post.tuning.HARD_LANDING - sky_post.tuning.LOUD_LANDING)).min(1.0)
+            moments.push(.Landed(i))
+        }
         crew.carriers[i].jump_was_held = intents[i].jump_held
     }
     crew.rope.settle(crew.bodies[0].center, crew.bodies[1].center, solids, dt)
@@ -164,6 +192,8 @@ priv fn Crew.hold(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: 
 /// Whether someone who stood still can no longer hold the rope.
 pub fn Carrier.is_slipping(carrier: Carrier) -> bool { carrier.strained >= carrier.hold }
 
+pub fn Carrier.mantling(carrier: Carrier) -> bool { carrier.vault_left > 0.0 }
+
 /// The whole rope runs free at once, so it cannot hold back someone who was just let go. On the far
 /// side of the swing they fly the way they push, even when their partner reacts a little late.
 priv fn Crew.fling(mut crew: Crew, i: u64, intent: engine.input.Intent) {
@@ -194,22 +224,25 @@ priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: 
     // Someone still holding jump from their leap wants to swing. Once they dangle, they want to climb.
     let is_dangling = carrier.hanging && body.velocity.length() < sky_post.tuning.DANGLE_SPEED
     carrier.climbing = was_hung && intent.jump_held && (carrier.climbing || is_press || is_dangling)
-    carrier.vault_left = if body.grounded { 0.0 } else { (carrier.vault_left - dt).max(0.0) }
+    let turns_away = intent.run.dot(carrier.vault_toward) < -0.5
+    carrier.vault_left = if body.grounded || turns_away { 0.0 } else { (carrier.vault_left - dt).max(0.0) }
 
     let is_pushing = intent.run.length_sq() > 0.1
     let to_partner = crew.bodies[1 - i].center.sub(body.center)
     let toward = if is_pushing { intent.run.normalize_or_zero() } else { math.Vec2.new(to_partner.x, to_partner.z).normalize_or_zero() }
     let partner_reels = partner_braces && crew.carriers[1 - i].jump_was_held
     let wants_up = is_pushing || (was_hung && (carrier.climbing || partner_reels))
-    let can_vault = wants_up && !body.grounded && carrier.vault_left == 0.0
+    let can_vault = wants_up && !body.grounded && !carrier.mantling()
     if can_vault {
         let reach = if was_hung { sky_post.tuning.VAULT_REACH } else { sky_post.tuning.SCRAMBLE_REACH }
-        let way = around(body.center, toward, crew.bodies[1 - i].center, reach, solids)
-        if ledge_ahead(body.center, way, reach, solids) is .Some(rise) {
-            let speed = (2.0 * TUNING.gravity * (rise + 0.25)).sqrt()
-            crew.bodies[i].velocity = math.Vec3 { y: body.velocity.y.max(speed), ..body.velocity }
-            carrier.vault_left = sky_post.tuning.VAULT_SECONDS
-            carrier.vault_toward = way
+        if around(body.center, toward, crew.bodies[1 - i].center, reach, solids, crew.props) is .Some(ledge) {
+            let speed = (2.0 * TUNING.gravity * (ledge.rise + sky_post.tuning.VAULT_CLEARANCE)).sqrt()
+            // A jump already clearing this lip needs no help or forced steering.
+            if body.velocity.y < speed {
+                crew.bodies[i].velocity.y = speed
+                carrier.vault_left = sky_post.tuning.VAULT_SECONDS
+                carrier.vault_toward = ledge.way
+            }
         }
     }
     crew.carriers[i] = carrier
@@ -266,15 +299,27 @@ priv fn Crew.pay_out(mut crew: Crew, i: u64, span: f32, solids: [math.Aabb]) {
 /// The rope has just caught a carrier in the air. Bends all their speed along the arc: losing the
 /// part that points down the rope would stop most leaps dead under the anchor. The arc follows where
 /// the carrier was heading, so an anchor who stands to one side does not whip them sideways.
-priv fn Crew.swing_out(mut crew: Crew, i: u64) {
-    if !crew.carriers[i].hanging { return }
+priv fn Crew.swing_out(mut crew: Crew, i: u64, has_snapped: bool, dt: f32) {
+    if !crew.carriers[i].hanging {
+        crew.carriers[i].turning = 0.0
+        return
+    }
     let velocity = crew.bodies[i].velocity
     let outward = crew.bodies[i].center.sub(crew.pivot(i)).normalize_or_zero()
-    let away = velocity.dot(outward)
-    let heading = math.Vec3.new(velocity.x, 0.0, velocity.z)
-    let along = heading.sub(outward.scale(heading.dot(outward))).normalize_or_zero()
-    let is_swinging = away > 0.0 && heading.length() > sky_post.tuning.SWING_SPEED
-    if is_swinging { crew.bodies[i].velocity = along.scale(velocity.length()) }
+    if has_snapped {
+        let run = math.Vec3.new(velocity.x, 0.0, velocity.z)
+        let is_swinging = velocity.dot(outward) > 0.0 && run.length() > sky_post.tuning.SWING_SPEED
+        if !is_swinging { return }
+        crew.carriers[i].heading = run.sub(outward.scale(run.dot(outward))).normalize_or_zero()
+        crew.carriers[i].turning = sky_post.tuning.CATCH_TURN
+    }
+    let remaining = crew.carriers[i].turning
+    if remaining <= 0.0 { return }
+    let along = crew.carriers[i].heading
+    let fraction = (dt / remaining).min(1.0)
+    let turned = velocity.normalize_or_zero().lerp(along, fraction).normalize_or_zero()
+    crew.bodies[i].velocity = turned.scale(velocity.length())
+    crew.carriers[i].turning = (remaining - dt).max(0.0)
 }
 
 priv fn Crew.is_catching(crew: Crew, i: u64) -> bool {
@@ -286,23 +331,54 @@ priv fn Crew.is_catching(crew: Crew, i: u64) -> bool {
     crew.carriers[i].bracing && !partner.grounded && is_below && partner.velocity.y < -sky_post.tuning.CATCH_SPEED
 }
 
-priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, dt: f32, mut moments: Vec<Moment>) {
-    let body = crew.bodies[i]
-    let carrier = crew.carriers[i]
+/// A tap can end a jump, never a fling, a scramble or a bounce on a taut rope.
+priv fn Carrier.takes_off(mut carrier: Carrier, body: engine.physics.Body, intent: engine.input.Intent, dt: f32) -> bool {
     let is_press = intent.jump_held && !carrier.jump_was_held
     carrier.coyote = if body.grounded { sky_post.tuning.COYOTE_SECONDS } else { (carrier.coyote - dt).max(0.0) }
     carrier.buffer = if is_press { sky_post.tuning.BUFFER_SECONDS } else { (carrier.buffer - dt).max(0.0) }
-    let jumps = carrier.buffer > 0.0 && carrier.coyote > 0.0 && !carrier.bracing
+    if carrier.bracing { carrier.buffer = 0.0 }
+    let jumps = carrier.buffer > 0.0 && carrier.coyote > 0.0
+    let has_ended = body.grounded || body.velocity.y <= 0.0 || carrier.flying || carrier.hanging || carrier.vault_left > 0.0
+    if has_ended { carrier.jump = .None }
     if jumps {
         carrier.buffer = 0.0
         carrier.coyote = 0.0
-        moments.push(.Jumped(i))
+        carrier.jump = .Held
     }
-    let is_vaulting = carrier.vault_left > 0.0
+    if carrier.jump == .Held && !intent.jump_held { carrier.jump = .Released }
+    jumps
+}
+
+priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, is_pushed: bool, dt: f32, mut moments: Vec<Moment>) {
+    let body = crew.bodies[i]
+    let carrier = crew.carriers[i]
+    let jumps = carrier.takes_off(body, intent, dt)
+    if jumps { moments.push(.Jumped(i)) }
+    let is_vaulting = carrier.mantling()
     let run = if is_vaulting { carrier.vault_toward } else { intent.run }
     let is_idle = run == math.Vec2.ZERO
     let tuning = TUNING
+    if body.grounded { carrier.boosted = jumps && crew.carriers[1 - i].bracing && sky_post.partner.on_shoulders(body, crew.bodies[1 - i]) }
+    if jumps && carrier.boosted { tuning.jump_speed = sky_post.tuning.BOOST_SPEED }
+    let deck = crew.deck_velocity[i]
+    if jumps { tuning.jump_speed += deck.y.clamp(0.0, sky_post.tuning.LIFT_BOOST) }
+    let speed = math.Vec2.new(body.velocity.x, body.velocity.z)
+    // A tug against someone's planted feet is not a change of direction.
+    let turns = speed.dot(run) < -sky_post.tuning.STILL_SPEED
+    if turns { tuning.ground_accel = sky_post.tuning.TURN_ACCEL }
+    if is_idle {
+        tuning.ground_accel = sky_post.tuning.STOP_ACCEL
+        tuning.air_accel = sky_post.tuning.AIR_COAST
+    }
+    let slows = speed.length() > tuning.run_speed * run.length()
+    if slows { tuning.ground_accel += carrier.landing * sky_post.tuning.LANDING_BRAKE }
+    let runs_out = is_idle && speed.dot(math.Vec2.new(deck.x, deck.z)) > 0.0
+    if runs_out { tuning.ground_accel = sky_post.tuning.DECK_BRAKE }
+    crew.deck_velocity[i] = math.Vec3.ZERO
+    carrier.landing = if jumps || !body.grounded { 0.0 } else { (carrier.landing - dt / sky_post.tuning.LANDING_RECOVERY).max(0.0) }
+    if carrier.jump == .Released { tuning.gravity += sky_post.tuning.JUMP_CUT }
     if is_taut && is_idle { tuning.ground_accel = sky_post.tuning.IDLE_GRIP }
+    if is_pushed { tuning.ground_accel = sky_post.tuning.PUSH_BRAKE }
     let is_towing = is_taut && body.grounded && crew.bodies[1 - i].grounded && !crew.carriers[1 - i].bracing
     if is_towing && math.Vec3.new(run.x, 0.0, run.y).dot(crew.pivot(i).sub(body.center)) < 0.0 {
         tuning.run_speed = sky_post.tuning.TOW_SPEED
@@ -323,30 +399,36 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     crew.carriers[i] = carrier
 }
 
-/// The way onto the ledge ahead. A partner who stands right there would block it, so it bends to
-/// whichever side leaves more room.
-priv fn around(center: math.Vec3, toward: math.Vec2, partner: math.Vec3, climb: f32, solids: [math.Aabb]) -> math.Vec2 {
-    let best = toward
+@derive(Copy)
+struct Ledge {
+    way: math.Vec2
+    rise: f32
+}
+
+/// Prefer straight ahead. When a partner stands there, reach for the side with more room.
+priv fn around(center: math.Vec3, toward: math.Vec2, partner: math.Vec3, climb: f32, solids: [math.Aabb], props: [math.Aabb]) -> Option<Ledge> {
+    let best: Option<Ledge> = .None
     let most_room: f32 = 0.0
-    for angle in [0.0f32, 0.7, -0.7] {
+    for angle in [0.0f32, sky_post.tuning.VAULT_SIDESTEP, -sky_post.tuning.VAULT_SIDESTEP] {
         let way = math.Vec2.new(toward.x * angle.cos() - toward.y * angle.sin(), toward.x * angle.sin() + toward.y * angle.cos())
-        if ledge_ahead(center, way, climb, solids).is_none() { continue }
-        let place = math.Vec2.new(center.x + way.x * VAULT_STEP, center.z + way.y * VAULT_STEP)
+        let .Some(rise) = ledge_ahead(center, way, climb, solids, props) else { continue }
+        let ledge = Ledge { way, rise }
+        let place = math.Vec2.new(center.x, center.z).add(way.scale(sky_post.tuning.VAULT_STEP))
         let room = place.sub(math.Vec2.new(partner.x, partner.z)).length()
         let is_clear = room > TUNING.radius * 2.0
-        if is_clear && angle == 0.0 { return way }
-        if room > most_room {
+        if is_clear && angle == 0.0 { return .Some(ledge) }
+        if best.is_none() || room > most_room {
             most_room = room
-            best = way
+            best = .Some(ledge)
         }
     }
     best
 }
 
 /// How far above the feet the edge in front is, if a carrier could scramble onto it and stand.
-priv fn ledge_ahead(center: math.Vec3, toward: math.Vec2, climb: f32, solids: [math.Aabb]) -> Option<f32> {
+priv fn ledge_ahead(center: math.Vec3, toward: math.Vec2, climb: f32, solids: [math.Aabb], props: [math.Aabb]) -> Option<f32> {
     let feet = center.y - TUNING.half_height()
-    let reach = TUNING.radius + 0.25
+    let reach = TUNING.radius + sky_post.tuning.VAULT_GRIP
     let x = center.x + toward.x * reach
     let z = center.z + toward.y * reach
     let top: Option<f32> = .None
@@ -357,7 +439,7 @@ priv fn ledge_ahead(center: math.Vec3, toward: math.Vec2, climb: f32, solids: [m
     }
     let .Some(height) = top else { return .None }
     let landing = math.Vec3.new(x, height + TUNING.half_height() + 0.02, z)
-    if !is_free(landing, solids) { return .None }
+    if !is_free(landing, solids) || !is_free(landing, props) { return .None }
     .Some(height - feet)
 }
 
