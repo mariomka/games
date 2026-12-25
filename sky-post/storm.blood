@@ -1,0 +1,196 @@
+/// The mail airship in the storm, map 4: a test stretch for now. The ship is in `storm/ship`, what it
+/// does in `storm/machines`, and here is what `maps` asks for.
+namespace sky_post.storm
+
+/// What this map remembers in `World.storm`.
+pub struct State {
+    pub ship: sky_post.storm.machines.Storm = sky_post.storm.machines.Storm { first: 0 }
+}
+
+/// Clear of the deck however it leans, so nobody comes back inside it.
+const DROP: f32 = 0.06
+const HALF: f32 = 0.85
+const FINISH: math.Vec3 = math.Vec3 { x: 138.2, y: 4.65, z: 0.0 }
+
+priv fn checkpoint(stop: (f32, f32)) -> sky_post.level.Checkpoint {
+    let deck = sky_post.storm.ship.deck_at(stop.1)
+    let x = stop.1
+    let places = [math.Vec3.new(x + 0.6, 0.0, 0.9), math.Vec3.new(x - 0.6, 0.0, -0.9)]
+    for place in mut places { place.y = deck.top + (place.x - deck.middle()).abs() * deck.lean + HALF + DROP }
+    sky_post.level.Checkpoint { from: stop.0, places: [places[0], places[1]] }
+}
+
+pub fn route() -> sky_post.maps.Route {
+    sky_post.maps.Route {
+        map: .Storm,
+        blocks: [],
+        props: [],
+        checkpoints: [checkpoint(stop) for stop in sky_post.storm.ship.STOPS],
+        borders: [-100.0],
+        letters: [],
+        stamps: [],
+        gusts: [],
+        fall_depth: 10.0,
+        finish: sky_post.maps.Finish { place: FINISH, reach: 3.0, needs_letter: false },
+    }
+}
+
+pub fn start(mut world: sky_post.world.World) {
+    let ship = sky_post.storm.machines.Storm { first: world.solids.len() }
+    for solid in ship.solids(world.seconds) { world.solids.push(solid) }
+    world.storm = State { ship }
+}
+
+pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    let ship = std.mem.replace(mut world.storm.ship, sky_post.storm.machines.Storm { first: 0 })
+    // Whoever starts further on finds everything behind them running.
+    ship.settle(world.route.checkpoints[world.checkpoint].from)
+    ship.step(mut world.crew, mut world.solids, world.seconds, sky_post.world.DT)
+    for news in std.mem.take(mut ship.news) { world.tell(.Stormed(news)) }
+    world.storm.ship = ship
+}
+
+pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {}
+
+/// A free spot beside a partner who stands on a deck. The treads are narrower than what other maps
+/// ask of solid ground, so this looks at the whole deck.
+pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
+    let partner = world.crew.bodies[1 - i]
+    if !partner.grounded { return .None }
+    let ship = world.storm.ship
+    let deck = ship.under(partner)
+    let margin = sky_post.tuning.RESPAWN_MARGIN
+    for offset in [math.Vec2.new(-1.2, 0.0), math.Vec2.new(1.2, 0.0), math.Vec2.new(0.0, 1.2), math.Vec2.new(0.0, -1.2)] {
+        let x = partner.center.x + offset.x
+        let z = partner.center.z + offset.y
+        let is_inside = x > deck.from + margin && x < deck.to - margin && z.abs() < sky_post.storm.ship.WIDE - margin
+        if !is_inside { continue }
+        let place = math.Vec3.new(x, deck.height(x, world.seconds) + HALF + DROP, z)
+        if sky_post.crew.is_free(place, world.solids) { return .Some(place) }
+    }
+    .None
+}
+
+// What it looks and sounds like.
+
+pub fn path_height(x: f32) -> f32 { sky_post.storm.ship.deck_at(x).top }
+
+pub fn look(world: sky_post.world.World, x: f32) -> engine.look.Look { sky_post.storm.stage.look(x, world.storm.ship, world.seconds) }
+
+pub fn lights(world: sky_post.world.World, centers: [math.Vec3; 2], x: f32) -> [simd<f32, 4>; 8] {
+    sky_post.storm.stage.lights(world.storm.ship, centers, world.seconds, x)
+}
+
+/// How brightly the rope carries current, from 0 to 1.
+pub fn rope_glow(world: sky_post.world.World) -> f32 {
+    let most: f32 = 0.0
+    for flow in world.storm.ship.flow { most = most.max(flow) }
+    most
+}
+
+pub struct Kit { stage: sky_post.storm.stage.Kit }
+
+pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
+    Kit { stage: sky_post.storm.stage.load(paint)? }
+}
+
+pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, group: u64) -> u64 {
+    let world = session.world
+    let centers = session.shown_centers()
+    let rope: Vec<math.Vec3> = [centers[0]]
+    for bend in world.crew.rope.bends { rope.push(bend.point) }
+    rope.push(centers[1])
+    let seconds = session.blend_seconds()
+    sky_post.storm.stage.draw(mut scene, kit.stage, world.storm.ship, rope, seconds, seconds, x, group)
+}
+
+// What it says.
+
+pub fn area_name(area: u64) -> str { "El barco correo" }
+
+pub fn area_line(area: u64) -> str { "Hoy la corriente la ponéis vosotros" }
+
+pub fn letter(n: u64) -> str { "" }
+
+pub fn ending(has_all_stamps: bool) -> str {
+    """
+    ¡A buen puerto!
+
+    La saca de Nora está seca
+    y vosotros, casi.
+
+    Hasta aquí el tramo de prueba.
+    El resto del barco sigue
+    en el astillero.
+    """
+}
+
+@derive(Copy, Eq)
+pub enum Hint {
+    Tilt
+    Switch
+    Bulkhead
+    Launch
+    Plates
+    Rod
+    /// The hold is open.
+    Ashore
+}
+
+pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
+    let bodies = world.crew.bodies
+    for i in 0..2u64 {
+        let is_held = world.crew.carriers[i].hanging && bodies[i].center.y < bodies[1 - i].center.y - 0.3
+        if is_held { return .PullUp }
+    }
+    let ship = world.storm.ship
+    let last = bodies[0].center.x.min(bodies[1].center.x)
+    let decks = sky_post.storm.ship.DECKS
+    if last < 2.0 { return .Move }
+    if last < decks[1].from { return .Jump }
+    if last < decks[1].to { return .Storm(.Tilt) }
+    if last < sky_post.storm.ship.DOOR { return if ship.wants(sky_post.storm.machines.DOOR) { .Storm(.Switch) } else { .None } }
+    if last < sky_post.storm.ship.CART_TO { return if ship.wants(sky_post.storm.machines.CART) && last > decks[3].from { .Storm(.Bulkhead) } else { .None } }
+    if last < decks[4].from { return if ship.wants(sky_post.storm.machines.LAUNCH) { .Storm(.Launch) } else { .None } }
+    if last > decks[5].from - 6.0 && last < decks[5].to { return .Storm(.Plates) }
+    if last > decks[6].from { return if ship.wants(sky_post.storm.machines.ROD) { .Storm(.Rod) } else { .Storm(.Ashore) } }
+    .None
+}
+
+/// `brace` is the key that plants the feet.
+pub fn Hint.text(hint: Hint, brace: str) -> str {
+    match hint {
+        .Tilt => "Cuando el barco cabecea, resbaláis cuesta abajo. Plantaos  $brace  y ni os movéis"
+        .Switch => "Vuestra cuerda lleva la corriente. Uno al poste que chispea y el otro al motor"
+        .Bulkhead => "El mamparo solo rueda con corriente. Id a la par: uno junto al raíl y el otro junto a la bola"
+        .Launch => "Subid los dos y poneos uno en cada poste. Mientras haya corriente, la hélice gira"
+        .Plates => "Si la plancha chispea, va a caer un rayo. Esperad en la madera o plantaos  $brace"
+        .Rod => "Unid el pararrayos y el motor con la cuerda. Con dos rayos se abre la bodega"
+        .Ashore => "¡Abierta! Todos a la bodega, que ahí dentro no llueve"
+    }
+}
+
+/// The same for one person, whose companion is called `other`.
+pub fn Hint.solo_text(hint: Hint, brace: str, other: str) -> str {
+    match hint {
+        .Tilt => "Cuando el barco cabecea, resbalas cuesta abajo. Plántate  $brace  y ni te mueves"
+        .Switch => "La cuerda lleva la corriente. Ponte en el poste que chispea o en el motor, y $other irá al otro"
+        .Bulkhead => "El mamparo solo rueda con corriente. Avanza junto al raíl o junto a la bola, que $other va a la par"
+        .Launch => "Sube y ponte en un poste. Con $other en el otro, la hélice gira"
+        .Plates => "Si la plancha chispea, va a caer un rayo. Espera en la madera o plántate  $brace"
+        .Rod => "Ponte en el pararrayos o en el motor, y $other irá al otro. Con dos rayos se abre la bodega"
+        .Ashore => "¡Abierta! A la bodega, que ahí dentro no llueve"
+    }
+}
+
+// Who plays when nobody holds a device.
+
+pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] { sky_post.storm.hands.play(world) }
+
+pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> { .None }
+
+pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
+    sky_post.storm.mate.wish(companion, world)
+}
+
+pub fn is_waiting(world: sky_post.world.World, seat: u64) -> bool { false }
