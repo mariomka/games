@@ -75,11 +75,17 @@ sweep-sea:
     blood build sky_post.sea.sweep.main --release -o build/sweep-sea
     for party in 0 1 2; do for part in whole stops; do ./build/sweep-sea $party $part 2>&1 & done; done; wait
 
+# Scripted people of every kind through the giant forest, as text: two, and each carrier alone
+sweep-forest:
+    mkdir -p build
+    blood build sky_post.forest_sweep.main --release -o build/sweep-forest
+    for party in 0 1 2; do for manner in 0 1 2 3; do echo $party $manner; done; done | xargs -P 6 -L 1 ./build/sweep-forest 2>&1
+
 # Every sound on its own and the bot's way through every map, as files in DIR
 audition dir:
     mkdir -p build
     blood build sky_post.audition.main --release -o build/audition
-    for part in sounds airs islands roofs winter storm desert; do ./build/audition {{ dir }} $part & done; wait
+    for part in sounds airs islands roofs winter storm desert forest; do ./build/audition {{ dir }} $part & done; wait
 
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build
