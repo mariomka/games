@@ -45,6 +45,15 @@ const RAMP: f32 = 0.75
 /// How fast someone gets through washing, how hard it holds them back, and how far before a tall
 /// chimney its smoke rises.
 const SHEET_SPEED: f32 = 1.5
+/// The balance has to go this far to the other side to count, and a hoist climbs this fast.
+const GUESS_STEP: f32 = 0.05
+const SWAP: f32 = 0.5
+const CLIMB_SPEED: f32 = 4.2
+/// Out over a shaft there is all the room there is, until the next floor comes near.
+const HOIST_TURN: f32 = 1.4
+/// A worn hoist slips less and less the longer they hang from it.
+const SLIP_SECONDS: f32 = 30.0
+const HOIST_REACH: f32 = 3.4
 const SHEET_HOLD: f32 = 26.0
 pub const DRAFT_REACH: f32 = 5.0
 /// How fast it takes them up, in metres per second.
@@ -71,7 +80,13 @@ pub struct Cable {
     pub sag: f32 = 0.5
     /// Whether it ends in the air, where they leap on to the next one in the list.
     pub leads_on: bool = false
+    /// A hoist instead of a cable: how far it climbs each time they swap who is the heavier one, and
+    /// how fast it slips back while they do not.
+    pub notch: f32 = 0.0
+    pub slip: f32 = 0.0
 }
+
+pub fn Cable.is_hoist(cable: Cable) -> bool { cable.notch > 0.0 }
 
 /// Something that stands in the way of one of them, who must be up to pass.
 @derive(Copy)
@@ -104,6 +119,8 @@ pub enum News {
     Brushed(u64)
     Leapt
     Caught
+    /// The hoist went up a notch.
+    Notched
     /// The cable is over and they stand above a roof.
     Arrived
     LetGo
@@ -134,6 +151,9 @@ pub struct Ride {
     flight: Option<Flight> = .None
     /// How long they have waited at an end that leads on.
     pub waiting: f32 = 0.0
+    /// On a hoist, who was last the heavier one, 1 for Pía, and how far it has yet to climb.
+    pub heavier: f32 = 0.0
+    owed: f32 = 0.0
 }
 
 pub fn Cable.length(cable: Cable) -> f32 { cable.from.distance(cable.to) }
@@ -141,6 +161,12 @@ pub fn Cable.length(cable: Cable) -> f32 { cable.from.distance(cable.to) }
 /// The point `at` metres along it.
 pub fn Cable.point(cable: Cable, at: f32) -> math.Vec3 {
     let t = (at / cable.length()).clamp(0.0, 1.0)
+    if cable.is_hoist() {
+        // Straight up, and across to the floor beside it at the end.
+        let across = ((at - cable.length() + HOIST_TURN) / HOIST_TURN).clamp(0.0, 1.0)
+        let end = math.Vec3.new(cable.from.x, cable.to.y, cable.from.z)
+        return cable.from.lerp(end, t).lerp(math.Vec3.new(cable.to.x, cable.from.y + (cable.to.y - cable.from.y) * t, cable.to.z), across * across * (3.0 - 2.0 * across))
+    }
     cable.from.lerp(cable.to, t).sub(math.Vec3.Y.scale(cable.sag * 4.0 * t * (1.0 - t)))
 }
 
@@ -151,6 +177,10 @@ pub fn Cable.along(cable: Cable, x: f32) -> f32 {
 
 /// Whether someone in the air here gets the rope over it. Generous: a jump anywhere near will do.
 pub fn Cable.catches(cable: Cable, center: math.Vec3) -> bool {
+    if cable.is_hoist() {
+        let below = cable.from.y - center.y
+        return (center.x - cable.from.x).abs() < HOIST_REACH && below > -0.5 && below < REACH_DOWN && (center.z - cable.from.z).abs() < REACH_SIDE
+    }
     let is_along = center.x > cable.from.x - 0.8 && center.x < cable.to.x
     let at = cable.along(center.x)
     if !is_along || at > cable.length() - TOO_LATE { return false }
@@ -161,7 +191,7 @@ pub fn Cable.catches(cable: Cable, center: math.Vec3) -> bool {
 
 /// Takes both along, from wherever each of them is.
 pub fn Ride.new(cables: [Cable], cable: u64, bodies: [engine.physics.Body; 2], catcher: u64) -> Ride {
-    let at = cables[cable].along(bodies[catcher].center.x).max(0.4)
+    let at = if cables[cable].is_hoist() { 0.0 } else { cables[cable].along(bodies[catcher].center.x).max(0.4) }
     let ride = Ride { cable, at, off: [math.Vec3.ZERO; 2], off_speed: [math.Vec3.ZERO; 2] }
     let places = ride.places(cables)
     for i in 0..2u64 {
@@ -200,6 +230,7 @@ priv fn opening(near: f32) -> f32 {
 priv fn Ride.room(ride: Ride, cables: [Cable]) -> f32 {
     if ride.flight is .Some(flight) { return AIR_ROOM + (opening(LANDS_AT) - AIR_ROOM) * (flight.seconds / LEAP_SECONDS).min(1.0) }
     let cable = cables[ride.cable]
+    if cable.is_hoist() { return opening(cable.length() - ride.at + OVERHANG - HOIST_TURN).max(AIR_ROOM) }
     let room = opening(ride.at.min(cable.length() - ride.at))
     // Over open air an end needs no such care.
     if cable.leads_on && ride.at > cable.length() * 0.5 { room.max(AIR_ROOM) } else { room }
@@ -247,6 +278,7 @@ pub fn Ride.step(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], intents
     let length = cable.length()
 
     let is_settled = ride.aboard > BOARD_SECONDS
+    if cable.is_hoist() { return ride.hoist(cable, intents, dt) }
     let lean = (intents[0].run.x + intents[1].run.x).clamp(-1.0, 1.0) * LEAN
     let is_heavy = intents[0].brace_held && intents[1].brace_held
     let wanted = if is_settled { CRUISE + lean + (if is_heavy { HEAVY } else { 0.0 }) } else { 0.0 }
@@ -274,6 +306,25 @@ pub fn Ride.step(mut ride: Ride, cables: [Cable], obstacles: [Obstacle], intents
     if ride.letting_go > LET_GO_SECONDS { return .LetGo }
     if !cable.leads_on && ride.at >= length { return .Arrived }
     news
+}
+
+/// Every swap turns the wheel a notch. In between it slips.
+priv fn Ride.hoist(mut ride: Ride, cable: Cable, intents: [engine.input.Intent; 2], dt: f32) -> News {
+    ride.swing(0.0, dt)
+    let side: f32 = if ride.tip > SWAP { 1.0 } else if ride.tip < -SWAP { -1.0 } else { 0.0 }
+    let has_swapped = ride.aboard > BOARD_SECONDS && side != 0.0 && side != ride.heavier
+    if has_swapped {
+        ride.heavier = side
+        ride.owed += cable.notch
+    }
+    let gain = ride.owed.min(CLIMB_SPEED * dt)
+    ride.owed -= gain
+    ride.at = if gain > 0.0 { ride.at + gain } else { (ride.at - cable.slip * (1.0 - ride.aboard / SLIP_SECONDS).max(0.0) * dt).max(0.0) }
+    let both_let_go = lets_go(intents[0]) && lets_go(intents[1])
+    ride.letting_go = if both_let_go && ride.aboard > BOARD_SECONDS { ride.letting_go + dt } else { 0.0 }
+    if ride.letting_go > LET_GO_SECONDS { return .LetGo }
+    if ride.at >= cable.length() { return .Arrived }
+    if has_swapped { .Notched } else { .Nothing }
 }
 
 /// Where smoke rises under one of them it sends the balance that way.
@@ -369,6 +420,20 @@ priv fn Ride.fly(mut ride: Ride, cables: [Cable], old: Flight, dt: f32) -> News 
     .Caught
 }
 
+/// How long they take for this many metres, gathering speed again if something has stopped them.
+pub fn Ride.seconds_to(ride: Ride, metres: f32) -> f32 {
+    let speed = ride.speed
+    let dazed = DAZED_SECONDS - ride.since_bump
+    let left = metres
+    let seconds: f32 = 0.0
+    while left > 0.0 && seconds < 3.0 {
+        speed = if speed < CRUISE { speed + (if seconds < dazed { DAZED_PICK_UP } else { PICK_UP }) * GUESS_STEP } else { speed }
+        left -= speed * GUESS_STEP
+        seconds += GUESS_STEP
+    }
+    seconds
+}
+
 /// The next obstacle in anybody's way, once it is this many seconds away.
 pub fn Ride.ahead(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f32) -> Option<Obstacle> {
     if ride.is_flying() { return .None }
@@ -385,6 +450,7 @@ pub fn Ride.ahead(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f
 
 /// Which way the balance should go for what comes next, 1 or -1, or 0 when nothing does.
 pub fn Ride.wanted(ride: Ride, cables: [Cable], obstacles: [Obstacle], seconds: f32) -> f32 {
+    if cables[ride.cable].is_hoist() { return if ride.heavier > 0.0 { -1.0 } else { 1.0 } }
     let .Some(obstacle) = ride.ahead(cables, obstacles, seconds) else { return 0.0 }
     if obstacle.lane == 0 { -1.0 } else { 1.0 }
 }
