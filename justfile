@@ -54,3 +54,9 @@ types:
     mkdir -p build
     blood run engine.gen.main > build/types.h
     mv build/types.h engine/mac/types.h
+
+# Scripted people on the cables of the city of roofs, as a table
+sweep:
+    mkdir -p build
+    blood build --release sky_post.ride_sweep.main -o build/sweep
+    ./build/sweep

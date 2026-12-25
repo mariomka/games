@@ -20,6 +20,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | `just play --map roofs` | Starts straight on that map. Works with `--visit`, `--solo`, `--demo`, `--film` and `--shots` (add `--visit` to that one). With `--visit 0 --page stretches` it pictures the page |
 | `just play --visit X --solo pia` | Alone with that carrier from there, or `olmo`. `--demo` lets a scripted person play it |
 | `just rehearse pia upper normal` | A scripted person next to the companion, without a window. Then `lower`, and `slow`, `clumsy`, `dawdling`, `backwards` or `falling`. Two more numbers print what happens between them, and one last number starts at that checkpoint |
+| `just sweep` | Scripted people on the cables of the roofs, from careful to mashing, two or alone, as a table |
 | `just play --film DIR` | Bot run that saves every frame at 30 per second, for `ffmpeg` |
 | `just reel DIR` | The short film for posting: `reel.mp4` at 1080p60 and a light copy, drawn off screen with sound. The takes are in `reel.blood` |
 | `just play --size 2560x1440` | Draws that many pixels, whatever the window. Works with all the others |
@@ -43,6 +44,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 - In `sky-post`, `menu.blood` decides what the menus do, `pages.blood` draws them, `film.blood` moves the camera and `save.blood` keeps the game in `~/Library/Application Support/Correo del cielo`. Bots, visits and shots neither read nor write that file.
 - In `sky-post`, `solo.blood` shares the devices between one person, a guest and the companion. `companion.blood` decides what the companion does at each place that takes two. After changing the route or how carriers move, run `companion_tests`. `walker.blood` is the scripted person in them.
 - In `sky-post`, `maps.blood` lists the maps. `level.blood`, `scenery.blood`, `looks.blood`, `words.blood` and `machines.blood` belong to the first one, the islands. Every other map is a namespace of its own, such as `roofs.blood`, with its `Route`, light, scenery, texts, bot and companion rules, and a field in `World` for what it remembers. To add one: add it to `Map` and `STRETCHES`, then give it an arm wherever `blood check` asks. `maps_tests` plays every stretch with the bot and alone. A `.Wood` block across the way bends underfoot, so its map must draw it from `world.planks`.
+- In `sky-post`, `cable.blood` is the pure ride of two on one rope over a cable, `roofs.blood` the city of roofs with its route and rules, and `skyline.blood` how it looks. After changing any of them run `just sweep`: every row must finish.
 - The shader sees only the first 48 images loaded, so load what is only drawn on pages last.
 - In `sky-post`, `models/` builds the carriers and props from code and `art/` holds the paintings. Both are original. No third-party assets.
 - In `sky-post`, the bot proves the route can be finished and `swing_tests` and `route_tests` that clumsy players can too. After changing the rope, the carriers or the level, run all three.
