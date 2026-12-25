@@ -1,0 +1,102 @@
+/// What somebody who knows the ship does next, for the bot and for tests. It looks only at the
+/// world, so it goes on from anywhere.
+namespace sky_post.storm.hands
+
+/// Which end of a circuit someone takes.
+@derive(Copy, Eq)
+pub enum End {
+    /// The live one: to the left, or the rail.
+    Live
+    /// The machine's: to the right, or the ball on the bulkhead.
+    Motor
+}
+
+/// The boards between plates, where nothing strikes.
+pub const PADS: [f32; 5] = [99.6, 104.3, 109.3, 114.3, 119.0]
+/// Crossing one plate takes less than this.
+pub const CROSSING: f32 = 1.15
+const SNUG: f32 = 0.45
+
+/// Where to stand to hold an end, once there is something to hold.
+pub fn post(storm: sky_post.storm.machines.Storm, circuit: u64, end: End) -> math.Vec2 {
+    let launch = storm.launch_deck()
+    let is_live = end == .Live
+    match circuit {
+        sky_post.storm.machines.DOOR => if is_live { math.Vec2.new(sky_post.storm.ship.SWITCH_LIVE, 0.0) } else { math.Vec2.new(sky_post.storm.ship.SWITCH_MOTOR, 0.0) }
+        sky_post.storm.machines.CART => if is_live { math.Vec2.new(storm.cart - 1.7, -1.9) } else { math.Vec2.new(storm.cart - 1.5, 2.1) }
+        sky_post.storm.machines.LAUNCH => if is_live { math.Vec2.new(launch.from + 1.1, 0.0) } else { math.Vec2.new(launch.to - 1.1, 0.0) }
+        _ => if is_live { math.Vec2.new(sky_post.storm.ship.ROD, 0.0) } else { math.Vec2.new(sky_post.storm.ship.ROD_MOTOR, 0.0) }
+    }
+}
+
+/// The circuit at hand for a pair whose last one is at `x`.
+pub fn circuit_at(storm: sky_post.storm.machines.Storm, x: f32) -> Option<u64> {
+    let n: u64 = if x < sky_post.storm.ship.DOOR { sky_post.storm.machines.DOOR } else if x < sky_post.storm.ship.CART_TO { sky_post.storm.machines.CART } else if x < sky_post.storm.ship.DECKS[4].from { sky_post.storm.machines.LAUNCH } else { sky_post.storm.machines.ROD }
+    if storm.wants(n) { .Some(n) } else { .None }
+}
+
+pub fn act(world: sky_post.world.World, i: u64, end: End) -> sky_post.bot.Act {
+    let storm = world.storm.ship
+    // Someone hanging comes first.
+    if world.crew.carriers[1 - i].hanging && world.crew.bodies[i].grounded { return .Reel }
+    let me = world.crew.bodies[i].center
+    let last = me.x.min(world.crew.bodies[1 - i].center.x)
+    // A step apart, so nobody stands on the other's toes.
+    let aside: f32 = if end == .Motor { 0.0 } else { -1.0 }
+    let lane: f32 = if end == .Motor { -0.6 } else { 0.6 }
+    if last < sky_post.storm.ship.DECKS[2].from + 1.0 { return .Run(sky_post.storm.ship.DECKS[2].from + 3.0 + aside, lane) }
+    if storm.wants(sky_post.storm.machines.DOOR) { return hold(storm, me, sky_post.storm.machines.DOOR, end) }
+    let baggage = sky_post.storm.ship.DECKS[sky_post.storm.ship.BAGGAGE]
+    if storm.door_gone < 0.9 { return .Rest }
+    if last < baggage.from + 0.6 { return .Run(baggage.from + 2.6 + aside, lane) }
+    if storm.wants(sky_post.storm.machines.CART) { return hold(storm, me, sky_post.storm.machines.CART, end) }
+    if storm.cart_gone < 0.9 { return .Rest }
+    let bow = sky_post.storm.ship.DECKS[4]
+    if last < bow.from && storm.launch < 1.0 {
+        let launch = storm.launch_deck()
+        let is_aboard = me.x > launch.from
+        let is_near = launch.from - baggage.to < 1.4
+        if !is_aboard && !is_near { return .Run(baggage.to - 1.6 + aside, lane) }
+        if !is_aboard { return .Run(post(storm, sky_post.storm.machines.LAUNCH, end).x, lane) }
+        return hold(storm, me, sky_post.storm.machines.LAUNCH, end)
+    }
+    if last < bow.from + 1.0 { return .Run(bow.from + 3.4 + aside, lane) }
+    let hold_deck = sky_post.storm.ship.DECKS[6]
+    if last < hold_deck.from + 0.6 { return over_plates(world, me, last, aside, lane) }
+    if storm.wants(sky_post.storm.machines.ROD) { return hold(storm, me, sky_post.storm.machines.ROD, end) }
+    if storm.hold_gone < 0.9 { return .Rest }
+    .Run(sky_post.storm.ship.ARRIVED + 1.4 + aside * 0.8, lane)
+}
+
+priv fn hold(storm: sky_post.storm.machines.Storm, me: math.Vec3, circuit: u64, end: End) -> sky_post.bot.Act {
+    let goal = post(storm, circuit, end)
+    let is_there = math.Vec2.new(goal.x - me.x, goal.y - me.z).length() < SNUG
+    // The bulkhead rolls away from whoever plants their feet.
+    if is_there && circuit != sky_post.storm.machines.CART { .Brace } else { .Run(goal.x, goal.y) }
+}
+
+/// From one strip of boards to the next, right after a strike or well before one.
+priv fn over_plates(world: sky_post.world.World, me: math.Vec3, last: f32, aside: f32, lane: f32) -> sky_post.bot.Act {
+    if last < PADS[0] - 1.6 { return .Run(PADS[0] + 0.2 + aside * 0.7, lane) }
+    for n in 0..sky_post.storm.ship.PLATES.len() {
+        let plate = sky_post.storm.ship.PLATES[n]
+        if last > plate + sky_post.storm.ship.PLATE_HALF { continue }
+        let is_on_it = me.x > plate - sky_post.storm.ship.PLATE_HALF
+        let has_time = sky_post.storm.weather.until_plate(n, world.seconds) > CROSSING
+        let goal = PADS[n + 1] + 0.3 + aside * 0.7
+        return if has_time || is_on_it { .Run(goal, lane) } else { .Run(PADS[n] + 0.3 + aside * 0.7, lane) }
+    }
+    .Run(sky_post.storm.ship.DECKS[6].from + 2.0 + aside, lane)
+}
+
+/// The keys for an act. Whoever hangs from the rope climbs towards the one who holds it.
+pub fn press(world: sky_post.world.World, i: u64, act: sky_post.bot.Act) -> engine.input.Intent {
+    if !world.crew.carriers[i].hanging { return sky_post.bot.performed(world, i, act) }
+    let up = world.crew.bodies[1 - i].center
+    engine.input.Intent { run: sky_post.bot.steer(world.crew.bodies[i], up.x, up.z), jump_held: true }
+}
+
+/// Both halves, for the demo.
+pub fn play(world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    [press(world, 0, act(world, 0, .Motor)), press(world, 1, act(world, 1, .Live))]
+}
