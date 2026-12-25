@@ -1,0 +1,112 @@
+/// A scripted person for the desert. It plays one carrier by looking at the world, next to the
+/// companion or next to another one like it, and it can be bad at it.
+namespace sky_post.desert_walker
+
+@derive(Copy, Eq)
+pub enum Manner {
+    Normal
+    /// Walks at two thirds of the speed and thinks twice.
+    Slow
+    /// Late to everything, folds the cloth at any moment, wanders off to the sides.
+    Clumsy
+    /// Presses this and that all the time.
+    Mashing
+}
+
+@derive(Copy)
+pub struct Walker {
+    pub seat: u64
+    pub manner: Manner = .Normal
+    /// Whether they like to be the one who flies.
+    pub flies: bool = false
+    /// Whether nobody goes before them, as next to the companion.
+    pub leads: bool = false
+    pub seed: u64 = 1
+    steps: u64 = 0
+    /// How long the partner has needed them.
+    pub alarm: f32 = 0.0
+}
+
+priv fn Walker.luck(walker: Walker, every: u64, salt: u64) -> f32 {
+    engine.shape.chance(walker.seed * 7919 + walker.steps / every * 104729 + salt * 31 + walker.seat * 977)
+}
+
+pub fn Walker.press(mut walker: Walker, world: sky_post.world.World) -> engine.input.Intent {
+    walker.steps += 1
+    let intent = walker.means(world)
+    match walker.manner {
+        .Normal => intent
+        .Slow => engine.input.Intent { run: intent.run.scale(0.7), ..intent }
+        .Clumsy => {
+            let astray = (walker.luck(70, 3) - 0.5) * 1.1
+            let is_running = intent.run != math.Vec2.ZERO
+            let fumbles = walker.luck(40, 13) < 0.10
+            let run = if is_running { intent.run.add(math.Vec2.new(0.0, astray)).normalize_or_zero() } else { intent.run }
+            engine.input.Intent { run, jump_held: intent.jump_held && !fumbles, ..intent }
+        }
+        .Mashing => {
+            let is_wild = walker.luck(24, 5) < 0.3
+            if !is_wild { return intent }
+            let angle = walker.luck(24, 7) * 6.28
+            engine.input.Intent { run: math.Vec2.new(angle.cos(), angle.sin()), jump_held: walker.luck(12, 9) < 0.4, brace_held: walker.luck(24, 11) < 0.35 }
+        }
+    }
+}
+
+priv fn Walker.means(mut walker: Walker, world: sky_post.world.World) -> engine.input.Intent {
+    let i = walker.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let kite = world.desert.kite
+    let idle = engine.input.Intent {}
+    if world.crew.carriers[i].hanging {
+        let pivot = world.crew.rope.pivots(world.crew.bodies[0].center, world.crew.bodies[1].center)[i]
+        return engine.input.Intent { run: math.Vec2.new(pivot.x - me.center.x + 0.3, 0.0).normalize_or_zero(), jump_held: true }
+    }
+    if kite.is_flying(i) || sky_post.desert_hands.is_coming_down(me) { return sky_post.desert_hands.fly(world, i) }
+    let help = sky_post.desert_hands.rescue(world, i)
+    walker.alarm = if help.is_some() { walker.alarm + sky_post.world.DT } else { 0.0 }
+    let reaction: f32 = match walker.manner { .Normal => 0.15, .Slow => 0.45, .Clumsy => 0.6, .Mashing => 0.25 }
+    if help is .Some(place) { return if walker.alarm < reaction { idle } else { sky_post.desert_hands.pull_out(world, i, place.0, place.1) } }
+    if sky_post.desert_hands.is_below_shelf(me) && me.center.x > 11.0 {
+        let is_free = !kite.is_flying(1 - i) && (walker.flies || walker.leads || !sky_post.desert_hands.is_below_shelf(you))
+        if !me.grounded { return engine.input.Intent { jump_held: is_free } }
+        return if is_free { sky_post.desert_hands.take_vent(world, i, 0) } else { walker.go(world, 15.4) }
+    }
+    if sky_post.desert_hands.is_on(me, sky_post.desert.STACK) {
+        let is_first = !kite.is_flying(1 - i) && (walker.flies || walker.leads || !sky_post.desert_hands.is_over_stack(you))
+        return if is_first { sky_post.desert_hands.take_vent(world, i, 2) } else { sky_post.desert_hands.follow_up(world, i) }
+    }
+    if !me.grounded {
+        let goes_first = !walker.flies && me.velocity.y <= 0.0
+        return engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2), jump_held: !goes_first }
+    }
+    if sky_post.desert_hands.is_under_mesa(me) && me.grounded {
+        let is_free = !kite.is_flying(1 - i) && (walker.flies || walker.leads || !sky_post.desert_hands.is_in_pit(you))
+        return if is_free { sky_post.desert_hands.take_vent(world, i, 1) } else { sky_post.desert_hands.make_room(world, i) }
+    }
+    if kite.is_flying(1 - i) && sky_post.desert_hands.is_taking_off(me) { return sky_post.desert_hands.tow(world, i) }
+    let is_below = sky_post.desert_hands.is_in_pit(me) || me.center.x > 36.0 && me.center.x < 57.0 || me.center.x > sky_post.desert.LAKE.0 && me.center.x < sky_post.desert.LAKE.1 || me.center.x > 162.0 && me.center.x < sky_post.dunes.LIP
+    if is_below { return sky_post.desert_hands.tow(world, i) }
+    if me.center.x > sky_post.desert.BANK.min.x + 2.0 { return walker.go(world, sky_post.desert.CUSTOMER.x - 0.6 + i.to_f32()) }
+    // At the three brinks the runner goes first, once the other is there.
+    for brink in [33.0f32, 95.6, 158.6] {
+        let is_near = me.center.x > brink - 9.0 && me.center.x < brink + 3.4
+        if !is_near { continue }
+        let has_company = (you.center.x - me.center.x).abs() < 4.0 && you.grounded && you.center.x > brink - 4.2
+        if walker.flies {
+            let has_gone = you.center.x > brink + 2.6 || walker.leads && has_company
+            if has_gone { return sky_post.desert_hands.take_off(world, i) }
+            return walker.go(world, brink - 1.4)
+        }
+        if has_company && me.center.x > brink - 0.7 || me.center.x > brink + 0.8 { return engine.input.Intent { run: math.Vec2.new(1.0, -me.center.z * 0.2) } }
+        return walker.go(world, brink)
+    }
+    let is_ahead = me.center.x > you.center.x + 4.5
+    if is_ahead { return idle }
+    engine.input.Intent { run: math.Vec2.new(1.0, (0.7 - 1.4 * i.to_f32() - me.center.z) * 0.3) }
+}
+
+priv fn Walker.go(walker: Walker, world: sky_post.world.World, x: f32) -> engine.input.Intent {
+    engine.input.Intent { run: sky_post.bot.steer(world.crew.bodies[walker.seat], x, 0.7 - 1.4 * walker.seat.to_f32()) }
+}
