@@ -1,6 +1,8 @@
 /// Low steps and the short treads of a slope form a continuous walking surface.
 namespace sky_post.footing
 
+const CONTACT_EPSILON: f32 = 0.0001
+
 pub fn between_rims(at: math.Vec3, left: math.Aabb, right: math.Aabb) -> bool {
     let narrow = right.min.x - left.max.x < 2.0 * sky_post.tuning.CARRIER.radius
     narrow && left.max.y == right.max.y && at.x > left.max.x && at.x < right.min.x && at.z > left.min.z && at.z < left.max.z
@@ -29,17 +31,48 @@ pub fn steadied(body: engine.physics.Body, left: math.Aabb, right: math.Aabb, dt
     engine.physics.Body { center, velocity: math.Vec3.ZERO, grounded: true, ..body }
 }
 
+/// Steering into a wall can mask the upward correction. At the resolved
+/// position check for a second face blocking the slide along the first.
+priv fn opposed(at: math.Vec3, correction: math.Vec3, solids: [math.Aabb]) -> bool {
+    let size = sky_post.tuning.CARRIER
+    let touching = engine.physics.Tuning { radius: size.radius + CONTACT_EPSILON, ..size }
+    for solid in solids {
+        let .Some(contact) = engine.physics.capsule_box(at, touching, solid) else { continue }
+        let n = contact.normal
+        if n.y >= 0.0 && n.x * correction.x + n.z * correction.z < 0.0 { return true }
+    }
+    false
+}
+
+/// A rim can hold a foot against a wall even when neither normal alone
+/// counts as ground. Use the combined correction once both sets of contacts
+/// have been solved. A single steep edge still sends the carrier sliding.
+priv fn resolve(mut bodies: [engine.physics.Body; 2], solids: [math.Aabb], props: [math.Aabb]) {
+    let proposed = [bodies[0].center, bodies[1].center]
+    let size = sky_post.tuning.CARRIER
+    engine.physics.collide(mut bodies, solids, size)
+    engine.physics.collide(mut bodies, props, size)
+    for i in 0..2u64 {
+        let body = bodies[i]
+        if body.grounded || body.velocity.y > 0.0 { continue }
+        let correction = body.center.sub(proposed[i])
+        if correction.y <= 0.0 { continue }
+        let upright = correction.y > engine.physics.GROUND_NORMAL_Y * correction.length()
+        if !upright && !opposed(body.center, correction, solids) && !opposed(body.center, correction, props) { continue }
+        bodies[i].grounded = true
+        bodies[i].velocity.y = 0.0
+    }
+}
+
 /// Subdivide only the collision trace, never time, gravity or rope forces.
 /// A step shorter than the capsule radius cannot hop over a thin face.
 pub fn contacts(mut bodies: [engine.physics.Body; 2], before: [engine.physics.Body; 2], solids: [math.Aabb], props: [math.Aabb]) {
-    let tuning = sky_post.tuning.CARRIER
     let stride = sky_post.tuning.SWEEP_STEP
     let a = bodies[0].center.sub(before[0].center)
     let b = bodies[1].center.sub(before[1].center)
     let longest = a.length_sq().max(b.length_sq())
     if longest <= stride * stride {
-        engine.physics.collide(mut bodies, solids, tuning)
-        engine.physics.collide(mut bodies, props, tuning)
+        resolve(mut bodies, solids, props)
         return
     }
     let count = (longest.sqrt() / stride).ceil()
@@ -47,8 +80,7 @@ pub fn contacts(mut bodies: [engine.physics.Body; 2], before: [engine.physics.Bo
     for i in 0..2u64 { bodies[i].center = before[i].center }
     for _ in 0..count.min(64.0).to_u64() {
         for i in 0..2u64 { bodies[i].center = bodies[i].center.add(steps[i]) }
-        engine.physics.collide(mut bodies, solids, tuning)
-        engine.physics.collide(mut bodies, props, tuning)
+        resolve(mut bodies, solids, props)
     }
 }
 
@@ -72,10 +104,10 @@ pub fn walked(body: engine.physics.Body, before: engine.physics.Body, solids: [m
         if distance_sq == 0.0 { floor = floor.max(solid.max.y) }
         support = support.max(solid.max.y - distance_sq / (2.0 * sky_post.tuning.ROLL_RADIUS))
     }
-    let joins_treads = floor.is_finite() && (support != floor || (feet - floor).abs() > 0.0001)
+    let joins_treads = floor.is_finite() && (support != floor || (feet - floor).abs() > CONTACT_EPSILON)
     if !joins_treads { return body }
     let next = math.Vec3 { y: support + half, ..at }
-    let headroom = next.add(math.Vec3.Y.scale(0.0001))
+    let headroom = next.add(math.Vec3.Y.scale(CONTACT_EPSILON))
     if !sky_post.crew.is_free(headroom, solids) || !sky_post.crew.is_free(headroom, props) { return body }
     engine.physics.Body { center: next, velocity: math.Vec3 { y: 0.0, ..body.velocity }, grounded: true, ..body }
 }
