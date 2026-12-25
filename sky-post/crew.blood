@@ -100,6 +100,7 @@ pub struct Carrier {
     /// Whether they were let go in the air and have not landed yet.
     flying: bool = false
     jump_was_held: bool = false
+    reel_was_held: bool = false
 }
 
 pub struct Crew {
@@ -139,7 +140,7 @@ pub fn Crew.carry(mut crew: Crew, centers: [math.Vec3; 2], hook: Option<math.Vec
     for i in 0..2u64 {
         let velocity = centers[i].sub(crew.bodies[i].center).scale(1.0 / dt)
         crew.bodies[i] = engine.physics.Body { velocity, ..standing(centers[i]) }
-        crew.carriers[i] = Carrier { hanging: hook.is_some(), climbing: intents[i].jump_held, bracing: intents[i].brace_held && hook.is_some(), jump_was_held: intents[i].jump_held }
+        crew.carriers[i] = Carrier { hanging: hook.is_some(), climbing: intents[i].reels(), bracing: intents[i].brace_held && hook.is_some(), jump_was_held: intents[i].jump_held, reel_was_held: intents[i].reels() }
     }
     crew.rope.hang_over(hook, centers)
 }
@@ -149,7 +150,7 @@ pub fn Crew.release(mut crew: Crew, velocity: math.Vec3) {
     crew.is_carried = false
     for i in 0..2u64 {
         crew.bodies[i].velocity = velocity
-        crew.carriers[i] = Carrier { jump_was_held: crew.carriers[i].jump_was_held }
+        crew.carriers[i] = Carrier { jump_was_held: crew.carriers[i].jump_was_held, reel_was_held: crew.carriers[i].reel_was_held }
     }
     crew.rope.hang_over(.None, [crew.bodies[0].center, crew.bodies[1].center])
 }
@@ -159,7 +160,10 @@ pub fn Crew.tension(crew: Crew) -> f32 {
 }
 
 pub fn Crew.remember_jumps(mut crew: Crew, intents: [engine.input.Intent; 2]) {
-    for i in 0..2u64 { crew.carriers[i].jump_was_held = intents[i].jump_held }
+    for i in 0..2u64 {
+        crew.carriers[i].jump_was_held = intents[i].jump_held
+        crew.carriers[i].reel_was_held = intents[i].reels()
+    }
 }
 
 pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [math.Aabb], dt: f32, mut moments: Vec<Moment>) {
@@ -173,7 +177,7 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     let has_snapped = is_taut && !crew.was_taut
     crew.was_taut = is_taut
     let both_held = crew.bodies[0].pinned && crew.bodies[1].pinned
-    for i in 0..2u64 { crew.brace(i, intents[i], intents[1 - i], mut moments) }
+    for i in 0..2u64 { crew.brace(i, intents[i], intents[1 - i], solids, mut moments) }
     let both_brace = crew.carriers[0].bracing && crew.carriers[1].bracing
     if both_held || both_brace {
         let forced_apart = crew.deck_velocity[0] != crew.deck_velocity[1] || crew.tension() >= 1.0
@@ -259,16 +263,27 @@ priv fn Crew.pivot(crew: Crew, i: u64) -> math.Vec3 {
     crew.rope.pivots(crew.bodies[0].center, crew.bodies[1].center)[i]
 }
 
-/// Bracing needs ground underfoot, and holds the carrier still whatever the rope does.
-priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, partner: engine.input.Intent, mut moments: Vec<Moment>) {
+/// Bracing needs ground underfoot, and holds the carrier still whatever the rope does. A button that
+/// only jumps hops out of it, except while the partner hangs from the rope or falls towards it:
+/// letting go of someone takes letting go of the button that braces.
+priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, partner: engine.input.Intent, solids: [math.Aabb], mut moments: Vec<Moment>) {
     let pressed = intent.jump_held && !crew.carriers[i].jump_was_held
-    let steps_off = (pressed || crew.carriers[i].buffer > 0.0) && sky_post.partner.on_shoulders(crew.bodies[i], crew.bodies[1 - i])
+    let wants_off = pressed || crew.carriers[i].buffer > 0.0
+    let may_hop = intent.only_jumps && !intent.reel_held && !crew.is_needed(i, solids)
+    let steps_off = wants_off && (may_hop || sky_post.partner.on_shoulders(crew.bodies[i], crew.bodies[1 - i]))
     let is_bracing = intent.brace_held && crew.bodies[i].grounded && !steps_off
     let lets_go = crew.carriers[i].bracing && !is_bracing
     if lets_go && crew.carriers[1 - i].hanging { crew.fling(1 - i, partner) }
     if is_bracing && !crew.carriers[i].bracing { moments.push(.Braced(i)) }
     crew.carriers[i].bracing = is_bracing
     crew.bodies[i].pinned = is_bracing
+}
+
+/// Whether the partner of a carrier hangs from the rope, or is in the air over nothing.
+priv fn Crew.is_needed(crew: Crew, i: u64, solids: [math.Aabb]) -> bool {
+    let partner = crew.bodies[1 - i]
+    if partner.grounded { return false }
+    crew.carriers[1 - i].hanging || engine.physics.ground_below(partner.center, solids, TUNING).is_none()
 }
 
 /// Someone who stands still keeps their footing for a moment when the rope pulls, so a partner who
@@ -291,6 +306,9 @@ pub fn Carrier.is_slipping(carrier: Carrier) -> bool { carrier.strained >= carri
 
 /// Whether the jump button was down a step ago.
 pub fn Carrier.holds_jump(carrier: Carrier) -> bool { carrier.jump_was_held }
+
+/// Whether they were taking the rope in, or climbing it, a step ago.
+pub fn Carrier.holds_reel(carrier: Carrier) -> bool { carrier.reel_was_held }
 
 pub fn Carrier.mantling(carrier: Carrier) -> bool { carrier.vault_left > 0.0 }
 
@@ -325,17 +343,17 @@ priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: 
     carrier.has_hung = !body.grounded && (carrier.has_hung || carrier.hanging)
     carrier.hung = if carrier.hanging { sky_post.tuning.HUNG_SECONDS } else { (carrier.hung - dt).max(0.0) }
     let was_hung = carrier.hung > 0.0 && partner_braces && !body.grounded
-    let is_press = intent.jump_held && !carrier.jump_was_held
-    // Someone still holding jump from their leap wants to swing. Once they dangle, they want to climb.
+    let is_press = intent.reel_held || (intent.reels() && !carrier.reel_was_held)
+    // Someone still holding the jump key from their leap wants to swing. Once they dangle, they want to climb.
     let is_dangling = carrier.hanging && body.velocity.length() < sky_post.tuning.DANGLE_SPEED
-    carrier.climbing = was_hung && intent.jump_held && (carrier.climbing || is_press || is_dangling)
+    carrier.climbing = was_hung && intent.reels() && (carrier.climbing || is_press || is_dangling)
     let turns_away = intent.run.dot(carrier.vault_toward) < -0.5
     carrier.vault_left = if body.grounded || turns_away { 0.0 } else { (carrier.vault_left - dt).max(0.0) }
 
     let is_pushing = intent.run.length_sq() > 0.1
     let to_partner = crew.bodies[1 - i].center.sub(body.center)
     let toward = if is_pushing { intent.run.normalize_or_zero() } else { math.Vec2.new(to_partner.x, to_partner.z).normalize_or_zero() }
-    let partner_reels = partner_braces && crew.carriers[1 - i].jump_was_held
+    let partner_reels = partner_braces && crew.carriers[1 - i].reel_was_held
     let wants_up = is_pushing || (was_hung && (carrier.climbing || partner_reels))
     let can_vault = wants_up && !body.grounded && !carrier.mantling()
     if can_vault {
@@ -353,7 +371,7 @@ priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: 
     crew.carriers[i] = carrier
 }
 
-/// The braced carrier pulls the rope in by holding jump, and the hanging one climbs the same way.
+/// The braced carrier pulls the rope in, and the hanging one climbs the same way.
 /// The rope returns to full length when nobody braces.
 priv fn Crew.reel(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [math.Aabb], dt: f32) {
     let span = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center)
@@ -373,7 +391,7 @@ priv fn Crew.reel(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [ma
     let hands: f32 = 0.0
     for i in 0..2u64 {
         if crew.carriers[i].climbing { hands += 1.0; continue }
-        if !crew.carriers[i].bracing || !intents[i].jump_held { continue }
+        if !crew.carriers[i].bracing || !intents[i].reels() { continue }
         let other = crew.bodies[1 - i]
         // Holding both controls underneath must not choke a shoulder jump.
         if sky_post.partner.on_shoulders(other, crew.bodies[i]) { continue }
