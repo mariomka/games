@@ -8,6 +8,8 @@ const TELEPORT: f32 = 2.0
 const CURTAIN_SECONDS: f32 = 14.0
 /// Advice stays at least this long.
 const TIP_SECONDS: f32 = 1.4
+/// How far the title view turns to look along the route, in radians.
+const OPENING_YAW: f32 = -0.42
 /// The opening flight, from choosing to play until the carriers can move.
 const LANDING_SECONDS: f32 = 3.2
 const SETTLE_STEPS: u64 = 40
@@ -54,6 +56,7 @@ pub struct Session {
     is_muted: bool = false
     /// Where the opening flight starts.
     takeoff: engine.camera.Shot
+    takeoff_rig: engine.camera.Rig
     moments: Vec<sky_post.crew.Moment>
     previous: [math.Vec3; 2]
     latches: [engine.input.JumpLatch; 2]
@@ -75,7 +78,7 @@ pub fn Session.new(is_demo: bool) -> Session {
     let places: [math.Vec3; 2] = [world.crew.bodies[0].center, world.crew.bodies[1].center]
     Session {
         world,
-        shot: opening_shot(0.0),
+        shot: opening_shot(0.0, 1.6),
         rig: sky_post.film.RIG,
         film: sky_post.film.Film {},
         bot: if is_demo { .Some(sky_post.bot.Bot {}) } else { .None },
@@ -89,7 +92,8 @@ pub fn Session.new(is_demo: bool) -> Session {
         curtain: engine.look.Curtain { closed: 1.0 },
         uses_pad: [false, false],
         menu: sky_post.menu.Menu { place: if is_demo { .Closed } else { .Title } },
-        takeoff: opening_shot(0.0),
+        takeoff: opening_shot(0.0, 1.6),
+        takeoff_rig: opening_rig(0.0),
         moments: [],
         previous: places,
         latches: [engine.input.JumpLatch {}, engine.input.JumpLatch {}],
@@ -144,6 +148,7 @@ pub fn Session.show_page(mut session: Session, name: str) {
         "album" => .Album
         _ => .Pause
     }
+    if session.menu.place == .Title { session.stage = .Title }
 }
 
 /// Takes over what an earlier evening left.
@@ -210,6 +215,7 @@ pub fn Session.take_wish(mut session: Session) -> Option<sky_post.menu.Order> {
 
 priv fn Session.take_off(mut session: Session) {
     session.takeoff = session.shot
+    session.takeoff_rig = session.rig
     session.stage = .Landing
     session.stage_seconds = 0.0
 }
@@ -287,8 +293,15 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
 pub fn Session.take_moments(mut session: Session) -> Vec<sky_post.crew.Moment> { std.mem.take(mut session.moments) }
 
 /// A slow flight along the islands while the title shows.
-priv fn opening_shot(seconds: f32) -> engine.camera.Shot {
-    engine.camera.Shot { target: math.Vec3.new(11.0 + (seconds * 0.12).sin() * 2.5, 4.4, -4.0), distance: 34.0 - (seconds * 0.10).sin() * 2.0 }
+priv fn opening_shot(seconds: f32, aspect: f32) -> engine.camera.Shot {
+    // A narrow window moves along with the carriers, who stand at its left edge.
+    let narrow = (1.78 - aspect).max(0.0)
+    engine.camera.Shot { target: math.Vec3.new(3.9 - narrow * 3.2 + (seconds * 0.12).sin() * 0.4, 2.9, -2.0), distance: 20.5 - (seconds * 0.10).sin() * 0.7 }
+}
+
+/// Low and turned along the route, towards the islands ahead.
+priv fn opening_rig(seconds: f32) -> engine.camera.Rig {
+    engine.camera.Rig { pitch: 0.13, yaw: OPENING_YAW + (seconds * 0.11).sin() * 0.03, ..sky_post.film.RIG }
 }
 
 priv fn Session.take_of(session: Session, aspect: f32, dt: f32) -> sky_post.film.Take {
@@ -301,8 +314,8 @@ priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
     let take = session.take_of(aspect, dt)
     match session.stage {
         .Title => {
-            session.shot = opening_shot(session.stage_seconds)
-            session.rig = sky_post.film.RIG
+            session.shot = opening_shot(session.stage_seconds, aspect)
+            session.rig = opening_rig(session.stage_seconds)
             let is_demo_due = session.bot.is_some() && session.stage_seconds > DEMO_TITLE_SECONDS
             if is_demo_due { session.take_off() }
         }
@@ -312,6 +325,9 @@ priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
             let from = session.takeoff
             let goal = session.film.cut(mut session.rig, session.world, take)
             session.shot = engine.camera.Shot { target: from.target.lerp(goal.target, eased), distance: from.distance.lerp(goal.distance, eased) }
+            let tilt = session.takeoff_rig
+            session.rig.yaw = tilt.yaw.lerp(session.rig.yaw, eased)
+            session.rig.pitch = tilt.pitch.lerp(session.rig.pitch, eased)
             if t == 1.0 {
                 session.stage = .Playing
                 session.stage_seconds = 0.0
