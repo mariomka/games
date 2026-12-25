@@ -1,0 +1,538 @@
+/// Draws the machines and the small things along the way: the mill wheels, the pulleys, the lamps
+/// and leaves of the hollow, bells, birds, benches, pipes and windsocks.
+namespace sky_post.wonders
+
+const WHITE: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+const WOOD: math.Vec3 = math.Vec3 { x: 0.72, y: 0.47, z: 0.31 }
+const PALE: math.Vec3 = math.Vec3 { x: 0.92, y: 0.70, z: 0.46 }
+const BRASS: math.Vec3 = math.Vec3 { x: 0.97, y: 0.72, z: 0.24 }
+const IRON: math.Vec3 = math.Vec3 { x: 0.26, y: 0.30, z: 0.42 }
+const CLOTH: math.Vec3 = math.Vec3 { x: 1.0, y: 0.92, z: 0.78 }
+const RED: math.Vec3 = math.Vec3 { x: 0.90, y: 0.31, z: 0.27 }
+pub const LIGHT: math.Vec3 = math.Vec3 { x: 1.0, y: 0.86, z: 0.46 }
+const LEAF: math.Vec3 = math.Vec3 { x: 0.30, y: 0.86, z: 0.74 }
+/// Things further from the camera than this are left out.
+const SIGHT: f32 = 34.0
+/// The wheel turns this far behind its paddles, and the baskets hang from this line.
+const BEHIND: f32 = 2.12
+const HANGER_Z: f32 = -1.52
+const HANGER_HEIGHT: f32 = 6.4
+
+pub struct Kit {
+    arm: u32
+    hub: u32
+    deck: u32
+    basket: u32
+    sheave: u32
+    beam: u32
+    cord: u32
+    lantern: u32
+    globe: u32
+    post: u32
+    leaf: u32
+    stalk: u32
+    blooms: u32
+    bench: u32
+    bell: u32
+    crook: u32
+    pipe: u32
+    sock: u32
+    birds: [u32; 3]
+    flowers: Vec<sky_post.hollow.Flower>
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn load() -> Kit needs { engine.Host } fails { engine.HostError } {
+    Kit {
+        arm: engine.Host.upload(arm())?,
+        hub: engine.Host.upload(hub())?,
+        deck: engine.Host.upload(deck(v(1.5, 0.2, 1.8), RED))?,
+        basket: engine.Host.upload(basket())?,
+        sheave: engine.Host.upload(sheave())?,
+        beam: engine.Host.upload(beam())?,
+        cord: engine.Host.upload(engine.mesh.unit_cylinder(8))?,
+        lantern: engine.Host.upload(lantern())?,
+        globe: engine.Host.upload(globe())?,
+        post: engine.Host.upload(post())?,
+        leaf: engine.Host.upload(leaf())?,
+        stalk: engine.Host.upload(sky_post.hollow.stalk())?,
+        blooms: engine.Host.upload(sky_post.hollow.blooms())?,
+        bench: engine.Host.upload(bench())?,
+        bell: engine.Host.upload(bell())?,
+        crook: engine.Host.upload(crook())?,
+        pipe: engine.Host.upload(pipe())?,
+        sock: engine.Host.upload(sock())?,
+        birds: [engine.Host.upload(sky_post.flora.bird(1.0))?, engine.Host.upload(sky_post.flora.bird(0.0))?, engine.Host.upload(sky_post.flora.bird(-0.7))?],
+        flowers: sky_post.hollow.flowers(),
+    }
+}
+
+/// What each call draws with: the scene, the first free outline group and the time.
+struct Hand {
+    group: u64
+    time: f32
+    x: f32
+}
+
+priv fn Hand.sees(hand: Hand, x: f32) -> bool { (x - hand.x).abs() < SIGHT }
+
+priv fn Hand.put(hand: Hand, mut scene: engine.render.Scene, mesh: u32, at: math.Vec3, turn: math.Quat, size: math.Vec3, color: math.Vec3, glow: f32) {
+    scene.add(mesh, engine.render.Instance.at(at, turn, size, color, hand.group).glowing(glow))
+}
+
+priv fn Hand.next(mut hand: Hand) { hand.group += 1 }
+
+/// A cord from `a` to `b`.
+priv fn Hand.string(hand: Hand, mut scene: engine.render.Scene, kit: Kit, a: math.Vec3, b: math.Vec3, color: math.Vec3) {
+    let span = b.sub(a)
+    let length = span.length()
+    if length < 0.01 { return }
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, span.scale(1.0 / length))
+    let cord = engine.render.Instance.at(a.lerp(b, 0.5), turn, v(0.075, length, 0.075), color, hand.group)
+    scene.add(kit.cord, cord.made_of(engine.render.ROPE, length, 0.0))
+}
+
+/// What lights the hollow: the lamps that burn near `x`, and the rope when it glows.
+pub fn lights(world: sky_post.world.World, centers: [math.Vec3; 2], x: f32) -> [simd<f32, 4>; 8] {
+    let out: [simd<f32, 4>; 8] = [std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]); 8]
+    let count: u64 = 0
+    let middle = centers[0].lerp(centers[1], 0.5)
+    let glow = world.machines.glow.sqrt() * 0.24
+    for at in [centers[0], middle, centers[1]] {
+        if glow > 0.0 { out[count] = engine.mesh.lanes(at.add(v(0.0, 0.0, 0.5)), glow) }
+        count += 1
+    }
+    for n in 0..sky_post.level.LAMPS.len() {
+        let lamp = sky_post.level.LAMPS[n]
+        let is_near = (lamp.flame.x - x).abs() < SIGHT && count < out.len()
+        if !is_near || !world.machines.lit[n] { continue }
+        let is_great = lamp.flame.z == 0.0
+        let strength: f32 = if is_great { 2.0 } else { 0.95 }
+        out[count] = engine.mesh.lanes(lamp.flame.add(v(0.0, 0.2, 0.7)), strength * world.machines.burning[n].min(1.0))
+        count += 1
+    }
+    out
+}
+
+/// Draws all of it and returns the next free outline group.
+pub fn draw(mut scene: engine.render.Scene, world: sky_post.world.World, kit: Kit, time: f32, x: f32, group: u64) -> u64 {
+    let hand = Hand { group, time, x }
+    hand.wheels(mut scene, world, kit)
+    hand.pulleys(mut scene, world, kit)
+    hand.lamps(mut scene, world, kit)
+    hand.toys(mut scene, world, kit)
+    hand.group
+}
+
+priv fn Hand.wheels(mut hand: Hand, mut scene: engine.render.Scene, world: sky_post.world.World, kit: Kit) {
+    for w in 0..sky_post.level.WHEELS.len() {
+        let wheel = sky_post.level.WHEELS[w]
+        if !hand.sees(wheel.hub.x) { continue }
+        let back = wheel.hub.sub(v(0.0, 0.0, BEHIND))
+        for n in 0..sky_post.level.PADDLES {
+            let paddle = world.solids[world.first_moving + w * sky_post.level.PADDLES + n]
+            let top = v(paddle.center().x, paddle.max.y, 0.0)
+            let out = top.sub(wheel.hub)
+            let angle = out.y.atan2(out.x)
+            hand.put(mut scene, kit.arm, back, math.Quat.from_rotation_z(angle), WHITE, WHITE, 0.0)
+            hand.next()
+            hand.put(mut scene, kit.deck, top, math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+            hand.next()
+        }
+        hand.put(mut scene, kit.hub, back, math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+        hand.next()
+    }
+}
+
+priv fn Hand.pulleys(mut hand: Hand, mut scene: engine.render.Scene, world: sky_post.world.World, kit: Kit) {
+    let first = world.first_moving + sky_post.level.WHEELS.len() * sky_post.level.PADDLES
+    for p in 0..sky_post.level.PULLEYS.len() {
+        let pulley = sky_post.level.PULLEYS[p]
+        let left = pulley.baskets[0].center().x
+        let right = pulley.baskets[1].center().x
+        if !hand.sees(right) { continue }
+        let high = pulley.baskets[0].max.y + HANGER_HEIGHT
+        let color = v(0.96, 0.84, 0.60)
+        hand.put(mut scene, kit.beam, v(right + 1.9, high - 3.2, HANGER_Z), math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+        hand.next()
+        for side in 0..2u64 {
+            let basket = world.solids[first + p * 2 + side]
+            let at = v(basket.center().x, basket.max.y, 0.0)
+            hand.put(mut scene, kit.basket, at, math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+            hand.next()
+            let turn = math.Quat.from_rotation_z(world.machines.tilts[p] * pulley.travel / 0.4)
+            let wheel = v(if side == 0 { left } else { right }, high, HANGER_Z)
+            hand.put(mut scene, kit.sheave, wheel, turn, WHITE, WHITE, 0.0)
+            hand.next()
+            let ring = at.add(v(0.0, 2.3, HANGER_Z))
+            hand.string(mut scene, kit, ring, wheel, color)
+            for x in [-1.1f32, 1.1] { hand.string(mut scene, kit, at.add(v(x, 0.05, HANGER_Z + 0.1)), ring, color) }
+            hand.next()
+        }
+        hand.string(mut scene, kit, v(left, high + 0.4, HANGER_Z), v(right, high + 0.4, HANGER_Z), color)
+        hand.next()
+    }
+}
+
+priv fn Hand.lamps(mut hand: Hand, mut scene: engine.render.Scene, world: sky_post.world.World, kit: Kit) {
+    if hand.x < sky_post.hollow.FROM - SIGHT || hand.x > sky_post.hollow.TO + SIGHT { return }
+    let plain = engine.render.NO_OUTLINE
+    for n in 0..sky_post.level.LAMPS.len() {
+        let lamp = sky_post.level.LAMPS[n]
+        if !hand.sees(lamp.flame.x) { continue }
+        let is_great = lamp.flame.z == 0.0
+        let size: f32 = if is_great { 2.0 } else { 1.0 }
+        let sway = if sky_post.props.stands(lamp) { math.Quat.IDENTITY } else { math.Quat.from_rotation_z((hand.time * 1.1 + n.to_f32()).sin() * 0.05) }
+        let strength = world.machines.burning[n].min(1.0)
+        let flicker = 1.0 + (hand.time * 7.0 + n.to_f32() * 2.0).sin() * 0.04
+        hand.put(mut scene, kit.lantern, lamp.flame, sway, math.Vec3.splat(size), WHITE, strength * 0.25)
+        hand.next()
+        let glass = v(0.24, 0.30, 0.44).lerp(LIGHT, strength)
+        hand.put(mut scene, kit.globe, lamp.flame, sway, math.Vec3.splat(size), glass, strength * 1.5 * flicker)
+        hand.next()
+        if sky_post.props.stands(lamp) {
+            hand.put(mut scene, kit.post, lamp.flame.sub(v(0.0, sky_post.props.LAMP_TALL, 0.0)), math.Quat.IDENTITY, WHITE, WHITE, 0.0)
+        } else {
+            hand.string(mut scene, kit, lamp.flame.add(v(0.0, 0.5 * size, 0.0)), lamp.flame.add(v(0.0, 14.0, -1.5)), IRON.lerp(WHITE, 0.4))
+        }
+        hand.next()
+        // Motes rise from a burning lamp.
+        for m in 0..7u64 {
+            if strength == 0.0 { break }
+            let age = (hand.time * 0.32 + m.to_f32() / 7.0).fract()
+            let angle = m.to_f32() * 2.4 + hand.time * 0.5
+            let mote = lamp.flame.add(v(angle.cos() * (0.3 + age * 0.7), age * 1.7 - 0.2, angle.sin() * 0.4).scale(size))
+            scene.add_unshaded(kit.globe, engine.render.Instance.at(mote, math.Quat.IDENTITY, math.Vec3.splat(0.20 * (1.0 - age) * strength + 0.001), LIGHT, plain).made_of(engine.render.GLOW, 0.0, 0.0).glowing(1.3))
+        }
+    }
+    for flower in kit.flowers {
+        if !hand.sees(flower.at.x) { continue }
+        let woken = world.machines.burning[flower.lamp].min(1.0)
+        let pulse = 0.5 + 0.5 * (hand.time * 1.3 + flower.at.x * 0.7).sin()
+        let turn = math.Quat.from_rotation_y(flower.yaw)
+        let size = math.Vec3.splat(flower.size * (0.9 + woken * 0.35))
+        scene.add_unshaded(kit.stalk, engine.render.Instance.at(flower.at, turn, size, WHITE, hand.group))
+        scene.add_unshaded(kit.blooms, engine.render.Instance.at(flower.at, turn, size, WHITE, hand.group).glowing(0.12 + woken * (0.42 + pulse * 0.16)))
+    }
+    hand.next()
+    let leaves = sky_post.level.leaves()
+    for n in 0..leaves.len() {
+        let solid = leaves[n].solid
+        if !hand.sees(solid.min.x) { continue }
+        let open = world.machines.open[n]
+        let grown = 0.24 + 0.76 * open * (2.0 - open)
+        let top = v(solid.center().x, solid.max.y, 0.0)
+        // Shut, it is a bud that droops under its place.
+        let at = top.sub(v(0.0, (1.0 - open) * 1.3, 0.0))
+        let size = v(grown, 1.0, grown)
+        let color = v(0.42, 0.52, 0.70).lerp(LEAF, open)
+        hand.put(mut scene, kit.leaf, at, math.Quat.from_rotation_z((1.0 - open) * 0.9), size, color, open * 0.42)
+        hand.next()
+    }
+}
+
+priv fn Hand.toys(mut hand: Hand, mut scene: engine.render.Scene, world: sky_post.world.World, kit: Kit) {
+    let flat = math.Quat.IDENTITY
+    for n in 0..sky_post.level.BELLS.len() {
+        let at = sky_post.level.BELLS[n]
+        if !hand.sees(at.x) { continue }
+        let since = world.machines.rung[n]
+        let swing = (since * 9.0).sin() * 0.7 * (-since * 1.5).exp()
+        hand.put(mut scene, kit.bell, at.add(v(0.0, 0.34, 0.0)), math.Quat.from_rotation_z(swing), WHITE, WHITE, 0.05)
+        hand.next()
+        let ground = sky_post.props.ground_height(at.x, sky_post.level.blocks())
+        hand.put(mut scene, kit.crook, v(at.x, ground, at.z), flat, v(1.0, (at.y + 0.34 - ground), 1.0), WHITE, 0.0)
+        hand.next()
+    }
+    for bench in sky_post.level.BENCHES {
+        if !hand.sees(bench.x) { continue }
+        hand.put(mut scene, kit.bench, bench, flat, WHITE, WHITE, 0.0)
+        hand.next()
+    }
+    for n in 0..sky_post.level.PIPES.len() {
+        let at = sky_post.level.PIPES[n]
+        if !hand.sees(at.x) { continue }
+        let jolt = (1.0 - world.machines.puffed[n] * 3.0).max(0.0)
+        hand.put(mut scene, kit.pipe, at, flat, v(1.0 + jolt * 0.12, 1.0 + jolt * 0.5, 1.0 + jolt * 0.12), WHITE, 0.0)
+        hand.next()
+    }
+    for sock in sky_post.level.WINDSOCKS {
+        if !hand.sees(sock.x) { continue }
+        hand.put(mut scene, kit.crook, sock, flat, v(1.0, 3.3, 1.0), WHITE, 0.0)
+        hand.next()
+        let here = sky_post.world.gust_at(sock.x)
+        let push = if here is .Some(gust) { gust.push } else { math.Vec3.X }
+        let strength = (world.gust_warning() * 0.45 + world.gust_strength() * 0.55).clamp(0.0, 1.0)
+        let droop = 1.35 - strength * 1.25 + (hand.time * (4.0 + strength * 9.0)).sin() * 0.06
+        let heading = math.Quat.from_rotation_y((-push.z).atan2(push.x))
+        hand.put(mut scene, kit.sock, sock.add(v(0.0, 3.3, 0.5)), heading.mul(math.Quat.from_rotation_z(-droop)), WHITE, WHITE, 0.0)
+        hand.next()
+    }
+    for n in 0..sky_post.level.FLOCKS.len() {
+        let home = sky_post.level.FLOCKS[n]
+        if !hand.sees(home.x) { continue }
+        let away = world.machines.flown[n]
+        if away > 5.0 { continue }
+        for b in 0..5u64 {
+            let luck = engine.shape.chance(n * 31 + b * 7)
+            let angle = b.to_f32() * 1.257 + luck
+            let spot = home.add(v(angle.cos() * (0.5 + luck * 0.7), 0.12, angle.sin() * 0.6))
+            if away < 0.0 {
+                let is_hopping = (hand.time * 0.7 + luck * 5.0).fract() < 0.2
+                let hop: f32 = if is_hopping { ((hand.time * 0.7 + luck * 5.0).fract() * 15.7).sin().abs() * 0.12 } else { 0.0 }
+                let peck: f32 = if (hand.time * 1.1 + luck * 9.0).fract() < 0.35 { -0.5 } else { 0.0 }
+                let turn = math.Quat.from_rotation_y(angle * 2.0).mul(math.Quat.from_rotation_z(peck))
+                scene.add(kit.birds[2], engine.render.Instance.at(spot.add(v(0.0, hop, 0.0)), turn, v(0.62, 0.95, 0.30), WHITE, hand.group))
+            } else {
+                let pace = 4.0 + luck * 2.5
+                let side = angle.cos()
+                let at = spot.add(v(side * pace * away, away * (3.4 + luck * 1.6) + away * away * 0.5, -away * 1.6))
+                let beat = ((hand.time * 7.0 + luck * 4.0).fract() * 3.0).to_u64() % 3
+                let heading: f32 = if side < 0.0 { std.f32.PI } else { 0.0 }
+                scene.add(kit.birds[beat], engine.render.Instance.at(at, math.Quat.from_rotation_y(heading).mul(math.Quat.from_rotation_z(0.4)), math.Vec3.splat(0.66), WHITE, hand.group))
+            }
+            hand.next()
+        }
+    }
+}
+
+// The meshes. Pivots match the models the workshop makes for the same things.
+
+/// One spoke along `x` with its sail, 4.6 long.
+priv fn arm() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(WOOD)
+    pen.slab(v(2.4, 0.0, 0.0), v(2.4, 0.10, 0.09), 0.03)
+    pen.slab(v(3.0, 0.74, 0.0), v(1.45, 0.045, 0.045), 0.02)
+    for x in [1.6f32, 2.5, 3.4, 4.35] { pen.slab(v(x, 0.40, 0.0), v(0.045, 0.40, 0.045), 0.02) }
+    pen.part(2)
+    pen.paint(CLOTH)
+    pen.slab(v(2.98, 0.40, -0.05), v(1.36, 0.32, 0.02), 0.01)
+    pen.part(3)
+    pen.paint(BRASS)
+    pen.tube([v(4.6, 0.0, -0.12), v(4.6, 0.0, 0.40)], [0.13, 0.13], 10)
+    pen.mesh
+}
+
+priv fn hub() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(WOOD.scale(0.8))
+    pen.tube([v(0.0, 0.0, -7.0), v(0.0, 0.0, 0.16)], [0.22, 0.22], 12)
+    pen.part(2)
+    pen.paint(RED)
+    pen.ball(v(0.0, 0.0, 0.10), v(0.52, 0.52, 0.16), 18)
+    pen.part(3)
+    pen.paint(BRASS)
+    pen.ball(v(0.0, 0.0, 0.26), v(0.20, 0.20, 0.12), 14)
+    pen.mesh
+}
+
+/// Planks with a painted hem. The top is at 0.
+priv fn engine.shape.Pen.planks(mut pen: engine.shape.Pen, half: math.Vec3, hem: math.Vec3) {
+    let count = (half.x * 4.0).round().to_u64()
+    let wide = half.x * 2.0 / count.to_f32()
+    for n in 0..count {
+        pen.part(n % 5 + 1)
+        pen.paint(WOOD.lerp(PALE, engine.shape.chance(n * 13 + 5)))
+        pen.slab(v(-half.x + (n.to_f32() + 0.5) * wide, -0.08, 0.0), v(wide * 0.5 - 0.012, 0.08, half.z), 0.03)
+    }
+    pen.part(6)
+    pen.paint(hem)
+    pen.slab(v(0.0, -half.y - 0.06, 0.0), v(half.x - 0.06, half.y - 0.05, half.z - 0.06), 0.05)
+}
+
+priv fn deck(half: math.Vec3, hem: math.Vec3) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.planks(half, hem)
+    pen.paint(BRASS)
+    pen.tube([v(0.0, 0.0, -1.72), v(0.0, 0.0, -1.95)], [0.16, 0.16], 10)
+    pen.mesh
+}
+
+priv fn basket() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.planks(v(1.2, 0.2, 1.5), v(0.28, 0.56, 0.62))
+    // A rail at the back only, so nobody trips.
+    pen.part(7)
+    pen.paint(PALE)
+    for x in [-1.12f32, 0.0, 1.12] { pen.slab(v(x, 0.34, -1.46), v(0.05, 0.36, 0.05), 0.02) }
+    pen.slab(v(0.0, 0.68, -1.46), v(1.2, 0.05, 0.06), 0.02)
+    pen.mesh
+}
+
+priv fn sheave() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(BRASS)
+    pen.ball(v(0.0, 0.0, 0.0), v(0.40, 0.40, 0.07), 20)
+    pen.part(2)
+    pen.paint(RED)
+    for n in 0..4u64 {
+        let angle = n.to_f32() * std.f32.HALF_PI
+        pen.ball(v(angle.cos() * 0.22, angle.sin() * 0.22, 0.06), v(0.07, 0.07, 0.03), 8)
+    }
+    pen.part(3)
+    pen.paint(IRON)
+    pen.ball(v(0.0, 0.0, 0.07), v(0.08, 0.08, 0.05), 10)
+    pen.mesh
+}
+
+/// The gallows both sheaves hang from: a post 3.2 up and 3.2 down from the origin, and an arm to the left.
+priv fn beam() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(WOOD)
+    pen.slab(v(0.0, 0.6, -0.3), v(0.16, 3.4, 0.16), 0.04)
+    pen.part(2)
+    pen.paint(WOOD.scale(1.12))
+    pen.slab(v(-2.6, 3.86, -0.3), v(3.1, 0.15, 0.15), 0.04)
+    pen.part(3)
+    pen.tube([v(0.0, 2.2, -0.3), v(-1.5, 3.8, -0.3)], [0.10, 0.10], 8)
+    pen.part(4)
+    pen.paint(IRON)
+    for x in [-1.9f32, -4.9] { pen.slab(v(x, 3.45, -0.14), v(0.05, 0.42, 0.04), 0.02) }
+    pen.mesh
+}
+
+priv fn lantern() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(BRASS.scale(0.82))
+    pen.place(v(0.0, 0.24, 0.0), math.Quat.IDENTITY, math.Vec3.ONE)
+    pen.lathe([(0.0, 0.26), (0.05, 0.20), (0.10, 0.13), (0.30, 0.04), (0.30, 0.0), (0.0, 0.0)], 12)
+    pen.place(v(0.0, -0.34, 0.0), math.Quat.IDENTITY, math.Vec3.ONE)
+    pen.lathe([(0.0, 0.08), (0.22, 0.08), (0.22, 0.02), (0.10, 0.0), (0.0, 0.0)], 12)
+    pen.home()
+    for n in 0..6u64 {
+        let angle = n.to_f32() * std.f32.PI / 3.0
+        pen.tube([v(angle.cos() * 0.21, -0.28, angle.sin() * 0.21), v(angle.cos() * 0.25, 0.26, angle.sin() * 0.25)], [0.018, 0.018], 5)
+    }
+    pen.mesh
+}
+
+priv fn globe() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.paint(WHITE)
+    pen.lathe([(0.0, 0.25), (0.21, 0.24), (0.18, -0.26), (0.0, -0.27)], 12)
+    pen.mesh
+}
+
+priv fn post() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let tall = sky_post.props.LAMP_TALL
+    pen.part(1)
+    pen.paint(WOOD)
+    pen.slab(v(0.0, 0.12, 0.0), v(0.20, 0.12, 0.20), 0.04)
+    pen.tube([v(0.0, 0.2, 0.0), v(0.0, tall - 0.34, 0.0)], [0.085, 0.07], 8)
+    pen.mesh
+}
+
+/// A round leaf whose top is at 0, 2.6 by 3.2, with its rim turned up a little below it.
+priv fn leaf() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let sides: u64 = 26
+    pen.part(1)
+    for n in 0..sides {
+        let a = n.to_f32() / sides.to_f32() * std.f32.TAU
+        let b = (n + 1).to_f32() / sides.to_f32() * std.f32.TAU
+        let is_vein = n % 4 == 0
+        pen.paint(if is_vein { v(1.0, 1.0, 0.92) } else { v(0.82, 0.92, 0.88).scale(0.92 + engine.shape.chance(n) * 0.10) })
+        let p = edge(a)
+        let q = edge(b)
+        pen.flat(math.Vec3.ZERO, q, p, math.Vec3.Y)
+        pen.paint(v(0.56, 0.72, 0.74))
+        let low_p = v(p.x * 0.90, -0.26, p.z * 0.90)
+        let low_q = v(q.x * 0.90, -0.26, q.z * 0.90)
+        pen.quad(p, q, low_q, low_p, v(p.x, -0.3, p.z))
+        pen.flat(low_p, low_q, v(0.0, -0.55, 0.0), math.Vec3.NEG_Y)
+    }
+    pen.part(2)
+    pen.paint(v(0.40, 0.62, 0.66))
+    pen.tube([v(0.0, -0.4, 0.0), v(0.1, -2.6, -0.5), v(-0.4, -6.5, -2.0), v(0.3, -12.0, -5.0)], [0.12, 0.10, 0.14, 0.22], 7)
+    pen.mesh
+}
+
+/// The rim of a leaf: nearly a box, so it looks as wide as it carries.
+priv fn edge(angle: f32) -> math.Vec3 {
+    let c = angle.cos()
+    let s = angle.sin()
+    let round = 1.0 / (c * c * c * c + s * s * s * s).sqrt().sqrt()
+    v(c * round * 1.34, 0.0, s * round * 1.64)
+}
+
+priv fn bench() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.paint(RED)
+    for n in 0..3u64 {
+        pen.part(n + 1)
+        pen.slab(v(0.0, 0.46, -0.16 + n.to_f32() * 0.16), v(0.92, 0.03, 0.07), 0.02)
+        pen.slab(v(0.0, 0.66 + n.to_f32() * 0.17, -0.27 - n.to_f32() * 0.03), v(0.92, 0.07, 0.03), 0.02)
+    }
+    pen.part(5)
+    pen.paint(IRON)
+    for x in [-0.78f32, 0.78] {
+        pen.slab(v(x, 0.22, 0.12), v(0.04, 0.22, 0.04), 0.02)
+        pen.slab(v(x, 0.52, -0.28), v(0.04, 0.54, 0.04), 0.02)
+        pen.slab(v(x, 0.42, -0.06), v(0.04, 0.03, 0.24), 0.02)
+    }
+    pen.mesh
+}
+
+/// Hangs from its top at 0.
+priv fn bell() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(BRASS)
+    pen.place(v(0.0, -0.46, 0.0), math.Quat.IDENTITY, math.Vec3.ONE)
+    pen.lathe([(0.0, 0.42), (0.10, 0.41), (0.15, 0.34), (0.17, 0.18), (0.21, 0.08), (0.28, 0.0), (0.24, 0.0), (0.0, 0.10)], 16)
+    pen.home()
+    pen.part(2)
+    pen.paint(RED)
+    pen.ball(v(0.0, -0.50, 0.0), v(0.07, 0.07, 0.07), 10)
+    pen.mesh
+}
+
+/// A pole one high that bends over at the top, 0.5 behind what hangs from it.
+priv fn crook() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(IRON)
+    pen.tube([v(0.0, 0.0, -0.5), v(0.0, 0.90, -0.5), v(0.0, 1.03, -0.36), v(0.0, 1.05, -0.14), v(0.0, 1.0, 0.0)], [0.055, 0.045, 0.04, 0.035, 0.03], 8)
+    pen.mesh
+}
+
+/// A brass mouth flush with the ground, and the pipe that feeds it from behind.
+priv fn pipe() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(BRASS)
+    pen.lathe([(0.50, 0.01), (0.54, 0.09), (0.66, 0.09), (0.72, 0.0)], 24)
+    pen.part(2)
+    pen.paint(v(0.16, 0.15, 0.26))
+    pen.lathe([(0.0, 0.02), (0.52, 0.02)], 24)
+    pen.part(3)
+    pen.paint(RED)
+    pen.tube([v(0.95, 0.0, -0.2), v(0.95, 0.75, -0.2), v(0.95, 1.05, -0.2)], [0.13, 0.13, 0.13], 12)
+    pen.part(4)
+    pen.paint(BRASS)
+    pen.ball(v(0.95, 1.16, -0.2), v(0.20, 0.20, 0.20), 12)
+    pen.part(5)
+    pen.paint(v(1.0, 0.97, 0.88))
+    pen.slab(v(0.95, 0.66, -0.03), v(0.19, 0.13, 0.03), 0.02)
+    pen.mesh
+}
+
+/// Striped cloth along `x` from its ring at 0.
+priv fn sock() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    for n in 0..5u64 {
+        let t = n.to_f32()
+        pen.part(n + 1)
+        pen.paint(if n % 2 == 0 { RED } else { CLOTH })
+        pen.tube([v(t * 0.32, 0.0, 0.0), v((t + 1.0) * 0.32 + 0.01, 0.0, 0.0)], [0.25 - t * 0.028, 0.25 - (t + 1.0) * 0.028], 12)
+    }
+    pen.mesh
+}
