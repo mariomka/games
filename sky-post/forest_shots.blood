@@ -1,0 +1,305 @@
+/// Everything the rope throws in the giant forest: something waits on a rolled leaf, rolls down once
+/// two people hold the rope across its lane, and flies as far as the rope was tight.
+namespace sky_post.forest
+
+@derive(Copy, Eq)
+pub enum Goods {
+    /// What this map delivers.
+    Button
+    Acorn
+    Lamp
+}
+
+/// What a throw has to meet.
+@derive(Copy)
+pub enum Target {
+    Floor(Perch)
+    /// Something small that hangs or sticks out somewhere.
+    Mark(math.Vec3, f32)
+    /// The basket on the snail, wherever it is.
+    Basket
+}
+
+@derive(Copy)
+pub struct Track {
+    /// Where the leaf holds it, and the height of the ground.
+    pub leaf: f32
+    pub floor: f32
+    /// The end of the lane.
+    pub to: f32
+    pub goods: Goods
+    pub target: Target
+    /// How far a slack and a tight rope throw it.
+    pub short: f32
+    pub long: f32
+    pub many: u64 = 1
+}
+
+pub const LATCH: math.Vec3 = math.Vec3 { x: 195.0, y: 15.6, z: 0.0 }
+pub const BELL: math.Vec3 = math.Vec3 { x: 219.0, y: 14.0, z: 0.0 }
+const BASKET: f32 = 2.1
+
+pub const TRACKS: [Track; 6] = [
+    Track { leaf: 91.6, floor: YARD.top, to: 104.2, goods: .Button, target: .Floor(PORCH), short: 8.0, long: 38.0 },
+    Track { leaf: 168.2, floor: GROVE.top, to: 183.5, goods: .Acorn, target: .Mark(LATCH, 2.3), short: 8.0, long: 32.0 },
+    Track { leaf: 197.6, floor: STUMP.top, to: 209.5, goods: .Acorn, target: .Mark(BELL, 2.0), short: 6.0, long: 26.0 },
+    Track { leaf: 321.5, floor: VIEW.top, to: 340.4, goods: .Button, target: .Floor(GLADE), short: 14.0, long: 48.0 },
+    Track { leaf: 369.0, floor: GLADE.top, to: 381.4, goods: .Lamp, target: .Basket, short: 6.0, long: 30.0, many: 2 },
+    Track { leaf: 552.0, floor: HOMELAND.top, to: 566.4, goods: .Button, target: .Floor(TERRACE), short: 6.0, long: 26.0 },
+]
+pub const BY_ANTS: u64 = 0
+const TO_LATCH: u64 = 1
+const TO_BELL: u64 = 2
+const TO_GLADE: u64 = 3
+const TO_SNAIL: u64 = 4
+const TO_TABLE: u64 = 5
+
+pub fn Goods.radius(goods: Goods) -> f32 { match goods { .Button => 1.0, .Acorn => 0.8, .Lamp => 0.62 } }
+
+/// Up on the leaf, and where the leaf ends and the lane begins.
+pub fn Track.top(track: Track) -> math.Vec3 { v(track.leaf, track.floor + 3.4, 0.0) }
+
+pub fn Track.leaf_end(track: Track) -> f32 { track.leaf + 3.8 }
+
+pub fn Track.from(track: Track) -> f32 { track.leaf + 4.2 }
+
+/// Where one stands beside the lane.
+pub fn Track.stand(track: Track) -> f32 { track.leaf + 7.4 }
+
+/// The roll of the leaf, too steep to climb.
+pub fn Track.roll_box(track: Track) -> math.Aabb { math.Aabb.new(v(track.leaf - 1.4, track.floor, -1.0), v(track.leaf + 1.4, track.floor + 2.2, 1.0)) }
+
+const ROLLS: f32 = 3.2
+const PARCEL_ANGLE: f32 = 1.0
+/// It still tips onto its place when it comes down this far beyond the edge.
+const PARCEL_RIM: f32 = 0.8
+/// How much of a slanted rope shows in where it goes.
+const SLANT: f32 = 0.35
+const TRACK_WIDE: f32 = 0.9
+const RETURNS: f32 = 2.4
+pub const SETTLES: f32 = 0.7
+/// The ants have carried it off by then.
+pub const ANTS_TAKE: f32 = 5.0
+
+@derive(Copy, Eq)
+pub enum Carriage {
+    Waiting
+    /// Its speed along the lane.
+    Rolling(f32)
+    Flying(math.Vec3)
+    /// Lost, and back in so many seconds.
+    Lost(f32)
+    /// Where it belongs since so many seconds.
+    Home(f32)
+}
+
+@derive(Copy)
+pub struct Parcel {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub carriage: Carriage = .Waiting
+    pub turned: f32 = 0.0
+    /// How often it came back, and whether it had flown too short.
+    pub returns: u64 = 0
+    pub fell_short: bool = false
+    /// How many have arrived.
+    pub arrived: u64 = 0
+    has_bounced: bool = false
+}
+
+priv fn fresh_parcels() -> [Parcel; 6] {
+    let out: [Parcel; 6] = [Parcel {}; 6]
+    for t in 0..TRACKS.len() { out[t].at = TRACKS[t].top() }
+    out
+}
+
+pub fn State.is_home(state: State, t: u64) -> bool { state.parcels[t].carriage is .Home(_) }
+
+/// The lane that the two of them are on, or beside, if its goods still have to go.
+pub fn State.track_at(state: State, x: f32) -> Option<u64> {
+    for t in 0..TRACKS.len() { if x > TRACKS[t].leaf - 2.0 && x < TRACKS[t].to + 0.6 && !state.is_home(t) { return .Some(t) } }
+    .None
+}
+
+/// The lane across which they hold the rope.
+pub fn track_held(world: sky_post.world.World) -> Option<u64> {
+    let crew = world.crew
+    if !crew.carriers[0].bracing || !crew.carriers[1].bracing { return .None }
+    let .Some(place) = crossing(crew, TRACK_WIDE) else { return .None }
+    let .Some(t) = world.forest.track_at(place.x) else { return .None }
+    let is_on = place.x > TRACKS[t].from() && place.x < TRACKS[t].to && (place.y - TRACKS[t].floor - HALF).abs() < 0.6
+    if is_on { .Some(t) } else { .None }
+}
+
+pub fn Track.range(track: Track, load: f32) -> f32 { track.short + (track.long - track.short) * load }
+
+/// How the rope across the lane would throw it now.
+pub fn Track.throws(track: Track, crew: sky_post.crew.Crew, load: f32) -> math.Vec3 {
+    let along = crew.bodies[1].center.sub(crew.bodies[0].center)
+    let across = math.Vec2.new(along.z, -along.x).normalize_or_zero()
+    let onward = if across.x < 0.0 { across.scale(-1.0) } else { across }
+    sky_post.sling.throw(math.Vec2.new(1.0, 0.0).lerp(onward, SLANT), track.range(load), PARCEL_ANGLE)
+}
+
+/// Where it leaves from when the rope crosses the lane at `x`.
+pub fn Track.leaves(track: Track, x: f32) -> math.Vec3 { v(x - track.goods.radius() * 0.6, track.floor + track.goods.radius(), 0.0) }
+
+/// What it has to meet, as a point and how near is near enough.
+pub fn aimed_at(world: sky_post.world.World, t: u64) -> (math.Vec3, f32) {
+    match TRACKS[t].target {
+        .Floor(place) => (v(middle(place), place.top + TRACKS[t].goods.radius() * 0.5, place.z), (place.to - place.from) * 0.5)
+        .Mark(at, near) => (at, near)
+        .Basket => (basket_at(world.forest), BASKET)
+    }
+}
+
+/// The range that leads from `from` to `to`.
+pub fn range_to(from: math.Vec3, to: math.Vec3) -> f32 {
+    let along = to.x - from.x
+    let lifted = 1.0 - (to.y - from.y) / (along * PARCEL_ANGLE.tan())
+    along / lifted.max(0.05)
+}
+
+/// How high a throw passes at `x`, or nothing when it never gets there.
+pub fn height_at(from: math.Vec3, velocity: math.Vec3, x: f32) -> Option<math.Vec3> {
+    if velocity.x < 0.5 || x < from.x { return .None }
+    let seconds = (x - from.x) / velocity.x
+    .Some(v(x, from.y + velocity.y * seconds - 0.5 * sky_post.tuning.CARRIER.gravity * seconds * seconds, from.z + velocity.z * seconds))
+}
+
+/// How high its middle is while it rolls.
+pub fn Track.height(track: Track, x: f32) -> f32 {
+    let top = track.top().y
+    let down = ((x - track.leaf) / (track.leaf_end() - track.leaf)).clamp(0.0, 1.0)
+    top + (track.floor + track.goods.radius() - top) * down * down * (3.0 - 2.0 * down)
+}
+
+priv fn roll(mut world: sky_post.world.World, mut state: State, t: u64) {
+    let track = TRACKS[t]
+    let radius = track.goods.radius()
+    let parcel = state.parcels[t]
+    let is_held = track_held(world) == .Some(t)
+    match parcel.carriage {
+        .Waiting => {
+            if is_held {
+                parcel.carriage = .Rolling(0.6)
+                say(mut world, .Unrolled(parcel.at))
+            }
+        }
+        .Rolling(speed) => {
+            let x = parcel.at.x + speed * DT
+            parcel.turned += speed * DT / radius
+            let met = passes(world.crew, parcel.at.x + radius * 0.6, x + radius * 0.6)
+            let end = track.to + 0.3
+            parcel.at = v(x, if x < end { track.height(x) } else { parcel.at.y }, 0.0)
+            let is_loaded = state.sling.is_set && state.sling.load >= sky_post.sling.LEAST
+            if met.is_some() && is_loaded {
+                parcel.carriage = .Flying(track.throws(world.crew, state.sling.load))
+                state.sling.spend(mut world.crew)
+                say(mut world, .Thrown(parcel.at))
+            } else if x > end {
+                parcel.carriage = .Flying(v(speed, 0.0, 0.0))
+            } else {
+                parcel.carriage = .Rolling(speed + ROLLS * DT)
+                for i in 0..2u64 {
+                    let to = world.crew.bodies[i].center.sub(parcel.at)
+                    let is_hit = to.x.abs() < radius + 0.2 && to.z.abs() < 0.6 && to.y.abs() < radius + 0.6
+                    if is_hit && state.dazed[i] <= 0.0 { strike(mut world, mut state, i, v(speed + 2.0, 6.0, if to.z >= 0.0 { 3.0 } else { -3.0 })) }
+                }
+            }
+        }
+        .Flying(before) => fly(mut world, mut state, mut parcel, t, before)
+        .Lost(left) => {
+            // It drops out of the trees again, onto its leaf.
+            parcel.at = track.top().add(v(0.0, 14.0 * left * left, 0.0))
+            parcel.carriage = .Lost(left - DT)
+            if left <= DT {
+                parcel.at = track.top()
+                parcel.carriage = .Waiting
+                parcel.has_bounced = false
+                say(mut world, .Returned(parcel.at))
+            }
+        }
+        .Home(seconds) => {
+            parcel.carriage = .Home(seconds + DT)
+            if track.target is .Floor(place) {
+                let rest = if t == TO_TABLE { TABLE } else { v(middle(place) + 0.6, place.top + 0.55, place.z - place.wide * 0.55) }
+                parcel.at = parcel.at.lerp(rest, (DT * 9.0).min(1.0))
+            }
+        }
+    }
+    state.parcels[t] = parcel
+}
+
+priv fn fly(mut world: sky_post.world.World, mut state: State, mut parcel: Parcel, t: u64, before: math.Vec3) {
+    let track = TRACKS[t]
+    let radius = track.goods.radius()
+    let velocity = v(before.x, before.y - sky_post.tuning.CARRIER.gravity * DT, before.z)
+    let next = parcel.at.add(velocity.scale(DT))
+    parcel.turned += before.x * DT / radius
+    let low = parcel.at.y - radius * 0.5
+    parcel.at = next
+    parcel.carriage = .Flying(velocity)
+    let goal = aimed_at(world, t)
+    let is_met = !parcel.has_bounced && match track.target {
+        .Floor(place) => low >= place.top && next.y - radius * 0.5 < place.top && next.x > place.from && next.x < place.to + PARCEL_RIM && (next.z - place.z).abs() < place.wide
+        _ => next.distance(goal.0) < goal.1
+    }
+    if is_met {
+        parcel.arrived += 1
+        state.lingered = 0.0
+        say(mut world, .Arrived(next))
+        if parcel.arrived < track.many {
+            parcel.at = track.top()
+            parcel.carriage = .Lost(RETURNS * 0.5)
+        } else {
+            parcel.carriage = .Home(0.0)
+            opens(mut world, mut state, t)
+        }
+        return
+    }
+    // Anywhere else it hops off again.
+    if !parcel.has_bounced {
+        for place in PLACES {
+            let is_down = low >= place.top - 0.3 && next.y - radius * 0.5 < place.top && next.x > place.from - 0.3 && next.x < place.to && (next.z - place.z).abs() < place.wide + 0.3
+            if !is_down || next.x < track.to { continue }
+            parcel.has_bounced = true
+            parcel.carriage = .Flying(v(velocity.x * 0.3, 9.0, 7.5))
+            say(mut world, .Returned(next))
+        }
+    }
+    if next.y < track.floor - 13.0 {
+        parcel.fell_short = !parcel.has_bounced && next.x < goal.0.x || parcel.has_bounced && next.x < goal.0.x - goal.1
+        parcel.carriage = .Lost(RETURNS)
+        parcel.returns += 1
+    }
+}
+
+/// What a delivery sets going.
+priv fn opens(mut world: sky_post.world.World, mut state: State, t: u64) {
+    if t == BY_ANTS {
+        state.puff.is_open = true
+        say(mut world, .Sprouted(v(middle(PUFF), PUFF.top, 0.0)))
+    }
+    if t == TO_LATCH { state.bridge = 0.0 }
+    if t == TO_BELL { state.rides[FERRY].stage = .Coming(0.0) }
+    if t == TO_SNAIL { state.rides[SNAIL].stage = .Coming(0.0) }
+}
+
+// The drawbridge, a piece of bark.
+
+pub const BRIDGE: Perch = Perch { from: 183.9, to: 194.2, top: 8.2, wide: 1.4, deep: 0.35 }
+pub const BRIDGE_FALLS: f32 = 0.9
+
+priv fn bridge_box(since: f32) -> math.Aabb {
+    let long = BRIDGE.to - BRIDGE.from
+    if since < 0.0 { math.Aabb.new(v(BRIDGE.to - 0.4, BRIDGE.top, -BRIDGE.wide), v(BRIDGE.to, BRIDGE.top + long, BRIDGE.wide)) } else if since < BRIDGE_FALLS { sunk(BRIDGE.box()) } else { BRIDGE.box() }
+}
+
+priv fn lower_bridge(mut world: sky_post.world.World, mut state: State) {
+    if state.bridge < 0.0 { return }
+    let before = state.bridge
+    state.bridge += DT
+    let has_landed = before < BRIDGE_FALLS && state.bridge >= BRIDGE_FALLS
+    if has_landed { say(mut world, .Unblocked(v(BRIDGE.from + 0.6, BRIDGE.top, 0.0))) }
+    world.solids[state.first + BRIDGE_SLOT] = bridge_box(state.bridge)
+}

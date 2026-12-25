@@ -17,10 +17,9 @@ const BRINK: f32 = 1.0
 const FLIGHT: f32 = 13.2
 const CLOSEST: f32 = 2.7
 const APART: f32 = 5.4
-/// Where one stands on a shelf, and beside the button's way.
+/// Where one stands on a shelf, and how far beside the lane of a throw.
 const SHELF_X: f32 = 78.8
 const SHELF_Z: f32 = 3.1
-const TRACK_X: f32 = 99.0
 const TRACK_Z: f32 = 2.3
 /// The companion lets go this long after the person has stopped pulling.
 const CUE: f32 = 0.35
@@ -29,8 +28,19 @@ const YARD_AT: u64 = 5
 const PUFF_AT: u64 = 6
 const PORCH_AT: u64 = 7
 /// The places that are webs, and the last one.
-const HUNG_AT: [u64; 2] = [8, 10]
+const HUNG_AT: [u64; 3] = [8, 10, 19]
 const GROVE_AT: u64 = 11
+const STUMP_AT: u64 = 12
+const NEST_AT: u64 = 13
+const POST_AT: u64 = 14
+const VIEW_AT: u64 = 15
+const GLADE_AT: u64 = 17
+const LEDGE_AT: u64 = 20
+const BOUGH_AT: u64 = 21
+const ROOST_AT: u64 = 22
+const HOME_AT: u64 = 23
+/// Which lane is on which place.
+const LANES: [(u64, u64); 6] = [(YARD_AT, 0), (GROVE_AT, 1), (STUMP_AT, 2), (VIEW_AT, 3), (GLADE_AT, 4), (HOME_AT, 5)]
 
 const HOLDING: engine.input.Intent = engine.input.Intent { brace_held: true }
 const PULLING: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
@@ -49,6 +59,12 @@ pub fn place_of(body: engine.physics.Body) -> u64 {
 
 priv fn run(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent { sky_post.bot.performed(world, i, .Run(x, z)) }
 
+/// Straight there, one foot before the other, without a hop.
+priv fn paces(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
+    let off = math.Vec2.new(x - world.crew.bodies[i].center.x, (z - world.crew.bodies[i].center.z) * 2.0)
+    engine.input.Intent { run: if off.length() < 0.15 { math.Vec2.ZERO } else { off.scale((off.length() * 2.0).min(1.0) / off.length()) } }
+}
+
 priv fn is_at(body: engine.physics.Body, x: f32, z: f32, within: f32) -> bool { math.Vec2.new(body.center.x - x, body.center.z - z).length() < within }
 
 /// Goes to a spot and plants there. Once they stand still, a little off will do.
@@ -56,7 +72,19 @@ priv fn planted_at(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engin
     let body = world.crew.bodies[i]
     let is_still = body.grounded && body.velocity.length() < 0.2
     let within = if world.crew.carriers[i].bracing || is_still { SNUG * 3.0 } else { SNUG }
-    if is_at(body, x, z, within) { HOLDING } else { run(world, i, x, z) }
+    if is_at(body, x, z, within) { HOLDING } else { walks_round(world, i, x, z) }
+}
+
+/// Past the partner, when they stand right in the way.
+priv fn walks_round(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let to = you.x - me.x
+    let is_in_way = to * (x - me.x) > 0.0 && to.abs() < 1.5 && (x - me.x).abs() > to.abs() && (you.z - me.z).abs() < 0.95 && (you.y - me.y).abs() < 1.0
+    if !is_in_way { return run(world, i, x, z) }
+    let place = PLACES[place_of(world.crew.bodies[i])]
+    let side: f32 = if (you.z - place.z) > 0.0 { -1.0 } else { 1.0 }
+    paces(world, i, you.x, you.z + side * 1.4)
 }
 
 priv fn both_planted(world: sky_post.world.World) -> bool { world.crew.carriers[0].bracing && world.crew.carriers[1].bracing }
@@ -69,13 +97,6 @@ priv fn aim_on(place: Perch) -> f32 { middle(place).min(place.from + 2.5) }
 /// Where `i` would come down if they let go now.
 pub fn landing(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
     sky_post.sling.traced(world.crew.bodies[i].center, world.forest.sling.aim(world.crew, i), HALF, world.solids).1
-}
-
-/// Where the parcel would come down if it met the rope now.
-pub fn parcel_landing(world: sky_post.world.World) -> Option<math.Vec3> {
-    let .Some(place) = crossing(world.crew, TRACK_WIDE) else { return .None }
-    let from = v(place.x - BUTTON_RADIUS * 0.6, YARD.top + BUTTON_RADIUS, 0.0)
-    sky_post.sling.traced(from, parcel_throw(world.crew, world.forest.sling.load), BUTTON_RADIUS * 0.5, world.solids).1
 }
 
 /// Where they would come down, on something solid or in a web.
@@ -145,7 +166,7 @@ priv fn sling_to(world: sky_post.world.World, i: u64, x: f32, place: Perch) -> e
     // Nothing is gained by waiting with a full load.
     let short = if sling.load > 0.9 { SHORT_OF + 1.0 } else { SHORT_OF }
     let end = reach(world, i, place)
-    let is_good = end > x - short && end < (x + BEYOND).min(place.to + 0.6)
+    let is_good = end > x - short && end < (x + BEYOND).min(place.to + if place.to - place.from < 2.0 { 0.6 } else { -0.3 })
     let is_still = sling.is_ready() && sling.rested > 0.12
     if is_still && is_good { RESTING } else { loaded_for(world, i, x, place) }
 }
@@ -157,18 +178,34 @@ pub fn able(world: sky_post.world.World, i: u64, part: Part) -> engine.input.Int
     if world.forest.dazed[i] > 0.0 { return RESTING }
     if world.forest.sling.flight is .Some(flight) { return if flight.who == i { flown(world, i) } else { HOLDING } }
     if holds_on(world, i) is .Some(intent) { return intent }
+    if aboard(world, i) is .Some(intent) { return intent }
+    if threading(world, i) is .Some(intent) { return intent }
     let mine = place_of(me)
     let yours = place_of(you)
     let is_in_ditch = feet(me).y < -1.0 && me.center.x < DITCH.to
     let is_pulled = yours > mine && world.crew.carriers[1 - i].bracing
     if is_in_ditch && !is_pulled { return if me.center.x > STEP.to - 0.4 || me.center.z > STEP.z + 0.8 { run(world, i, 15.0, STEP.z) } else { run(world, i, 12.0, STEP.z) } }
+    let is_on_bough = mine >= LEDGE_AT && yours >= LEDGE_AT && mine < HOME_AT
+    if is_on_bough { return on_bough(world, i, part) }
     if mine > yours { return awaited(world, i, mine) }
     if mine < yours { return follows(world, i, mine) }
+    if lane_of(world, mine) is .Some(t) { return at_track(world, i, part, t) }
     match mine {
         EDGE_AT => on_log(world, i, part)
-        GROVE_AT => run(world, i, DOOR.x - 0.8, if part == .First { 0.8 } else { -0.8 })
-        _ => if mine == YARD_AT && !world.forest.has_parcel() { at_track(world, i, part) } else { departs(world, i, part, mine) }
+        GROVE_AT => run(world, i, STUMP.from + 2.0, if part == .First { 0.7 } else { -0.7 })
+        STUMP_AT => boards(world, i, part, FERRY)
+        GLADE_AT => boards(world, i, part, SNAIL)
+        NEST_AT => at_thread(world, i, part, 0)
+        POST_AT => at_thread(world, i, part, 1)
+        HOME_AT => run(world, i, DOOR.x - 0.8, if part == .First { DOOR.z + 1.2 } else { DOOR.z + 2.4 })
+        _ => departs(world, i, part, mine)
     }
+}
+
+/// The lane on this place, if its goods still have to go.
+priv fn lane_of(world: sky_post.world.World, place: u64) -> Option<u64> {
+    for lane in LANES { if lane.0 == place && !world.forest.is_home(lane.1) { return .Some(lane.1) } }
+    .None
 }
 
 /// Whoever dangles climbs, and whoever stands above them pulls.
@@ -184,10 +221,15 @@ priv fn holds_on(world: sky_post.world.World, i: u64) -> Option<engine.input.Int
     .None
 }
 
-/// Whether a place is a web, and whether somebody hangs in it.
-pub fn is_hung(place: u64) -> bool { place == HUNG_AT[0] || place == HUNG_AT[1] }
+/// The web of a place, if it is one, and whether somebody hangs in it.
+priv fn web_of(place: u64) -> Option<u64> {
+    for n in 0..HUNG_AT.len() { if HUNG_AT[n] == place { return .Some(n) } }
+    .None
+}
 
-priv fn is_taken(world: sky_post.world.World, place: u64) -> bool { world.forest.catches[if place == HUNG_AT[0] { 0u64 } else { 1u64 }].is_free() == false }
+pub fn is_hung(place: u64) -> bool { web_of(place).is_some() }
+
+priv fn is_taken(world: sky_post.world.World, place: u64) -> bool { if web_of(place) is .Some(n) { !world.forest.catches[n].is_free() } else { false } }
 
 /// Already across: whatever the other one needs from there.
 priv fn awaited(world: sky_post.world.World, i: u64, mine: u64) -> engine.input.Intent {
@@ -204,8 +246,12 @@ priv fn awaited(world: sky_post.world.World, i: u64, mine: u64) -> engine.input.
 /// Where someone waits who is ahead, without pulling.
 priv fn waits(world: sky_post.world.World, i: u64, mine: u64) -> engine.input.Intent {
     let place = PLACES[mine]
-    if mine == YARD_AT { return RESTING }
     if is_hung(mine) { return HOLDING }
+    match SECONDS[mine - 1] {
+        .Walk => { return if world.crew.bodies[i].center.x < place.from + 3.0 { run(world, i, place.from + 3.4, world.crew.bodies[i].center.z) } else { RESTING } }
+        .Thread => { return holds_thread(world, i, 0, true) }
+        _ => ()
+    }
     let you = world.crew.bodies[1 - i]
     // Whoever hops for the rope down there gets pulled up.
     let is_below = feet(you).y < place.top - 1.2 && you.center.x > place.from - 3.0
@@ -220,7 +266,8 @@ priv fn aimed(world: sky_post.world.World, ahead: u64, place: u64) -> f32 { (wor
 /// Left behind: the way of the second.
 priv fn follows(world: sky_post.world.World, i: u64, mine: u64) -> engine.input.Intent {
     match way_of_second(world, mine) {
-        .Walk => run(world, i, YARD.from + 6.0, if world.crew.bodies[i].center.z > 0.0 { 1.0 } else { -1.0 })
+        .Walk => run(world, i, PLACES[mine + 1].from + if mine == EDGE_AT { 6.0 } else { 2.0 }, if world.crew.bodies[i].center.z > 0.0 { 1.0 } else { -1.0 })
+        .Thread => over_thread(world, i, 0)
         .Haul => hauled(world, i, mine)
         .Fern => over_fern(world, i)
         .Burst => blown_up(world, i)
@@ -333,20 +380,193 @@ priv fn on_log(world: sky_post.world.World, i: u64, part: Part) -> engine.input.
     if is_coming { PULLING } else { HOLDING }
 }
 
-priv fn at_track(world: sky_post.world.World, i: u64, part: Part) -> engine.input.Intent {
-    let side: f32 = if part == .First { 1.0 } else { -1.0 }
+/// How far the throw of this lane should go from here, for somebody who has learnt from the last one.
+priv fn range_wanted(world: sky_post.world.World, t: u64, x: f32) -> f32 {
+    let parcel = world.forest.parcels[t]
+    let learnt: f32 = if parcel.returns == 0 { 0.0 } else if parcel.fell_short { -1.5 } else { 3.0 }
+    range_to(TRACKS[t].leaves(x), aimed_at(world, t).0) - learnt
+}
+
+priv fn at_track(world: sky_post.world.World, i: u64, part: Part, t: u64) -> engine.input.Intent {
+    let track = TRACKS[t]
     let me = world.crew.bodies[i]
+    // Each to the side they are already nearer to, so they never walk into each other.
+    let apart = me.center.z - world.crew.bodies[1 - i].center.z
+    let side: f32 = if apart > 0.2 { 1.0 } else if apart < -0.2 { -1.0 } else if part == .First { 1.0 } else { -1.0 }
     let is_beside = me.center.z * side > TRACK_WIDE + 0.4
-    if !is_beside && me.center.x < LEAF_END { return run(world, i, me.center.x, side * TRACK_Z) }
-    let intent = planted_at(world, i, TRACK_X, side * TRACK_Z)
+    if !is_beside && me.center.x < track.leaf_end() { return run(world, i, me.center.x, side * TRACK_Z) }
+    let intent = planted_at(world, i, track.stand(), side * TRACK_Z)
     if !intent.brace_held || !both_planted(world) { return intent }
-    let is_coming = world.forest.parcel.carriage is .Rolling(_) | .Waiting
+    let is_coming = world.forest.parcels[t].carriage is .Rolling(_) | .Waiting
     // One pulls and one holds: two are too quick to hit it.
     if !is_coming || part == .Second { return HOLDING }
-    // Having thrown it too far, they stop pulling a little sooner.
-    let learnt: f32 = if world.forest.parcel.returns > 0 && !world.forest.parcel.fell_short { 3.6 } else { 0.6 }
-    let reaches = parcel_landing(world) is .Some(place) && place.x > middle(PORCH) - learnt
-    if reaches { HOLDING } else { PULLING }
+    if track.range(world.forest.sling.load) >= range_wanted(world, t, me.center.x) { HOLDING } else { PULLING }
+}
+
+// On somebody's back.
+
+/// Where each stands on it, from its middle.
+priv fn seat_on(part: Part) -> math.Vec2 { if part == .First { math.Vec2.new(0.9, 0.6) } else { math.Vec2.new(-0.9, -0.6) } }
+
+priv fn boards(world: sky_post.world.World, i: u64, part: Part, r: u64) -> engine.input.Intent {
+    let riding = world.forest.rides[r]
+    let ride = RIDES[r]
+    let off = seat_on(part)
+    if !(riding.stage is .Waiting) { return run(world, i, ride.from - ride.half.x - 2.0, off.y) }
+    run(world, i, riding.at + off.x, off.y)
+}
+
+/// While the back moves, or once it has arrived. Nothing when nobody rides.
+priv fn aboard(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
+    let state = world.forest
+    for r in 0..RIDES.len() {
+        if !state.is_above(world, r, i) { continue }
+        match state.rides[r].stage {
+            .Moving(_) => { return .Some(rides_on(world, i, r)) }
+            .There(_) => {
+                let shore = RIDES[r].to + RIDES[r].half.x
+                let ahead = run(world, i, shore + 2.6, if world.crew.bodies[i].center.z > 0.0 { 0.8 } else { -0.8 })
+                let hops = world.crew.bodies[i].center.x > shore - 1.0
+                return .Some(engine.input.Intent { jump_held: hops, ..ahead })
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Keeps to their half of the back, jumps over what is low and plants for what jolts.
+priv fn rides_on(world: sky_post.world.World, i: u64, r: u64) -> engine.input.Intent {
+    let ride = RIDES[r]
+    let at = world.forest.rides[r].at
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let off = seat_on(if me.x >= you.x { .First } else { .Second })
+    let to = math.Vec2.new(at + off.x - me.x, off.y - me.z)
+    let steps = if to.length() < 0.35 { math.Vec2.ZERO } else { to.scale((to.length() * 1.2).min(1.0) / to.length()) }
+    for n in 0..ride.count {
+        let hazard = ride.hazards[n]
+        match hazard.1 {
+            .Low => {
+                let seconds = (hazard.0 - me.x) / ride.speed
+                if seconds > 0.02 && seconds < 0.46 { return engine.input.Intent { run: steps, jump_held: true } }
+            }
+            .Jolt => {
+                let seconds = (hazard.0 - at) / ride.speed
+                if seconds > -0.12 && seconds < 0.95 { return HOLDING }
+            }
+        }
+    }
+    engine.input.Intent { run: steps }
+}
+
+// On the threads.
+
+/// Planted at a post, and pulls whenever it slackens.
+priv fn holds_thread(world: sky_post.world.World, i: u64, n: u64, is_beyond: bool) -> engine.input.Intent {
+    let thread = THREADS[n]
+    let intent = planted_at(world, i, if is_beyond { thread.to + POST_OFF } else { thread.from - POST_OFF }, 0.95)
+    if intent.brace_held && world.crew.carriers[i].bracing && world.forest.threads[n].pull < 0.85 { PULLING } else { intent }
+}
+
+priv fn over_thread(world: sky_post.world.World, i: u64, n: u64) -> engine.input.Intent {
+    let thread = THREADS[n]
+    let tight = world.forest.threads[n]
+    let me = world.crew.bodies[i]
+    if thread.bears(me) {
+        let is_aimed_at = tight.until_knock() < AIMS || tight.knocked < 0.12
+        return if is_aimed_at { HOLDING } else { paces(world, i, thread.to + 2.4, 0.0) }
+    }
+    let is_ready = tight.is_up && tight.pull > 0.7
+    // Squarely onto it.
+    let is_square = me.center.z.abs() < 0.3
+    if is_ready && is_square { return paces(world, i, thread.from + 2.0, 0.0) }
+    run(world, i, thread.from - 1.1, if is_ready { 0.0 } else { -0.8 })
+}
+
+/// One of them is out on a thread: they go on, or hold it, until it is behind them.
+priv fn threading(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[i]
+    for n in 0..THREADS.len() {
+        let thread = THREADS[n]
+        if thread.bears(me) { return .Some(over_thread(world, i, n)) }
+        if !thread.bears(world.crew.bodies[1 - i]) { continue }
+        let is_beyond = me.center.x > thread.to
+        let end = if is_beyond { thread.to } else { thread.from }
+        if me.grounded && (me.center.x - end).abs() < 5.0 { return .Some(holds_thread(world, i, n, is_beyond)) }
+    }
+    .None
+}
+
+priv fn at_thread(world: sky_post.world.World, i: u64, part: Part, n: u64) -> engine.input.Intent { if part == .First { over_thread(world, i, n) } else { holds_thread(world, i, n, false) } }
+
+// Under the owl.
+
+const NICHE_X: f32 = 458.9
+const NICHE_Z: f32 = 3.1
+
+/// The way from the landing to the niches is only free behind its back.
+priv fn is_bough_free(world: sky_post.world.World, x: f32) -> bool {
+    let owl = world.forest.owl
+    match owl.wing { .Sweeping => owl.heading < 0.0 && owl.at.x < x + 1.5, .Perched(left) => owl.heading > 0.0 && left > 1.0, _ => true }
+}
+
+priv fn to_niche(world: sky_post.world.World, i: u64, side: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let is_in_it = me.center.z * side > BOUGH.wide + 0.1
+    if is_in_it { return planted_at(world, i, NICHE_X, NICHE_Z * side) }
+    if me.center.x < BOUGH.from + 1.0 && !is_bough_free(world, me.center.x) { return run(world, i, BOUGH.from - 1.4, side * 0.9) }
+    if me.center.x < NICHES[0].from + 0.7 { return run(world, i, NICHE_X, side) }
+    run(world, i, NICHE_X, NICHE_Z * side)
+}
+
+priv fn on_bough(world: sky_post.world.World, i: u64, part: Part) -> engine.input.Intent {
+    if world.forest.rides[FLIGHT_HOME].stage is .Waiting { return mounts(world, i, part) }
+    let intent = to_niche(world, i, if part == .First { 1.0 } else { -1.0 })
+    if !intent.brace_held || !both_planted(world) { return intent }
+    let owl = world.forest.owl
+    // On its way to the left it may pass over a slack rope.
+    let is_coming = owl.heading > 0.0 && owl.at.x < NICHE_X && owl.wing is .Sweeping | .Perched(_)
+    // A half-tight rope is worse than none.
+    let is_too_late = world.forest.sling.load < 0.2 && owl.wing == .Sweeping && owl.at.x > OWL_LEFT + 3.0
+    if is_coming && !is_too_late { PULLING } else { HOLDING }
+}
+
+/// Its back as a place to land on.
+priv fn owl_back() -> Perch {
+    let ride = RIDES[FLIGHT_HOME]
+    Perch { from: ride.from - ride.half.x, to: ride.from + ride.half.x, top: ride.start, wide: ride.half.y }
+}
+
+const MOUNT_BEHIND: f32 = 476.4
+const MOUNT_FRONT: f32 = 479.6
+
+/// One flies up onto its back, and pulls the other one up.
+priv fn mounts(world: sky_post.world.World, i: u64, part: Part) -> engine.input.Intent {
+    let state = world.forest
+    let back = owl_back()
+    let am_up = state.is_above(world, FLIGHT_HOME, i)
+    let are_up = state.is_above(world, FLIGHT_HOME, 1 - i)
+    if am_up && are_up { return rides_on(world, i, FLIGHT_HOME) }
+    if am_up { return pulls_up(world, i) }
+    if are_up { return climbs_up(world, i) }
+    let intent = planted_at(world, i, if part == .First { MOUNT_BEHIND } else { MOUNT_FRONT }, 0.0)
+    if !intent.brace_held || !both_planted(world) { return intent }
+    if part == .Second { loaded_for(world, 1 - i, middle(back), back) } else { sling_to(world, i, middle(back), back) }
+}
+
+priv fn pulls_up(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let intent = planted_at(world, i, owl_back().from + 0.8, 0.0)
+    if intent.brace_held && world.crew.carriers[i].bracing { PULLING } else { intent }
+}
+
+priv fn climbs_up(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if me.grounded && me.center.x < owl_back().from - 1.2 { return run(world, i, owl_back().from - 0.7, 0.0) }
+    let run = math.Vec2.new(you.center.x - me.center.x, you.center.z - me.center.z).normalize_or_zero()
+    let hops = me.grounded && (world.seconds * 2.5).fract() < 0.5
+    engine.input.Intent { run, reel_held: !me.grounded && world.crew.carriers[1 - i].bracing, jump_held: hops }
 }
 
 pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
@@ -370,27 +590,36 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
         let is_held = world.crew.carriers[person].bracing && you.center.x > DITCH.to
         return .Some(if is_held { engine.input.Intent { reel_held: true, ..run(world, seat, DITCH.to + 1.0, you.center.z) } } else { able(world, seat, .Second) })
     }
+    if aboard(world, seat) is .Some(intent) { return .Some(intent) }
+    if threading(world, seat) is .Some(intent) { return .Some(intent) }
     let mine = place_of(me)
     let yours = place_of(you)
     let is_planted = world.crew.carriers[person].bracing
     let is_at_shelves = mine == EDGE_AT && yours == EDGE_AT && world.forest.opened < 0.0 && you.center.x > LOG.from + 1.0
     if is_at_shelves { return .Some(to_shelf(world, seat, if you.center.z >= 0.0 { -1.0 } else { 1.0 })) }
-    if mine < yours { return .Some(trails(world, seat, mine)) }
+    if mine >= LEDGE_AT && yours >= LEDGE_AT && mine < HOME_AT { return bough_with(world, seat) }
+    if mine == NEST_AT && yours == NEST_AT { return thread_with(world, seat, 0) }
+    if mine == POST_AT && yours == POST_AT { return thread_with(world, seat, 1) }
+    let is_boarding = world.forest.is_boarded(world, FERRY, person) || world.forest.is_boarded(world, SNAIL, person)
+    if is_boarding { return .Some(boards(world, seat, if you.center.x > world.forest.rides[if mine == STUMP_AT { FERRY } else { SNAIL }].at { .Second } else { .First }, if mine == STUMP_AT { FERRY } else { SNAIL })) }
+    if mine < yours { return if way_of_second(world, mine) == .Walk && mine != EDGE_AT { .None } else { .Some(trails(world, seat, mine)) } }
     // Tossed about over an edge, on they go: there is no way back.
     let is_on_brink = !me.grounded && mine > 0 && me.center.x < PLACES[mine].from + 2.6
     if is_on_brink { return .Some(run(world, seat, PLACES[mine].from + 3.6, PLACES[mine].z)) }
-    if mine > yours { return if mine == YARD_AT && yours == EDGE_AT { .None } else { .Some(waits(world, seat, mine)) } }
+    if mine > yours { return if way_of_second(world, yours) == .Walk { .None } else { .Some(waits(world, seat, mine)) } }
     if is_hung(mine) { return .Some(departs(world, seat, .Second, mine)) }
     if !is_planted { return .None }
-    let is_beside_track = mine == YARD_AT && !world.forest.has_parcel() && you.center.x > TRACK_FROM && you.center.z.abs() > TRACK_WIDE
-    if is_beside_track {
+    if lane_of(world, mine) is .Some(t) {
+        let track = TRACKS[t]
+        let is_beside_track = you.center.x > track.from() && you.center.x < track.to && you.center.z.abs() > TRACK_WIDE
+        if !is_beside_track { return .None }
         let side: f32 = if you.center.z > 0.0 { -1.0 } else { 1.0 }
         let is_over = me.center.z * side > TRACK_WIDE
-        // Not through the button.
-        let is_blocked = !is_over && world.forest.parcel.carriage is .Rolling(_)
+        // Not through whatever rolls there.
+        let is_blocked = !is_over && world.forest.parcels[t].carriage is .Rolling(_)
         return .Some(if is_blocked { RESTING } else { planted_at(world, seat, you.center.x, -you.center.z) })
     }
-    if mine == GROVE_AT || mine == EDGE_AT { return .None }
+    if !is_slung_from(mine) { return .None }
     let place = PLACES[mine]
     if you.center.x < place.to - 3.0 { return .Some(planted_at(world, seat, place.to - BRINK, you.center.z)) }
     // Near enough to clear the gap, and not too near to be thrown over them.
@@ -399,6 +628,46 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     let slope = (next.z - you.center.z) / (aim_on(next) - you.center.x)
     let spot = math.Vec2.new(x, (you.center.z - slope * (you.center.x - x)).clamp(place.z - place.wide + 0.7, place.z + place.wide - 0.7))
     let intent = planted_at(world, seat, spot.x, spot.y)
+    .Some(if intent.brace_held && is_cued(world, seat) { RESTING } else { intent })
+}
+
+/// Whether the way on from this place is a throw.
+priv fn is_slung_from(place: u64) -> bool {
+    match place { EDGE_AT | GROVE_AT | STUMP_AT | NEST_AT | POST_AT | GLADE_AT | LEDGE_AT | BOUGH_AT | ROOST_AT | HOME_AT => false, _ => true }
+}
+
+/// Whoever of the two is the person decides who walks: at the post, planted, they hold it. Out on the
+/// thread, the companion does.
+priv fn thread_with(world: sky_post.world.World, seat: u64, n: u64) -> Option<engine.input.Intent> {
+    let person = 1 - seat
+    let thread = THREADS[n]
+    let you = world.crew.bodies[person]
+    if thread.held_by(world, person) { return .Some(over_thread(world, seat, n)) }
+    if thread.bears(world.crew.bodies[seat]) { return .Some(over_thread(world, seat, n)) }
+    let wants_over = you.center.x > thread.from - 3.4 && you.center.z < 0.2 || thread.bears(you)
+    if wants_over { .Some(holds_thread(world, seat, n, false)) } else { .None }
+}
+
+/// The companion under the owl: into the other niche, and onto its back after or before them.
+priv fn bough_with(world: sky_post.world.World, seat: u64) -> Option<engine.input.Intent> {
+    let person = 1 - seat
+    let state = world.forest
+    let you = world.crew.bodies[person]
+    if !(state.rides[FLIGHT_HOME].stage is .Waiting) {
+        if you.center.x < BOUGH.from + 0.5 { return .None }
+        return .Some(to_niche(world, seat, if you.center.z >= 0.0 { -1.0 } else { 1.0 }))
+    }
+    let am_up = state.is_above(world, FLIGHT_HOME, seat)
+    let are_up = state.is_above(world, FLIGHT_HOME, person)
+    if am_up && are_up { return .Some(rides_on(world, seat, FLIGHT_HOME)) }
+    if am_up { return .Some(pulls_up(world, seat)) }
+    if are_up { return .Some(climbs_up(world, seat)) }
+    let is_close = world.crew.carriers[person].bracing && you.center.x > MOUNT_BEHIND - 4.0 && you.center.x < owl_back().from
+    if !is_close { return .None }
+    // The person is in front: the companion flies. Behind: it is in front, and they do.
+    let is_person_behind = you.center.x < MOUNT_FRONT - CLOSEST + 0.5
+    if is_person_behind { return .Some(planted_at(world, seat, (you.center.x + 3.2).min(owl_back().from - 0.9), you.center.z)) }
+    let intent = planted_at(world, seat, you.center.x - 3.2, you.center.z)
     .Some(if intent.brace_held && is_cued(world, seat) { RESTING } else { intent })
 }
 
@@ -422,5 +691,5 @@ priv fn is_cued(world: sky_post.world.World, seat: u64) -> bool {
     let sling = world.forest.sling
     if !sling.is_ready() || sling.rested < CUE { return false }
     let me = world.crew.bodies[seat].center
-    landing_or_web(world, seat) is .Some(place) && place.x > PLACES[place_of(world.crew.bodies[seat])].to && place.x > me.x
+    landing_or_web(world, seat) is .Some(place) && (place.x > PLACES[place_of(world.crew.bodies[seat])].to || place.y > feet(world.crew.bodies[seat]).y + 1.5) && place.x > me.x
 }
