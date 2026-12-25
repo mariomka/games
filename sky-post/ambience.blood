@@ -1,0 +1,148 @@
+/// Wind comes from both sides. Water, sails and calls belong to places in the view.
+namespace sky_post.sounds
+
+struct Ambience {
+    wind: [u64; 2]
+    water: [u64; 2]
+    falls: Vec<math.Vec3>
+    sail: u64
+    passes: Vec<u64>
+    birds: Vec<u64>
+    quiet: f32 = 3.0
+    calls: u64 = 0
+}
+
+/// Two independent moving bands per ear. Leave out subsonic rumble, roll off the hiss
+/// and overlap the two ends of the recording with equal power.
+priv fn wash(seconds: f32, source: u32, water: bool) -> Vec<f32> {
+    let count = (seconds * engine.sound.RATE).to_u64()
+    let samples = Vec.filled<f32>(count, 0.0)
+    let blend: u64 = 22050
+    let high: f32 = if water { 0.30 } else { 0.042 }
+    let low: f32 = if water { 0.018 } else { 0.006 }
+    let volume: f32 = if water { 1.0 } else { 2.9 }
+    let seed = source
+    let body: f32 = 0.0
+    let bottom: f32 = 0.0
+    let air: f32 = 0.0
+    let soft: f32 = 0.0
+    for i in 0..(count + blend) {
+        let t = i.to_f32() / engine.sound.RATE
+        let noise = engine.sound.noise(mut seed)
+        let swell = 0.75 + 0.14 * (1.43 * t).sin() + 0.095 * (3.17 * t).sin()
+        bottom = bottom.lerp(noise, low)
+        body = body.lerp(noise, high * swell)
+        air = air.lerp(noise, high * 2.5)
+        soft = soft.lerp(body - bottom, high)
+        let sample = (soft + (air - body) * 0.14) * swell * volume
+        let position = i % count
+        let fade = (position.to_f32() / blend.to_f32()).min(1.0)
+        let gain = if i < count { fade.sqrt() } else { (1.0 - fade).sqrt() }
+        samples[position] += sample * gain
+    }
+    samples
+}
+
+pub fn Ambience.new(mut mixer: engine.mixer.Mixer) -> Ambience {
+    let birds: Vec<u64> = []
+    for i in 0..5u64 { birds.push(mixer.add(sky_post.foley.bird(i))) }
+    let falls: Vec<math.Vec3> = []
+    for island in sky_post.scenery.islands() {
+        if island.fall is .Some(brim) { falls.push(brim) }
+    }
+    Ambience {
+        birds, falls,
+        wind: [mixer.add(wash(8.81, 0x891E_4188, false)), mixer.add(wash(10.47, 0x82A2_3685, false))],
+        water: [mixer.add(wash(6.13, 0x9186_BB54, true)), mixer.add(wash(7.97, 0x79B9_301D, true))],
+        sail: mixer.add(sky_post.foley.make(.Sail)), passes: Vec.filled<u64>(sky_post.picture.MILLS.len(), 0),
+    }
+}
+
+@derive(Copy)
+struct Water { gain: f32, position: f32 }
+
+/// Sum nearby cascades, then pan towards their weighted centre so two neighbouring falls
+/// can trade sides without a leap as the camera travels past.
+pub fn Ambience.cascades(air: Ambience, session: sky_post.session.Session) -> Water {
+    let weight: f32 = 0.0
+    let side: f32 = 0.0
+    for at in air.falls {
+        let reach = (1.0 - session.shot.target.distance(at) / 34.0).max(0.0)
+        let near = reach * reach
+        weight += near
+        side += near * pan(session, at)
+    }
+    Water { gain: 0.23 * (1.0 - (-weight * 2.0).exp()), position: side / weight.max(0.001) * 0.68 }
+}
+
+pub fn gust(world: sky_post.world.World) -> f32 {
+    let exposed = false
+    for body in world.crew.bodies {
+        if sky_post.world.gust_at(body.center.x) is .Some(zone) {
+            exposed = exposed || !world.is_sheltered(body.center, zone.push)
+        }
+    }
+    if exposed { world.gust_warning() * 0.32 + world.gust_strength() * 0.68 } else { 0.0 }
+}
+
+/// A canvas pass for each quarter-turn of the four-bladed mills drawn in picture.blood.
+priv fn Ambience.mills(mut air: Ambience, mut mixer: engine.mixer.Mixer, session: sky_post.session.Session, wind: f32) {
+    for n in 0..sky_post.picture.MILLS.len() {
+        let at = sky_post.picture.MILLS[n]
+        let turn = (session.clock_seconds * 1.7 + n.to_f32()) * 0.44 - 0.57
+        let passage = (turn / std.f32.HALF_PI + 4.0).to_u64()
+        let crossed = air.passes[n] > 0 && passage > air.passes[n]
+        air.passes[n] = passage
+        let near = (1.0 - session.shot.target.distance(at) / 30.0).max(0.0)
+        if !crossed || near == 0.0 || session.menu.is_open() { continue }
+        let touch = engine.shape.chance(n * 7 + passage)
+        mixer.play(air.sail, engine.mixer.Play {
+            bus: .Ambience, gain: near * (0.50 + wind * 0.26), pan: pan(session, at), rate: 0.91 + touch * 0.18,
+        })
+    }
+}
+
+priv fn Sounds.call(mut sounds: Sounds, area: sky_post.music.Area) {
+    sounds.air.calls += 1
+    let n = sounds.air.calls
+    let luck = engine.shape.chance(n * 7)
+    sounds.air.quiet = 5.2 + luck * 7.2
+    let position = engine.shape.chance(n * 11) * 1.65 - 0.825
+    if area == .Hollow {
+        let keys: [u32; 4] = [74, 81, 78, 71]
+        sounds.band.note(mut sounds.mixer, .Bell, keys[n % 4], engine.mixer.Play { bus: .Ambience, gain: 0.069, pan: position })
+        return
+    }
+    let quiet = area is .Falls | .Sunset
+    if quiet { sounds.air.quiet *= 1.5 }
+    let rate = if quiet { 0.73 } else { 0.85 + engine.shape.chance(n * 29) * 0.24 }
+    let gain = 0.05 + engine.shape.chance(n) * 0.043
+    let voices = sounds.air.birds
+    sounds.mixer.play(voices[n % voices.len()], engine.mixer.Play { bus: .Ambience, gain, pan: position, rate })
+    if luck > 0.66 {
+        sounds.mixer.play(voices[(n + 2) % voices.len()], engine.mixer.Play {
+            bus: .Ambience, gain: gain * 0.56, pan: -position, rate: rate * 0.91, delay: 0.8 + luck * 0.6,
+        })
+    }
+}
+
+pub fn Sounds.ambience(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    let area = sounds.score.wanted.area
+    let wind = gust(session.world)
+    let base: f32 = match area { .Hollow => 0.052, .Wind => 0.19, .Sunset => 0.10, _ => 0.125 }
+    let water = sounds.air.cascades(session)
+    for ear in 0..2u64 {
+        let side: f32 = if ear == 0 { -1.0 } else { 1.0 }
+        sounds.mixer.loop_sound(sounds.air.wind[ear], engine.mixer.Play {
+            bus: .Ambience, gain: base + wind * 0.29, pan: 0.75 * side, rate: 0.91 + wind * 0.26,
+        })
+        sounds.mixer.loop_sound(sounds.air.water[ear], engine.mixer.Play {
+            bus: .Ambience, gain: water.gain, pan: water.position + side * 0.34,
+        })
+    }
+    sounds.air.mills(mut sounds.mixer, session, wind)
+    let paused = session.menu.is_open() && session.stage == .Playing
+    if paused || session.world.delivered { return }
+    sounds.air.quiet -= dt
+    if sounds.air.quiet <= 0.0 { sounds.call(area) }
+}
