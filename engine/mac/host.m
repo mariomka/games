@@ -30,9 +30,9 @@ static NSWindow *window;
 static CAMetalLayer *layer;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
-static id<MTLRenderPipelineState> scenePipeline, shadePipeline, holesPipeline, holesShadePipeline, skyPipeline,
-    contactPipeline, brightPipeline, shrinkPipeline, growPipeline, finishPipeline;
-static id<MTLDepthStencilState> depthState, skyDepthState;
+static id<MTLRenderPipelineState> scenePipeline, shadePipeline, holesPipeline, holesShadePipeline, ghostPipeline,
+    skyPipeline, contactPipeline, brightPipeline, shrinkPipeline, growPipeline, finishPipeline;
+static id<MTLDepthStencilState> depthState, behindDepthState, skyDepthState;
 static id<MTLTexture> colorTarget, shapeTarget, depthTarget, sceneColor, shadeMap, contactTarget, overlay;
 static id<MTLTexture> glows[GLOWS];
 static NSMutableArray<id<MTLBuffer>> *batches;
@@ -95,7 +95,7 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 
 static WindowEvents *windowEvents;
 
-typedef enum { INTO_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
+typedef enum { INTO_SCENE, OVER_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
 
 // Set while the pipelines for pictures with holes are made.
 static BOOL hasHoles;
@@ -111,12 +111,14 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString 
         if (!wanted.fragmentFunction) return nil;
     }
     MTLRenderPipelineColorAttachmentDescriptor *color = wanted.colorAttachments[0];
-    if (purpose == INTO_SCENE) {
+    BOOL isScene = purpose == INTO_SCENE || purpose == OVER_SCENE;
+    if (isScene) {
         color.pixelFormat = MTLPixelFormatRGBA16Float;
         wanted.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
         wanted.rasterSampleCount = SAMPLES;
+        if (purpose == OVER_SCENE) wanted.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     }
-    if (purpose == INTO_SCENE || purpose == INTO_SHADE) wanted.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (isScene || purpose == INTO_SHADE) wanted.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     if (purpose == INTO_GLOW || purpose == ONTO_GLOW) color.pixelFormat = MTLPixelFormatRG11B10Float;
     if (purpose == ONTO_GLOW) {
         color.blendingEnabled = YES;
@@ -139,6 +141,8 @@ static BOOL makePipelines(id<MTLLibrary> library, NSError **error) {
     holesShadePipeline = makePipeline(library, @"shade_cut_vertex", @"shade_cut_fragment", INTO_SHADE, error);
     hasHoles = NO;
     if (!holesPipeline || !holesShadePipeline) return NO;
+    ghostPipeline = makePipeline(library, @"ghost_vertex", @"ghost_fragment", OVER_SCENE, error);
+    if (!ghostPipeline) return NO;
     skyPipeline = makePipeline(library, screen, @"sky_fragment", INTO_SCENE, error);
     if (!skyPipeline) return NO;
     contactPipeline = makePipeline(library, screen, @"contact_fragment", INTO_CONTACT, error);
@@ -197,6 +201,10 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         depth.depthCompareFunction = MTLCompareFunctionLess;
         depth.depthWriteEnabled = YES;
         depthState = [device newDepthStencilStateWithDescriptor:depth];
+        depth.depthCompareFunction = MTLCompareFunctionGreater;
+        depth.depthWriteEnabled = NO;
+        behindDepthState = [device newDepthStencilStateWithDescriptor:depth];
+        depth.depthWriteEnabled = YES;
         depth.depthCompareFunction = MTLCompareFunctionLessEqual;
         depth.depthWriteEnabled = NO;
         skyDepthState = [device newDepthStencilStateWithDescriptor:depth];
@@ -389,10 +397,27 @@ static id<MTLBuffer> instancesForFrame(const Instance *instances, size_t count) 
     return instanceRing[ringIndex];
 }
 
+typedef enum { SHADES, HOLED_SHADES, SOLIDS, GHOSTS, HOLED } Kind;
+
+static BOOL isKind(const Draw *draw, Kind kind) {
+    switch (kind) {
+    case SHADES:
+        return draw->shades && !draw->holes;
+    case HOLED_SHADES:
+        return draw->shades && draw->holes;
+    case SOLIDS:
+        return !draw->holes && !draw->ghosts;
+    case GHOSTS:
+        return draw->ghosts != 0;
+    case HOLED:
+        return draw->holes != 0;
+    }
+}
+
 static void encodeDraws(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> instances, const Draw *draws, size_t count,
-                        BOOL isShade, BOOL holes) {
+                        Kind kind) {
     for (size_t d = 0; d < count; d++) {
-        if ((isShade && !draws[d].shades) || (draws[d].holes != 0) != holes) continue;
+        if (!isKind(&draws[d], kind)) continue;
         id<MTLBuffer> indices = indexBuffers[draws[d].mesh - 1];
         id<MTLBuffer> batch = draws[d].batch ? batches[draws[d].batch - 1] : instances;
         [encoder setVertexBuffer:vertexBuffers[draws[d].mesh - 1] offset:0 atIndex:0];
@@ -424,10 +449,10 @@ static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     [encoder setDepthBias:1 slopeScale:2 clamp:0.01f];
     [encoder setDepthClipMode:MTLDepthClipModeClamp];
     [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
-    encodeDraws(encoder, instances, draws, count, YES, NO);
+    encodeDraws(encoder, instances, draws, count, SHADES);
     [encoder setRenderPipelineState:holesShadePipeline];
     givePaints(encoder);
-    encodeDraws(encoder, instances, draws, count, YES, YES);
+    encodeDraws(encoder, instances, draws, count, HOLED_SHADES);
     [encoder endEncoding];
 }
 
@@ -454,9 +479,16 @@ static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
     givePaints(encoder);
     [encoder setFragmentTexture:shadeMap atIndex:PAINTS];
-    encodeDraws(encoder, instances, draws, count, NO, NO);
+    encodeDraws(encoder, instances, draws, count, SOLIDS);
+    // Before the carriers themselves, which then cover every stripe that a wall does not.
+    [encoder setRenderPipelineState:ghostPipeline];
+    [encoder setDepthStencilState:behindDepthState];
+    encodeDraws(encoder, instances, draws, count, GHOSTS);
+    [encoder setRenderPipelineState:scenePipeline];
+    [encoder setDepthStencilState:depthState];
+    encodeDraws(encoder, instances, draws, count, GHOSTS);
     [encoder setRenderPipelineState:holesPipeline];
-    encodeDraws(encoder, instances, draws, count, NO, YES);
+    encodeDraws(encoder, instances, draws, count, HOLED);
     [encoder setRenderPipelineState:skyPipeline];
     [encoder setDepthStencilState:skyDepthState];
     [encoder setCullMode:MTLCullModeNone];
