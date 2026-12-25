@@ -1,0 +1,89 @@
+/// The giant squid of the last climb. It comes up behind them ledge by ledge, and puts an arm over some
+/// of the ledges ahead. Boots that fall hard on an arm send it back down. All it wants is a signature.
+namespace sky_post.sea.squid
+
+/// The ledges with an arm across.
+pub const ARMS: [u64; 3] = [35, 38, 40]
+/// It wakes when somebody heavy stands here.
+const WAKES: u64 = 33
+/// How far behind it starts, and how fast it climbs, in ledges.
+const BEHIND: f32 = 1.6
+const CLIMB: f32 = 0.125
+/// It does not stay further behind than this, so its eyes are always in the picture.
+const LEASH: f32 = 1.6
+/// How fast it swims when it has dropped further back, in ledges.
+const CATCHES_UP: f32 = 0.9
+/// How far one blow sends it back, and for how long it thinks about it.
+const FLINCH: f32 = 1.0
+const FLINCH_SECONDS: f32 = 2.2
+/// Every time it catches them it takes the next climb more calmly.
+const PATIENCE: f32 = 0.40
+
+pub struct State {
+    /// The ledge it has got to.
+    pub at: f32 = 0.0
+    pub is_awake: bool = false
+    pub flinch: f32 = 0.0
+    pub is_gone: [bool; 3] = [false; 3]
+    pub caught: u64 = 0
+    pub since_blow: f32 = 100.0
+}
+
+@derive(Copy, Eq)
+pub enum News { None, Woke, Hurt(u64), Swiped, Caught }
+
+pub fn arm_on(n: u64) -> Option<u64> {
+    for a in 0..ARMS.len() { if ARMS[a] == n { return .Some(a) } }
+    .None
+}
+
+/// Whether an arm still lies on a ledge.
+pub fn State.guards(state: State, n: u64) -> bool { if arm_on(n) is .Some(a) { state.is_awake && !state.is_gone[a] } else { false } }
+
+/// One step. `on` is the ledge the boots stand on, and `has_landed` and `has_slammed` how they got there.
+pub fn State.step(mut state: State, on: Option<u64>, has_landed: bool, has_slammed: bool, dt: f32) -> News {
+    state.since_blow += dt
+    if !state.is_awake {
+        let .Some(n) = on else { return .None }
+        if n < WAKES || n >= sky_post.sea.reef.COUNTER { return .None }
+        state.is_awake = true
+        state.at = n.to_f32() - BEHIND
+        return .Woke
+    }
+    state.flinch = (state.flinch - dt).max(0.0)
+    let is_calm = state.flinch > 0.0
+    if !is_calm { state.at += CLIMB / (1.0 + PATIENCE * state.caught.to_f32()) * dt }
+    let .Some(n) = on else { return .None }
+    let is_far_behind = !is_calm && state.at < n.to_f32() - LEASH
+    if is_far_behind { state.at = (state.at + CATCHES_UP * dt).min(n.to_f32() - LEASH) }
+    if n >= sky_post.sea.reef.COUNTER { return .None }
+    if state.at > n.to_f32() - 0.3 {
+        state.caught += 1
+        return .Caught
+    }
+    let is_on_arm = state.guards(n)
+    if is_on_arm && has_slammed {
+        state.is_gone[arm_on(n) ?? 0] = true
+        state.at -= FLINCH
+        state.flinch = FLINCH_SECONDS
+        state.since_blow = 0.0
+        return .Hurt(n)
+    }
+    if is_on_arm && has_landed { return .Swiped }
+    .None
+}
+
+/// Back down in the dark, but it remembers how often it caught them.
+pub fn State.rested(state: State) -> State { State { caught: state.caught } }
+
+/// The ledge it is behind, somewhere between two of them.
+pub fn State.place(state: State) -> math.Vec3 { behind(state.at) }
+
+/// What the camera keeps in the picture. It does not follow a squid that has been sent back down.
+pub fn State.sight(state: State, on: u64) -> math.Vec3 { behind(state.at.max(on.to_f32() - LEASH - 0.1)) }
+
+priv fn behind(ledge: f32) -> math.Vec3 {
+    let at = ledge.clamp(sky_post.sea.reef.DEN.to_f32() - 1.0, sky_post.sea.reef.COUNTER.to_f32() - 0.6)
+    let low = at.floor().to_u64()
+    sky_post.sea.reef.PERCHES[low].middle().lerp(sky_post.sea.reef.PERCHES[low + 1].middle(), at - low.to_f32())
+}
