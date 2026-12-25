@@ -3,10 +3,7 @@ namespace sky_post.sounds
 
 /// On ice they take long strides: every other fall of a foot at a run is heard.
 const ICE_STEP: f32 = 0.20
-const SKIDS: u64 = 4
-/// Shoes bite the ice when they turn or brake harder than this, in metres per second squared.
-const HARD_TURN: f32 = 7.0
-const HARD_BRAKE: f32 = 3.5
+const STROKES: u64 = 4
 
 @derive(Copy)
 struct Walker {
@@ -20,17 +17,17 @@ struct Walker {
     speed: f32 = 0.0
     gliding: bool = false
     velocity: math.Vec2 = math.Vec2.ZERO
-    /// How hard they turn and brake, smoothed.
-    turning: f32 = 0.0
-    braking: f32 = 0.0
-    skids: u64 = 0
-    since_skid: f32 = 1.0
+    /// How hard they speed up, smoothed.
+    push: f32 = 0.0
+    strokes: u64 = 0
+    until_stroke: f32 = 0.0
+    luck: u32 = 0x71C3_0A5D
 }
 
 struct Cues {
     shoes: sky_post.foley.Shoes
-    skids: Vec<u64>
-    walkers: [Walker; 2] = [Walker {}; 2]
+    strokes: Vec<u64>
+    walkers: [Walker; 2] = [Walker {}, Walker { luck: 0x2B94_E617 }]
     land: u64
     cloth: u64
     flutter: [u64; 2]
@@ -73,7 +70,7 @@ struct Cues {
 pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
     Cues {
         shoes: sky_post.foley.Shoes.new(mut mixer),
-        skids: [mixer.add(sky_post.foley.skid(n)) for n in 0..SKIDS],
+        strokes: [mixer.add(sky_post.foley.stroke(n)) for n in 0..STROKES],
         land: mixer.add(sky_post.foley.make(.Land)), cloth: mixer.add(sky_post.foley.make(.Cloth)),
         flutter: [mixer.add(sky_post.foley.flutter(false)), mixer.add(sky_post.foley.flutter(true))],
         brace: mixer.add(sky_post.foley.make(.Brace)), stretch: mixer.add(sky_post.foley.make(.Stretch)),
@@ -157,7 +154,8 @@ priv fn Sounds.contact(mut sounds: Sounds, session: sky_post.session.Session, pl
     sounds.cues.walkers[player].quiet = if ground == .Ice { ICE_STEP } else { 0.096 }
 }
 
-/// Ice is silent under whoever glides straight on. Their shoes scrape it when they turn or brake.
+/// Whoever moves over ice is heard as a skater: soft strokes, one foot and then the other, without an
+/// even beat. They follow the speed, and are fainter while the shoes push.
 priv fn Sounds.glide(mut sounds: Sounds, session: sky_post.session.Session, player: u64, playing: bool, dt: f32) {
     let body = session.world.crew.bodies[player]
     let walker = sounds.cues.walkers[player]
@@ -165,28 +163,27 @@ priv fn Sounds.glide(mut sounds: Sounds, session: sky_post.session.Session, play
     let speed = velocity.length()
     let is_carried = session.world.crew.is_guided(player)
     if speed != walker.speed { walker.gliding = is_carried || speed < walker.speed }
-    let ahead = velocity.scale(1.0 / speed.max(0.01))
-    let change = velocity.sub(walker.velocity).scale(1.0 / dt.max(0.001))
-    let settle = 1.0 - (-dt / 0.05).exp()
-    // Clamped, so that hitting a wall or starting again elsewhere is soon forgotten.
-    walker.braking = walker.braking.lerp((-change.x * ahead.x - change.y * ahead.y).clamp(-30.0, 30.0), settle)
-    walker.turning = walker.turning.lerp((change.x * ahead.y - change.y * ahead.x).abs().min(30.0), settle)
-    walker.velocity = velocity
-    walker.speed = speed
-    walker.since_skid += dt
     // Feet that a turn lifts off the ice leave it slowly, so this looks at the floor and not at `grounded`.
     let is_on_ice = playing && session.world.route.map == .Winter && sounds.cues.ground(session.world, body.center) == .Ice
-    let effort = ((walker.turning - HARD_TURN) / 14.0).max((walker.braking - HARD_BRAKE) / 9.0).min(1.0)
-    let pace = (speed / sky_post.tuning.ICE_RUN).min(1.0)
-    let chance = engine.shape.chance(walker.skids * 13 + player)
-    let is_due = walker.since_skid > 0.30 + 0.34 * chance
-    let skids = is_on_ice && effort > 0.0 && pace > 0.2 && is_due
-    if skids {
-        // Never the same one twice in a row.
-        walker.skids += if chance > 0.5 { 2 } else { 1 }
-        walker.since_skid = 0.0
-        let clip = sounds.cues.skids[walker.skids % SKIDS]
-        sounds.effect(clip, 0.10 * (0.40 + 0.60 * effort) * pace, pan(session, body.center), 0.84 + 0.16 * pace + 0.16 * chance)
+    let is_moving = is_on_ice && speed > 0.8
+    let change = velocity.sub(walker.velocity)
+    let push = if is_moving { (change.x * velocity.x + change.y * velocity.y) / (speed * dt.max(0.001)) } else { 0.0 }
+    walker.push = walker.push.lerp(push.clamp(-30.0, 30.0), 1.0 - (-dt / 0.05).exp())
+    walker.velocity = velocity
+    walker.speed = speed
+    walker.until_stroke -= dt
+    let ease = 1.0 - (walker.push / 10.0).clamp(0.0, 1.0)
+    let pace = if is_moving { (speed / sky_post.tuning.ICE_RUN).min(1.2) * ease } else { 0.0 }
+    let is_due = walker.until_stroke <= 0.0 && pace > 0.25
+    if is_due {
+        walker.strokes += 1
+        let gap = engine.sound.noise(mut walker.luck) * 0.5 + 0.5
+        let grain = engine.sound.noise(mut walker.luck) * 0.5 + 0.5
+        walker.until_stroke = 0.62 + 0.55 * gap - 0.12 * pace
+        let foot: f32 = if walker.strokes % 2 == 0 { 0.0 } else { 1.0 }
+        let clip = sounds.cues.strokes[(walker.strokes + (grain * 1.99).to_u64()) % STROKES]
+        let place = pan(session, body.center) - 0.05 + 0.10 * foot
+        sounds.effect(clip, (0.11 + 0.05 * grain) * pace, place, 0.84 + 0.10 * foot + 0.12 * grain)
     }
     sounds.cues.walkers[player] = walker
 }
