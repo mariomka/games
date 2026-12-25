@@ -185,6 +185,23 @@ vertex float4 shade_vertex(uint v [[vertex_id]], uint i [[instance_id]],
     return through(frame.sun_projection, standing(vertices[v], instances[i], frame));
 }
 
+// Light that moving water has gathered into a net of bright lines, from 0 to 1.
+static float gathered(float2 p, float time) {
+    float2 cell = floor(p), inside = p - cell;
+    float first = 8.0, second = 8.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float2 off = float2(x, y);
+            float2 luck = float2(hash(cell + off), hash(cell + off + 17.3));
+            float2 way = off + 0.5 + 0.42 * sin(time * (0.5 + 0.5 * luck) + luck * 6.2832) - inside;
+            float far = dot(way, way);
+            if (far < first) { second = first; first = far; } else second = min(second, far);
+        }
+    }
+    float line = 1.0 - smoothstep(0.0, 0.20, sqrt(second) - sqrt(first));
+    return line * line;
+}
+
 static float3 sky(float3 ray, constant Frame &frame) {
     float rise = ray.y + frame.sky_top.w;
     float3 color = mix(frame.sky_horizon.rgb, frame.sky_top.rgb, smoothstep(0.0, 0.21, rise));
@@ -610,6 +627,15 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     // Many lamps together never blind: the sum levels off.
     color += albedo * frame.lamp_color.rgb * (1.0 - exp(-lamplight * 1.3)) * 0.95;
 
+    bool is_under_water = frame.light.w > 0.0 && !is_airborne && in.material != FAR;
+    if (is_under_water) {
+        float2 bent = in.world.xz + (noise(in.world.xz * 0.6 + time * 0.15) - 0.5) * 0.9 + in.world.y * float2(0.35, 0.12);
+        float net = gathered(bent * 0.62, time) * 0.75 + gathered(bent * 0.27 + 5.0, time * 0.8) * 0.45;
+        float patches = 0.35 + 0.65 * smoothstep(0.30, 0.62, noise(in.world.xz * 0.16 - time * 0.05));
+        float raised = in.material == CAST ? 0.22 : smoothstep(0.05, 0.75, normal.y) + 0.10;
+        color += frame.sky_glow.rgb * (albedo * 0.7 + 0.3) * net * patches * raised * (0.25 + 0.75 * shadow) * frame.light.w;
+    }
+
     // Distance takes on the colour of the sky behind it. The deep below is a sea of mist.
     float3 air = sky(-view, frame);
     float haze = 1.0 - exp(-max(away - frame.fog.x, 0.0) * frame.fog.y);
@@ -689,6 +715,14 @@ fragment Painted sky_fragment(Screen in [[stage_in]], constant Frame &frame [[bu
     if (frame.forward.w > 0.0) {
         float3 light = northern_lights(lifted, frame) * frame.forward.w;
         color = color * (1.0 - saturate(light.g) * 0.45) + light;
+    }
+    if (frame.light.w > 0.0) {
+        // The surface from below: a bright net that crowds together towards the distance.
+        float high = max(lifted.y, 0.02);
+        float2 roof = float2(lifted.x, lifted.z) / high * 2.6 + frame.eye.x * 0.05;
+        float net = gathered(roof * 0.9, frame.eye.w * 1.1) * 0.7 + gathered(roof * 0.42 + 3.0, frame.eye.w * 0.8) * 0.6;
+        float near_top = smoothstep(0.13, 0.34, lifted.y);
+        color += frame.sky_glow.rgb * near_top * (0.16 + 0.85 * net) * frame.light.w;
     }
     Painted out;
     out.color = float4(color, 1.0);
@@ -826,7 +860,7 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
     float across = dot(shaft_at, float2(slant.y, -slant.x)) + frame.eye.x * 0.012;
     float beam = noise(float2(across * 5.0, frame.eye.w * 0.05)) * 0.6 + noise(float2(across * 13.0, frame.eye.w * 0.09 + 5.0)) * 0.4;
     float room = smoothstep(16.0, 42.0, closest) * smoothstep(1.0, 0.1, in.uv.y);
-    color += frame.sky_glow.rgb * smoothstep(0.48, 0.82, beam) * room * (0.05 + 0.18 * frame.sky_glow.w);
+    color += frame.sky_glow.rgb * smoothstep(0.48, 0.82, beam) * room * (0.05 + 0.18 * frame.sky_glow.w) * (1.0 + 1.6 * frame.light.w);
 
     color += bloom.sample(smooth, in.uv).rgb * frame.finish.y;
 

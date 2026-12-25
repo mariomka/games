@@ -1,0 +1,276 @@
+/// How somebody plays the ship from the refuge to the harbour: the columns of air, the rods in the
+/// storm, the lamps and the mooring lines. For the bot, the companion and tests.
+namespace sky_post.storm.aloft
+
+const HALF: f32 = 0.85
+const SNUG: f32 = 0.4
+/// Nobody goes where the other one would be further behind than this.
+const ROPE: f32 = 6.5
+/// How long a flight takes from the jump until the column carries them no more.
+const FLIGHT: f32 = 1.35
+/// How high above the next floor they leave the column.
+const CLEAR: f32 = 0.9
+/// How fast somebody runs over metal, all in all, and what they keep in hand.
+const HURRY: f32 = 5.0
+const SPARE: f32 = 0.4
+
+/// A way through a column of air, from a floor to one higher up.
+@derive(Copy)
+struct Flight {
+    /// The deck it belongs to.
+    on: u64
+    fan: u64
+    /// Where to wait for the wind.
+    from: f32
+    /// Where the floor beyond begins.
+    lands: f32
+    /// The load it ends on, or none for the next deck.
+    load: Option<u64> = .None
+}
+
+const FLIGHTS: [Flight; 5] = [
+    Flight { on: sky_post.storm.ship.CATWALK, fan: 0, from: 356.0, lands: 358.9 },
+    Flight { on: sky_post.storm.ship.TURBINES, fan: 1, from: 371.5, lands: 378.4 },
+    Flight { on: sky_post.storm.ship.VANES, fan: 2, from: 387.6, lands: 392.9, load: .Some(15) },
+    Flight { on: sky_post.storm.ship.VANES, fan: 3, from: 395.2, lands: 400.6 },
+    Flight { on: sky_post.storm.ship.HEART, fan: 5, from: 456.0, lands: 459.2 },
+]
+
+/// Who goes first: whoever takes the motor, always this one, or never.
+pub fn act(world: sky_post.world.World, i: u64, end: sky_post.storm.hands.End, turn: sky_post.storm.stones.Turn) -> sky_post.bot.Act {
+    let storm = world.storm.ship
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let aside: f32 = if end == .Motor { 0.0 } else { -1.0 }
+    let lane: f32 = if end == .Motor { 0.6 } else { -0.6 }
+    let on = sky_post.storm.ship.number_at(me.x.min(you.x))
+    let decks = sky_post.storm.ship.DECKS
+    match on {
+        sky_post.storm.ship.REFUGE => if storm.end_gone < 0.95 { steady(me, sky_post.storm.ship.END - 1.6 + aside, lane) } else { .Run(decks[on + 1].from + 2.2 + aside, lane) }
+        sky_post.storm.ship.TURBINES => {
+            let needs_charge = !storm.is_ready && me.x < decks[on].to && you.x < decks[on].to
+            if needs_charge { hold(me, sky_post.storm.ship.DISCS[0], end) } else { fly(world, i, on, end, turn) }
+        }
+        sky_post.storm.ship.LEE => .Run(decks[on + 1].from + 1.8 + aside * 0.8, lane)
+        sky_post.storm.ship.DARK => between_rods(world, i, on, end, turn)
+        sky_post.storm.ship.HEART => between_rods(world, i, on, end, turn)
+        sky_post.storm.ship.PROW => by_lamplight(world, i, end, turn)
+        sky_post.storm.ship.QUARTERDECK => if storm.moored < 1.0 { at_cleat(world, i, end) } else { .Run(sky_post.storm.LANDED + 0.8 + aside * 1.4, lane) }
+        _ => fly(world, i, on, end, turn)
+    }
+}
+
+priv fn hold(me: math.Vec3, discs: [math.Vec2; 2], end: sky_post.storm.hands.End) -> sky_post.bot.Act {
+    let disc = discs[if end == .Live { 0 } else { 1 }]
+    steady(me, disc.x, disc.y)
+}
+
+/// Walks there and plants the feet.
+priv fn steady(me: math.Vec3, x: f32, z: f32) -> sky_post.bot.Act {
+    if math.Vec2.new(x - me.x, z - me.z).length() < SNUG { .Brace } else { .Run(x, z) }
+}
+
+/// The floor a flight ends on.
+priv fn beyond(flight: Flight, seconds: f32) -> f32 {
+    if flight.load is .Some(n) { sky_post.storm.loads.LOADS[n].place(seconds).y } else {
+        let deck = sky_post.storm.ship.deck_at(flight.lands + 0.1)
+        deck.height(flight.lands, seconds)
+    }
+}
+
+/// The flight ahead of somebody on this deck.
+priv fn flight_from(on: u64, body: engine.physics.Body) -> Option<Flight> {
+    for flight in FLIGHTS {
+        let is_ahead = body.center.x < flight.lands - 0.1
+        if flight.on == on && is_ahead { return .Some(flight) }
+    }
+    .None
+}
+
+/// Up a column of air, one after the other. The engine's takes them both at once: it goes higher
+/// than their rope is long.
+pub fn fly(world: sky_post.world.World, i: u64, on: u64, end: sky_post.storm.hands.End, turn: sky_post.storm.stones.Turn) -> sky_post.bot.Act {
+    let storm = world.storm.ship
+    let body = world.crew.bodies[i]
+    let partner = world.crew.bodies[1 - i]
+    let me = body.center
+    let you = partner.center
+    let is_right = if turn == .Follows { you.z < 0.0 } else { end == .Motor }
+    let side: f32 = if is_right { 1.0 } else { -1.0 }
+    let .Some(flight) = flight_from(on, body) else {
+        // Up there they make room for whoever comes.
+        let last = FLIGHTS[last_on(on)]
+        return steady(me, last.lands + (if partner.grounded { 1.0 } else { 2.3 }), side * 0.6)
+    }
+    let fan = sky_post.storm.fans.FANS[flight.fan]
+    let floor = beyond(flight, world.seconds)
+    let feet = me.y - HALF
+    let is_together = flight.fan == sky_post.storm.fans.ENGINE
+    if !body.grounded {
+        let is_in_it = math.Vec2.new(me.x - fan.x, me.z - fan.z).length() < fan.radius + 0.2
+        let may_leave = feet > floor + CLEAR && (!is_together || you.y - HALF > floor - 5.4)
+        if is_in_it && !may_leave { return .Run(fan.x + 0.35, fan.z + side * 0.35) }
+        let is_before_it = me.x < fan.x
+        return if is_before_it && feet < floor + CLEAR { .Run(fan.x + 0.3, fan.z + side * 0.2) } else { .Run(flight.lands + 1.0, side * 0.5) }
+    }
+    let is_over_it = fan.x < flight.from
+    let spot = math.Vec2.new(if is_over_it { fan.x + side * 0.42 } else { flight.from }, if is_over_it { side * 0.42 } else { side * 0.55 })
+    let is_there = math.Vec2.new(spot.x - me.x, spot.y - me.z).length() < 0.5 || !is_over_it && me.x > flight.from - 0.5
+    let lasts = sky_post.storm.fans.lasts(fan, storm.fans[flight.fan], world.seconds)
+    let has_wind = lasts > FLIGHT + (fan.x - me.x).max(0.0) / HURRY
+    let is_with_me = partner.grounded && (you.x - me.x).abs() < 1.8
+    let are_rising = !partner.grounded && you.y > me.y + 0.7 && fan.is_over(you)
+    if is_together {
+        let may_go = if turn == .Follows { are_rising } else { is_with_me || are_rising }
+        return if !is_there { .Run(spot.x, spot.y) } else if may_go && has_wind { .Hop } else { .Brace }
+    }
+    let has_gone = you.x > flight.lands - 0.2 && partner.grounded || are_rising && you.y - HALF > floor
+    let goes_first = turn == .Leads || turn == .Even && end == .Motor
+    // Planted feet at the edge pay out the rope that the flight takes.
+    let is_near_enough = you.x > (if is_over_it { fan.x } else { flight.from }) - 1.3
+    let may_go = has_gone || goes_first && is_near_enough && partner.grounded
+    if !is_there { return .Run(spot.x, spot.y) }
+    if !may_go || !has_wind { return steady(me, spot.x, spot.y) }
+    if is_over_it { .Hop } else { .Run(fan.x + 0.3, fan.z + side * 0.2) }
+}
+
+priv fn last_on(on: u64) -> u64 {
+    let last: u64 = 0
+    for n in 0..FLIGHTS.len() { if FLIGHTS[n].on == on { last = n } }
+    last
+}
+
+/// Whether someone is on their way up from this deck, or up already.
+pub fn has_flown(on: u64, body: engine.physics.Body) -> bool {
+    for flight in FLIGHTS {
+        if flight.on != on { continue }
+        let fan = sky_post.storm.fans.FANS[flight.fan]
+        let is_up = !body.grounded && fan.is_over(body.center)
+        if is_up || body.center.x > flight.lands - 0.2 { return true }
+    }
+    false
+}
+
+/// Where to wait for the wind on this deck, for whoever stands at `x`.
+pub fn waits_at(on: u64, x: f32) -> Option<f32> {
+    for flight in FLIGHTS { if flight.on == on && x < flight.lands { return .Some(flight.from) } }
+    .None
+}
+
+/// Which pair of rods still wants its strike, on this deck or the one before.
+pub fn rods_at(storm: sky_post.storm.machines.Storm, on: u64) -> Option<u64> {
+    for n in 0..sky_post.storm.ship.ROD_PLATES.len() {
+        let is_later = on == sky_post.storm.ship.DARK && n == 2
+        if !is_later && storm.wants(sky_post.storm.machines.ROD + n) { return .Some(n) }
+    }
+    .None
+}
+
+/// One on each side of the metal, until the rope has caught the strike. Then on through the door.
+priv fn between_rods(world: sky_post.world.World, i: u64, on: u64, end: sky_post.storm.hands.End, turn: sky_post.storm.stones.Turn) -> sky_post.bot.Act {
+    let storm = world.storm.ship
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let last = me.x.min(you.x)
+    let lane: f32 = if end == .Motor { 0.6 } else { -0.6 }
+    let aside: f32 = if end == .Motor { 0.0 } else { -1.0 }
+    for n in 0..2u64 {
+        let door = sky_post.storm.ship.ROD_DOORS[n]
+        let is_opening = storm.rod_doors[n] < 0.95 && !storm.wants(sky_post.storm.machines.ROD + n)
+        if is_opening && last < door { return over_metal(world, i, door - 1.2 + aside * 0.7, lane) }
+    }
+    if rods_at(storm, on) is .Some(n) {
+        let disc = sky_post.storm.ship.DISCS[1 + n][if end == .Live { 0 } else { 1 }]
+        return over_metal(world, i, disc.x, disc.y)
+    }
+    let engine_from = sky_post.storm.ship.PLATES[6].after - 0.6
+    if on == sky_post.storm.ship.DARK || last < engine_from { return over_metal(world, i, (if on == sky_post.storm.ship.DARK { 438.6 } else { 453.0 }) + aside, lane) }
+    fly(world, i, on, end, turn)
+}
+
+/// To a place on the other side of what lightning strikes, from boards to boards, with time in hand.
+pub fn over_metal(world: sky_post.world.World, i: u64, x: f32, z: f32) -> sky_post.bot.Act {
+    let storm = world.storm.ship
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    for step in 0..(sky_post.storm.ship.PLATES.len() - sky_post.storm.ship.HEART_PLATE) {
+        let is_back = x < me.x
+        let n = if is_back { sky_post.storm.ship.PLATES.len() - 1 - step } else { sky_post.storm.ship.HEART_PLATE + step }
+        let plate = sky_post.storm.ship.PLATES[n]
+        let is_buoy = n == sky_post.storm.ship.HEART_PLATE + 1
+        // The gap on both sides of the buoy belongs to it.
+        let from = if is_buoy { sky_post.storm.ship.DECKS[sky_post.storm.ship.DARK].to } else { plate.x - plate.half }
+        let to = if is_buoy { sky_post.storm.ship.DECKS[sky_post.storm.ship.HEART].from } else { plate.x + plate.half }
+        let lies_between = if is_back { me.x > from - 0.2 && x < to } else { me.x < to + 0.2 && x > from }
+        if !lies_between { continue }
+        let near = if is_back { plate.after } else { plate.before }
+        let far = if is_back { plate.before } else { plate.after }
+        // Whoever crosses the gap keeps clear of the disc.
+        let lane = if is_buoy { -0.3 } else { z }
+        let is_on_it = me.x > from + 0.05 && me.x < to - 0.05 || !world.crew.bodies[i].grounded
+        let takes = (far - me.x).abs() / HURRY + SPARE
+        let has_time = storm.until_plate(n, world.seconds) > takes
+        let is_near_enough = (far - you.x).abs() < ROPE + (if is_buoy { 1.4 } else { 0.0 })
+        if is_on_it || has_time && is_near_enough { return .Run(far, lane) }
+        return steady(me, near, lane)
+    }
+    steady(me, x, z)
+}
+
+/// The first lamp that burns with a dark one after it, as a pair.
+pub fn lamps_at(storm: sky_post.storm.machines.Storm) -> Option<u64> {
+    for n in 0..(sky_post.storm.ship.LANTERNS.len() - 1) { if storm.wants(sky_post.storm.machines.LANTERN + n) { return .Some(n) } }
+    .None
+}
+
+/// Where the nearer raft leaves room for a second pair of feet.
+const RAFT_BACK: math.Vec2 = math.Vec2 { x: 479.7, y: 0.5 }
+const ON_RAFT: f32 = 478.6
+
+/// One by the lamp that burns and one by the next, and so on over the rafts.
+priv fn by_lamplight(world: sky_post.world.World, i: u64, end: sky_post.storm.hands.End, turn: sky_post.storm.stones.Turn) -> sky_post.bot.Act {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let .Some(n) = lamps_at(world.storm.ship) else { return sky_post.storm.stones.cross(world, i, sky_post.storm.ship.PROW, end, turn) }
+    let lamps = sky_post.storm.ship.LANTERNS
+    let is_last = n == lamps.len() - 2
+    // Over the rafts whoever is further on takes the light.
+    let is_ahead = me.x > you.x + 2.0
+    let is_behind = you.x > me.x + 2.0
+    let holds_back = if is_last && (is_ahead || is_behind) { is_behind } else { end == .Live }
+    if holds_back { return if is_last { steady(me, RAFT_BACK.x, RAFT_BACK.y) } else { steady(me, lamps[n].x, lamps[n].y) } }
+    let goal = lamps[n + 1]
+    let is_near_enough = goal.x - you.x < ROPE + 0.7
+    let must_wait = !is_near_enough || is_last && !world.crew.bodies[1 - i].grounded && you.x < goal.x - 2.0
+    if must_wait && me.x < goal.x - 1.0 { return steady(me, lamps[n].x.max(me.x.min(goal.x)), lamps[n].y) }
+    steady(me, goal.x, goal.y)
+}
+
+/// Both plant their feet, one at each line, and pull.
+priv fn at_cleat(world: sky_post.world.World, i: u64, end: sky_post.storm.hands.End) -> sky_post.bot.Act {
+    let me = world.crew.bodies[i].center
+    let cleat = sky_post.storm.ship.CLEATS[if end == .Live { 0 } else { 1 }]
+    if math.Vec2.new(cleat.x - me.x, cleat.y - me.z).length() < 0.7 { .Reel } else { .Run(cleat.x, cleat.y) }
+}
+
+/// Which end somebody has taken of what both have to hold here, if anything.
+pub fn taken(storm: sky_post.storm.machines.Storm, on: u64, you: math.Vec3) -> Option<sky_post.storm.hands.End> {
+    let discs: [math.Vec2; 2] = match on {
+        sky_post.storm.ship.TURBINES => sky_post.storm.ship.DISCS[0]
+        sky_post.storm.ship.DARK => if rods_at(storm, on) is .Some(n) { sky_post.storm.ship.DISCS[1 + n] } else { return .None }
+        sky_post.storm.ship.HEART => if rods_at(storm, on) is .Some(n) { sky_post.storm.ship.DISCS[1 + n] } else { return .None }
+        sky_post.storm.ship.PROW => {
+            let .Some(n) = lamps_at(storm) else { return .None }
+            // On the raft they have the light, unless they have gone on.
+            if n == sky_post.storm.ship.LANTERNS.len() - 2 { return if you.x < ON_RAFT { .None } else if you.x < 483.0 { .Some(.Live) } else { .Some(.Motor) } }
+            [sky_post.storm.ship.LANTERNS[n], sky_post.storm.ship.LANTERNS[n + 1]]
+        }
+        sky_post.storm.ship.QUARTERDECK => if storm.moored < 1.0 { sky_post.storm.ship.CLEATS } else { return .None }
+        _ => return .None
+    }
+    if math.Vec2.new(discs[0].x - you.x, discs[0].y - you.z).length() < TAKEN { return .Some(.Live) }
+    if math.Vec2.new(discs[1].x - you.x, discs[1].y - you.z).length() < TAKEN { return .Some(.Motor) }
+    .None
+}
+
+const TAKEN: f32 = 1.5

@@ -46,6 +46,8 @@ const MAILBOX_SEEN: f32 = 11.0
 
 /// How far towards what they decide about the picture moves.
 const SIGHT_SHARE: f32 = 0.42
+/// Space beside the letter for the brim of a hat, in screen widths.
+const HAT_ROOM: f32 = 0.055
 
 pub struct Film {
     /// How fast each part of the shot moves now. Springs move it, so its speed never jumps.
@@ -96,7 +98,7 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     let speed = bodies[0].velocity.add(bodies[1].velocity).scale(0.5)
     film.drift = film.drift.lerp(speed, 1.0 - (-2.6 * take.dt).exp())
     film.settled += take.dt
-    film.turn(mut rig, world, take)
+    film.turn(mut rig, shot, world, take)
 
     let goal = film.goal(rig, world, take)
     let is_far = shot.target.distance(goal.target) > if film.has_respawn { CUT_BACK } else { CUT }
@@ -181,18 +183,30 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
     let vista = vista(take.vista)
     let farewell = farewell(world)
     // An open letter covers the left of the picture, so they stand further right.
-    let aside: f32 = if sky_post.words.open_letter(world).is_some() { -2.6 } else { 0.0 }
+    let is_reading = sky_post.words.open_letter(world).is_some()
+    let aside: f32 = if is_reading { -2.6 } else { 0.0 }
     let pace = (film.drift.x.abs() * 0.16).min(1.4)
     let target = close.target.add(math.Vec3.new(sidestep + lead + aside + vista * 6.0 - farewell * 1.2, 0.55 + plunge + vista * 0.8 + farewell * 3.4, 0.0))
     let sights = sky_post.maps.sights(world)
-    for sight in sights { target.x += ((sight.x - close.target.x) * SIGHT_SHARE).max(0.0) }
+    // Two choices on the same bank should draw the eye no farther than one.
+    let far = close.target.x
+    for sight in sights { far = far.max(sight.x) }
+    target.x += (far - close.target.x) * SIGHT_SHARE
     let distance = close.distance + pace - aside * 0.5 + vista * 10.0 + farewell * 15.0
     // Room for where a leap takes them, not only for where they are.
     let soon: [math.Vec3; 2] = [
         take.centers[0].add(world.crew.bodies[0].velocity.scale(FORESIGHT)),
         take.centers[1].add(world.crew.bodies[1].velocity.scale(FORESIGHT)),
     ]
+    let last = take.centers[0].x.min(take.centers[1].x)
+    let end = world.route.finish.place
+    let has_arrived = !world.delivered && last < end.x && end.x - last < MAILBOX_SEEN
     let ready = rig.holding(engine.camera.Shot { target, distance }, soon[0], soon[1], take.aspect)
+    let needs_room = is_reading || world.delivered || has_arrived || near_letter(world, take.centers)
+    if needs_room {
+        ready = beside_letter(rig, ready, take)
+        ready = rig.holding(ready, soon[0], soon[1], take.aspect)
+    }
     for sight in sights { ready = rig.holding(ready, sight, sight, take.aspect) }
     // A dark lamp within their reach is what the place is about.
     let lamps: u64 = if world.route.map == .Islands { sky_post.level.LAMPS.len() } else { 0 }
@@ -201,9 +215,6 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
         let is_near = (flame.x - take.centers[0].x).abs().min((flame.x - take.centers[1].x).abs()) < LAMP_SEEN
         if is_near && !world.machines.lit[n] { ready = rig.holding(ready, flame, flame, take.aspect) }
     }
-    let last = take.centers[0].x.min(take.centers[1].x)
-    let end = world.route.finish.place
-    let has_arrived = !world.delivered && last < end.x && end.x - last < MAILBOX_SEEN
     if has_arrived {
         let flag = end.add(math.Vec3.new(0.4, 1.4, 0.0))
         ready = rig.holding(ready, flag, flag, take.aspect)
@@ -211,18 +222,55 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
     rig.holding(ready, take.centers[0], take.centers[1], take.aspect)
 }
 
+/// Start making room on the way in, before the letter opens.
+priv fn near_letter(world: sky_post.world.World, centers: [math.Vec3; 2]) -> bool {
+    for n in 0..world.route.letters.len() {
+        if world.letters[n] { continue }
+        for center in centers {
+            let gap = world.route.letters[n].x - center.x
+            let is_close = gap.abs() < sky_post.level.LETTER_REACH + LEAD_MOST
+            if is_close { return true }
+        }
+    }
+    false
+}
+
+/// Slide parallel to the picture just enough for the leftmost hat to clear the paper.
+priv fn beside_letter(rig: engine.camera.Rig, shot: engine.camera.Shot, take: Take) -> engine.camera.Shot {
+    let view = rig.view_projection(shot, take.aspect)
+    let edge = (sky_post.words.letter_edge(take.aspect) + HAT_ROOM) * 2.0 - 1.0
+    let shift: f32 = 0.0
+    for center in take.centers {
+        let hat = view.mul_vec4(center.add(math.Vec3.Y.scale(sky_post.crew.TUNING.half_height())).extend(1.0))
+        shift = shift.min(hat.x - edge * hat.w)
+    }
+    let right = math.Vec3.new(rig.yaw.cos(), 0.0, -rig.yaw.sin())
+    let slide = right.scale(shift * (rig.fov_y * 0.5).tan() * take.aspect)
+    engine.camera.Shot { target: shot.target.add(slide), ..shot }
+}
+
 /// Turns a little when one carrier stands right behind the other, and slowly in the ending.
-priv fn Film.turn(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.world.World, take: Take) {
+priv fn Film.turn(mut film: Film, mut rig: engine.camera.Rig, shot: engine.camera.Shot, world: sky_post.world.World, take: Take) {
     let apart = take.centers[0].sub(take.centers[1])
     let is_first_in_front = apart.z > 0.0
     // How far right the one in front stands.
     let ahead = if is_first_in_front { apart.x } else { -apart.x }
     // From the left it looks along the way ahead, so it stands on the right only when it must.
-    if ahead > -0.15 { film.lean = -1.0 } else if ahead < -0.45 { film.lean = 1.0 }
+    if ahead > -0.05 { film.lean = -1.0 } else if ahead < -0.20 { film.lean = 1.0 }
     let is_level = apart.y.abs() < 1.5
     let hidden = if is_level { (1.0 - smooth(0.5, 1.5, apart.x.abs())) * smooth(0.4, 1.2, apart.z.abs()) } else { 0.0 }
     let farewell = farewell(world)
     let yaw = film.lean * hidden * 0.36 - (film.drift.x / 7.0).clamp(-1.0, 1.0) * 0.05 + vista(take.vista) * 0.10 + parting_yaw(world)
+    // When they are abreast, a target ahead of them can undo the turn to the left.
+    // Look past the nearer shoulder by at least the radius of a carrier.
+    let radius = sky_post.crew.TUNING.radius
+    let abreast = is_level && film.lean < 0.0 && ahead < radius && apart.z.abs() > radius
+    if abreast {
+        let middle = (take.centers[0].x + take.centers[1].x) * 0.5
+        let bearing = ((shot.target.x - middle) / shot.distance).clamp(-0.3, 0.3)
+        let angle = ((ahead - radius) / apart.z.abs()).max(-0.55) - bearing
+        yaw = yaw.lerp(yaw.min(angle), smooth(radius, radius * 2.0, apart.z.abs()))
+    }
     let pitch = RIG.pitch + hidden * 0.10 - vista(take.vista) * 0.03 - farewell * 0.13
     rig.yaw = spring(rig.yaw, yaw, mut film.yaw_speed, TURN, take.dt)
     rig.pitch = spring(rig.pitch, pitch, mut film.pitch_speed, TURN, take.dt)
