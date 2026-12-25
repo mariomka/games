@@ -1,25 +1,30 @@
-/// The bottom of the sea, a stretch of the second season on trial. One wears lead boots and the other
-/// a bubble, and the rope between them lets them change. `sea/reef` says where everything is, `sea/swim`
-/// how they move, `sea/hands` who plays it for the bot, the companion and the sweep, `sea/words` what it
-/// says and `sea/dress` how it looks. Here are its rules, and what `maps` asks for.
+/// The bottom of the sea, seventh map of the game. One wears lead boots and the other a bubble, and the
+/// rope between them lets them change. `sea/reef` says where everything is, `sea/swim` how they move,
+/// `sea/tide` how the water moves, `sea/gates`, `sea/lift` and `sea/squid` what each does, `sea/hands`
+/// who plays it for the bot, the companion and the sweep, `sea/words` what it says and `sea/dress` how
+/// it looks. Here are its rules, and what `maps` asks for.
 namespace sky_post.sea
 
 const HALF: f32 = 0.85
-/// A full bubble lasts two people this long.
-const BREATH_SECONDS: f32 = 62.0
 const FILL_SPEED: f32 = 0.7
+/// What spines and jellyfish cost: air, a shove, and a moment without a say in where they go.
+const SPINE_AIR: f32 = 0.20
 const STING_AIR: f32 = 0.30
-const STING_PUSH: f32 = 6.0
+const SPINE_PUSH: f32 = 7.0
+const JELLY_PUSH: f32 = 10.0
+const DAZE_SECONDS: f32 = 0.55
 /// Nobody is stung twice this quickly.
-const SORE_SECONDS: f32 = 1.1
+const SORE_SECONDS: f32 = 1.3
 /// A loose column holds someone heavy this long, and is back after a while.
-pub const LOOSE_SECONDS: f32 = 5.6
+pub const LOOSE_SECONDS: f32 = 6.4
 const GONE_SECONDS: f32 = 3.4
 const GONE_DEPTH: f32 = 400.0
-const SHUTTER_OPENS: f32 = 2.2
-const SHUTTER_SHUTS: f32 = 0.55
-/// Boots come out of a hatch before the shutter begins to fall.
-const SHUTTER_WAITS: f32 = 0.9
+/// Boots that come down faster than this strike a blow. No hop gets there.
+pub const BLOW: f32 = 4.7
+/// The bubble has to be this near to being over the front basket before the lift leaves.
+const ABOARD: f32 = 2.0
+/// How long someone has to stand by a bench before it counts as a rest.
+const REST_SECONDS: f32 = 1.4
 
 /// What this map remembers in `World.sea`.
 pub struct State {
@@ -31,68 +36,118 @@ pub struct State {
     pub drowned: u64 = 0
     /// How long ago someone heavy came down on each loose column, or 0.
     pub loose: [f32; 2] = [0.0; 2]
-    pub shutter: f32 = 0.0
-    shutter_rest: f32 = 100.0
-    pub pressed: [bool; 2] = [false, false]
+    pub gates: sky_post.sea.gates.State = sky_post.sea.gates.State {}
+    pub rides: [sky_post.sea.lift.Ride; 2] = [sky_post.sea.lift.Ride {}; 2]
+    pub squid: sky_post.sea.squid.State = sky_post.sea.squid.State {}
+    /// The organ: the pedal under the boots, and how long ago each was trodden.
+    pub pedal: Option<u64> = .None
+    pub played: [f32; 5] = [100.0; 5]
+    /// The bench somebody has settled on, and for how long.
+    pub bench: Option<u64> = .None
+    pub rested: f32 = 0.0
     /// The shell someone breathes from now.
     pub shell: Option<u64> = .None
+    /// The perch under the boots now.
+    pub on: Option<u64> = .None
     /// The furthest perch the boots have stood on, and for how long nothing new has happened.
     pub furthest: u64 = 0
     pub puzzled: f32 = 0.0
     first_loose: u64 = 0
-    shutter_solid: u64 = 0
+    first_prop: u64 = 0
 }
 
+// The props, by their place after `first_prop`.
+const TRAM_PROP: u64 = 3
+const BASKET_PROP: u64 = 4
+
 pub fn route() -> sky_post.maps.Route {
-    let stops = sky_post.sea.reef.STOPS
     sky_post.maps.Route {
         map: .Sea,
         blocks: sky_post.sea.reef.blocks(),
         props: [],
-        checkpoints: [sky_post.level.Checkpoint { from: stop.0, places: [math.Vec3.new(stop.1 + 0.6, stop.2 + HALF + 0.02, -0.5), math.Vec3.new(stop.1 - 0.6, stop.2 + HALF + 0.02, 0.5)] } for stop in stops],
+        checkpoints: [checkpoint(stop) for stop in sky_post.sea.reef.STOPS],
         borders: [border for border in sky_post.sea.reef.BORDERS],
-        letters: [],
-        stamps: [],
+        letters: [letter for letter in sky_post.sea.reef.LETTERS],
+        stamps: [stamp for stamp in sky_post.sea.reef.STAMPS],
+        benches: [bench for bench in sky_post.sea.reef.BENCHES],
         gusts: [],
         fall_depth: 200.0,
         finish: sky_post.maps.Finish { place: sky_post.sea.reef.FINISH, reach: 0.0, needs_letter: false },
     }
 }
 
+priv fn checkpoint(stop: sky_post.sea.reef.Stop) -> sky_post.level.Checkpoint {
+    let y = sky_post.sea.reef.PERCHES[stop.perch].top + HALF + 0.02
+    sky_post.level.Checkpoint { from: stop.from, places: [math.Vec3.new(stop.x + 0.6, y, -0.5), math.Vec3.new(stop.x - 0.6, y, 0.5)] }
+}
+
 pub fn start(mut world: sky_post.world.World) {
     let first = world.solids.len()
     for n in sky_post.sea.reef.LOOSE { world.solids.push(sky_post.sea.reef.box_of(sky_post.sea.reef.PERCHES[n])) }
-    world.crew.props.push(sky_post.sea.reef.shutter(0.0))
-    world.sea = State { first_loose: first, shutter_solid: world.crew.props.len() - 1 }
+    let first_prop = world.crew.props.len()
+    world.sea = State { first_loose: first, first_prop }
+    for n in 0..sky_post.sea.gates.GATES.len() { world.crew.props.push(sky_post.sea.gates.solid(n, 0.0)) }
+    world.crew.props.push(tram_solid(perch(world, sky_post.sea.reef.TRAM)))
+    for leg in 0..sky_post.sea.lift.LEGS.len() { for side in 0..2u64 { for solid in basket_solids(world, leg, side) { world.crew.props.push(solid) } } }
+}
+
+/// A perch where it is now.
+pub fn perch(world: sky_post.world.World, n: u64) -> sky_post.sea.reef.Perch {
+    let home = sky_post.sea.reef.PERCHES[n]
+    match home.make {
+        .Tram => home.moved(sky_post.sea.reef.tram_shift(world.seconds), 0.0)
+        .Basket => {
+            let (leg, side) = seat_of(n)
+            world.sea.rides[leg].basket(leg, side)
+        }
+        _ => home
+    }
+}
+
+/// Which leg and which side of the balance a basket is.
+pub fn seat_of(n: u64) -> (u64, u64) {
+    let leg: u64 = if n < sky_post.sea.lift.LEGS[1].rear { 0 } else { 1 }
+    (leg, n - sky_post.sea.lift.LEGS[leg].rear)
 }
 
 /// Whether the boots stand on top of a perch.
 pub fn stands_on(world: sky_post.world.World, n: u64) -> bool {
     let body = world.crew.bodies[world.sea.gear.lead]
-    let perch = sky_post.sea.reef.PERCHES[n]
-    body.grounded && body.center.x > perch.from - 0.35 && body.center.x < perch.to + 0.35 && (body.center.y - HALF - perch.top).abs() < 0.15
+    let here = perch(world, n)
+    body.grounded && body.center.x > here.from - 0.35 && body.center.x < here.to + 0.35 && (body.center.y - HALF - here.top).abs() < 0.15
 }
 
 pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
-    for i in 0..2u64 { world.sea.sore[i] += DT }
+    for i in 0..2u64 {
+        world.sea.sore[i] += DT
+        // A sting leaves nobody in charge of their legs for a moment.
+        if world.sea.sore[i] < DAZE_SECONDS { intents[i] = engine.input.Intent {} }
+    }
     if world.sea.gear.trade(intents, DT) { world.tell(.Hooked) }
     crumble(mut world)
-    move_shutter(mut world)
+    run_tram(mut world)
+    run_lifts(mut world)
 }
 
 /// Moves the two of them for one step, instead of `Crew.step`.
 pub fn swim(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
     let gear = world.sea.gear
     let moments: Vec<sky_post.crew.Moment> = []
-    sky_post.sea.swim.step(mut world.crew, mut gear, intents, world.solids, DT, mut moments)
+    let flow = sky_post.sea.tide.flow(world.crew.bodies[gear.floater()].center, world.seconds, world.crew.bodies[gear.lead].center.x)
+    sky_post.sea.swim.step(mut world.crew, mut gear, intents, world.solids, flow, DT, mut moments)
     world.sea.gear = gear
     for moment in moments { world.tell(moment) }
 }
 
 pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
     if world.delivered { return }
+    world.sea.on = for n in 0..sky_post.sea.reef.PERCHES.len() { if stands_on(world, n) { break .Some(n) } } else { .None }
     breathe(mut world)
     for i in 0..2u64 { sting(mut world, i) }
+    move_gates(mut world)
+    play_organ(mut world)
+    rest(mut world, intents)
+    if climb(mut world) { return come_back(mut world) }
     let low = world.crew.bodies[world.sea.gear.lead].center
     let is_lost = low.y < sky_post.sea.reef.abyss(low.x)
     let is_out_of_air = world.sea.gear.air <= 0.0
@@ -101,30 +156,32 @@ pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
     get_ahead(mut world)
 }
 
-/// Both at the last checkpoint, with a full bubble.
+/// Both at the last checkpoint, with a full bubble and everything ahead of it as it was.
 priv fn come_back(mut world: sky_post.world.World) {
     let places = world.route.checkpoints[world.checkpoint].places
     for i in 0..2u64 { world.crew.place(i, places[i]) }
     world.sea.gear = sky_post.sea.swim.Gear { lead: world.sea.gear.lead, swaps: world.sea.gear.swaps, is_spent: true }
     world.sea.sore = [100.0; 2]
+    world.sea.squid = world.sea.squid.rested()
+    let here = sky_post.sea.reef.STOPS[world.checkpoint].perch
+    for leg in 0..sky_post.sea.lift.LEGS.len() { if sky_post.sea.lift.LEGS[leg].rear > here { world.sea.rides[leg] = sky_post.sea.lift.Ride {} } }
     world.falls += 1
     for i in 0..2u64 { world.tell(.Respawned(i)) }
 }
 
 priv fn get_ahead(mut world: sky_post.world.World) {
     world.sea.puzzled += DT
-    for n in (world.sea.furthest + 1)..sky_post.sea.reef.PERCHES.len() {
-        if stands_on(world, n) {
-            world.sea.furthest = n
-            world.sea.puzzled = 0.0
-        }
+    let .Some(on) = world.sea.on else { return }
+    if on > world.sea.furthest {
+        world.sea.furthest = on
+        world.sea.puzzled = 0.0
     }
     let bodies = world.crew.bodies
     let last = bodies[0].center.x.min(bodies[1].center.x)
-    let has_footing = bodies[world.sea.gear.lead].grounded
     let next = world.checkpoint + 1
-    if has_footing && next < world.route.checkpoints.len() && last > world.route.checkpoints[next].from { world.checkpoint = next }
-    if has_footing && last > sky_post.sea.reef.DOOR && stands_on(world, sky_post.sea.reef.COUNTER) { world.finish() }
+    let is_reached = next < sky_post.sea.reef.STOPS.len() && last > sky_post.sea.reef.STOPS[next].from && on >= sky_post.sea.reef.STOPS[next].perch
+    if is_reached { world.checkpoint = next }
+    if last > sky_post.sea.reef.DOOR && on == sky_post.sea.reef.COUNTER { world.finish() }
 }
 
 // Air.
@@ -142,7 +199,8 @@ priv fn breathe(mut world: sky_post.world.World) {
     if is_new { world.tell(.Charged) }
     // Someone who stays at the mouth does not hear it again and again.
     if found.is_none() || is_new { world.sea.shell = found }
-    world.sea.gear.air = if found.is_some() { (world.sea.gear.air + FILL_SPEED * DT).min(1.0) } else { world.sea.gear.air - DT / BREATH_SECONDS }
+    let lasts = sky_post.sea.reef.breath(world.crew.bodies[world.sea.gear.lead].center.x)
+    world.sea.gear.air = if found.is_some() { (world.sea.gear.air + FILL_SPEED * DT).min(1.0) } else { world.sea.gear.air - DT / lasts }
 }
 
 /// How far a body is from something round, counted in the picture's plane.
@@ -151,35 +209,56 @@ priv fn gap_to(center: math.Vec3, place: math.Vec3) -> math.Vec2 {
     math.Vec2.new(center.x - place.x, up.clamp(-0.45, 0.45) - up)
 }
 
-priv fn sting(mut world: sky_post.world.World, i: u64) {
-    if world.sea.sore[i] < SORE_SECONDS { return }
-    let center = world.crew.bodies[i].center
-    let hit: Option<math.Vec2> = .None
-    for place in sky_post.sea.reef.URCHINS {
-        let gap = gap_to(center, place)
-        if gap.length() < sky_post.sea.reef.URCHIN_SIZE + 0.36 { hit = .Some(gap) }
+/// Costs somebody air and sends them flying.
+priv fn hurt(mut world: sky_post.world.World, i: u64, push: math.Vec2, air: f32) {
+    let body = world.crew.bodies[i]
+    let is_shoved = push != math.Vec2.ZERO
+    if is_shoved {
+        world.crew.bodies[i].velocity = math.Vec3.new(push.x, push.y, body.velocity.z)
+        world.crew.bodies[i].grounded = false
     }
-    for jelly in sky_post.sea.reef.JELLIES {
-        let gap = gap_to(center, jelly.at(world.seconds))
-        if gap.length() < sky_post.sea.reef.JELLY_SIZE + 0.34 { hit = .Some(gap) }
-    }
-    let .Some(gap) = hit else { return }
-    let away = gap.normalize_or_zero().scale(STING_PUSH)
-    world.crew.bodies[i].velocity = math.Vec3.new(away.x, away.y, world.crew.bodies[i].velocity.z)
     world.sea.sore[i] = 0.0
     world.sea.stings += 1
-    world.sea.gear.air -= STING_AIR
+    world.sea.gear.air -= air
     world.tell(.Bumped(i))
 }
 
-// What gives way and what opens.
+priv fn sting(mut world: sky_post.world.World, i: u64) {
+    if world.sea.sore[i] < SORE_SECONDS { return }
+    let center = world.crew.bodies[i].center
+    let hit: Option<(math.Vec2, f32, f32)> = .None
+    for place in sky_post.sea.reef.URCHINS {
+        let gap = gap_to(center, place)
+        if gap.length() < sky_post.sea.reef.URCHIN_SIZE + 0.36 { hit = .Some((gap, SPINE_PUSH, SPINE_AIR)) }
+    }
+    for jelly in sky_post.sea.reef.JELLIES {
+        let gap = gap_to(center, jelly.at(world.seconds))
+        if gap.length() < sky_post.sea.reef.JELLY_SIZE + 0.34 { hit = .Some((gap, JELLY_PUSH, STING_AIR)) }
+    }
+    for leg in 0..sky_post.sea.lift.LEGS.len() {
+        for n in 0..sky_post.sea.lift.LEGS[leg].hung {
+            let gap = gap_to(center, chained(leg, n))
+            if gap.length() < sky_post.sea.reef.URCHIN_SIZE + 0.36 { hit = .Some((gap, SPINE_PUSH * 0.6, SPINE_AIR)) }
+        }
+    }
+    let .Some(found) = hit else { return }
+    hurt(mut world, i, found.0.normalize_or_zero().scale(found.1), found.2)
+}
+
+/// Where the lowest spine of a chain over the rail hangs.
+pub fn chained(leg: u64, n: u64) -> math.Vec3 {
+    let x = sky_post.sea.lift.LEGS[leg].chains[n]
+    math.Vec3.new(x, sky_post.sea.lift.rail(leg, x) + sky_post.sea.lift.CHAIN_HEIGHT, 0.0)
+}
+
+// What gives way, what opens and what moves.
 
 priv fn crumble(mut world: sky_post.world.World) {
     for n in 0..2u64 {
-        let perch = sky_post.sea.reef.LOOSE[n]
+        let which = sky_post.sea.reef.LOOSE[n]
         let age = world.sea.loose[n]
-        let solid = sky_post.sea.reef.box_of(sky_post.sea.reef.PERCHES[perch])
-        let is_stepped_on = stands_on(world, perch)
+        let solid = sky_post.sea.reef.box_of(sky_post.sea.reef.PERCHES[which])
+        let is_stepped_on = stands_on(world, which)
         if age == 0.0 && is_stepped_on { world.tell(.Cracked(solid.center().add(math.Vec3.Y.scale(solid.extents().y * 0.5)))) }
         let next = if age > 0.0 || is_stepped_on { age + DT } else { 0.0 }
         if age <= LOOSE_SECONDS && next > LOOSE_SECONDS { world.tell(.Shattered(math.Vec3.new(solid.center().x, solid.max.y, 0.0))) }
@@ -194,26 +273,122 @@ priv fn is_far_from(world: sky_post.world.World, solid: math.Aabb) -> bool {
     true
 }
 
-/// Lead on a hatch keeps the shutter up. A bubble weighs nothing.
-priv fn move_shutter(mut world: sky_post.world.World) {
+/// Lead that has just come down hard.
+priv fn has_struck(world: sky_post.world.World) -> bool { world.sea.gear.fell > BLOW }
+
+priv fn move_gates(mut world: sky_post.world.World) {
     let body = world.crew.bodies[world.sea.gear.lead]
-    for n in 0..2u64 {
-        let hatch = sky_post.sea.reef.HATCHES[n]
-        let is_on = body.grounded && (body.center.x - hatch.x).abs() < sky_post.sea.reef.HATCH_REACH && (body.center.y - HALF - hatch.y).abs() < 0.15
-        if is_on && !world.sea.pressed[n] { world.tell(.Pressed) }
-        world.sea.pressed[n] = is_on
+    let boots: Option<math.Vec3> = if body.grounded { .Some(body.center) } else { .None }
+    let struck = world.sea.gates.step(boots, has_struck(world), world.crew.bodies, DT)
+    if struck is .Some(n) {
+        world.tell(.Pressed)
+        if sky_post.sea.gates.HATCHES[n].is_stuck { world.tell(.Shattered(sky_post.sea.gates.HATCHES[n].at)) }
     }
-    let is_held = world.sea.pressed[0] || world.sea.pressed[1]
-    world.sea.shutter_rest = if is_held { 0.0 } else { world.sea.shutter_rest + DT }
-    let old = world.sea.shutter
-    let next = if is_held { (old + SHUTTER_OPENS * DT).min(1.0) } else if world.sea.shutter_rest > SHUTTER_WAITS { (old - SHUTTER_SHUTS * DT).max(0.0) } else { old }
-    let solid = sky_post.sea.reef.shutter(next)
-    let is_blocked = for body in world.crew.bodies { if engine.physics.capsule_box(body.center, sky_post.crew.TUNING, solid).is_some() { break true } } else { false }
-    // It never comes down on anybody.
-    if is_blocked && next < old { return }
-    world.sea.shutter = next
-    world.crew.props[world.sea.shutter_solid] = solid
+    for n in 0..sky_post.sea.gates.GATES.len() { world.crew.props[world.sea.first_prop + n] = sky_post.sea.gates.solid(n, world.sea.gates.open[n]) }
 }
+
+/// Whoever stands on something that moves goes with it.
+priv fn carry(mut world: sky_post.world.World, n: u64, old: sky_post.sea.reef.Perch, is_riding: bool) {
+    if !is_riding { return }
+    let new = perch(world, n)
+    let by = math.Vec3.new(new.from - old.from, new.top - old.top, 0.0)
+    let low = world.sea.gear.lead
+    world.crew.bodies[low].center = world.crew.bodies[low].center.add(by)
+    world.crew.deck_velocity[low] = world.crew.deck_velocity[low].add(by.scale(1.0 / DT))
+}
+
+priv fn tram_solid(at: sky_post.sea.reef.Perch) -> math.Aabb { math.Aabb.new(math.Vec3.new(at.from, at.top - 2.5, -1.7), math.Vec3.new(at.to, at.top, 1.7)) }
+
+/// `World.seconds` has already moved on when this runs.
+priv fn run_tram(mut world: sky_post.world.World) {
+    let n = sky_post.sea.reef.TRAM
+    let old = sky_post.sea.reef.PERCHES[n].moved(sky_post.sea.reef.tram_shift(world.seconds - DT), 0.0)
+    carry(mut world, n, old, world.sea.on == .Some(n))
+    world.crew.props[world.sea.first_prop + TRAM_PROP] = tram_solid(perch(world, n))
+}
+
+priv fn basket_solids(world: sky_post.world.World, leg: u64, side: u64) -> [math.Aabb; 3] {
+    let out = sky_post.sea.lift.solids(perch(world, sky_post.sea.lift.LEGS[leg].rear + side))
+    if world.sea.rides[leg].is_docked(leg) { for n in 1..3u64 { out[n] = sky_post.level.moved(out[n], math.Vec3.new(0.0, -0.6, 0.0)) } }
+    out
+}
+
+priv fn run_lifts(mut world: sky_post.world.World) {
+    for leg in 0..sky_post.sea.lift.LEGS.len() {
+        let rear = sky_post.sea.lift.LEGS[leg].rear
+        let heavy: Option<u64> = if world.sea.on == .Some(rear) { .Some(0) } else if world.sea.on == .Some(rear + 1) { .Some(1) } else { .None }
+        let old = [perch(world, rear), perch(world, rear + 1)]
+        let bubble = world.crew.bodies[world.sea.gear.floater()].center
+        let is_ready = if heavy is .Some(side) { (bubble.x - old[1 - side].stand).abs() < ABOARD } else { false }
+        let was_going = world.sea.rides[leg].is_going
+        let ride = world.sea.rides[leg]
+        let has_hit = ride.step(leg, heavy, is_ready, DT)
+        world.sea.rides[leg] = ride
+        if ride.is_going && !was_going { world.tell(.Unhooked) }
+        if has_hit {
+            hurt(mut world, world.sea.gear.lead, math.Vec2.ZERO, SPINE_AIR)
+            world.tell(.Shattered(old[heavy ?? 0].middle()))
+        }
+        for side in 0..2u64 {
+            carry(mut world, rear + side, old[side], heavy == .Some(side))
+            let solids = basket_solids(world, leg, side)
+            for s in 0..3u64 { world.crew.props[world.sea.first_prop + BASKET_PROP + (leg * 2 + side) * 3 + s] = solids[s] }
+        }
+    }
+}
+
+/// The squid's turn. Returns whether it has caught them.
+priv fn climb(mut world: sky_post.world.World) -> bool {
+    let fell = world.sea.gear.fell
+    let news = world.sea.squid.step(world.sea.on, fell > 0.0, has_struck(world), DT)
+    match news {
+        .None => ()
+        .Woke => world.tell(.Cracked(perch(world, sky_post.sea.reef.DEN).middle()))
+        .Hurt(n) => world.tell(.Shattered(perch(world, n).middle()))
+        // An arm that is not struck hard strikes back, and down they go.
+        .Swiped => if world.sea.sore[world.sea.gear.lead] >= SORE_SECONDS { hurt(mut world, world.sea.gear.lead, math.Vec2.new(-7.5, 3.0), STING_AIR) }
+        .Caught => return true
+    }
+    false
+}
+
+// Small things.
+
+priv fn play_organ(mut world: sky_post.world.World) {
+    let boots = world.crew.bodies[world.sea.gear.lead].center
+    let found: Option<u64> = .None
+    if world.sea.on == .Some(sky_post.sea.reef.COURT) {
+        for n in 0..sky_post.sea.reef.PEDALS.len() { if (boots.x - sky_post.sea.reef.PEDALS[n]).abs() < sky_post.sea.reef.PEDAL_REACH { found = .Some(n) } }
+    }
+    for n in 0..world.sea.played.len() { world.sea.played[n] += DT }
+    if found is .Some(n) && world.sea.pedal != found {
+        world.sea.played[n] = 0.0
+        world.tell(.Piped(n))
+    }
+    world.sea.pedal = found
+}
+
+/// Lead sits down and the bubble floats above like a balloon.
+priv fn rest(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
+    let low = world.sea.gear.lead
+    let body = world.crew.bodies[low]
+    let is_still = body.grounded && intents[low].run == math.Vec2.ZERO && !intents[low].jump_held && !intents[low].brace_held
+    let found: Option<u64> = .None
+    for n in 0..sky_post.sea.reef.BENCHES.len() {
+        let bench = sky_post.sea.reef.BENCHES[n]
+        let is_beside = (body.center.x - bench.x).abs() < 1.0 && (body.center.y - HALF - bench.y).abs() < 0.3 && body.center.z < bench.z + 1.3
+        if is_beside && is_still { found = .Some(n) }
+    }
+    if found != world.sea.bench || found.is_none() { world.sea.rested = 0.0 }
+    let was_resting = world.sea.rested >= REST_SECONDS
+    world.sea.bench = found
+    if found is .Some(n) {
+        world.sea.rested += DT
+        if !was_resting && world.sea.rested >= REST_SECONDS { world.tell(.Rested(n)) }
+    }
+}
+
+pub fn State.resting(state: State) -> Option<u64> { if state.rested >= REST_SECONDS { state.bench } else { .None } }
 
 // What it looks and sounds like.
 
@@ -222,7 +397,7 @@ pub fn path_height(x: f32) -> f32 { sky_post.sea.reef.path_height(x) }
 /// How brightly the rope shines while boots and bubble run along it.
 pub fn rope_glow(world: sky_post.world.World) -> f32 { (1.0 - world.sea.gear.since_swap / 0.5).max(0.0) }
 
-/// Everything the camera keeps in view: the way down before a fall, and the far side of a gap.
+/// Everything the camera keeps in view: where the lift goes and what comes up behind.
 pub fn sights(world: sky_post.world.World) -> Vec<math.Vec3> { [] }
 
 // Who plays when nobody holds a device.

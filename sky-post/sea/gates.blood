@@ -1,0 +1,88 @@
+/// The gates of the sorting hall. A hatch works while someone heavy stands on it, on either side of its
+/// gate. The last one is stuck: only boots that fall on it from above make it give, and then the gate
+/// comes down again by itself.
+namespace sky_post.sea.gates
+
+@derive(Copy)
+pub struct Gate {
+    pub x: f32
+    /// How quickly it comes down, in heights per second.
+    pub falls: f32
+}
+
+@derive(Copy)
+pub struct Hatch {
+    pub at: math.Vec3
+    pub gate: u64
+    pub is_stuck: bool = false
+}
+
+pub const GATES: [Gate; 3] = [Gate { x: 171.0, falls: 0.55 }, Gate { x: 189.0, falls: 0.80 }, Gate { x: 200.0, falls: 0.26 }]
+pub const HATCHES: [Hatch; 6] = [
+    Hatch { at: math.Vec3 { x: 168.8, y: 4.8, z: 0.0 }, gate: 0 },
+    Hatch { at: math.Vec3 { x: 174.0, y: 4.8, z: 0.0 }, gate: 0 },
+    Hatch { at: math.Vec3 { x: 186.8, y: 4.8, z: 0.0 }, gate: 1 },
+    Hatch { at: math.Vec3 { x: 192.6, y: 4.8, z: 0.0 }, gate: 1 },
+    Hatch { at: math.Vec3 { x: 197.4, y: 4.8, z: 0.0 }, gate: 2, is_stuck: true },
+    Hatch { at: math.Vec3 { x: 203.4, y: 4.8, z: 0.0 }, gate: 2 },
+]
+pub const HATCH_REACH: f32 = 1.15
+const OPENS: f32 = 2.2
+/// Boots come out of a hatch before the gate begins to fall.
+const WAITS: f32 = 0.9
+/// How long a blow holds it up.
+const BLOW_HOLDS: f32 = 5.0
+
+pub struct State {
+    pub open: [f32; 3] = [0.0; 3]
+    /// How long each stays up after the last push.
+    pub left: [f32; 3] = [0.0; 3]
+    pub pressed: [bool; 6] = [false; 6]
+    /// How long ago each hatch was last pressed.
+    pub since: [f32; 6] = [100.0; 6]
+}
+
+pub fn is_over(at: math.Vec3, n: u64) -> bool {
+    let hatch = HATCHES[n].at
+    (at.x - hatch.x).abs() < HATCH_REACH && (at.y - sky_post.sea.reef.HALF - hatch.y).abs() < 0.15
+}
+
+/// Where a gate is, `open` from 0 to 1.
+pub fn solid(n: u64, open: f32) -> math.Aabb {
+    let sill = sky_post.sea.reef.SILL
+    let ceiling = sky_post.sea.reef.CEILING
+    let up = (ceiling - sill) * open
+    let deep = sky_post.sea.reef.DEPTH
+    math.Aabb.new(math.Vec3.new(GATES[n].x + 0.25, sill + up, -deep), math.Vec3.new(GATES[n].x + 0.55, ceiling + up, deep))
+}
+
+/// One step. `boots` is where someone heavy stands, if they do, and `slam` how fast they came down now.
+/// Returns the hatch that has just gone down.
+pub fn State.step(mut state: State, boots: Option<math.Vec3>, has_slammed: bool, bodies: [engine.physics.Body; 2], dt: f32) -> Option<u64> {
+    let struck: Option<u64> = .None
+    for n in 0..HATCHES.len() {
+        let hatch = HATCHES[n]
+        state.since[n] += dt
+        let is_on = if boots is .Some(at) { is_over(at, n) } else { false }
+        let gives = !hatch.is_stuck || has_slammed
+        let is_new = is_on && gives && !state.pressed[n]
+        if is_new {
+            struck = .Some(n)
+            state.since[n] = 0.0
+        }
+        state.pressed[n] = is_on && (gives || state.pressed[n])
+        if hatch.is_stuck {
+            if is_new || is_on && has_slammed { state.left[hatch.gate] = BLOW_HOLDS }
+        } else if state.pressed[n] { state.left[hatch.gate] = state.left[hatch.gate].max(WAITS) }
+    }
+    for n in 0..GATES.len() {
+        state.left[n] = (state.left[n] - dt).max(0.0)
+        let old = state.open[n]
+        let next = if state.left[n] > 0.0 { (old + OPENS * dt).min(1.0) } else { (old - GATES[n].falls * dt).max(0.0) }
+        // It never comes down on anybody.
+        let is_blocked = for body in bodies { if engine.physics.capsule_box(body.center, sky_post.crew.TUNING, solid(n, next)).is_some() { break true } } else { false }
+        if is_blocked && next < old { continue }
+        state.open[n] = next
+    }
+    struck
+}
