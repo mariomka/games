@@ -1,0 +1,119 @@
+namespace sky_post.cable
+
+const STEP: f32 = 1.0 / 120.0
+const NOBODY: engine.input.Intent = engine.input.Intent {}
+const PLANTS: engine.input.Intent = engine.input.Intent { brace_held: true }
+const CLIMBS: engine.input.Intent = engine.input.Intent { jump_held: true }
+
+priv fn at(x: f32, y: f32) -> math.Vec3 { math.Vec3.new(x, y, 0.0) }
+
+priv fn line() -> Vec<Cable> { [Cable { from: at(0.0, 20.0), to: at(60.0, 16.0), leads_on: true }, Cable { from: at(64.0, 16.0), to: at(110.0, 12.0) }] }
+
+/// Two who jumped at 3 m along the first cable.
+priv fn caught() -> Ride {
+    let bodies = [
+        engine.physics.Body { center: math.Vec3.new(3.0, 17.4, 0.9), velocity: math.Vec3.ZERO, grounded: false },
+        engine.physics.Body { center: math.Vec3.new(1.6, 16.5, -0.9), velocity: math.Vec3.ZERO, grounded: false },
+    ]
+    Ride.new(line(), 0, bodies, 0)
+}
+
+priv fn ridden(mut ride: Ride, intents: [engine.input.Intent; 2], obstacles: [Obstacle], seconds: f32) -> Vec<News> {
+    let news: Vec<News> = []
+    let ticks = (seconds / STEP).to_u64()
+    for _ in 0..ticks {
+        let one = ride.step(line(), obstacles, intents, [false, false], STEP)
+        if one != .Nothing { news.push(one) }
+        if one == .Arrived || one == .LetGo { break }
+    }
+    news
+}
+
+/// How much higher Pía hangs than Olmo.
+priv fn lead(ride: Ride) -> f32 {
+    let centers = ride.centers(line())
+    centers[0].y - centers[1].y
+}
+
+test "whoever plants goes down and lifts the other, and climbing does the opposite" {
+    for pair in [([PLANTS, NOBODY], -1.0f32), ([NOBODY, PLANTS], 1.0), ([CLIMBS, NOBODY], 1.0), ([NOBODY, CLIMBS], -1.0)] {
+        let ride = caught()
+        ridden(mut ride, pair.0, [], 2.5)
+        assert lead(ride) * pair.1 > 1.5
+    }
+}
+
+test "together they move further than one alone, and nobody touching anything hangs level" {
+    let alone = caught()
+    ridden(mut alone, [CLIMBS, NOBODY], [], 2.5)
+    let both = caught()
+    ridden(mut both, [CLIMBS, PLANTS], [], 2.5)
+    let none = caught()
+    ridden(mut none, [NOBODY, NOBODY], [], 2.5)
+    assert lead(both) > lead(alone) + 0.3
+    assert lead(none).abs() < 0.05
+}
+
+test "getting on moves nobody at once" {
+    let ride = caught()
+    let was = ride.centers(line())
+    assert was[0].distance(math.Vec3.new(3.0, 17.4, 0.9)) < 0.001
+    for _ in 0..240u64 {
+        ride.step(line(), [], [CLIMBS, PLANTS], [false, false], STEP)
+        let now = ride.centers(line())
+        for i in 0..2u64 { assert now[i].distance(was[i]) < 0.12 }
+        was = now
+    }
+}
+
+test "someone who does nothing bumps, but gets past every obstacle" {
+    let ride = caught()
+    let hang = line()[0].point(line()[0].along(25.0)).y - HANG - FEET
+    let news = ridden(mut ride, [NOBODY, NOBODY], [Obstacle { from: 24.0, to: 26.6, lane: 0, top: hang + 1.0 }, Obstacle { from: 38.0, to: 39.0, lane: 1, top: hang }], 30.0)
+    let bumps: u64 = 0
+    for one in news { if one is .Bumped(_) { bumps += 1 } }
+    assert bumps > 0 && bumps < 10
+    assert ride.waiting > 0.0
+}
+
+test "whoever is up in time passes without a bump" {
+    let ride = caught()
+    let hang = line()[0].point(line()[0].along(25.0)).y - HANG - FEET
+    let news = ridden(mut ride, [CLIMBS, NOBODY], [Obstacle { from: 24.0, to: 26.6, lane: 0, top: hang + 0.9 }], 30.0)
+    assert news.len() == 0
+}
+
+test "both holding jump for a while let go, a short press of both does not" {
+    let ride = caught()
+    ridden(mut ride, [NOBODY, NOBODY], [], 1.0)
+    assert ridden(mut ride, [CLIMBS, CLIMBS], [], 0.5).len() == 0
+    ridden(mut ride, [NOBODY, NOBODY], [], 0.2)
+    let news = ridden(mut ride, [CLIMBS, CLIMBS], [], 2.0)
+    assert news.len() == 1 && news[0] == .LetGo
+}
+
+test "at an end that leads on they wait, and one press takes both to the next cable" {
+    let ride = caught()
+    ridden(mut ride, [NOBODY, NOBODY], [], 40.0)
+    assert ride.waiting > 1.0 && ride.cable == 0
+    assert ride.step(line(), [], [NOBODY, CLIMBS], [false, true], STEP) == .Leapt
+    let was = ride.centers(line())
+    let has_caught = false
+    for _ in 0..160u64 {
+        let news = ride.step(line(), [], [NOBODY, NOBODY], [false, false], STEP)
+        if news == .Caught { has_caught = true }
+        let now = ride.centers(line())
+        for i in 0..2u64 { assert now[i].distance(was[i]) < 0.15 }
+        was = now
+    }
+    assert has_caught && ride.cable == 1
+    let news = ridden(mut ride, [NOBODY, NOBODY], [], 30.0)
+    assert news[news.len() - 1] == .Arrived
+}
+
+test "a jump anywhere near the start reaches the cable, and one next to its end does not" {
+    let cable = line()[0]
+    for z in [-3.5f32, 0.0, 3.5] { assert cable.catches(math.Vec3.new(2.0, 17.5, z)) }
+    assert !cable.catches(at(2.0, 15.0))
+    assert !cable.catches(at(58.0, 15.0))
+}

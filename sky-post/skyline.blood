@@ -1,0 +1,420 @@
+/// How the city of roofs looks: the houses they stand on, the ones behind, the cables and what is in
+/// their way. Only what `roofs` lists can be touched, and all of it lies nearer than `BEHIND`.
+namespace sky_post.roofs
+
+const LIME: math.Vec3 = math.Vec3 { x: 0.98, y: 0.93, z: 0.82 }
+const TILE: math.Vec3 = math.Vec3 { x: 0.90, y: 0.47, z: 0.32 }
+const RIDGE: math.Vec3 = math.Vec3 { x: 0.80, y: 0.36, z: 0.28 }
+const IRON: math.Vec3 = math.Vec3 { x: 0.27, y: 0.24, z: 0.40 }
+const GLASS: math.Vec3 = math.Vec3 { x: 0.36, y: 0.38, z: 0.60 }
+const LAMPLIGHT: math.Vec3 = math.Vec3 { x: 1.0, y: 0.80, z: 0.40 }
+const SMOKE: math.Vec3 = math.Vec3 { x: 1.0, y: 0.93, z: 0.86 }
+const WALLS: [math.Vec3; 6] = [
+    math.Vec3 { x: 0.98, y: 0.93, z: 0.82 }, math.Vec3 { x: 0.98, y: 0.80, z: 0.70 }, math.Vec3 { x: 0.98, y: 0.84, z: 0.58 },
+    math.Vec3 { x: 0.82, y: 0.94, z: 0.84 }, math.Vec3 { x: 0.97, y: 0.88, z: 0.76 }, math.Vec3 { x: 0.84, y: 0.86, z: 0.97 },
+]
+const SHUTTERS: [math.Vec3; 4] = [
+    math.Vec3 { x: 0.24, y: 0.52, z: 0.50 }, math.Vec3 { x: 0.34, y: 0.42, z: 0.68 }, math.Vec3 { x: 0.52, y: 0.32, z: 0.32 }, math.Vec3 { x: 0.36, y: 0.52, z: 0.34 },
+]
+const WASHING: [math.Vec3; 6] = [
+    math.Vec3 { x: 0.98, y: 0.96, z: 0.92 }, math.Vec3 { x: 0.95, y: 0.52, z: 0.44 }, math.Vec3 { x: 0.42, y: 0.70, z: 0.78 },
+    math.Vec3 { x: 0.98, y: 0.80, z: 0.42 }, math.Vec3 { x: 0.98, y: 0.96, z: 0.92 }, math.Vec3 { x: 0.62, y: 0.52, z: 0.80 },
+]
+
+/// Walls go down this far, into the mist.
+const WALL_TALL: f32 = 36.0
+const STOREY: f32 = 3.1
+const KINDS: u64 = 8
+/// Rows of houses nobody reaches: how far behind, how far apart, and how much lower.
+const ROWS: [(f32, f32, f32); 4] = [(-10.5, 9.4, 3.6), (-19.0, 10.2, 3.0), (-33.0, 11.6, 4.2), (-54.0, 13.0, 7.0)]
+const STREET_FROM: f32 = -60.0
+const STREET_TO: f32 = 490.0
+
+pub fn path_height(x: f32) -> f32 {
+    for cable in CABLES { if x > cable.from.x && x < cable.to.x { return cable.point(cable.along(x)).y - 3.6 } }
+    for block in route().blocks { if x < block.solid.max.x { return block.solid.max.y } }
+    -4.2
+}
+
+/// The same without steps, for whatever goes along with it.
+priv fn skyline_height(x: f32) -> f32 {
+    let sum: f32 = 0.0
+    for n in 0..9u64 { sum += path_height(x + (n.to_f32() - 4.0) * 5.0) }
+    sum / 9.0
+}
+
+pub fn look(x: f32) -> engine.look.Look {
+    let height = skyline_height(x)
+    engine.look.Look { mist_from: height - 11.0, mist_to: height - 30.0, ..sky_post.looks.of_area(5) }
+}
+
+pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] { [std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]); 8] }
+
+/// A house in plaster and tiles, and the panes with somebody at home, which shine.
+@derive(Copy)
+struct House { walls: u32, panes: u32 }
+
+@derive(Copy)
+struct Spot { house: u64, at: math.Vec3, size: f32, tint: math.Vec3 }
+
+pub struct Kit {
+    roofs: Vec<(House, math.Vec3)>
+    houses: Vec<House>
+    spots: Vec<Spot>
+    cables: Vec<(u32, math.Vec3)>
+    pole: u32
+    chimneys: Vec<(u32, math.Vec3)>
+    awning: u32
+    frame: u32
+    grate: u32
+    puffs: Vec<u32>
+    lines: Vec<(u32, math.Vec3)>
+    mailbox: sky_post.cast.Figure
+    paint: sky_post.picture.Paint
+}
+
+/// Windows over a wall that faces the camera, `z` in front of the middle, from `top` down.
+priv fn windows(mut pen: engine.shape.Pen, mut lit: engine.shape.Pen, half: f32, z: f32, top: f32, storeys: u64, seed: u64) {
+    let columns = (half * 2.0 / 2.5).max(1.0).to_u64()
+    let step = half * 2.0 / columns.to_f32()
+    let shutter = SHUTTERS[seed % 4]
+    for s in 0..storeys {
+        for c in 0..columns {
+            let n = seed * 131 + s * 17 + c
+            let at = v(-half + (c.to_f32() + 0.5) * step, top - s.to_f32() * STOREY, z)
+            let has_balcony = engine.shape.chance(n * 3) < 0.26
+            pen.part(2)
+            pen.paint(LIME)
+            pen.slab(at, v(0.56, 0.82, 0.07), 0.03)
+            let is_lit = engine.shape.chance(n * 7 + 1) < 0.38
+            if is_lit {
+                lit.paint(LAMPLIGHT)
+                lit.slab(at.add(v(0.0, 0.0, 0.05)), v(0.42, 0.68, 0.05), 0.01)
+            } else {
+                pen.part(3)
+                pen.paint(GLASS)
+                pen.slab(at.add(v(0.0, 0.0, 0.05)), v(0.42, 0.68, 0.05), 0.01)
+            }
+            pen.part(4)
+            pen.paint(LIME)
+            pen.slab(at.add(v(0.0, 0.1, 0.11)), v(0.03, 0.6, 0.02), 0.005)
+            pen.slab(at.add(v(0.0, 0.12, 0.11)), v(0.42, 0.03, 0.02), 0.005)
+            pen.part(5)
+            pen.paint(shutter)
+            for side in [-1.0f32, 1.0] { pen.slab(at.add(v(side * 0.80, 0.0, 0.07)), v(0.22, 0.76, 0.05), 0.02) }
+            if has_balcony {
+                pen.part(6)
+                pen.paint(IRON)
+                pen.slab(at.add(v(0.0, -0.86, 0.42)), v(1.0, 0.05, 0.42), 0.02)
+                pen.slab(at.add(v(0.0, -0.06, 0.82)), v(1.0, 0.035, 0.03), 0.01)
+                for bar in 0..7u64 { pen.slab(at.add(v(-0.96 + bar.to_f32() * 0.32, -0.46, 0.82)), v(0.02, 0.40, 0.02), 0.005) }
+                pen.part(7)
+                pen.paint(v(0.92, 0.36, 0.42))
+                for pot in 0..3u64 { pen.ball(at.add(v(-0.6 + pot.to_f32() * 0.6, -0.62, 0.66)), v(0.22, 0.18, 0.16), 7) }
+            }
+        }
+    }
+}
+
+priv fn kept(pen: engine.shape.Pen, lit: engine.shape.Pen) -> House needs { engine.Host } fails { engine.HostError } {
+    let has_light = lit.mesh.indices.len() > 0
+    House { walls: engine.Host.upload(pen.mesh)?, panes: if has_light { engine.Host.upload(lit.mesh)? } else { 0 } }
+}
+
+/// A row of round tiles along an eave, from `-half` to `half`.
+priv fn eave(mut pen: engine.shape.Pen, half: f32, y: f32, z: f32, out: f32) {
+    let count = (half * 2.0 / 0.42).to_u64()
+    let step = half * 2.0 / count.to_f32()
+    for n in 0..count {
+        pen.part(n % 2 + 3)
+        pen.paint(TILE.lerp(RIDGE, engine.shape.chance(n * 11) * 0.5))
+        let x = -half + (n.to_f32() + 0.5) * step
+        pen.tube([v(x, y, z), v(x, y - 0.10, z + out)], [step * 0.46, step * 0.46], 6)
+    }
+}
+
+/// The top of a house they stand on. Its walls stand a little back under the tiles.
+priv fn terrace(size: math.Vec3, seed: u64) -> (engine.shape.Pen, engine.shape.Pen) {
+    let pen = engine.shape.Pen.new()
+    let lit = engine.shape.Pen.new()
+    let half = size.x * 0.5
+    pen.part(1)
+    pen.paint(TILE)
+    pen.slab(v(0.0, -0.16, 0.0), v(half, 0.16, 4.0), 0.03)
+    // Courses of darker tiles across it, flush so that nobody trips.
+    pen.part(2)
+    pen.paint(RIDGE)
+    let courses = (size.x / 2.6).to_u64()
+    for c in 1..courses { pen.slab(v(-half + size.x * c.to_f32() / courses.to_f32(), -0.03, 0.0), v(0.07, 0.04, 3.9), 0.01) }
+    eave(mut pen, half, -0.26, 3.86, 0.34)
+    pen.part(5)
+    pen.paint(WALLS[seed % 6])
+    pen.slab(v(0.0, -WALL_TALL * 0.5 - 0.3, 0.0), v(half - 0.18, WALL_TALL * 0.5, 3.72), 0.04)
+    pen.part(6)
+    pen.paint(LIME)
+    pen.slab(v(0.0, -0.62, 3.74), v(half - 0.12, 0.13, 0.08), 0.03)
+    windows(mut pen, mut lit, half - 0.6, 3.74, -2.3, 6, seed)
+    (pen, lit)
+}
+
+/// One of the houses behind, with a pitched roof whose eaves lie at its foot, 9 wide.
+priv fn house(kind: u64) -> (engine.shape.Pen, engine.shape.Pen) {
+    let pen = engine.shape.Pen.new()
+    let lit = engine.shape.Pen.new()
+    let half = 3.7 + engine.shape.chance(kind * 7 + 2) * 1.0
+    let deep: f32 = 3.0
+    let rise = 1.9 + engine.shape.chance(kind * 5) * 1.2
+    pen.part(1)
+    pen.paint(WALLS[kind % 6])
+    pen.slab(v(0.0, -WALL_TALL * 0.5, 0.0), v(half, WALL_TALL * 0.5, deep), 0.05)
+    windows(mut pen, mut lit, half - 0.35, deep + 0.02, -1.7, 5, kind + 40)
+    let has_gable = kind % 3 == 1
+    if has_gable {
+        // The gable looks at the camera.
+        pen.part(1)
+        pen.paint(WALLS[kind % 6])
+        pen.flat(v(-half, -0.05, deep), v(half, -0.05, deep), v(0.0, rise, deep), math.Vec3.Z)
+        pen.part(2)
+        for side in [-1.0f32, 1.0] {
+            pen.paint(TILE)
+            let out = side * (half + 0.4)
+            pen.quad(v(0.0, rise + 0.15, deep + 0.35), v(0.0, rise + 0.15, -deep), v(out, -0.25, -deep), v(out, -0.25, deep + 0.35), v(side, 1.0, 0.0))
+            pen.paint(RIDGE)
+            pen.tube([v(0.0, rise + 0.12, deep + 0.35), v(out, -0.28, deep + 0.35)], [0.13, 0.13], 6)
+        }
+        pen.part(3)
+        pen.paint(GLASS)
+        pen.ball(v(0.0, rise * 0.42, deep), v(0.42, 0.42, 0.06), 14)
+    } else {
+        let wide = half + 0.3
+        pen.part(2)
+        pen.paint(TILE)
+        for side in [-1.0f32, 1.0] { pen.quad(v(-wide, rise, 0.0), v(wide, rise, 0.0), v(wide, -0.2, side * (deep + 0.45)), v(-wide, -0.2, side * (deep + 0.45)), v(0.0, 1.0, side)) }
+        for side in [-1.0f32, 1.0] { pen.flat(v(side * half, -0.1, deep), v(side * half, -0.1, -deep), v(side * half, rise - 0.1, 0.0), v(side, 0.0, 0.0)) }
+        pen.part(7)
+        pen.paint(RIDGE)
+        pen.tube([v(-wide, rise, 0.0), v(wide, rise, 0.0)], [0.17, 0.17], 7)
+        eave(mut pen, wide, -0.16, deep + 0.28, 0.24)
+    }
+    let at = v((engine.shape.chance(kind * 13) - 0.5) * half * 1.2, rise * 0.55, -0.6)
+    let has_tank = kind % 4 == 2
+    if has_tank {
+        pen.part(4)
+        pen.paint(IRON)
+        for leg in [-0.7f32, 0.7] { pen.slab(at.add(v(leg, 0.8, 0.0)), v(0.06, 1.0, 0.06), 0.01) }
+        pen.part(5)
+        pen.paint(v(0.66, 0.46, 0.38))
+        pen.place(at.add(v(0.0, 1.8, 0.0)), math.Quat.IDENTITY, math.Vec3.ONE)
+        pen.lathe([(0.0, 2.3), (1.15, 1.55), (1.05, 1.5), (1.05, 0.0), (0.0, 0.0)], 12)
+        pen.home()
+    } else {
+        pen.part(4)
+        pen.paint(WALLS[(kind + 4) % 6])
+        pen.slab(at.add(v(0.0, 0.9, 0.0)), v(0.42, 1.2, 0.42), 0.04)
+        pen.part(5)
+        pen.paint(RIDGE)
+        pen.slab(at.add(v(0.0, 2.12, 0.0)), v(0.54, 0.10, 0.54), 0.04)
+        for pot in [-0.2f32, 0.2] { pen.slab(at.add(v(pot, 2.4, 0.0)), v(0.12, 0.24, 0.12), 0.04) }
+    }
+    (pen, lit)
+}
+
+/// A chimney in the colour of whoever it stops, so that both know at a glance who has to be up.
+priv fn chimney(size: math.Vec3, color: math.Vec3) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let half = v(size.x * 0.5, size.y * 0.5, size.z * 0.5)
+    pen.part(1)
+    pen.paint(LIME)
+    pen.slab(v(0.0, -half.y - 0.9, 0.0), v(half.x - 0.05, half.y, half.z - 0.05), 0.04)
+    pen.part(2)
+    pen.paint(color)
+    pen.slab(v(0.0, -0.75, 0.0), v(half.x, 0.55, half.z), 0.04)
+    pen.part(3)
+    pen.paint(color.lerp(math.Vec3.ONE, 0.35))
+    pen.slab(v(0.0, -0.10, 0.0), v(half.x + 0.09, 0.10, half.z + 0.09), 0.04)
+    pen.part(4)
+    pen.paint(color.scale(0.72))
+    for y in [2.4f32, 4.2, 6.0] { pen.slab(v(0.0, -y, 0.0), v(half.x - 0.01, 0.09, half.z - 0.01), 0.02) }
+    pen.mesh
+}
+
+/// The cloth, 1 thick where nobody stands on it and sagging in the middle, and what holds it up.
+priv fn awning() -> (engine.mesh.Mesh, engine.mesh.Mesh) {
+    let half = AWNING.extents().scale(0.5)
+    let cloth = engine.shape.Pen.new()
+    let stripes: u64 = 9
+    let wide = half.x * 2.0 / stripes.to_f32()
+    for s in 0..stripes {
+        cloth.part(s % 2 + 1)
+        cloth.paint(if s % 2 == 0 { v(0.93, 0.34, 0.32) } else { v(0.99, 0.95, 0.86) })
+        let x = -half.x + (s.to_f32() + 0.5) * wide
+        cloth.slab(v(x, 0.0, 0.0), v(wide * 0.5, 0.07, half.z), 0.02)
+        cloth.ball(v(x, -0.12, half.z), v(wide * 0.5, 0.42, 0.07), 10)
+    }
+    let frame = engine.shape.Pen.new()
+    frame.paint(IRON)
+    for x in [-half.x, half.x] {
+        for z in [-half.z, half.z] { frame.tube([v(x, 0.1, z), v(x, -30.0, z)], [0.09, 0.09], 7) }
+        frame.tube([v(x, -0.12, -half.z), v(x, -0.12, half.z)], [0.07, 0.07], 7)
+    }
+    (cloth.mesh, frame.mesh)
+}
+
+/// Washing between two houses behind, about their middle.
+priv fn washing(wide: f32, seed: u64) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let half = wide * 0.5
+    let points: Vec<math.Vec3> = [v(-half + wide * n.to_f32() / 8.0, 0.0 - (n.to_f32() / 8.0 * std.f32.PI).sin() * 0.5, 0.0) for n in 0..9u64]
+    pen.paint(IRON)
+    pen.tube(points, [0.025f32; 9], 5)
+    let count = (wide / 1.15).to_u64()
+    for n in 0..count {
+        let t = (n.to_f32() + 0.7) / (count.to_f32() + 0.4)
+        let long = 0.45 + engine.shape.chance(seed * 9 + n) * 0.45
+        pen.part(n % 3 + 1)
+        pen.paint(WASHING[(seed + n * 5) % 6])
+        pen.slab(v(-half + wide * t, -(t * std.f32.PI).sin() * 0.5 - long, 0.0), v(0.36, long, 0.03), 0.02)
+    }
+    pen.mesh
+}
+
+pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
+    let roofs: Vec<(House, math.Vec3)> = []
+    let blocks = route().blocks
+    for b in 0..blocks.len() {
+        let solid = blocks[b].solid
+        if solid.min == AWNING.min { continue }
+        let made = terrace(solid.extents(), b)
+        roofs.push((kept(made.0, made.1)?, v(solid.center().x, solid.max.y, 0.0)))
+    }
+    let houses: Vec<House> = []
+    for kind in 0..KINDS {
+        let made = house(kind)
+        houses.push(kept(made.0, made.1)?)
+    }
+    let spots: Vec<Spot> = []
+    let lines: Vec<(u32, math.Vec3)> = []
+    for r in 0..ROWS.len() {
+        let row = ROWS[r]
+        let count = ((STREET_TO - STREET_FROM) / row.1).to_u64()
+        for n in 0..count {
+            let luck = engine.shape.chance(n * 37 + r * 1009)
+            let x = STREET_FROM + n.to_f32() * row.1 + (luck - 0.5) * 1.4
+            // An alley here and there lets the sky through.
+            let is_alley = engine.shape.chance(n * 53 + r * 71) < 0.13
+            let high = skyline_height(x) - row.2 + (engine.shape.chance(n * 29 + r * 7) - 0.4) * (3.0 + r.to_f32() * 2.2)
+            let at = v(x, high, row.0 + (luck - 0.5) * 1.6)
+            let kind = (engine.shape.chance(n * 61 + r * 13) * KINDS.to_f32()).to_u64() % KINDS
+            if !is_alley { spots.push(Spot { house: kind, at, size: 1.0 + r.to_f32() * 0.10, tint: math.Vec3.ONE.lerp(v(0.90, 0.92, 1.0), luck) }) }
+            let has_washing = r == 0 && n % 2 == 1
+            if has_washing { lines.push((engine.Host.upload(washing(7.6, n))?, v(x + row.1 * 0.5, skyline_height(x) - 0.4 + luck * 1.4, -6.6))) }
+        }
+    }
+    let cables: Vec<(u32, math.Vec3)> = []
+    for cable in CABLES {
+        let middle = v((cable.from.x + cable.to.x) * 0.5, 0.0, 0.0)
+        let pen = engine.shape.Pen.new()
+        pen.paint(IRON)
+        pen.tube([cable.point(cable.length() * n.to_f32() / 24.0).sub(middle) for n in 0..25u64], [0.055f32; 25], 7)
+        cables.push((engine.Host.upload(pen.mesh)?, middle))
+    }
+    let pole = engine.shape.Pen.new()
+    pole.paint(IRON)
+    pole.tube([v(0.0, 0.9, -2.5), v(0.0, -30.0, -2.5)], [0.13, 0.17], 9)
+    pole.tube([v(0.0, 0.12, -2.5), v(0.0, 0.12, 0.10)], [0.08, 0.07], 7)
+    pole.tube([v(0.0, -1.1, -2.5), v(0.0, 0.10, -0.9)], [0.05, 0.05], 6)
+    pole.part(2)
+    pole.paint(LIME)
+    pole.ball(v(0.0, 0.02, 0.0), v(0.17, 0.20, 0.17), 10)
+    pole.ball(v(0.0, 1.0, -2.5), math.Vec3.splat(0.2), 10)
+    let chimneys: Vec<(u32, math.Vec3)> = []
+    for spot in CHIMNEYS {
+        let obstacle = obstacle(spot)
+        let box = chimney_box(obstacle)
+        chimneys.push((engine.Host.upload(chimney(v(box.extents().x, 30.0, box.extents().z), sky_post.actor.coat(obstacle.lane)))?, v(box.center().x, box.max.y, box.center().z)))
+    }
+    let grate = engine.shape.Pen.new()
+    grate.paint(IRON)
+    let reach = VENT_REACH - 0.25
+    for side in [-1.0f32, 1.0] {
+        grate.slab(v(side * reach, 0.0, 0.0), v(0.10, 0.05, reach), 0.02)
+        grate.slab(v(0.0, 0.0, side * reach), v(reach, 0.05, 0.10), 0.02)
+    }
+    for n in 0..9u64 { grate.slab(v(-reach + reach * 2.0 * (n.to_f32() + 0.5) / 9.0, 0.0, 0.0), v(0.07, 0.035, reach), 0.01) }
+    let puffs: Vec<u32> = []
+    for n in 0..4u64 { puffs.push(engine.Host.upload(sky_post.flora.cloud(n))?) }
+    let cloth = awning()
+    Kit {
+        roofs, houses, spots, cables, pole: engine.Host.upload(pole.mesh)?, chimneys, awning: engine.Host.upload(cloth.0)?, frame: engine.Host.upload(cloth.1)?,
+        grate: engine.Host.upload(grate.mesh)?, puffs, lines, mailbox: sky_post.cast.upload(sky_post.models.prop(.Mailbox))?, paint,
+    }
+}
+
+priv fn Kit.stand(kit: Kit, mut scene: engine.render.Scene, house: House, at: math.Vec3, size: f32, tint: math.Vec3, group: u64) {
+    let walls = engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.splat(size), tint, group)
+    scene.add(house.walls, walls.painted(kit.paint.wood).made_of(engine.render.BUILT, 0.0, 0.0))
+    if house.panes > 0 { scene.add_unshaded(house.panes, engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.splat(size), math.Vec3.ONE, group).glowing(0.55)) }
+}
+
+/// How far the awning gives under someone, trembling as it comes back.
+priv fn dip(bounced: f32) -> f32 { (-bounced * 5.0).exp() * (bounced * 17.0).cos() }
+
+pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, group: u64) -> u64 {
+    let next = group
+    let world = session.world
+    let time = session.clock_seconds
+    for roof in kit.roofs {
+        kit.stand(mut scene, roof.0, roof.1, 1.0, math.Vec3.ONE, next)
+        next += 1
+    }
+    for spot in kit.spots {
+        if (spot.at.x - x).abs() > 60.0 { continue }
+        kit.stand(mut scene, kit.houses[spot.house], spot.at, spot.size, spot.tint, next)
+        next += 1
+    }
+    for line in kit.lines {
+        let turn = math.Quat.from_rotation_x((time * 1.7 + line.1.x).sin() * 0.10)
+        scene.add(line.0, engine.render.Instance.at(line.1, turn, math.Vec3.ONE, math.Vec3.ONE, next))
+        next += 1
+    }
+    for chimney in kit.chimneys {
+        let stack = engine.render.Instance.at(chimney.1, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next)
+        scene.add(chimney.0, stack.painted(kit.paint.wood).made_of(engine.render.BUILT, 0.0, 0.0))
+        next += 1
+    }
+    for n in 0..CABLES.len() {
+        scene.add(kit.cables[n].0, engine.render.Instance.at(kit.cables[n].1, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
+        next += 1
+        for end in [CABLES[n].from, CABLES[n].to] {
+            scene.add(kit.pole, engine.render.Instance.at(end, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
+            next += 1
+        }
+    }
+    let cloth = v(AWNING.center().x, AWNING.max.y - 0.07, 0.0)
+    scene.add(kit.frame, engine.render.Instance.at(cloth, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
+    scene.add(kit.awning, engine.render.Instance.at(cloth.sub(v(0.0, dip(world.roofs.bounced) * 0.42, 0.0)), math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next + 1))
+    scene.add(kit.grate, engine.render.Instance.at(VENT.add(v(0.0, 0.03, 0.0)), math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next + 2))
+    next += 3
+    kit.smoke(mut scene, world.seconds)
+    let raised = if world.delivered { ((world.seconds - world.letter_seconds) * 3.0).min(1.0) } else { 0.0 }
+    let box = sky_post.models.prop_pose(.Mailbox, 0.0, 1.0 - raised)
+    if (END.x - x).abs() < 60.0 { kit.mailbox.draw(mut scene, box.parts, END.add(v(1.2, 0.0, -1.4)), math.Quat.from_rotation_y(-0.35), 1.15, engine.render.MATTE, next) }
+    next + sky_post.cast.GROUPS
+}
+
+/// Every puff climbs from the grate and thins out. A wisp between puffs says more is coming.
+priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, seconds: f32) {
+    let count: u64 = 16
+    let life: f32 = 1.5
+    for n in 0..count {
+        let shifted = seconds + life * n.to_f32() / count.to_f32()
+        let age = (shifted / life).fract()
+        let born = seconds - age * life
+        let strength = if born < 0.0 { 0.0 } else { puff(born) }
+        let size = (0.35 + age * 1.5) * (0.25 + 0.75 * strength) * (1.0 - age * age * 0.7)
+        let turn = ((shifted / life).floor().to_u64() * 5 + n) * 3
+        let at = VENT.add(v((engine.shape.chance(turn) - 0.5) * 1.8, 0.3 + age * VENT_TALL, (engine.shape.chance(turn + 1) - 0.5) * 1.2 - 0.6))
+        let cloud = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size, size * 1.5, 1.0), SMOKE, engine.render.NO_OUTLINE)
+        scene.add_unshaded(kit.puffs[n % 4], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.15).painted(kit.paint.clouds))
+    }
+}
