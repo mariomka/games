@@ -3,6 +3,10 @@
 namespace sky_post.storm.mate
 
 const SNUG: f32 = 0.5
+/// It plants its feet on a plate this long before the strike.
+const FLINCH: f32 = 0.45
+/// How far beside the person it stands between two plates.
+const ASIDE: f32 = 1.3
 /// The person has taken an end once they are this close to it.
 const TAKEN: f32 = 1.5
 /// On the baggage deck they walk along, so only the side counts.
@@ -14,10 +18,14 @@ pub fn wish(companion: sky_post.companion.Companion, world: sky_post.world.World
     let i = companion.seat
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
+    if is_about_to_be_struck(world, me.center.x) { return .Some(.Brace) }
     // Whoever is in trouble comes first.
     if sky_post.storm.machines.is_below(world.crew, 1 - i) { return .None }
     let on = sky_post.storm.ship.number_at(me.center.x)
     if on == sky_post.storm.ship.BARRELS && sky_post.storm.hands.barrel_near(world, me.center) { return .Some(.Brace) }
+    let bridge = sky_post.storm.ship.DECKS[sky_post.storm.ship.BRIDGE]
+    let is_on_bridge = me.center.x > bridge.from && you.center.x > bridge.from && me.center.x < bridge.to && you.center.x < bridge.to
+    if is_on_bridge { return .Some(over_plates(world, me.center, you.center)) }
     let last = me.center.x.min(you.center.x)
     let .Some(n) = sky_post.storm.hands.circuit_at(storm, last) else { return at_edge(world, on, me.center, you.center) }
     if n >= sky_post.storm.machines.CRANE { return at_crane(world, i, n - sky_post.storm.machines.CRANE) }
@@ -38,6 +46,9 @@ pub fn wish(companion: sky_post.companion.Companion, world: sky_post.world.World
 /// Once the person is up on the next deck it follows as soon as the ship lifts it there.
 priv fn at_edge(world: sky_post.world.World, on: u64, me: math.Vec3, you: math.Vec3) -> Option<sky_post.companion.Wish> {
     let decks = sky_post.storm.ship.DECKS
+    // Before something to jump over it comes up beside them, so that they can go together.
+    let are_at_edge = sky_post.storm.stones.are_after(on) && you.x > decks[on].to - 2.0
+    if are_at_edge { return .Some(.At(decks[on].to - 0.9, if you.z > 0.0 { you.z - 1.2 } else { you.z + 1.2 })) }
     let has_gone_up = on + 1 < decks.len() && you.x > decks[on + 1].from && you.y > me.y + 1.0
     if !has_gone_up { return .None }
     if on == sky_post.storm.ship.PARCELS { return wished(sky_post.storm.hands.over_crate(me, decks[on + 1].from + 2.0, 0.0)) }
@@ -80,6 +91,60 @@ priv fn at_crane(world: sky_post.world.World, i: u64, n: u64) -> Option<sky_post
 priv fn is_at_station(crane: sky_post.storm.ship.Crane, n: u64, you: math.Vec3) -> bool {
     if n == 0 { return (you.x - crane.stations()[0]).abs() < TAKEN && you.z.abs() < 1.6 }
     you.x > sky_post.storm.ship.FEED_FROM - 1.0 && you.z < -1.6
+}
+
+/// Between two decks it plays like anyone who knows the ship, but never goes first. It plants its
+/// feet while the person jumps, so a jump too short ends on the rope.
+pub fn press(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
+    if world.storm.ship.jolts[i].is_helpless() { return .Some(engine.input.Intent {}) }
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let on = sky_post.storm.ship.number_at(me.center.x.min(you.center.x))
+    if on == sky_post.storm.ship.BRIDGE || !sky_post.storm.stones.are_after(on) { return .None }
+    let mine = sky_post.storm.stones.spot(world, i, on)
+    let edge = sky_post.storm.ship.DECKS[on].to
+    let are_out = you.center.x > edge + 0.1
+    let am_out = me.center.x > edge + 0.1
+    if !are_out && !am_out { return .None }
+    if sky_post.storm.machines.is_below(world.crew, 1 - i) && me.grounded { return .Some(engine.input.Intent { brace_held: true, jump_held: true }) }
+    if sky_post.partner.on_shoulders(you, me) { return .Some(engine.input.Intent { brace_held: true }) }
+    // They have turned round: back to them.
+    let has_turned = you.grounded && you.center.x < me.center.x - 2.6 && mine != .Far
+    if has_turned { return .Some(sky_post.storm.hands.press(world, i, .Run(you.center.x, you.center.z))) }
+    // At the wall it is the step, unless they offer theirs.
+    let is_at_foot = (you.center.x - sky_post.storm.ship.DECKS[on + 1].from + sky_post.storm.stones.FOOT).abs() < 0.6
+    let offers_step = you.grounded && (world.crew.carriers[1 - i].bracing || is_at_foot && you.velocity.length() < 0.6)
+    let end: sky_post.storm.hands.End = if offers_step { .Motor } else { .Live }
+    .Some(sky_post.storm.hands.press(world, i, sky_post.storm.stones.cross(world, i, on, end, .Follows)))
+}
+
+/// Beside the person, but on the boards, and over a plate only while there is time.
+priv fn over_plates(world: sky_post.world.World, me: math.Vec3, you: math.Vec3) -> sky_post.companion.Wish {
+    let mine = nearest_pad(me.x)
+    let theirs = nearest_pad(you.x)
+    let pads = sky_post.storm.hands.PADS
+    let z = if you.z > 0.0 { you.z - ASIDE } else { you.z + ASIDE }
+    if mine == theirs { return .At(pads[mine], z) }
+    let next = if theirs > mine { mine + 1 } else { mine - 1 }
+    let plate = std.num.min(mine, next)
+    let is_on_it = (me.x - sky_post.storm.ship.PLATES[plate]).abs() < sky_post.storm.ship.PLATE_HALF
+    let has_time = sky_post.storm.weather.until_plate(plate, world.seconds) > sky_post.storm.hands.CROSSING
+    .At(pads[if has_time || is_on_it { next } else { mine }], z)
+}
+
+priv fn nearest_pad(x: f32) -> u64 {
+    let pads = sky_post.storm.hands.PADS
+    let best: u64 = 0
+    for n in 1..pads.len() { if (pads[n] - x).abs() < (pads[best] - x).abs() { best = n } }
+    best
+}
+
+priv fn is_about_to_be_struck(world: sky_post.world.World, x: f32) -> bool {
+    for n in 0..sky_post.storm.ship.PLATES.len() {
+        let is_on_it = (x - sky_post.storm.ship.PLATES[n]).abs() < sky_post.storm.ship.PLATE_HALF + 0.3
+        if is_on_it && sky_post.storm.weather.until_plate(n, world.seconds) < FLINCH { return true }
+    }
+    false
 }
 
 priv fn wished(act: sky_post.bot.Act) -> Option<sky_post.companion.Wish> {

@@ -13,6 +13,12 @@ pub enum End {
 
 pub fn End.other(end: End) -> End { if end == .Live { .Motor } else { .Live } }
 
+/// The boards between plates, where nothing strikes.
+pub const PADS: [f32; 4] = [303.0, 308.1, 313.1, 318.2]
+/// Crossing one plate takes less than this.
+pub const CROSSING: f32 = 1.15
+/// Behind the bulkhead there has to be room to land past a hole.
+const ROOM: f32 = 1.2
 const SNUG: f32 = 0.45
 /// How far past a column someone walks round it.
 const ROUND: f32 = 1.5
@@ -74,7 +80,10 @@ pub fn act(world: sky_post.world.World, i: u64, end: End, leads: bool) -> sky_po
     }
     if waits_for_a_door(storm, last) { return .Rest }
     if on == sky_post.storm.ship.REFUGE { return .Run(sky_post.storm.ship.ARRIVED + 1.4 + aside * 0.8, lane) }
-    if on == sky_post.storm.ship.BARRELS && barrel_near(world, me) { return .Brace }
+    if on == sky_post.storm.ship.BRIDGE && last < PADS[3] - 1.0 { return over_plates(world, me, last, aside, lane) }
+    let am_on_deck = me.x < decks[on].to
+    if on == sky_post.storm.ship.BARRELS && am_on_deck && barrel_near(world, me) { return .Brace }
+    if sky_post.storm.stones.are_after(on) { return sky_post.storm.stones.cross(world, i, on, end, if leads { .Leads } else { .Even }) }
     climb(world, on, me, aside, lane)
 }
 
@@ -147,9 +156,22 @@ pub fn barrel_near(world: sky_post.world.World, me: math.Vec3) -> bool {
 }
 
 priv fn hold(storm: sky_post.storm.machines.Storm, me: math.Vec3, circuit: u64, end: End) -> sky_post.bot.Act {
+    if circuit == sky_post.storm.machines.CART && over_hole(storm, me) is .Some(act) { return act }
     let goal = post(storm, circuit, end)
     let is_there = math.Vec2.new(goal.x - me.x, goal.y - me.z).length() < SNUG
     if is_there && !is_on_the_move(circuit, end) { .Brace } else { .Run(goal.x, goal.y) }
+}
+
+/// At a hole in the deck: wait until the bulkhead has left room beyond it, and jump.
+pub fn over_hole(storm: sky_post.storm.machines.Storm, me: math.Vec3) -> Option<sky_post.bot.Act> {
+    for hole in sky_post.storm.ship.HOLES {
+        let is_at_it = me.x > hole.0 - 1.1 && me.x < hole.1 + 0.2
+        if !is_at_it { continue }
+        let has_room = storm.cart > hole.1 + ROOM || storm.cart_gone > 0.0
+        let has_jumped = me.x > hole.0 - 0.1
+        return .Some(if has_room || has_jumped { .Run(hole.1 + 1.1, me.z) } else { steady(me, hole.0 - 0.6, me.z) })
+    }
+    .None
 }
 
 /// The bulkhead rolls away from whoever plants their feet, and a belt takes them along.
@@ -252,6 +274,20 @@ pub fn over_net(me: math.Vec3, pallet: sky_post.storm.ship.Deck) -> Option<sky_p
 /// Walks there and plants the feet.
 priv fn steady(me: math.Vec3, x: f32, z: f32) -> sky_post.bot.Act {
     if math.Vec2.new(x - me.x, z - me.z).length() < SNUG { .Brace } else { .Run(x, z) }
+}
+
+/// From one strip of boards to the next, right after a strike or well before one.
+priv fn over_plates(world: sky_post.world.World, me: math.Vec3, last: f32, aside: f32, lane: f32) -> sky_post.bot.Act {
+    if last < PADS[0] - 1.6 { return .Run(PADS[0] + 0.2 + aside * 0.7, lane) }
+    for n in 0..sky_post.storm.ship.PLATES.len() {
+        let plate = sky_post.storm.ship.PLATES[n]
+        if last > plate + sky_post.storm.ship.PLATE_HALF { continue }
+        let is_on_it = me.x > plate - sky_post.storm.ship.PLATE_HALF
+        let has_time = sky_post.storm.weather.until_plate(n, world.seconds) > CROSSING
+        let goal = PADS[n + 1] + 0.3 + aside * 0.7
+        return if has_time || is_on_it { .Run(goal, lane) } else { .Run(PADS[n] + 0.3 + aside * 0.7, lane) }
+    }
+    .Run(PADS[3] + aside, lane)
 }
 
 /// The keys for an act. Whoever hangs from the rope climbs towards the one who holds it.

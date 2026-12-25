@@ -8,6 +8,8 @@ const LAND_SECONDS: f32 = 0.30
 /// The models are a little taller than the simulation's capsule.
 const SIZE: f32 = 0.94
 const HURRY: f32 = 6.0
+/// How much lower the middle of someone is who lies flat.
+const LYING_LOW: f32 = 0.52
 pub const ANSWER_SECONDS: f32 = 0.7
 
 pub struct Actor {
@@ -42,6 +44,9 @@ pub struct Actor {
     yaw: f32 = 1.2
     landed: f32 = 1.0
     was_grounded: bool = true
+    /// How far they are turned over by a throw, and from 0 to 1 how flat they lie.
+    roll: f32 = 0.0
+    lying: f32 = 0.0
     /// From 0, the rope hangs from the belt, to 1, it runs through the hands.
     hold: f32 = 0.0
     /// The pose shown now, and the one shown when the action began.
@@ -202,6 +207,8 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
         if age <= 1.024 { return if player == 0 { .Wave } else { .Cheerful } }
         return .Celebrate
     }
+    if world.storm.ship.jolts[player].is_flying { return .Fall }
+    if world.storm.ship.jolts[player].dazed > 0.0 && body.grounded { return .Tired }
     if state.mantling() { return .LedgeGrab }
     if state.hanging { return if state.climbing { .Climb } else { .Hang } }
     let partner = world.crew.bodies[1 - player]
@@ -310,6 +317,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     }
     let rate: f32 = if action == .Sit { 10.0 } else { 23.0 }
     actor.placement = actor.placement.lerp(correction, 1.0 - (-rate * dt).exp())
+    actor.tumble(world.storm.ship.jolts[player], body.grounded, dt)
     let steps: f32 = if player == 0 { 2.95 } else { 2.45 }
     if body.grounded { actor.stride += speed * steps * dt }
     let braided = world.crew.rope.bends.len() > 0
@@ -352,17 +360,31 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     }
 }
 
+/// Turns them over in a throw from a strike, and lays them down after it.
+priv fn Actor.tumble(mut actor: Actor, jolt: sky_post.storm.jolt.Jolt, is_grounded: bool, dt: f32) {
+    let is_down = !jolt.is_flying && jolt.dazed > 0.0 && is_grounded
+    let follows = jolt.is_flying || is_down
+    actor.roll = if follows { jolt.roll() } else { chase(wrap(actor.roll), 0.0, 16.0, dt) }
+    actor.lying = chase(actor.lying, if is_down { actor.roll.sin().abs() } else { 0.0 }, 26.0, dt)
+}
+
+/// Where the feet are drawn, and which way the figure is turned. It turns over around its middle.
+priv fn Actor.stance(actor: Actor, center: math.Vec3) -> (math.Vec3, math.Quat) {
+    let turn = math.Quat.from_rotation_z(actor.roll).mul(math.Quat.from_rotation_y(actor.yaw))
+    let middle = center.add(actor.placement).sub(math.Vec3.new(0.0, actor.lying * LYING_LOW, 0.0))
+    (middle.sub(turn.mul_vec3(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))), turn)
+}
+
 /// Where the drawn rope leaves the belt and where it leaves the carrier: the belt again, or the hands.
 pub fn Actor.ties(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
-    let feet = center.add(actor.placement).sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
-    let turn = math.Quat.from_rotation_y(actor.yaw)
+    let (feet, turn) = actor.stance(center)
     let belt = sky_post.models.hitch(actor.joints)
     let hands = sky_post.models.grip(actor.joints, 0).lerp(sky_post.models.grip(actor.joints, 1), 0.5)
     [feet.add(turn.mul_vec3(belt.scale(SIZE))), feet.add(turn.mul_vec3(belt.lerp(hands, actor.hold).scale(SIZE)))]
 }
 
 pub fn Actor.draw(actor: Actor, mut scene: engine.render.Scene, kit: Kit, player: u64, center: math.Vec3, group: u64, distance: f32) {
-    let feet = center.add(actor.placement).sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
+    let (feet, turn) = actor.stance(center)
     let figure = if distance > 30.0 { player + 2 } else { player }
-    kit.figures[figure].draw(mut scene, actor.joints, feet, math.Quat.from_rotation_y(actor.yaw), SIZE, engine.render.CAST, group)
+    kit.figures[figure].draw(mut scene, actor.joints, feet, turn, SIZE, engine.render.CAST, group)
 }
