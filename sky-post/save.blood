@@ -3,6 +3,7 @@ namespace sky_post.save
 
 const HEADER: str = "correo-del-cielo 1"
 const FOLDER: str = "Library/Application Support/Correo del cielo"
+const STORY_FILE: str = "historia"
 
 @derive(Copy, Eq)
 pub struct Progress {
@@ -83,23 +84,73 @@ pub fn parsed(text: str) -> Progress {
     progress
 }
 
+/// How far the story has got, whatever each map keeps for itself.
+@derive(Copy, Eq)
+pub struct Story {
+    /// The map a player goes on with.
+    pub map: sky_post.maps.Map = .Islands
+    /// Whether there is a game to go on with.
+    pub has_begun: bool = false
+    /// The scenes already told, in the order of `sky_post.tale.TALES`.
+    pub seen: [bool; 5] = [false; 5]
+}
+
+pub fn Story.text(story: Story) -> str {
+    "$HEADER\nmap ${sky_post.maps.name(story.map)}\nbegun ${if story.has_begun { 1u64 } else { 0 }}\nseen ${bits(story.seen)}\n"
+}
+
+/// Anything it cannot read counts as not told.
+pub fn parsed_story(text: str) -> Story {
+    let story = Story {}
+    let lines = text.split("\n")
+    let is_known = lines.len() > 0 && lines[0] == HEADER
+    if !is_known { return story }
+    for line in lines {
+        let words = line.split(" ")
+        if words.len() != 2 { continue }
+        match words[0] {
+            "map" => story.map = sky_post.maps.named(words[1]) ?? .Islands
+            "begun" => story.has_begun = words[1] == "1"
+            "seen" => {
+                let value = std.num.parse_u64(words[1]) catch {
+                    std.Malformed {} => continue
+                    std.Overflow {} => continue
+                }
+                for n in 0..story.seen.len() { story.seen[n] = (value >> n) & 1 == 1 }
+            }
+            _ => ()
+        }
+    }
+    story
+}
+
+pub fn load_story(home: str) -> Story needs { std.sys.Fs } { parsed_story(found(home, STORY_FILE) ?? "") }
+
+pub fn store_story(home: str, story: Story) needs { std.sys.Fs } fails { std.sys.IoError } { swapped(home, STORY_FILE, story.text())? }
+
 /// Each map keeps its own file.
 priv fn file(map: sky_post.maps.Map) -> str { if map == .Islands { "partida" } else { "partida-${sky_post.maps.name(map)}" } }
 
 /// The first start finds nothing, which is a fresh game.
 pub fn load(home: str, map: sky_post.maps.Map) -> Progress needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("$home/$FOLDER/${file(map)}.txt") catch {
-        std.sys.IoError { .. } => return Progress {}
-        std.Malformed {} => return Progress {}
-    }
-    parsed(text)
+    parsed(found(home, file(map)) ?? "")
 }
 
+priv fn found(home: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$home/$FOLDER/$name.txt") catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed {} => return .None
+    }
+    .Some(text)
+}
+
+pub fn store(home: str, map: sky_post.maps.Map, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError } { swapped(home, file(map), progress.text())? }
+
 /// Writes a new file and then swaps it in, so a crash cannot leave half a game.
-pub fn store(home: str, map: sky_post.maps.Map, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn swapped(home: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$home/$FOLDER")?
-    written("$home/$FOLDER/${file(map)}.new", progress.text())?
-    std.sys.Fs.rename("$home/$FOLDER/${file(map)}.new", "$home/$FOLDER/${file(map)}.txt")?
+    written("$home/$FOLDER/$name.new", text)?
+    std.sys.Fs.rename("$home/$FOLDER/$name.new", "$home/$FOLDER/$name.txt")?
 }
 
 priv fn written(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
