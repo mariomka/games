@@ -337,13 +337,11 @@ static Pad readPad(GCController *controller) {
         .id = (uint64_t)(uintptr_t)controller,
         .stick_x = MAX(-1.0f, MIN(1.0f, x)),
         .stick_y = MAX(-1.0f, MIN(1.0f, y)),
-        .buttons = (uint32_t)(gamepad.buttonA.isPressed | gamepad.buttonB.isPressed << 1 |
-                              gamepad.buttonX.isPressed << 2 | gamepad.buttonY.isPressed << 3 |
-                              (gamepad.leftShoulder.isPressed || gamepad.rightShoulder.isPressed ||
-                               gamepad.leftTrigger.isPressed || gamepad.rightTrigger.isPressed)
-                                  << 4 |
-                              gamepad.buttonMenu.isPressed << 5 | gamepad.leftThumbstickButton.isPressed << 6 |
-                              gamepad.rightThumbstickButton.isPressed << 7),
+        .buttons =
+            (uint32_t)(gamepad.buttonA.isPressed | gamepad.buttonB.isPressed << 1 | gamepad.buttonX.isPressed << 2 |
+                       gamepad.buttonY.isPressed << 3 | gamepad.rightShoulder.isPressed << 4 |
+                       gamepad.buttonMenu.isPressed << 5 | gamepad.leftThumbstickButton.isPressed << 6 |
+                       gamepad.rightThumbstickButton.isPressed << 7 | gamepad.leftShoulder.isPressed << 8),
     };
 }
 
@@ -591,14 +589,17 @@ static NSFont *fontFor(uint32_t face, CGFloat size) {
     return [NSFont fontWithDescriptor:round size:size] ?: plain;
 }
 
-// The symbol of "@a", "@b", "@stick", "@menu", "@left" or "@right" on the controller in use, so a cross shows as a
-// cross.
+// The symbol of "@a", "@b", "@y", "@lb", "@rb", "@stick", "@menu", "@left" or "@right" on the controller in use, so a
+// cross shows as a cross and a shoulder as L1.
 static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
     GCExtendedGamepad *pad =
         GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
     NSDictionary<NSString *, NSString *> *plain = @{
         @"@a" : @"a.circle.fill",
         @"@b" : @"b.circle.fill",
+        @"@y" : @"y.circle.fill",
+        @"@lb" : @"lb.button.roundedbottom.horizontal.fill",
+        @"@rb" : @"rb.button.roundedbottom.horizontal.fill",
         @"@stick" : @"l.joystick.fill",
         @"@menu" : @"line.3.horizontal.circle.fill",
         @"@left" : @"l.joystick.press.down.fill",
@@ -606,6 +607,9 @@ static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
     };
     GCControllerElement *element = [name isEqualToString:@"@a"]       ? pad.buttonA
                                    : [name isEqualToString:@"@b"]     ? pad.buttonB
+                                   : [name isEqualToString:@"@y"]     ? pad.buttonY
+                                   : [name isEqualToString:@"@lb"]    ? pad.leftShoulder
+                                   : [name isEqualToString:@"@rb"]    ? pad.rightShoulder
                                    : [name isEqualToString:@"@stick"] ? pad.leftThumbstick
                                    : [name isEqualToString:@"@left"]  ? pad.leftThumbstickButton
                                    : [name isEqualToString:@"@right"] ? pad.rightThumbstickButton
@@ -977,10 +981,16 @@ uint32_t engine_host_plug_fake_pad(void) {
     return (uint32_t)fakePads.count - 1;
 }
 
-void engine_host_move_fake_pad(uint32_t slot, float x, float y, uint32_t jump) {
+void engine_host_move_fake_pad(uint32_t slot, float x, float y, uint32_t buttons) {
     GCExtendedGamepad *gamepad = fakePads[slot].extendedGamepad;
     [gamepad.leftThumbstick setValueForXAxis:x yAxis:y];
-    [gamepad.buttonA setValue:jump ? 1.0f : 0.0f];
+    NSArray<GCControllerButtonInput *> *order = @[
+        gamepad.buttonA, gamepad.buttonB, gamepad.buttonX, gamepad.buttonY, gamepad.rightShoulder, gamepad.buttonMenu,
+        gamepad.leftThumbstickButton, gamepad.rightThumbstickButton, gamepad.leftShoulder, gamepad.leftTrigger,
+        gamepad.rightTrigger
+    ];
+    for (NSUInteger bit = 0; bit < order.count; bit++)
+        [order[bit] setValue:(buttons >> bit & 1) ? 1.0f : 0.0f];
 }
 
 // Queues a genuine key event, handled the same way as a person typing. Needs an open window.

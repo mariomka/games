@@ -116,6 +116,10 @@ struct House { walls: u32, panes: u32 }
 @derive(Copy)
 struct Spot { house: u64, at: math.Vec3, size: f32, tint: math.Vec3, has_ink: bool }
 
+/// Washing that swings about the straight way between its ends, which stay where they are.
+@derive(Copy)
+struct Washing { cloth: u32, irons: u32, at: math.Vec3, way: math.Vec3 }
+
 pub struct Kit {
     roofs: Vec<(House, math.Vec3)>
     houses: Vec<House>
@@ -128,7 +132,7 @@ pub struct Kit {
     frame: u32
     grate: u32
     puffs: Vec<u32>
-    lines: Vec<(u32, math.Vec3)>
+    lines: Vec<Washing>
     mailbox: sky_post.cast.Figure
     tower: House
     dress: Dress
@@ -238,14 +242,94 @@ priv fn terrace(size: math.Vec3, cover: (math.Vec3, math.Vec3), seed: u64, has_a
     (pen, lit)
 }
 
+/// Half of how deep the houses behind are.
+const HOUSE_DEEP: f32 = 3.0
+
+priv fn house_half(kind: u64) -> f32 { 3.7 + engine.shape.chance(kind * 7 + 2) * 1.0 }
+
+priv fn house_rise(kind: u64) -> f32 { 1.9 + engine.shape.chance(kind * 5) * 1.2 }
+
+/// Whether a water tank stands on the roof of a house, in place of a chimney.
+priv fn has_tank(kind: u64) -> bool { kind % 4 == 2 }
+
+/// Where either of them comes out of the roof.
+priv fn stack_foot(kind: u64) -> math.Vec3 { v((engine.shape.chance(kind * 13) - 0.5) * house_half(kind) * 1.2, house_rise(kind) * 0.55, -0.6) }
+
+/// The top of the chimney nearest to `x` among the closest houses behind.
+priv fn chimney_top(x: f32) -> math.Vec3 {
+    let best = v(x + 1000.0, 0.0, 0.0)
+    for n in 0..places_in(0) {
+        let .Some(house) = spot(0, n) else { continue }
+        if has_tank(house.house) { continue }
+        let top = house.at.add(stack_foot(house.house)).add(v(0.0, 2.62, 0.0))
+        if (top.x - x).abs() < (best.x - x).abs() { best = top }
+    }
+    best
+}
+
+/// The house in place `n` of a row behind, or an alley that lets the sky through.
+priv fn spot(r: u64, n: u64) -> Option<Spot> {
+    let row = ROWS[r]
+    let is_alley = engine.shape.chance(n * 53 + r * 71) < 0.13
+    if is_alley { return .None }
+    let luck = engine.shape.chance(n * 37 + r * 1009)
+    let x = STREET_FROM + n.to_f32() * row.1 + (luck - 0.5) * 1.4
+    let high = skyline_height(x) - row.2 + (engine.shape.chance(n * 29 + r * 7) - 0.4) * (3.0 + r.to_f32() * 2.2)
+    let kind = (engine.shape.chance(n * 61 + r * 13) * KINDS.to_f32()).to_u64() % KINDS
+    .Some(Spot { house: kind, at: v(x, high, row.0 + (luck - 0.5) * 1.6), size: 1.0 + r.to_f32() * 0.10, tint: math.Vec3.ONE.lerp(v(0.90, 0.92, 1.0), luck), has_ink: r < 2 })
+}
+
+priv fn places_in(r: u64) -> u64 { ((STREET_TO - STREET_FROM) / ROWS[r].1).to_u64() }
+
+/// Washing between two neighbours. Each end is tied to iron that reaches into the wall of its house:
+/// a hook under the eaves, or a pole that stands over them.
+struct Line {
+    ends: [math.Vec3; 2]
+    /// The iron at each end, from what the rope is tied to into the wall.
+    irons: [Vec<(math.Vec3, math.Vec3)>; 2]
+    seed: u64
+}
+
+/// How far in front of a wall the washing hangs, clear of the tiles.
+const LINE_OUT: f32 = 0.70
+const LINE_OVER: f32 = 1.55
+const LINE_UNDER: f32 = 0.75
+
+priv fn wall_iron(house: Spot, end: math.Vec3) -> Vec<(math.Vec3, math.Vec3)> {
+    let wall = house.at.z + HOUSE_DEEP - 0.15
+    let is_over = end.y > house.at.y
+    if !is_over { return [(end, v(end.x, end.y, wall)), (end, v(end.x, end.y - 0.45, wall))] }
+    let foot = v(end.x, house.at.y - 1.0, end.z)
+    [(end, foot), (v(end.x, house.at.y - 0.45, end.z), v(end.x, house.at.y - 0.45, wall)), (v(end.x, house.at.y - 0.9, end.z), v(end.x, house.at.y - 0.9, wall))]
+}
+
+/// Every line of washing between the nearest houses behind.
+priv fn washing_lines() -> Vec<Line> {
+    let out: Vec<Line> = []
+    for n in 0..places_in(0) - 1 {
+        let .Some(left) = spot(0, n) else { continue }
+        let .Some(right) = spot(0, n + 1) else { continue }
+        let from = left.at.x + 0.8
+        let to = right.at.x - 0.8
+        // The attics of the way stand right there.
+        let is_taken = for b in 1..ROOFS.len() { if from < ROOFS[b].to + 0.4 && to > ROOFS[b].from - 0.4 { break true } } else { false }
+        if is_taken { continue }
+        let is_over = n % 2 == 1 && (left.at.y - right.at.y).abs() < 1.4
+        let y = if is_over { left.at.y.max(right.at.y) + LINE_OVER } else { left.at.y.min(right.at.y) - LINE_UNDER }
+        let ends = [v(from, y, left.at.z + HOUSE_DEEP + LINE_OUT), v(to, y, right.at.z + HOUSE_DEEP + LINE_OUT)]
+        out.push(Line { ends, irons: [wall_iron(left, ends[0]), wall_iron(right, ends[1])], seed: n })
+    }
+    out
+}
+
 /// One of the houses behind, with a pitched roof whose eaves lie at its foot, 9 wide.
 priv fn house(kind: u64) -> (engine.shape.Pen, engine.shape.Pen) {
     let pen = engine.shape.Pen.new()
     let lit = engine.shape.Pen.new()
-    let half = 3.7 + engine.shape.chance(kind * 7 + 2) * 1.0
-    let deep: f32 = 3.0
+    let half = house_half(kind)
+    let deep = HOUSE_DEEP
     let cover = COVERS[HOUSE_COVERS[kind]]
-    let rise = 1.9 + engine.shape.chance(kind * 5) * 1.2
+    let rise = house_rise(kind)
     pen.part(1)
     pen.paint(WALLS[kind % 7])
     pen.slab(v(0.0, -WALL_TALL * 0.5, 0.0), v(half, WALL_TALL * 0.5, deep), 0.05)
@@ -286,8 +370,8 @@ priv fn house(kind: u64) -> (engine.shape.Pen, engine.shape.Pen) {
         pen.tube([v(-wide, rise, 0.0), v(wide, rise, 0.0)], [0.17, 0.17], 7)
         eave(mut pen, cover, wide, -0.16, deep + 0.28, 0.24)
     }
-    let at = v((engine.shape.chance(kind * 13) - 0.5) * half * 1.2, rise * 0.55, -0.6)
-    let has_tank = kind % 4 == 2
+    let at = stack_foot(kind)
+    let has_tank = has_tank(kind)
     if has_tank {
         pen.part(4)
         pen.paint(IRON)
@@ -364,20 +448,43 @@ priv fn awning() -> (engine.mesh.Mesh, engine.mesh.Mesh) {
     (cloth.mesh, frame.mesh)
 }
 
-/// Washing between two houses behind, about their middle.
-priv fn washing(wide: f32, seed: u64) -> engine.mesh.Mesh {
+/// The iron at both ends of a line, and the knots.
+priv fn line_irons(line: Line) -> engine.mesh.Mesh {
     let pen = engine.shape.Pen.new()
-    let half = wide * 0.5
-    let points: Vec<math.Vec3> = [v(-half + wide * n.to_f32() / 8.0, 0.0 - (n.to_f32() / 8.0 * std.f32.PI).sin() * 0.5, 0.0) for n in 0..9u64]
-    pen.paint(IRON)
-    pen.tube(points, [0.025f32; 9], 5)
+    let middle = line.ends[0].lerp(line.ends[1], 0.5)
+    for e in 0..2u64 {
+        pen.part(1)
+        pen.paint(CAST_IRON)
+        for bar in line.irons[e] { pen.tube([bar.0.sub(middle), bar.1.sub(middle)], [0.055, 0.055], 7) }
+        pen.part(2)
+        pen.paint(BRASS)
+        pen.ball(line.ends[e].sub(middle), math.Vec3.splat(0.12), 9)
+        pen.part(3)
+        pen.paint(LIME)
+        let inward = v(if e == 0 { 0.16 } else { -0.16 }, -0.02, 0.0)
+        pen.ball(line.ends[e].sub(middle).add(inward), v(0.07, 0.09, 0.09), 7)
+    }
+    pen.mesh
+}
+
+/// The rope at `t`, from 0 to 1, about the middle of its ends.
+fn Line.along(line: Line, t: f32) -> math.Vec3 { line.ends[1].sub(line.ends[0]).scale(t - 0.5).sub(v(0.0, (t * std.f32.PI).sin() * 0.5, 0.0)) }
+
+/// The rope and what dries on it, about its middle.
+priv fn washing(line: Line) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let seed = line.seed
+    let wide = line.ends[1].x - line.ends[0].x
+    let points: Vec<math.Vec3> = [line.along(n.to_f32() / 8.0) for n in 0..9u64]
+    pen.paint(LIME)
+    pen.tube(points, [0.03f32; 9], 5)
     let count = (wide / 1.15).to_u64()
     for n in 0..count {
         let t = (n.to_f32() + 0.7) / (count.to_f32() + 0.4)
         let long = 0.45 + engine.shape.chance(seed * 9 + n) * 0.45
         pen.part(n % 3 + 1)
         pen.paint(WASHING[(seed + n * 5) % 6])
-        let peg = v(-half + wide * t, -(t * std.f32.PI).sin() * 0.5, 0.0)
+        let peg = line.along(t)
         match (seed + n) % 4 {
             // A shirt, trousers, a pair of socks, and a sheet.
             0 => {
@@ -416,23 +523,11 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         houses.push(kept(made.0, made.1)?)
     }
     let spots: Vec<Spot> = []
-    let lines: Vec<(u32, math.Vec3)> = []
-    for r in 0..ROWS.len() {
-        let row = ROWS[r]
-        let count = ((STREET_TO - STREET_FROM) / row.1).to_u64()
-        for n in 0..count {
-            let luck = engine.shape.chance(n * 37 + r * 1009)
-            let x = STREET_FROM + n.to_f32() * row.1 + (luck - 0.5) * 1.4
-            // An alley here and there lets the sky through.
-            let is_alley = engine.shape.chance(n * 53 + r * 71) < 0.13
-            let high = skyline_height(x) - row.2 + (engine.shape.chance(n * 29 + r * 7) - 0.4) * (3.0 + r.to_f32() * 2.2)
-            let at = v(x, high, row.0 + (luck - 0.5) * 1.6)
-            let kind = (engine.shape.chance(n * 61 + r * 13) * KINDS.to_f32()).to_u64() % KINDS
-            if !is_alley { spots.push(Spot { house: kind, at, size: 1.0 + r.to_f32() * 0.10, tint: math.Vec3.ONE.lerp(v(0.90, 0.92, 1.0), luck), has_ink: r < 2 }) }
-            let has_washing = r == 0 && n % 2 == 1
-            if has_washing { lines.push((engine.Host.upload(washing(7.6, n))?, v(x + row.1 * 0.5, skyline_height(x) - 0.4 + luck * 1.4, -6.6))) }
-        }
+    let lines: Vec<Washing> = []
+    for line in washing_lines() {
+        lines.push(Washing { cloth: engine.Host.upload(washing(line))?, irons: engine.Host.upload(line_irons(line))?, at: line.ends[0].lerp(line.ends[1], 0.5), way: line.ends[1].sub(line.ends[0]).normalize_or_zero() })
     }
+    for r in 0..ROWS.len() { for n in 0..places_in(r) { if spot(r, n) is .Some(found) { spots.push(found) } } }
     let cables: Vec<(u32, math.Vec3)> = []
     for cable in CABLES {
         let middle = v((cable.from.x + cable.to.x) * 0.5, 0.0, 0.0)
@@ -533,9 +628,12 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
         next += 1
     }
     for line in kit.lines {
-        let turn = math.Quat.from_rotation_x((time * 1.7 + line.1.x).sin() * 0.10)
-        scene.add(line.0, engine.render.Instance.at(line.1, turn, math.Vec3.ONE, math.Vec3.ONE, next))
-        next += 1
+        let is_seen = (line.at.x - x).abs() < SEEN_FAR
+        if !is_seen { continue }
+        let gust = (time * 1.7 + line.at.x).sin() * 0.10 + (time * 2.9 + line.at.x * 0.7).sin() * 0.05
+        scene.add(line.irons, engine.render.Instance.at(line.at, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next))
+        scene.add(line.cloth, engine.render.Instance.at(line.at, math.Quat.from_axis_angle(line.way, gust), math.Vec3.ONE, math.Vec3.ONE, next + 1))
+        next += 2
     }
     for chimney in kit.chimneys {
         let stack = engine.render.Instance.at(chimney.1, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, next)
