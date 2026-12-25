@@ -1,0 +1,176 @@
+namespace sky_post.roofs
+
+const NOBODY: engine.input.Intent = engine.input.Intent {}
+const PLANTS: engine.input.Intent = engine.input.Intent { brace_held: true }
+const REELS: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+const SECOND: u64 = 120
+
+priv fn standing(first: math.Vec3, second: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Roofs)
+    // Falls bring them back near here.
+    for n in 0..world.route.checkpoints.len() { if world.route.checkpoints[n].from < first.x.min(second.x) { world.checkpoint = n } }
+    world.crew.place(0, first.add(v(0.0, 0.87, 0.0)))
+    world.crew.place(1, second.add(v(0.0, 0.87, 0.0)))
+    world
+}
+
+priv fn held(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) {
+    for _ in 0..(seconds * 120.0).to_u64() { world.step(intents) }
+}
+
+/// How high someone's feet get from the second awning.
+priv fn thrown(is_loaded: bool) -> f32 {
+    let awning = AWNINGS[1]
+    let world = standing(v(205.0, awning.top, 1.1), v(206.8, awning.top, -1.1))
+    held(mut world, [PLANTS, PLANTS], 0.5)
+    let highest: f32 = 0.0
+    for _ in 0..2 * SECOND {
+        world.step([NOBODY, if is_loaded { PLANTS } else { NOBODY }])
+        highest = highest.max(feet(world.crew.bodies[0]))
+    }
+    highest
+}
+
+test "the second awning throws high enough only while the other one is planted on it" {
+    assert thrown(false) < ROOFS[7].top - 1.0
+    assert thrown(true) > ROOFS[7].top + 0.3
+}
+
+test "one jump does not get up the wall, and after a while a neighbour opens a shutter" {
+    let world = standing(v(73.0, 9.0, 0.9), v(72.0, 9.0, -0.9))
+    held(mut world, [NOBODY, NOBODY], 1.0)
+    let highest: f32 = 0.0
+    for n in 0..2 * SECOND {
+        world.step([engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: n % 60 < 40 }, NOBODY])
+        highest = highest.max(feet(world.crew.bodies[0]))
+    }
+    assert highest < ROOFS[3].top - 0.8
+    assert world.roofs.shutter == 0.0
+    held(mut world, [NOBODY, NOBODY], PATIENCE + 1.0)
+    assert world.roofs.shutter == 1.0
+}
+
+test "the tray goes only with someone on it and the other one at the post" {
+    let world = standing(v(TRAY.home, TRAY.top, 0.0), v(TRAY.posts[0], TRAY.top, POST_Z + 0.5))
+    held(mut world, [NOBODY, NOBODY], 2.0)
+    assert world.roofs.tray == 0.0
+    held(mut world, [NOBODY, PLANTS], 3.0)
+    assert world.roofs.tray == 1.0
+    assert world.crew.bodies[0].center.x > TRAY.home + TRAY.travel - 0.5
+    // Empty it comes back.
+    let empty = standing(v(218.0, TRAY.top, 1.0), v(TRAY.posts[0], TRAY.top, POST_Z + 0.5))
+    held(mut empty, [NOBODY, PLANTS], 2.0)
+    assert empty.roofs.tray == 0.0
+}
+
+test "a hop on the tray does not lose it" {
+    let world = standing(v(TRAY.home, TRAY.top, 0.0), v(TRAY.posts[0], TRAY.top, POST_Z + 0.5))
+    held(mut world, [NOBODY, PLANTS], 1.0)
+    let out = world.roofs.tray
+    for n in 0..SECOND { world.step([engine.input.Intent { jump_held: n < 20 }, PLANTS]) }
+    assert world.roofs.tray >= out
+    assert is_aboard(world.crew.bodies[0], world.roofs.tray)
+}
+
+test "whoever hangs below the tray can be pulled up past it" {
+    let world = standing(v(TRAY.home, TRAY.top - 4.0, -1.0), v(TRAY.posts[0], TRAY.top, -1.0))
+    held(mut world, [NOBODY, PLANTS], 0.5)
+    for _ in 0..8 * SECOND {
+        let is_up = world.crew.bodies[0].grounded && feet(world.crew.bodies[0]) > TRAY.top - 0.3
+        if is_up { break }
+        world.step([engine.input.Intent { run: math.Vec2.new(-1.0, 0.0), jump_held: true }, REELS])
+    }
+    assert feet(world.crew.bodies[0]) > TRAY.top - 0.3
+    assert world.falls == 0
+}
+
+test "covering one grate sends the smoke out of the others" {
+    let world = standing(VENTS[FLUE].at, v(468.6, 16.8, 0.0))
+    held(mut world, [PLANTS, NOBODY], 0.5)
+    assert smoke_of(world, FLUE, world.seconds).0 == 0.0
+    for n in FLUE + 1..VENTS.len() { assert smoke_of(world, n, world.seconds) == (1.0, VENTS[n].tall) }
+    held(mut world, [NOBODY, NOBODY], 0.5)
+    for n in FLUE..VENTS.len() { assert smoke_of(world, n, world.seconds).0 == WISP }
+}
+
+/// Plays on from a checkpoint until the end, two or alone.
+priv fn finishes(point: u64, hero: Option<u64>, places: [math.Vec3; 2]) -> bool {
+    let world = sky_post.world.World.on(.Roofs)
+    world.checkpoint = point
+    for i in 0..2u64 { world.crew.place(i, places[i]) }
+    let bot = sky_post.bot.Bot { seat: hero }
+    let companion = sky_post.companion.Companion { seat: if hero is .Some(seat) { 1 - seat } else { 1 } }
+    // The mailbox wants a letter.
+    world.letters[0] = true
+    while world.checkpoint < point + 2 && !world.delivered && world.seconds < 90.0 {
+        let intents = bot.play(world)
+        if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
+        world.step(intents)
+    }
+    world.checkpoint >= point + 2 || world.delivered
+}
+
+test "from every checkpoint they get on, two or alone" {
+    let points = route().checkpoints
+    for p in 0..points.len() { for hero in [Option<u64>.None, .Some(0), .Some(1)] { assert finishes(p, hero, points[p].places) } }
+}
+
+test "whoever lets go over a yard walks back up to the cable" {
+    for low in [(0u64, 24.0f32, 6.6f32), (1, 54.0, 5.4), (3, 104.0, 6.4)] {
+        for hero in [Option<u64>.None, .Some(0), .Some(1)] { assert finishes(low.0, hero, [v(low.1, low.2 + 0.87, 0.9), v(low.1 - 1.4, low.2 + 0.87, -0.9)]) }
+    }
+}
+
+/// Which stamps a ride brings when they lean one way, -1 with Pía up, from one place to another.
+priv fn ridden(cable: u64, from: f32, to: f32, lean: f32) -> [bool; 5] {
+    let start = CABLES[cable].from
+    let top = start.y - HOOK
+    let world = standing(v(start.x - 0.6, top, 0.8), v(start.x - 1.8, top, -0.8))
+    for n in 0..14 * SECOND {
+        if world.roofs.ride is .Some(ride) {
+            let x = world.crew.bodies[0].center.x
+            let way = if x > from && x < to { lean } else { ride.wanted(CABLES, world.roofs.obstacles, 1.9) }
+            world.step([sky_post.cable.pressed_for(0, way), sky_post.cable.pressed_for(1, way)])
+        } else {
+            world.step([engine.input.Intent { run: math.Vec2.new(0.3, 0.0), jump_held: n > 30 && n < 60 }, NOBODY])
+        }
+    }
+    [world.stamps[0], world.stamps[1], world.stamps[2], world.stamps[3], world.stamps[4]]
+}
+
+test "of the two stamps over the first long street one ride brings only one" {
+    let front = ridden(2, 90.0, 104.6, -1.0)
+    let back = ridden(2, 90.0, 104.6, 1.0)
+    assert front[0] && !front[1]
+    assert back[1] && !back[0]
+}
+
+test "the stamps before a chimney want the one it is not for to go up" {
+    assert ridden(4, 261.6, 264.8, -1.0)[3]
+    assert !ridden(4, 0.0, 0.0, 0.0)[3]
+    assert ridden(9, 529.0, 536.0, 1.0)[4]
+    assert !ridden(9, 0.0, 0.0, 0.0)[4]
+}
+
+test "the stamp in the gap is for whoever hangs from the other one" {
+    let world = standing(v(221.0, TRAY.top, 2.9), v(219.0, TRAY.top, 2.9))
+    held(mut world, [NOBODY, PLANTS], 0.5)
+    for _ in 0..4 * SECOND { world.step([engine.input.Intent { run: math.Vec2.new(if feet(world.crew.bodies[0]) > 17.0 { 1.0 } else { 0.2 }, 0.0) }, PLANTS]) }
+    assert world.stamps[2] && world.falls == 0
+}
+
+test "what the neighbours keep leaves room for everything else" {
+    let route = route()
+    let things = belongings()
+    let spots: Vec<math.Vec3> = [sign for sign in SIGNS]
+    for bench in BENCHES { spots.push(bench) }
+    for checkpoint in route.checkpoints { for place in checkpoint.places { spots.push(place) } }
+    for letter in route.letters { spots.push(letter) }
+    for cable in CABLES { for end in [cable.from, cable.to] { spots.push(v(end.x, end.y - HOOK, -2.5)) } }
+    for thing in things {
+        for spot in spots {
+            let is_clear = spot.x < thing.min.x - 0.4 || spot.x > thing.max.x + 0.4 || spot.z < thing.min.z - 0.4 || spot.z > thing.max.z + 0.4
+            assert is_clear
+        }
+    }
+}

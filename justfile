@@ -65,4 +65,4 @@ types:
 sweep:
     mkdir -p build
     blood build --release sky_post.ride_sweep.main -o build/sweep
-    ./build/sweep
+    for party in 0 1 2 3; do ./build/sweep $party 2>&1 & done; wait
