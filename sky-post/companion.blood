@@ -1,0 +1,816 @@
+/// Plays the other carrier for someone who plays alone. It knows no route: at each place that takes
+/// two it looks at what the person does and does the other half, and everywhere else it follows.
+/// It presses the same buttons a person has.
+namespace sky_post.companion
+
+/// How close it comes, and how much further away the person gets before it follows again.
+const NEAR: f32 = 1.7
+const SNUG: f32 = 1.2
+const SLACK: f32 = 0.8
+/// The same while they run, so that it keeps up over ground that falls or sails away.
+const QUICK_SLACK: f32 = 0.2
+/// Someone who has not moved for this long is waiting for something.
+const PATIENCE: f32 = 0.9
+/// It comes back beside the person after this long without getting any closer.
+const STUCK_SECONDS: f32 = 3.0
+/// The same when they went on without helping it over.
+const LEFT_SECONDS: f32 = 4.0
+/// Falling this far below its last footing means nobody will catch it.
+const LOST_DEPTH: f32 = 3.0
+/// A call holds this long after it has come.
+const CALL_SECONDS: f32 = 2.5
+/// Longer than any jump. By then it hangs somewhere with nobody to hold it.
+const ADRIFT_SECONDS: f32 = 1.9
+/// Someone dangling this long without swinging wants to be pulled up.
+const DANGLE_SECONDS: f32 = 0.7
+/// Pulling this long in vain means they are caught on something.
+const TIRED_SECONDS: f32 = 3.0
+const SWING_SECONDS: f32 = 3.0
+/// Metres of ground it keeps behind its feet when it lands.
+const FOOTHOLD: f32 = 0.45
+const JUMP_LEAD: f32 = 0.6
+const FULL_RUN: f32 = 5.7
+const FLIGHT_SECONDS: f32 = 1.7
+const FLIGHT_STEP: f32 = 0.05
+const HALF: f32 = 0.85
+
+/// What it is up to in one step.
+@derive(Copy)
+enum Wish {
+    Stay
+    Brace
+    /// Brace and pull the rope in.
+    Reel
+    /// Come this near the person.
+    Beside(f32)
+    /// Stand at this point of the ground plane.
+    At(f32, f32)
+    /// Run off the edge to the right and swing.
+    Leap
+    /// Climb onto the person's head and jump from there.
+    Mount
+    /// Get down from the person's head.
+    StepOff
+    /// Walk off an edge at this point and hang.
+    Drop(f32, f32)
+}
+
+/// A gap to swing over, from the floor below a ledge to the far side.
+@derive(Copy)
+struct Swing {
+    from: f32
+    /// Where the floor ends, and how high it is.
+    edge: f32
+    floor: f32
+    /// Where the ledge above it ends.
+    end: f32
+    far: f32
+    /// The way up to the ledge from the floor.
+    up: [(f32, f32); 3]
+}
+
+const SWINGS: [Swing; 5] = [
+    Swing { from: 33.0, edge: 40.0, floor: 0.6, end: 45.5, far: 48.0, up: [(35.3, -2.4), (38.0, -2.4), (39.5, -1.6)] },
+    Swing { from: 61.0, edge: 70.0, floor: 2.8, end: 75.5, far: 79.0, up: [(64.4, 0.4), (64.4, -2.2), (68.0, -2.2)] },
+    Swing { from: 267.2, edge: 280.0, floor: 11.2, end: 285.5, far: 289.0, up: [(269.8, 1.0), (269.8, 1.0), (269.8, 1.0)] },
+    Swing { from: 368.0, edge: 376.0, floor: 13.4, end: 381.5, far: 384.4, up: [(369.9, -2.2), (371.6, -2.2), (374.2, -2.2)] },
+    Swing { from: 462.0, edge: 470.0, floor: 17.4, end: 475.5, far: 478.4, up: [(464.8, 1.5), (463.0, 1.5), (463.0, -2.0)] },
+]
+/// The ledge of a swing is this far above its floor.
+const LEDGE_RISE: f32 = 3.2
+/// Which swings have a way up that one can take alone.
+const PLATE_SWING: u64 = 0
+const BARGE_SWING: u64 = 2
+const LIFT_BARGE: u64 = 1
+/// Where one climbs on the other: the foot of the wall, its height, and the edge above.
+const WALL_FOOT: (f32, f32) = (57.2, 0.0)
+const WALL_TOP: f32 = 2.8
+const GREAT_LAMP: u64 = 6
+const WELL_LAMP: u64 = 3
+
+pub struct Companion {
+    /// The carrier it moves.
+    pub seat: u64
+    /// Time left of a call.
+    pub called: f32 = 0.0
+    /// How often it had to be put back beside the person.
+    pub rejoins: u64 = 0
+    /// How long the person has stood still, dangled, or gone on without it.
+    idle: f32 = 0.0
+    dangle: f32 = 0.0
+    left_behind: f32 = 0.0
+    /// How long it has hung itself.
+    hung: f32 = 0.0
+    /// How long it has been in the air without anyone holding it.
+    adrift: f32 = 0.0
+    is_following: bool = false
+    /// Which way it stands from the person, towards the camera or away.
+    side: f32 = 1.0
+    is_leaping: bool = false
+    has_let_go: bool = false
+    is_bracing: bool = false
+    is_mounting: bool = false
+    is_climbing_up: bool = false
+    /// Whether it jumps down from a ledge on purpose, though the rope is held above.
+    is_going_down: bool = false
+    /// How long it has pulled without the rope getting shorter, and whether it let go because of that.
+    pulling: f32 = 0.0
+    shortest: f32 = 100.0
+    has_given_up: bool = false
+    leg: u64 = 0
+    /// Where it wants to come down, and on which solid that lies.
+    aim: math.Vec3 = math.Vec3.ZERO
+    aim_on: Option<u64> = .None
+    footing: f32 = 0.0
+    goal: math.Vec2 = math.Vec2.ZERO
+    closest: f32 = 1000.0
+    stuck: f32 = 0.0
+}
+
+pub fn Companion.call(mut companion: Companion) {
+    companion.called = CALL_SECONDS
+    companion.is_leaping = false
+    companion.is_mounting = false
+    companion.is_climbing_up = false
+}
+
+/// What it presses for the next step, given what the person presses.
+pub fn Companion.play(mut companion: Companion, mut world: sky_post.world.World, human: engine.input.Intent) -> engine.input.Intent {
+    if world.delivered { return engine.input.Intent {} }
+    companion.watch(world, human)
+    if companion.is_lost(world) && world.rejoin(companion.seat) {
+        companion = Companion { seat: companion.seat, called: companion.called, side: companion.side, rejoins: companion.rejoins + 1 }
+    }
+    let me = world.crew.bodies[companion.seat]
+    if !me.grounded { return companion.fly(world) }
+    companion.footing = me.center.y
+    companion.hung = 0.0
+    companion.is_leaping = false
+    companion.is_going_down = false
+    companion.aim_on = .None
+    let wish = companion.wish(world, human)
+    companion.is_bracing = match wish {
+        .Brace => true
+        .Reel => true
+        _ => false
+    }
+    companion.follow_wish(world, wish)
+}
+
+priv fn Companion.watch(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) {
+    let dt = sky_post.world.DT
+    let i = companion.seat
+    let you = world.crew.bodies[1 - i]
+    let is_still = you.grounded && human.run == math.Vec2.ZERO && !human.jump_held
+    companion.idle = if is_still { companion.idle + dt } else { 0.0 }
+    let is_dangling = world.crew.carriers[1 - i].hanging && you.velocity.length() < sky_post.tuning.DANGLE_SPEED
+    companion.dangle = if is_dangling { companion.dangle + dt } else if you.grounded { 0.0 } else { (companion.dangle - dt).max(0.0) }
+    if world.crew.carriers[i].hanging { companion.hung += dt }
+    let is_loose = !world.crew.bodies[i].grounded && !world.crew.carriers[1 - i].bracing
+    companion.adrift = if is_loose { companion.adrift + dt } else { 0.0 }
+    companion.called = (companion.called - dt).max(0.0)
+    if you.grounded {
+        companion.has_let_go = false
+        companion.has_given_up = false
+    }
+    companion.tire(world)
+}
+
+/// Lets go of someone it cannot pull up, so that they come back beside it.
+priv fn Companion.tire(mut companion: Companion, world: sky_post.world.World) {
+    let i = companion.seat
+    let is_pulling = world.crew.carriers[i].bracing && world.crew.carriers[i].holds_jump() && !world.crew.bodies[1 - i].grounded
+    let is_gaining = world.crew.rope.length < companion.shortest - 0.1
+    if !is_pulling || is_gaining {
+        companion.shortest = if is_pulling { world.crew.rope.length } else { 100.0 }
+        companion.pulling = 0.0
+        return
+    }
+    companion.pulling += sky_post.world.DT
+    if companion.pulling > TIRED_SECONDS { companion.has_given_up = true }
+}
+
+/// Whether only being put back helps now.
+priv fn Companion.is_lost(companion: Companion, world: sky_post.world.World) -> bool {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if !you.grounded { return false }
+    if companion.stuck > STUCK_SECONDS || companion.left_behind > LEFT_SECONDS || companion.adrift > ADRIFT_SECONDS { return true }
+    let is_held = world.crew.carriers[1 - i].bracing || world.crew.carriers[i].hanging
+    let is_falling = !me.grounded && !is_held && me.velocity.y < 0.0 && me.center.y < companion.footing - LOST_DEPTH
+    is_falling && engine.physics.ground_below(me.center, world.solids, sky_post.crew.TUNING).is_none()
+}
+
+// In the air.
+
+priv fn Companion.fly(mut companion: Companion, world: sky_post.world.World) -> engine.input.Intent {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let is_held = world.crew.carriers[1 - i].bracing && (world.crew.carriers[i].hanging || companion.hung > 0.0)
+    let is_rising = me.velocity.y > 0.0
+    if companion.is_leaping {
+        let is_swinging = companion.hung < SWING_SECONDS
+        if is_swinging { return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: is_rising && !is_held && companion.hung == 0.0 } }
+    }
+    if is_held && !companion.is_going_down {
+        let is_lighting = is_in_well(me) && !world.machines.lit[WELL_LAMP] && companion.hung < 12.0
+        if is_lighting { return engine.input.Intent {} }
+        let pivot = world.crew.rope.pivots(world.crew.bodies[0].center, world.crew.bodies[1].center)[i]
+        let off = flat(pivot.sub(me.center))
+        let toward = if off.length() > 0.4 { off } else { flat(you.center.sub(me.center)) }
+        return engine.input.Intent { run: toward.normalize_or_zero(), jump_held: true }
+    }
+    companion.settle_aim(world)
+    // Not onto their head.
+    let is_on_them = !companion.is_mounting && math.Vec2.new(companion.aim.x - you.center.x, companion.aim.z - you.center.z).length() < 0.95
+    if is_on_them && beside(world, you.center) is .Some(way) {
+        companion.aim.x = you.center.x + way.x
+        companion.aim.z = you.center.z + way.y
+    }
+    let way = math.Vec2.new(companion.aim.x - me.center.x, companion.aim.z - me.center.z)
+    let distance = way.length()
+    let run = if distance < 0.12 { math.Vec2.ZERO } else { way.scale((distance * 2.2).min(1.0) / distance) }
+    engine.input.Intent { run, jump_held: is_rising }
+}
+
+/// The way to a free spot next to someone, on the ground they stand on.
+priv fn beside(world: sky_post.world.World, center: math.Vec3) -> Option<math.Vec2> {
+    for way in [math.Vec2.new(-1.1, 0.0), math.Vec2.new(0.0, 1.1), math.Vec2.new(0.0, -1.1), math.Vec2.new(1.1, 0.0)] {
+        let spot = top_at(world.solids, center.x + way.x, center.z + way.y, center.y)
+        let beyond = top_at(world.solids, center.x + way.x * 1.5, center.z + way.y * 1.5, center.y)
+        if (spot - center.y + HALF).abs() < 0.3 && (beyond - center.y + HALF).abs() < 0.3 { return .Some(way) }
+    }
+    .None
+}
+
+/// Keeps the aim on a landing place that moves.
+priv fn Companion.settle_aim(mut companion: Companion, world: sky_post.world.World) {
+    let .Some(n) = companion.aim_on else { return }
+    let top = world.solids[n]
+    companion.aim.x = inside(companion.aim.x, top.min.x, top.max.x)
+    companion.aim.z = inside(companion.aim.z, top.min.z, top.max.z)
+}
+
+// What to do.
+
+priv fn Companion.wish(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Wish {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    // Someone who stands there may only be looking around.
+    let pace: f32 = if companion.idle > 0.0 { 0.4 } else { 1.0 }
+    companion.left_behind = if companion.is_waiting_for_help(world) { companion.left_behind + sky_post.world.DT * pace } else { 0.0 }
+    if sky_post.partner.on_shoulders(you, me) { return .Brace }
+    if companion.has_given_up { return .Stay }
+    if sky_post.partner.on_shoulders(me, you) && !companion.is_mounting { return .StepOff }
+    if companion.called > 0.0 && you.grounded { return .Beside(SNUG) }
+    if companion.for_wind(world, human) is .Some(wish) { return wish }
+    if companion.for_place(world, human) is .Some(wish) { return wish }
+    if companion.for_fall(world, human) is .Some(wish) { return wish }
+    companion.is_mounting = false
+    .Beside(if companion.is_tight(world) { SNUG } else { NEAR })
+}
+
+/// They stand above, and only their rope could bring it up.
+priv fn Companion.is_waiting_for_help(companion: Companion, world: sky_post.world.World) -> bool {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if !you.grounded || world.crew.carriers[1 - i].bracing { return false }
+    let is_past_wall = is_low_at_wall(me) && feet(you) > WALL_TOP - 0.1
+    let is_past_baskets = basket_place(world, me) is .Some(p) && is_out(you, p) && !is_out(me, p)
+    let is_past_swing = swing_of(me) is .Some(n) && you.center.x > SWINGS[n].far - 0.4 && me.center.x < SWINGS[n].far - 0.4 && !is_on_ledge(me, SWINGS[n])
+    is_past_wall || is_past_baskets || is_past_swing
+}
+
+/// Where dawdling behind costs a fall: loose ground, decks and the way to the mailbox.
+priv fn Companion.is_tight(companion: Companion, world: sky_post.world.World) -> bool {
+    let you = world.crew.bodies[1 - companion.seat]
+    if you.center.distance(sky_post.level.MAILBOX) < 5.0 { return true }
+    for bench in sky_post.level.BENCHES { if you.center.distance(bench) < 2.0 { return true } }
+    for n in world.first_slab..world.first_leaf {
+        let solid = world.solids[n]
+        let is_near = you.center.x > solid.min.x - 2.5 && you.center.x < solid.max.x + 1.0 && (you.center.y - solid.max.y).abs() < 4.0
+        if is_near { return true }
+    }
+    false
+}
+
+/// Plants its feet while a gust blows, unless the person runs on through it.
+priv fn Companion.for_wind(companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
+    let me = world.crew.bodies[companion.seat]
+    let you = world.crew.bodies[1 - companion.seat]
+    let .Some(gust) = sky_post.world.gust_at(me.center.x) else { return .None }
+    let is_blowing = world.gust_warning() > 0.7 || world.gust_strength() > 0.0
+    let is_safe = !is_blowing || world.is_sheltered(me.center, gust.push)
+    if is_safe { return .None }
+    let is_leaving = human.run != math.Vec2.ZERO && you.center.distance(me.center) > 4.5 && you.grounded
+    if is_leaving { .None } else { .Some(.Brace) }
+}
+
+/// Holds on when they fall, and pulls them up once they hang there.
+priv fn Companion.for_fall(companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if you.grounded || companion.has_let_go { return .None }
+    let is_hanging = world.crew.carriers[1 - i].hanging
+    let is_below = you.center.y < me.center.y - 0.6 && you.velocity.y < 0.0
+    let is_falling = is_below && landing(world, you.center, you.velocity).is_none()
+    if !is_hanging && !is_falling { return .None }
+    let is_lighting = is_in_well(you) && !world.machines.lit[WELL_LAMP]
+    // Nobody swings here on purpose.
+    let wants_up = human.jump_held || !is_lighting
+    .Some(if is_hanging && wants_up { .Reel } else { .Brace })
+}
+
+/// The other half of whatever this place asks of two.
+priv fn Companion.for_place(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
+    let me = world.crew.bodies[companion.seat]
+    let you = world.crew.bodies[1 - companion.seat]
+    let mailbox = sky_post.level.MAILBOX
+    if you.center.distance(mailbox) < 2.6 { return .Some(.At(mailbox.x - 0.4, if you.center.z > 0.4 { -0.5 } else { 1.1 })) }
+    if !world.gate_unlocked && you.center.x > 17.5 && you.center.x < 32.0 { return companion.at_plates(you) }
+    let is_over_first = swing_of(you) is .Some(n) && is_on_ledge(you, SWINGS[n]) && me.center.x > SWINGS[n].far - 0.4 && me.center.x < SWINGS[n].far + 8.0
+    if is_over_first && you.grounded { return .Some(.Stay) }
+    if swing_of(you) is .Some(n) && me.center.x > SWINGS[n].from - 7.0 && me.center.x < SWINGS[n].far - 0.4 { return companion.at_swing(world, human, n) }
+    if you.center.x > 53.5 && you.center.x < 63.0 && me.center.x > 50.0 { return companion.at_wall(world, human) }
+    if basket_place(world, you) is .Some(p) && me.center.x > sky_post.level.PULLEYS[p].baskets[0].min.x - 4.0 { return companion.at_baskets(world, human, p) }
+    if you.center.x > 262.0 && you.center.x < 268.5 && sky_post.bot.is_aboard(world, companion.seat, LIFT_BARGE) { return companion.on_lift(world, you) }
+    if is_in_well(me) && !world.machines.lit[WELL_LAMP] { return companion.at_well(world) }
+    if me.center.x > 384.4 && you.center.x > 385.0 && you.center.x < 394.0 && !world.machines.lit[GREAT_LAMP] { return companion.at_great_lamp(world) }
+    let is_dark = you.center.x > 335.5 && you.center.x < 341.0 && !world.machines.lit[1] && world.machines.glow == 0.0
+    if is_dark { return .Some(.At(332.0, -0.6)) }
+    .None
+}
+
+/// One plate each. It takes the first as the person goes on to the second, or the other way round.
+priv fn Companion.at_plates(companion: Companion, you: engine.physics.Body) -> Option<Wish> {
+    let plates = sky_post.level.PLATES
+    let is_on_first = (you.center.x - plates[0].x).abs() < sky_post.level.PLATE_REACH && you.center.z.abs() < 1.2
+    if is_on_first && companion.idle > 0.5 { return .Some(.At(plates[1].x - 0.4, 0.0)) }
+    if you.center.x > 26.5 && you.center.z > -4.5 { return .Some(.At(plates[0].x + 0.4, 0.0)) }
+    .None
+}
+
+priv fn Companion.at_swing(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent, n: u64) -> Option<Wish> {
+    let i = companion.seat
+    let swing = SWINGS[n]
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let am_up = is_on_ledge(me, swing)
+    if am_up { companion.is_climbing_up = false }
+    let is_across = you.center.x > swing.far - 0.4 && you.grounded
+    let are_up = you.grounded && is_on_ledge(you, swing)
+    let has_braced = world.crew.carriers[1 - i].bracing
+    if is_across {
+        if am_up { return .None }
+        return .Some(if has_braced { .Leap } else { .At(swing.edge - 1.2, 0.5) })
+    }
+    if am_up && are_up {
+        // Someone who holds on up there waits for a swing below.
+        let wants_swing = has_braced && you.center.x > swing.edge - 1.0
+        companion.is_going_down = wants_swing
+        return if wants_swing { .Some(.At(swing.edge - 0.8, 0.5)) } else { .None }
+    }
+    if am_up { return .Some(companion.anchor(world, human, swing)) }
+    let is_going_up = !are_up && feet(you) > swing.floor + 0.9
+    if are_up || is_going_up {
+        companion.is_climbing_up = false
+        let may_leap = are_up && has_braced && you.center.x > swing.edge - 2.5
+        if may_leap { return .Some(.Leap) }
+        // It keeps the step up for them until they have climbed past it.
+        let needs_step = n == PLATE_SWING && !are_up
+        if needs_step { return .Some(.At(sky_post.level.PLATES[2].x, sky_post.level.PLATES[2].z)) }
+        return .Some(.At((you.center.x + 1.0).min(swing.edge - 1.2), 0.6))
+    }
+    if feet(me) < swing.floor - 0.3 || me.center.x < swing.from - 1.8 { return .None }
+    if n == PLATE_SWING {
+        let plate = sky_post.level.PLATES[2]
+        let is_on_plate = (you.center.x - plate.x).abs() < sky_post.level.PLATE_REACH && (you.center.z - plate.z).abs() < sky_post.level.PLATE_REACH
+        if is_on_plate { return .Some(companion.climb(me, swing)) }
+        return if you.center.x > 33.0 { .Some(.At(plate.x, plate.z)) } else { .None }
+    }
+    if n == BARGE_SWING { return companion.to_lift(world, you) }
+    let is_at_edge = you.center.x > swing.edge - 4.0 && you.center.z > -1.0
+    if companion.is_climbing_up || is_at_edge && companion.idle > PATIENCE { return .Some(companion.climb(me, swing)) }
+    .None
+}
+
+/// Goes up to the ledge, leg by leg.
+priv fn Companion.climb(mut companion: Companion, me: engine.physics.Body, swing: Swing) -> Wish {
+    if !companion.is_climbing_up {
+        companion.is_climbing_up = true
+        companion.leg = 0
+    }
+    let last = swing.up.len() - 1
+    let next = swing.up[companion.leg]
+    let is_there = math.Vec2.new(next.0 - me.center.x, next.1 - me.center.z).length() < 0.5
+    if is_there && companion.leg < last { companion.leg += 1 }
+    let goal = swing.up[companion.leg]
+    .At(goal.0, goal.1)
+}
+
+/// The barge brings one up to the ledge while the other stays on the island.
+priv fn Companion.to_lift(companion: Companion, world: sky_post.world.World, you: engine.physics.Body) -> Option<Wish> {
+    if sky_post.bot.is_aboard(world, companion.seat, LIFT_BARGE) { return companion.on_lift(world, you) }
+    let barge = world.solids[world.first_barge + LIFT_BARGE]
+    let is_within_reach = you.center.x < 271.0 && companion.idle > PATIENCE
+    if !is_within_reach { return .None }
+    let is_level = (barge.max.y - 11.2).abs() < 1.2
+    .Some(if is_level { .At(barge.center().x, -0.8) } else { .At(268.0, -0.8) })
+}
+
+/// Rides with them, or on to the top when they have got off below.
+priv fn Companion.on_lift(companion: Companion, world: sky_post.world.World, you: engine.physics.Body) -> Option<Wish> {
+    let has_got_off = you.grounded && you.center.x > 267.0
+    let is_below = has_got_off && feet(you) < 12.0
+    if !is_below { return .None }
+    let barge = world.solids[world.first_barge + LIFT_BARGE]
+    .Some(if barge.max.y > 13.6 { .At(269.4, -2.0) } else { .At(barge.center().x, -1.2) })
+}
+
+/// From the ledge: braces for their leap, and lets go as they rise on the far side.
+priv fn Companion.anchor(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent, swing: Swing) -> Wish {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if you.grounded {
+        let post = (swing.edge + 4.5).min(you.center.x + 5.0).max(swing.edge - 0.5)
+        // The ledges all run along the back.
+        if me.center.z > -1.0 && me.center.x < swing.edge { return .At(me.center.x, -1.8) }
+        let is_at_post = (me.center.x - post).abs() < 0.6 || (companion.is_bracing && me.center.x > swing.edge)
+        if !is_at_post { return .At(post, -1.2) }
+        let is_coming = you.center.x > swing.edge - 3.2 && human.run.x >= 0.0
+        return if is_coming { .Brace } else { .Stay }
+    }
+    if companion.has_let_go {
+        let has_missed = you.center.y < swing.floor - 1.5 && you.velocity.y < 0.0 && landing(world, you.center, you.velocity).is_none()
+        if !has_missed { return .Stay }
+        companion.has_let_go = false
+    }
+    let is_over_floor = you.center.x < swing.edge - 0.2
+    if is_over_floor { return if feet(you) > swing.floor + 1.2 && !world.crew.carriers[1 - i].hanging { .Stay } else { .Brace } }
+    let is_rising = world.crew.carriers[1 - i].hanging && you.velocity.y > 0.5 && you.velocity.x > 1.0
+    let is_past = you.center.x > me.center.x.min(swing.end) + 1.8
+    if is_rising && is_past && human.run.x > 0.3 {
+        companion.has_let_go = true
+        return .Stay
+    }
+    let wants_up = companion.dangle > DANGLE_SECONDS && (human.jump_held || companion.dangle > 2.0)
+    if wants_up { .Reel } else { .Brace }
+}
+
+/// The wall is too high for one: be the step, or use theirs.
+priv fn Companion.at_wall(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<Wish> {
+    let me = world.crew.bodies[companion.seat]
+    let you = world.crew.bodies[1 - companion.seat]
+    let am_low = is_low_at_wall(me)
+    let is_up = feet(you) > WALL_TOP - 0.3 && you.center.x > 57.9
+    if am_low && is_up { return .Some(.At(57.1, you.center.z.clamp(-1.4, 1.6))) }
+    if !am_low && is_low_at_wall(you) {
+        companion.is_mounting = false
+        if you.center.x < 55.5 { return .Some(.Stay) }
+        let is_placed = me.center.x > 58.9 && me.center.x < 60.2
+        return .Some(if is_placed || companion.is_bracing { .Reel } else { .At(59.5, you.center.z.clamp(-1.4, 1.6)) })
+    }
+    if !am_low { return .None }
+    .Some(companion.stack(world, human, WALL_FOOT))
+}
+
+/// The great lamp hangs too high for one. The rope must glow before anyone goes up.
+priv fn Companion.at_great_lamp(mut companion: Companion, world: sky_post.world.World) -> Option<Wish> {
+    let lamp = sky_post.level.LAMPS[GREAT_LAMP].flame
+    let you = world.crew.bodies[1 - companion.seat]
+    if you.center.x < lamp.x - 2.2 { return .None }
+    let is_fading = world.machines.glow < 0.4 && you.grounded
+    if is_fading { return .Some(.At(387.2, -0.8)) }
+    .Some(companion.stack(world, engine.input.Intent {}, (lamp.x, lamp.z)))
+}
+
+/// Stands at `foot` as a step, or climbs on the person when they stand there themselves.
+priv fn Companion.stack(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent, foot: (f32, f32)) -> Wish {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let is_in_place = math.Vec2.new(you.center.x - foot.0, you.center.z - foot.1).length() < 1.6
+    let offers_step = you.grounded && is_in_place && (world.crew.carriers[1 - i].bracing || companion.idle > PATIENCE)
+    if offers_step { companion.is_mounting = true }
+    let has_left = !is_in_place || (human.run != math.Vec2.ZERO && you.velocity.length() > 2.0)
+    if has_left { companion.is_mounting = false }
+    if companion.is_mounting { return .Mount }
+    let is_there = math.Vec2.new(me.center.x - foot.0, me.center.z - foot.1).length() < 0.35
+    let is_near_enough = is_there || companion.is_bracing && math.Vec2.new(me.center.x - foot.0, me.center.z - foot.1).length() < 0.6
+    if is_near_enough { .Brace } else { .At(foot.0, foot.1) }
+}
+
+/// A basket each. Whoever braces goes down, so the person goes up unless they brace themselves.
+priv fn Companion.at_baskets(companion: Companion, world: sky_post.world.World, human: engine.input.Intent, p: u64) -> Option<Wish> {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let pulley = sky_post.level.PULLEYS[p]
+    let shore = shore_of(p)
+    if is_out(you, p) {
+        if is_out(me, p) { return .None }
+        return .Some(.At(pulley.baskets[1].center().x + 0.3, you.center.z.clamp(-0.9, 0.9)))
+    }
+    if is_out(me, p) {
+        let is_in_right = you.center.x > pulley.baskets[1].min.x - 0.2 && (you.grounded || world.crew.carriers[1 - i].hanging)
+        let is_ready = is_in_right || companion.idle > 2.0
+        let is_placed = (me.center.x - shore - 1.6).abs() < 0.5
+        if !is_placed && !companion.is_bracing { return .Some(.At(shore + 1.6, 0.0)) }
+        return .Some(if is_ready { .Reel } else { .Brace })
+    }
+    let mine = side_of(me, pulley)
+    let .Some(theirs) = side_of(you, pulley) else { return .None }
+    let other = pulley.baskets[1 - theirs].center().x
+    if mine != .Some(1 - theirs) || (me.center.x - other).abs() > 0.8 { return .Some(.At(other, 0.0)) }
+    if human.brace_held {
+        let is_at_top = world.machines.tilts[p].abs() > 0.98
+        return .Some(if is_at_top { .At(shore + 1.6, 0.0) } else { .Stay })
+    }
+    let has_waited = companion.idle > 0.5 || companion.is_bracing
+    .Some(if has_waited { .Brace } else { .Stay })
+}
+
+/// One holds on by the lamp while the other hangs into the well.
+priv fn Companion.at_well(companion: Companion, world: sky_post.world.World) -> Option<Wish> {
+    let i = companion.seat
+    let you = world.crew.bodies[1 - i]
+    if !you.grounded { return .None }
+    if you.center.x < 354.0 { return .None }
+    if world.crew.carriers[1 - i].bracing { return .Some(.Drop(359.9, -0.2)) }
+    let is_at_edge = you.center.x > 358.1
+    if !is_at_edge { return .None }
+    let me = world.crew.bodies[i]
+    let is_by_lamp = math.Vec2.new(me.center.x - 357.0, me.center.z + 0.6).length() < 0.5
+    .Some(if is_by_lamp { .Brace } else { .At(357.0, -0.6) })
+}
+
+// How to do it.
+
+priv fn Companion.follow_wish(mut companion: Companion, world: sky_post.world.World, wish: Wish) -> engine.input.Intent {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    match wish {
+        .Stay => {
+            companion.stuck = 0.0
+            engine.input.Intent {}
+        }
+        .Brace => {
+            companion.stuck = 0.0
+            engine.input.Intent { brace_held: true }
+        }
+        .Reel => {
+            companion.stuck = 0.0
+            engine.input.Intent { brace_held: true, jump_held: true }
+        }
+        .Beside(near) => companion.come(world, near)
+        .At(x, z) => {
+            let is_there = math.Vec2.new(x - me.center.x, z - me.center.z).length() < 0.3
+            if is_there {
+                companion.stuck = 0.0
+                return engine.input.Intent { run: from_the_edge(world, me) }
+            }
+            companion.go(world, math.Vec2.new(x, z), 0.0)
+        }
+        .Leap => {
+            companion.stuck = 0.0
+            let is_at_edge = ground_ahead(world, me, math.Vec2.new(JUMP_LEAD, 0.0)).is_none()
+            companion.is_leaping = is_at_edge
+            engine.input.Intent { run: math.Vec2.new(1.0, (-me.center.z * 0.3).clamp(-0.3, 0.3)), jump_held: is_at_edge }
+        }
+        .Mount => {
+            let way = math.Vec2.new(you.center.x - me.center.x, you.center.z - me.center.z)
+            let is_on_top = sky_post.partner.on_shoulders(me, you)
+            companion.aim = if is_on_top && is_low_at_wall(you) { math.Vec3.new(60.0, 0.0, you.center.z) } else { you.center }
+            let toward = if is_on_top { math.Vec2.new(companion.aim.x - me.center.x, 0.0) } else { way }
+            let was_held = world.crew.carriers[i].holds_jump()
+            engine.input.Intent { run: toward.normalize_or_zero().scale((toward.length() * 1.5).min(1.0)), jump_held: way.length() < 1.3 && !was_held }
+        }
+        .StepOff => {
+            let way = beside(world, you.center) ?? math.Vec2.new(-1.0, 0.0)
+            companion.aim = you.center.add(math.Vec3.new(way.x, 0.0, way.y))
+            engine.input.Intent { run: way.normalize_or_zero() }
+        }
+        .Drop(x, z) => {
+            companion.aim = math.Vec3.new(x, 0.0, z)
+            engine.input.Intent { run: math.Vec2.new(x - me.center.x, z - me.center.z).normalize_or_zero().scale(0.5) }
+        }
+    }
+}
+
+/// Follows at a distance, and lets them get a little further away before it starts again.
+priv fn Companion.come(mut companion: Companion, world: sky_post.world.World, near: f32) -> engine.input.Intent {
+    let i = companion.seat
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let apart = math.Vec2.new(me.center.x - you.center.x, me.center.z - you.center.z)
+    let distance = apart.length()
+    let is_level = (me.center.y - you.center.y).abs() < 1.0 || !you.grounded
+    if distance < near + 0.1 && is_level { companion.is_following = false }
+    let slack = if you.velocity.length() > 3.0 { QUICK_SLACK } else { SLACK }
+    if distance > near + slack || (!is_level && companion.idle > 0.4) { companion.is_following = true }
+    // A slab that sinks or a paddle that turns away is no place to wait beside someone on firm ground.
+    let must_leave = you.grounded && is_on_loose(world, me) && !is_on_loose(world, you)
+    if must_leave { companion.is_following = true }
+    if !companion.is_following {
+        companion.stuck = 0.0
+        return engine.input.Intent { run: from_the_edge(world, me) }
+    }
+    // Not after someone who may be about to fall.
+    let is_risky = !you.grounded && !is_sinking(world, me) && landing(world, you.center, you.velocity).is_none()
+    if apart.y.abs() > 0.3 { companion.side = if apart.y > 0.0 { 1.0 } else { -1.0 } }
+    let behind = apart.scale(near * 0.8 / distance.max(0.01))
+    let lane: f32 = if near < NEAR { 0.25 } else { 0.7 }
+    let aside = if you.center.z.abs() < 1.6 { (you.center.z + companion.side * lane).clamp(-1.1, 1.2) } else { you.center.z + behind.y }
+    let goal = if distance > near && !must_leave { math.Vec2.new(you.center.x + behind.x, aside) } else { math.Vec2.new(you.center.x, you.center.z) }
+    if is_risky && ground_ahead(world, me, goal.sub(flat(me.center)).normalize_or_zero().scale(JUMP_LEAD * 1.6)).is_none() { return engine.input.Intent {} }
+    companion.go(world, goal, distance)
+}
+
+/// Runs towards a point, over gaps and steps, and never off an edge it cannot cross.
+priv fn Companion.go(mut companion: Companion, world: sky_post.world.World, goal: math.Vec2, to_person: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[companion.seat]
+    let way = goal.sub(flat(me.center))
+    let distance = way.length()
+    let toward = way.normalize_or_zero()
+    let is_moving = flat(me.velocity).dot(toward) > 2.0
+    if is_moving { companion.stuck = 0.0 } else { companion.time(goal, if to_person > 0.0 { to_person } else { distance }, to_person > 0.0) }
+    let run = toward.scale((distance * 1.6).min(1.0))
+    companion.aim = math.Vec3.new(goal.x, 0.0, goal.y)
+    let step = toward.scale(JUMP_LEAD)
+    let ahead = ground_ahead(world, me, step)
+    let height = feet(me)
+    if ahead is .Some(top) && (top - height).abs() <= 0.3 { return engine.input.Intent { run } }
+    let is_gusty = sky_post.world.gust_at(me.center.x + step.x * 4.0).is_some() && world.gust_warning() > 0.0
+    if ahead is .Some(top) && top > height { return engine.input.Intent { run: toward, jump_held: !is_gusty && top < height + 2.2 } }
+    if is_gusty {
+        companion.stuck = 0.0
+        return engine.input.Intent { brace_held: true }
+    }
+    // A short way down needs no jump.
+    if ground_ahead_below(world, me, step) { return engine.input.Intent { run } }
+    let .Some(n) = within_a_jump(world, me.center, toward) else {
+        // Right up to the edge, and no further.
+        let is_close = ground_ahead(world, me, toward.scale(0.35)).is_none()
+        return engine.input.Intent { run: if is_close { math.Vec2.ZERO } else { toward.scale(0.3) } }
+    }
+    companion.aim_on = .Some(n)
+    companion.settle_aim(world)
+    engine.input.Intent { run: toward, jump_held: true }
+}
+
+/// Counts how long it has got no closer to where it wants to be.
+priv fn Companion.time(mut companion: Companion, goal: math.Vec2, distance: f32, is_person: bool) {
+    let has_new_goal = !is_person && goal.sub(companion.goal).length() > 1.5
+    companion.goal = goal
+    if has_new_goal || distance < companion.closest - 0.25 || companion.stuck == 0.0 {
+        companion.closest = distance
+        companion.stuck = 0.0
+    }
+    companion.stuck += sky_post.world.DT
+}
+
+// What it sees.
+
+priv fn flat(v: math.Vec3) -> math.Vec2 { math.Vec2.new(v.x, v.z) }
+
+priv fn feet(body: engine.physics.Body) -> f32 { body.center.y - HALF }
+
+priv fn inside(value: f32, low: f32, high: f32) -> f32 { value.clamp(low + FOOTHOLD, high - FOOTHOLD) }
+
+priv fn swing_of(body: engine.physics.Body) -> Option<u64> {
+    for n in 0..SWINGS.len() {
+        let is_near = body.center.x > SWINGS[n].from && body.center.x < SWINGS[n].far + 8.0
+        if is_near { return .Some(n) }
+    }
+    .None
+}
+
+priv fn is_on_ledge(body: engine.physics.Body, swing: Swing) -> bool {
+    body.center.x < swing.end + 0.4 && feet(body) > swing.floor + LEDGE_RISE - 0.4
+}
+
+priv fn is_low_at_wall(body: engine.physics.Body) -> bool { body.center.x > 47.5 && body.center.x < 58.5 && feet(body) < WALL_TOP - 0.3 }
+
+priv fn is_in_well(body: engine.physics.Body) -> bool { body.center.x > 351.0 && body.center.x < 363.0 }
+
+/// The baskets someone is at: on their near shore, in them, or just past them.
+priv fn basket_place(world: sky_post.world.World, body: engine.physics.Body) -> Option<u64> {
+    for p in 0..sky_post.level.PULLEYS.len() {
+        if body.center.x > sky_post.level.PULLEYS[p].baskets[0].min.x - 0.3 && body.center.x < shore_of(p) + 6.0 { return .Some(p) }
+    }
+    .None
+}
+
+/// Where the ground above the baskets begins.
+priv fn shore_of(p: u64) -> f32 { sky_post.level.PULLEYS[p].baskets[1].max.x + 0.6 }
+
+priv fn is_out(body: engine.physics.Body, p: u64) -> bool {
+    body.center.x > shore_of(p) - 0.3 && feet(body) > sky_post.level.PULLEYS[p].baskets[0].max.y + 2.6
+}
+
+priv fn side_of(body: engine.physics.Body, pulley: sky_post.level.Pulley) -> Option<u64> {
+    for side in 0..2u64 {
+        if body.center.x > pulley.baskets[side].min.x - 0.3 && body.center.x < pulley.baskets[side].max.x + 0.3 { return .Some(side) }
+    }
+    .None
+}
+
+/// The ground a step away, unless it is too high to matter or far below.
+priv fn ground_ahead(world: sky_post.world.World, body: engine.physics.Body, step: math.Vec2) -> Option<f32> {
+    let height = feet(body)
+    let top = top_at(world.solids, body.center.x + step.x, body.center.z + step.y, height + 1.0)
+    let over = top_at(world.crew.props, body.center.x + step.x, body.center.z + step.y, height + 1.0)
+    let highest = top.max(over)
+    if highest < height - 0.9 { .None } else { .Some(highest) }
+}
+
+/// Whether someone stands on a slab, a barge or a paddle.
+priv fn is_on_loose(world: sky_post.world.World, body: engine.physics.Body) -> bool {
+    for n in world.first_slab..world.solids.len() {
+        let solid = world.solids[n]
+        let is_over = body.center.x > solid.min.x - 0.3 && body.center.x < solid.max.x + 0.3 && body.center.z > solid.min.z - 0.3 && body.center.z < solid.max.z + 0.3
+        if is_over && (solid.max.y - feet(body)).abs() < 0.3 { return true }
+    }
+    false
+}
+
+/// Whether it stands on a slab that is about to fall.
+priv fn is_sinking(world: sky_post.world.World, me: engine.physics.Body) -> bool {
+    for n in world.first_slab..world.first_barge {
+        let solid = world.solids[n]
+        let is_on_it = me.center.x > solid.min.x - 0.3 && me.center.x < solid.max.x + 0.3 && (solid.max.y - feet(me)).abs() < 0.3
+        if is_on_it && !world.holds(n, 1.5) { return true }
+    }
+    false
+}
+
+/// Back onto firm footing for someone who stands on the very edge of something, else nowhere.
+priv fn from_the_edge(world: sky_post.world.World, me: engine.physics.Body) -> math.Vec2 {
+    let reach: f32 = 0.5
+    for solid in world.solids {
+        let is_level = (solid.max.y - feet(me)).abs() < 0.3
+        let is_near = me.center.x > solid.min.x - reach && me.center.x < solid.max.x + reach && me.center.z > solid.min.z - reach && me.center.z < solid.max.z + reach
+        if !is_level || !is_near { continue }
+        let way = math.Vec2.new(me.center.x.clamp(solid.min.x + 0.15, solid.max.x - 0.15) - me.center.x, me.center.z.clamp(solid.min.z + 0.15, solid.max.z - 0.15) - me.center.z)
+        let is_firm = way.length() < 0.01
+        return if is_firm { math.Vec2.ZERO } else { way.normalize_or_zero().scale(0.6) }
+    }
+    math.Vec2.ZERO
+}
+
+priv fn ground_ahead_below(world: sky_post.world.World, body: engine.physics.Body, step: math.Vec2) -> bool {
+    top_at(world.solids, body.center.x + step.x, body.center.z + step.y, feet(body)) > feet(body) - 4.6
+}
+
+/// The highest top at a spot, of what starts below `under`.
+priv fn top_at(solids: [math.Aabb], x: f32, z: f32, under: f32) -> f32 {
+    let top: f32 = -1000.0
+    for solid in solids {
+        let is_there = x > solid.min.x && x < solid.max.x && z > solid.min.z && z < solid.max.z
+        if is_there && solid.min.y < under { top = top.max(solid.max.y) }
+    }
+    top
+}
+
+/// The first solid a jump that way can come down on. Steering back in the air makes it shorter.
+priv fn within_a_jump(world: sky_post.world.World, from: math.Vec3, toward: math.Vec2) -> Option<u64> {
+    for speed in [FULL_RUN, 4.6, 3.6, 2.6] {
+        let leap = math.Vec3.new(toward.x * speed, sky_post.tuning.CARRIER.jump_speed, toward.y * speed)
+        if landing(world, from, leap) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+/// What someone who flies like this comes down on, where it will be by then.
+pub fn landing(world: sky_post.world.World, from: math.Vec3, velocity: math.Vec3) -> Option<u64> {
+    let base = from.y - HALF
+    let before = base
+    let t: f32 = FLIGHT_STEP
+    while t < FLIGHT_SECONDS {
+        let height = base + velocity.y * t - 0.5 * sky_post.tuning.CARRIER.gravity * t * t
+        let x = from.x + velocity.x * t
+        let z = from.z + velocity.z * t
+        if height < before {
+            for n in 0..world.solids.len() {
+                let near = world.solids[n]
+                let is_moving = n >= world.first_barge && n < world.first_leaf
+                let reach: f32 = if is_moving { 3.0 } else { -0.15 }
+                if x < near.min.x - reach || x > near.max.x + reach || z < near.min.z - reach || z > near.max.z + reach { continue }
+                let solid = if is_moving { world.solid_after(n, t) } else { near }
+                let is_over = x > solid.min.x + 0.15 && x < solid.max.x - 0.15 && z > solid.min.z + 0.15 && z < solid.max.z - 0.15
+                let is_met = solid.max.y <= before + 0.05 && solid.max.y >= height - 0.05
+                if is_over && is_met && world.holds(n, t) { return .Some(n) }
+            }
+        }
+        before = height
+        t += FLIGHT_STEP
+    }
+    .None
+}

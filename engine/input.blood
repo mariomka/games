@@ -11,6 +11,9 @@ pub const PAD_Y: u32 = 8
 pub const PAD_SHOULDERS: u32 = 16
 /// Pauses. It moves nobody.
 pub const PAD_MENU: u32 = 32
+/// Pressing a stick in. They move nobody either.
+pub const PAD_LEFT_CLICK: u32 = 64
+pub const PAD_RIGHT_CLICK: u32 = 128
 const PAD_JUMP: u32 = PAD_A
 /// Any other button, so nobody has to look for it.
 const PAD_BRACE: u32 = PAD_B | PAD_X | PAD_Y | PAD_SHOULDERS
@@ -55,6 +58,8 @@ pub struct Keys {
 
 pub const KEY_ESCAPE: u64 = 53
 pub const KEY_F: u64 = 3
+pub const KEY_Q: u64 = 12
+pub const KEY_E: u64 = 14
 /// WASD, Space and left Shift.
 pub const LEFT_HAND: Keys = Keys { left: 0, right: 2, up: 13, down: 1, jump: 49, brace: 56 }
 /// Arrow keys, Return and right Shift.
@@ -68,6 +73,10 @@ pub struct Intent {
     pub jump_held: bool = false
     pub brace_held: bool = false
 }
+
+/// One thing a person holds: half of the keyboard, or the controller with this id.
+@derive(Copy, Eq)
+pub enum Source { LeftHand, RightHand, Pad(u64) }
 
 /// Which controller belongs to which player. A player keeps theirs when the other one unplugs.
 @derive(Copy, Eq)
@@ -103,19 +112,50 @@ pub fn Seats.update(seats: Seats, snapshot: Snapshot) -> Seats {
 
 /// Player `player`'s keyboard half and controller combined, so either works at any time.
 pub fn intent(snapshot: Snapshot, seats: Seats, player: u64) -> Intent {
-    let keys = KEYBOARD[player]
-    let typed = math.Vec2.new(
-        axis(snapshot.is_down(keys.left), snapshot.is_down(keys.right)),
-        axis(snapshot.is_down(keys.up), snapshot.is_down(keys.down)),
-    )
-    let pad = pad_with_id(snapshot, seats.pad_ids[player]) ?? Pad {}
-    let run = typed.add(stick(pad))
+    combined(typed(snapshot, KEYBOARD[player]), played(pad_with_id(snapshot, seats.pad_ids[player]) ?? Pad {}))
+}
+
+/// Everything a person could be holding now.
+pub fn sources(snapshot: Snapshot) -> Vec<Source> {
+    let out: Vec<Source> = [.LeftHand, .RightHand]
+    for p in 0..snapshot.pad_count.to_u64() { out.push(.Pad(snapshot.pads[p].id)) }
+    out
+}
+
+pub fn intent_from(snapshot: Snapshot, source: Source) -> Intent {
+    match source {
+        .LeftHand => combined(typed(snapshot, LEFT_HAND), Intent {})
+        .RightHand => combined(typed(snapshot, RIGHT_HAND), Intent {})
+        .Pad(id) => played(pad_with_id(snapshot, id) ?? Pad {})
+    }
+}
+
+/// Two sources in the hands of one person.
+pub fn combined(a: Intent, b: Intent) -> Intent {
+    let run = a.run.add(b.run)
     let length = run.length()
     Intent {
         run: if length > 1.0 { run.scale(1.0 / length) } else { run },
-        jump_held: snapshot.is_down(keys.jump) || (pad.buttons & PAD_JUMP) != 0,
-        brace_held: snapshot.is_down(keys.brace) || (pad.buttons & PAD_BRACE) != 0,
+        jump_held: a.jump_held || b.jump_held,
+        brace_held: a.brace_held || b.brace_held,
     }
+}
+
+/// Two arrows at once are longer than 1 here. `combined` puts that right.
+priv fn typed(snapshot: Snapshot, keys: Keys) -> Intent {
+    let run = math.Vec2.new(
+        axis(snapshot.is_down(keys.left), snapshot.is_down(keys.right)),
+        axis(snapshot.is_down(keys.up), snapshot.is_down(keys.down)),
+    )
+    Intent {
+        run,
+        jump_held: snapshot.is_down(keys.jump),
+        brace_held: snapshot.is_down(keys.brace),
+    }
+}
+
+priv fn played(pad: Pad) -> Intent {
+    Intent { run: stick(pad), jump_held: (pad.buttons & PAD_JUMP) != 0, brace_held: (pad.buttons & PAD_BRACE) != 0 }
 }
 
 pub fn JumpLatch.observe(latch: JumpLatch, held: bool) -> JumpLatch {

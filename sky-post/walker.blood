@@ -1,0 +1,473 @@
+/// Plays one carrier the way a person would who knows the route and leaves the other half to the
+/// partner. It never looks at the partner's plans, only at where they stand. It tests the companion
+/// and plays the solo demo.
+namespace sky_post.walker
+
+/// Which half it takes where two are needed.
+@derive(Copy, Eq)
+pub enum Role {
+    /// Goes up first, holds on and lets go.
+    Upper
+    /// Is the step, leaps and gets pulled up.
+    Lower
+}
+
+@derive(Copy, Eq)
+pub enum Manner {
+    Normal
+    /// Stops to think every other second.
+    Slow
+    /// Presses wrong buttons now and then.
+    Clumsy
+    /// Stands about for a long time at many places.
+    Dawdling
+    /// Turns back again and again.
+    Backwards
+    /// Walks off one edge after another.
+    Falling
+}
+
+@derive(Copy)
+enum When {
+    /// It stands where its run ends.
+    Here
+    Seconds(f32)
+    /// It stands at least this high, or is that high in the air.
+    Above(f32)
+    Aloft(f32)
+    /// It has got beyond this `x`.
+    Past(f32)
+    /// The partner stands beyond this `x`, or at least this high.
+    PartnerPast(f32)
+    PartnerAbove(f32)
+    /// Both stand together again.
+    Near
+    StepUp
+    Unlocked
+    Lit(u64)
+    /// It stands on this barge or this wheel.
+    Aboard(u64)
+    Turning(u64)
+    /// This barge is this high.
+    Raised(u64, f32)
+    Delivered
+}
+
+@derive(Copy)
+struct Stride {
+    act: sky_post.bot.Act
+    until: When
+}
+
+const HALF: f32 = 0.85
+/// Edges the falling manner walks off, once each.
+const TRIPS: [f32; 9] = [7.6, 14.1, 57.2, 92.6, 176.0, 211.6, 297.6, 409.6, 448.4]
+
+pub struct Walker {
+    pub seat: u64
+    pub role: Role
+    pub manner: Manner
+    pub stride: u64 = 0
+    /// How long this stride has taken.
+    pub waited: f32 = 0.0
+    seconds: f32 = 0.0
+    /// Until when it stands about, or runs back.
+    resting: f32 = 0.0
+    returning: f32 = 0.0
+    arrivals: u64 = 0
+    trips: u64 = 0
+    tripping: f32 = 0.0
+    last_x: f32 = 0.0
+    falls: u64 = 0
+    has_let_go: bool = false
+}
+
+const UPPER: [Stride; 90] = [
+    Stride { act: .Rest, until: .Seconds(0.6) },
+    Stride { act: .Run(6.0, 0.0), until: .Here },
+    Stride { act: .Run(13.0, 0.0), until: .Here },
+    Stride { act: .Run(20.0, 0.0), until: .Here },
+    Stride { act: .Run(30.3, 0.0), until: .Unlocked },
+    Stride { act: .Run(33.7, -2.2), until: .StepUp },
+    Stride { act: .Run(35.3, -2.4), until: .Above(2.1) },
+    Stride { act: .Run(38.0, -2.4), until: .Above(3.6) },
+    Stride { act: .Run(42.0, -1.4), until: .Here },
+    Stride { act: .Anchor(46.2), until: .PartnerPast(47.9) },
+    Stride { act: .Run(51.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(55.6, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.6) },
+    Stride { act: .Mount, until: .Above(1.0) },
+    Stride { act: .Run(60.0, 0.0), until: .Here },
+    Stride { act: .Reel, until: .PartnerAbove(2.8) },
+    Stride { act: .Run(64.4, 0.4), until: .Here },
+    Stride { act: .Run(64.4, -2.2), until: .Aloft(6.9) },
+    Stride { act: .Run(68.0, -2.2), until: .Here },
+    Stride { act: .Run(75.0, -1.1), until: .Here },
+    Stride { act: .Anchor(77.6), until: .PartnerPast(78.9) },
+    Stride { act: .Run(81.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(90.5, 0.0), until: .Here },
+    Stride { act: .Run(98.6, 0.0), until: .Here },
+    Stride { act: .Run(102.8, 0.0), until: .Here },
+    Stride { act: .Run(115.0, 0.0), until: .Here },
+    Stride { act: .Run(119.0, 0.0), until: .Here },
+    Stride { act: .Run(132.0, 0.0), until: .Here },
+    Stride { act: .Run(136.8, 0.0), until: .Here },
+    Stride { act: .Run(142.2, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Above(8.2) },
+    Stride { act: .Run(145.2, 0.0), until: .Here },
+    Stride { act: .Rest, until: .PartnerPast(141.2) },
+    Stride { act: .Reel, until: .PartnerAbove(8.3) },
+    Stride { act: .Run(148.4, 0.0), until: .Here },
+    Stride { act: .Run(155.8, 0.0), until: .Here },
+    Stride { act: .Run(173.0, 0.0), until: .Here },
+    Stride { act: .Run(181.6, 2.2), until: .Here },
+    Stride { act: .Run(187.4, 2.0), until: .Here },
+    Stride { act: .Run(206.4, 0.4), until: .Here },
+    Stride { act: .Run(211.0, 2.2), until: .Here },
+    Stride { act: .Run(217.8, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Ride(0, 0.0), until: .Turning(0) },
+    Stride { act: .Alight(0, 233.0, 0.0), until: .Here },
+    Stride { act: .Run(238.0, 0.0), until: .Here },
+    Stride { act: .Run(242.0, 0.0), until: .Here },
+    Stride { act: .Board(0, 0.0), until: .Aboard(0) },
+    Stride { act: .Leave(0, 258.0, 0.0), until: .Here },
+    Stride { act: .Run(261.2, 0.0), until: .Here },
+    Stride { act: .Board(1, 0.0), until: .Aboard(1) },
+    Stride { act: .Leave(1, 269.8, -2.0), until: .Above(14.3) },
+    Stride { act: .Run(284.6, -1.1), until: .Here },
+    Stride { act: .Anchor(287.2), until: .PartnerPast(288.9) },
+    Stride { act: .Run(291.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(297.0, 0.0), until: .Here },
+    Stride { act: .Board(2, 0.0), until: .Aboard(2) },
+    Stride { act: .Board(3, 0.0), until: .Aboard(3) },
+    Stride { act: .Leave(3, 320.4, 0.0), until: .Here },
+    Stride { act: .Run(326.2, 0.0), until: .Here },
+    Stride { act: .Run(331.4, -0.4), until: .Here },
+    Stride { act: .Run(338.4, -0.4), until: .Lit(1) },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Run(350.4, 0.0), until: .Here },
+    Stride { act: .Run(357.2, -0.5), until: .Here },
+    Stride { act: .Brace, until: .Lit(3) },
+    Stride { act: .Reel, until: .PartnerAbove(11.7) },
+    Stride { act: .Run(369.4, 0.0), until: .Here },
+    Stride { act: .Run(370.0, -2.2), until: .Here },
+    Stride { act: .Run(374.2, -2.2), until: .Above(16.5) },
+    Stride { act: .Run(379.6, -1.4), until: .Here },
+    Stride { act: .Anchor(382.6), until: .PartnerPast(384.3) },
+    Stride { act: .Run(386.6, -0.4), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(387.8, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.4) },
+    Stride { act: .Mount, until: .Lit(6) },
+    Stride { act: .Run(392.6, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(0.8) },
+    Stride { act: .Run(404.4, 0.0), until: .Here },
+    Stride { act: .Run(408.6, 0.0), until: .Here },
+    Stride { act: .Run(421.2, 0.0), until: .Here },
+    Stride { act: .Run(426.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Ride(1, 0.0), until: .Turning(1) },
+    Stride { act: .Alight(1, 440.8, 0.0), until: .Here },
+    Stride { act: .Run(440.9, 2.6), until: .Here },
+]
+/// The same for both roles until the last pair of baskets.
+const UPPER_END: [Stride; 13] = [
+    Stride { act: .Run(447.6, 1.0), until: .Here },
+    Stride { act: .Run(453.8, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Above(20.4) },
+    Stride { act: .Run(456.8, 0.0), until: .Here },
+    Stride { act: .Rest, until: .PartnerPast(452.8) },
+    Stride { act: .Reel, until: .PartnerAbove(20.4) },
+    Stride { act: .Run(461.0, -2.2), until: .Here },
+    Stride { act: .Run(475.0, -1.1), until: .Here },
+    Stride { act: .Anchor(476.8), until: .PartnerPast(478.3) },
+    Stride { act: .Run(480.6, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(487.6, 0.0), until: .Delivered },
+    Stride { act: .Rest, until: .Delivered },
+]
+
+const LOWER: [Stride; 86] = [
+    Stride { act: .Rest, until: .Seconds(0.6) },
+    Stride { act: .Run(6.0, 0.0), until: .Here },
+    Stride { act: .Run(13.0, 0.0), until: .Here },
+    Stride { act: .Run(19.4, 0.0), until: .Here },
+    Stride { act: .Run(22.5, 0.0), until: .Unlocked },
+    Stride { act: .Run(33.6, 1.8), until: .Here },
+    Stride { act: .Run(37.8, 2.0), until: .PartnerAbove(3.7) },
+    Stride { act: .Run(38.4, 0.5), until: .PartnerPast(41.5) },
+    Stride { act: .Rest, until: .Seconds(0.6) },
+    Stride { act: .Run(51.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(57.2, 0.0), until: .Here },
+    Stride { act: .Brace, until: .PartnerAbove(2.7) },
+    Stride { act: .Run(60.0, 0.0), until: .Above(2.7) },
+    Stride { act: .Run(62.6, 1.4), until: .Here },
+    Stride { act: .Run(68.8, 0.5), until: .PartnerPast(72.4) },
+    Stride { act: .Rest, until: .Seconds(0.8) },
+    Stride { act: .Run(81.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(90.5, 0.0), until: .Here },
+    Stride { act: .Run(98.6, 0.0), until: .Here },
+    Stride { act: .Run(102.8, 0.0), until: .Here },
+    Stride { act: .Run(115.0, 0.0), until: .Here },
+    Stride { act: .Run(119.0, 0.0), until: .Here },
+    Stride { act: .Run(132.0, 0.0), until: .Here },
+    Stride { act: .Run(136.8, 0.0), until: .Here },
+    Stride { act: .Run(139.2, 0.0), until: .Here },
+    Stride { act: .Rest, until: .PartnerPast(141.0) },
+    Stride { act: .Brace, until: .PartnerPast(143.9) },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Run(142.6, 0.0), until: .Past(141.2) },
+    Stride { act: .Run(145.2, 0.0), until: .Above(8.3) },
+    Stride { act: .Run(148.4, 0.0), until: .Here },
+    Stride { act: .Run(155.8, 0.0), until: .Here },
+    Stride { act: .Run(173.0, 0.0), until: .Here },
+    Stride { act: .Run(181.6, 2.2), until: .Here },
+    Stride { act: .Run(187.4, 2.0), until: .Here },
+    Stride { act: .Run(206.4, 0.4), until: .Here },
+    Stride { act: .Run(211.0, 2.2), until: .Here },
+    Stride { act: .Run(217.8, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Ride(0, 0.0), until: .Turning(0) },
+    Stride { act: .Alight(0, 233.0, 0.0), until: .Here },
+    Stride { act: .Run(238.0, 0.0), until: .Here },
+    Stride { act: .Run(242.0, 0.0), until: .Here },
+    Stride { act: .Board(0, 0.0), until: .Aboard(0) },
+    Stride { act: .Leave(0, 258.0, 0.0), until: .Here },
+    Stride { act: .Run(261.2, 0.0), until: .Here },
+    Stride { act: .Board(1, 0.8), until: .Aboard(1) },
+    Stride { act: .Leave(1, 269.4, 1.6), until: .Here },
+    Stride { act: .Rest, until: .PartnerAbove(14.3) },
+    Stride { act: .Run(278.8, 0.5), until: .PartnerPast(282.4) },
+    Stride { act: .Rest, until: .Seconds(0.8) },
+    Stride { act: .Run(291.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(297.0, 0.0), until: .Here },
+    Stride { act: .Board(2, 0.0), until: .Aboard(2) },
+    Stride { act: .Board(3, 0.0), until: .Aboard(3) },
+    Stride { act: .Leave(3, 320.4, 0.0), until: .Here },
+    Stride { act: .Run(326.2, 0.0), until: .Here },
+    Stride { act: .Run(331.4, -0.4), until: .Here },
+    Stride { act: .Run(338.4, -0.4), until: .Lit(1) },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Run(350.4, 0.0), until: .Here },
+    Stride { act: .Run(357.2, -0.5), until: .Here },
+    Stride { act: .Run(358.3, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.2) },
+    Stride { act: .Drop(359.8, -0.2), until: .Lit(3) },
+    Stride { act: .Run(357.4, 0.4), until: .Above(11.7) },
+    Stride { act: .Run(369.4, 0.0), until: .Here },
+    Stride { act: .Run(374.8, 0.6), until: .PartnerPast(378.4) },
+    Stride { act: .Rest, until: .Seconds(0.8) },
+    Stride { act: .Run(386.4, -0.3), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(389.6, 0.0), until: .Here },
+    Stride { act: .Brace, until: .Lit(6) },
+    Stride { act: .Run(392.6, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(0.8) },
+    Stride { act: .Run(404.4, 0.0), until: .Here },
+    Stride { act: .Run(408.6, 0.0), until: .Here },
+    Stride { act: .Run(421.2, 0.0), until: .Here },
+    Stride { act: .Run(426.0, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Ride(1, 0.0), until: .Turning(1) },
+    Stride { act: .Alight(1, 440.8, 0.0), until: .Here },
+    Stride { act: .Run(440.9, 2.6), until: .Here },
+]
+const LOWER_END: [Stride; 13] = [
+    Stride { act: .Run(447.6, 1.0), until: .Here },
+    Stride { act: .Run(450.8, 0.0), until: .Here },
+    Stride { act: .Rest, until: .PartnerPast(452.6) },
+    Stride { act: .Brace, until: .PartnerPast(455.5) },
+    Stride { act: .Rest, until: .Seconds(1.0) },
+    Stride { act: .Run(454.2, 0.0), until: .Past(452.8) },
+    Stride { act: .Run(456.8, 0.0), until: .Above(20.4) },
+    Stride { act: .Run(461.0, 1.6), until: .Here },
+    Stride { act: .Run(468.8, 0.5), until: .PartnerPast(472.4) },
+    Stride { act: .Rest, until: .Seconds(0.8) },
+    Stride { act: .Run(480.6, 0.0), until: .Here },
+    Stride { act: .Rest, until: .Near },
+    Stride { act: .Run(487.6, 0.0), until: .Delivered },
+]
+
+pub fn Walker.new(seat: u64, role: Role, manner: Manner) -> Walker { Walker { seat, role, manner } }
+
+priv fn Walker.count(walker: Walker) -> u64 { if walker.role == .Upper { UPPER.len() + UPPER_END.len() } else { LOWER.len() + LOWER_END.len() } }
+
+priv fn Walker.at(walker: Walker, n: u64) -> Stride {
+    if walker.role == .Upper { return if n < UPPER.len() { UPPER[n] } else { UPPER_END[n - UPPER.len()] } }
+    if n < LOWER.len() { LOWER[n] } else { LOWER_END[n - LOWER.len()] }
+}
+
+/// Where a stride leads, if it leads anywhere.
+priv fn end_of(act: sky_post.bot.Act) -> Option<(f32, f32)> {
+    match act {
+        .Run(x, z) => .Some((x, z))
+        .Leave(_, x, z) => .Some((x, z))
+        .Alight(_, x, z) => .Some((x, z))
+        _ => .None
+    }
+}
+
+/// Goes on from the last stride that ends before `x`, after coming back at a checkpoint.
+pub fn Walker.resume(mut walker: Walker, x: f32) {
+    walker.stride = 0
+    walker.waited = 0.0
+    walker.last_x = x
+    for n in 0..walker.count() {
+        if end_of(walker.at(n).act) is .Some(place) && place.0 <= x + 0.8 { walker.stride = n }
+    }
+}
+
+pub fn Walker.play(mut walker: Walker, world: sky_post.world.World) -> engine.input.Intent {
+    let dt = sky_post.world.DT
+    let me = world.crew.bodies[walker.seat]
+    let was_put_back = me.center.x < walker.last_x - 2.2 || world.falls > walker.falls && me.center.x < walker.last_x - 0.8
+    if was_put_back { walker.resume(me.center.x) }
+    walker.falls = world.falls
+    walker.last_x = me.center.x
+    walker.seconds += dt
+    walker.waited += dt
+    if walker.stride + 1 < walker.count() && walker.is_done(world) {
+        if end_of(walker.at(walker.stride).act).is_some() { walker.arrivals += 1 }
+        walker.stride += 1
+        walker.waited = 0.0
+        let is_long_stop = walker.manner == .Dawdling && walker.arrivals % 3 == 0
+        if is_long_stop { walker.resting = 8.0 }
+        let turns_back = walker.manner == .Backwards && walker.arrivals % 2 == 0
+        if turns_back { walker.returning = 1.1 }
+    }
+    let act = walker.at(walker.stride).act
+    let plan = match act {
+        .Anchor(_) => walker.anchor(world)
+        .Board(n, z) => walker.board(world, n, z)
+        _ => sky_post.bot.performed(world, walker.seat, act)
+    }
+    // Nobody is a step for the one they stand on.
+    let is_on_partner = sky_post.partner.on_shoulders(me, world.crew.bodies[1 - walker.seat])
+    if is_on_partner && plan.brace_held { return engine.input.Intent { run: math.Vec2.new(-1.0, 0.0) } }
+    walker.bend(world, act, plan)
+}
+
+/// Waits for a barge at the very edge, also when that is the edge of another barge.
+priv fn Walker.board(walker: Walker, world: sky_post.world.World, n: u64, z: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[walker.seat]
+    let next = world.solids[world.first_barge + n]
+    let is_far = next.min.x - me.center.x > 3.2
+    let is_on_last = n > 0 && sky_post.bot.is_aboard(world, walker.seat, n - 1)
+    if is_far && is_on_last {
+        return engine.input.Intent { run: sky_post.bot.steer(me, world.solids[world.first_barge + n - 1].max.x - 0.6, z) }
+    }
+    sky_post.bot.performed(world, walker.seat, .Board(n, z))
+}
+
+/// Holds on until the partner rises on the far side of the swing.
+priv fn Walker.anchor(mut walker: Walker, world: sky_post.world.World) -> engine.input.Intent {
+    let me = world.crew.bodies[walker.seat]
+    let partner = world.crew.bodies[1 - walker.seat]
+    let is_rising = world.crew.carriers[1 - walker.seat].hanging && partner.velocity.y > 0.3 && partner.center.x > me.center.x + 1.5
+    walker.has_let_go = !partner.grounded && (walker.has_let_go || is_rising)
+    engine.input.Intent { brace_held: !walker.has_let_go }
+}
+
+/// Does what it planned in its own manner.
+priv fn Walker.bend(mut walker: Walker, world: sky_post.world.World, act: sky_post.bot.Act, plan: engine.input.Intent) -> engine.input.Intent {
+    let dt = sky_post.world.DT
+    let me = world.crew.bodies[walker.seat]
+    let is_running = match act {
+        .Run(_, _) => true
+        _ => false
+    }
+    let is_safe = me.grounded && is_running && is_on_firm_ground(world, me)
+    match walker.manner {
+        .Normal => plan
+        .Slow => if is_safe && (walker.seconds * 0.55).fract() < 0.45 { engine.input.Intent { brace_held: plan.brace_held } } else { plan }
+        .Dawdling => {
+            if walker.resting > 0.0 && me.grounded && is_on_firm_ground(world, me) && !plan.brace_held {
+                walker.resting -= dt
+                return engine.input.Intent {}
+            }
+            plan
+        }
+        .Backwards => {
+            let may_return = walker.returning > 0.0 && is_safe && !plan.brace_held
+            if may_return {
+                walker.returning -= dt
+                walker.last_x = me.center.x
+                let has_ground = is_ground(world, me, -0.9)
+                return if has_ground { engine.input.Intent { run: math.Vec2.new(-1.0, 0.0) } } else { engine.input.Intent {} }
+            }
+            plan
+        }
+        .Clumsy => {
+            let beat = (walker.seconds / 0.3).to_u64()
+            let luck = engine.shape.chance(beat * 7 + 3)
+            if luck < 0.04 { return engine.input.Intent { jump_held: true, ..plan } }
+            if luck < 0.08 { return engine.input.Intent { run: math.Vec2.new(plan.run.x, plan.run.y + 0.8).normalize_or_zero(), ..plan } }
+            if luck < 0.11 { return engine.input.Intent { brace_held: true } }
+            if luck < 0.16 { return engine.input.Intent {} }
+            if luck < 0.18 { return engine.input.Intent { jump_held: false, ..plan } }
+            plan
+        }
+        .Falling => {
+            let is_due = walker.trips < TRIPS.len() && me.center.x > TRIPS[walker.trips] && me.center.x < TRIPS[walker.trips] + 3.0 && me.grounded
+            if is_due {
+                walker.trips += 1
+                walker.tripping = 1.4
+            }
+            if walker.trips < TRIPS.len() && me.center.x > TRIPS[walker.trips] + 3.0 { walker.trips += 1 }
+            if walker.tripping > 0.0 {
+                walker.tripping -= dt
+                return engine.input.Intent { run: if walker.tripping > 0.9 { math.Vec2.new(1.0, 0.0) } else { math.Vec2.ZERO } }
+            }
+            // Hanging, it holds jump to climb back.
+            if world.crew.carriers[walker.seat].hanging && is_running { return engine.input.Intent { jump_held: walker.seconds.fract() > 0.2, ..plan } }
+            plan
+        }
+    }
+}
+
+priv fn is_on_firm_ground(world: sky_post.world.World, me: engine.physics.Body) -> bool {
+    if sky_post.world.gust_at(me.center.x).is_some() { return false }
+    for n in 0..world.first_slab {
+        let solid = world.solids[n]
+        let is_inside = me.center.x > solid.min.x + 0.4 && me.center.x < solid.max.x - 0.4 && me.center.z > solid.min.z && me.center.z < solid.max.z
+        if is_inside && (solid.max.y - me.center.y + HALF).abs() < 0.2 { return true }
+    }
+    false
+}
+
+priv fn is_ground(world: sky_post.world.World, me: engine.physics.Body, step: f32) -> bool {
+    engine.physics.ground_below(me.center.add(math.Vec3.new(step, 0.0, 0.0)), world.solids, sky_post.crew.TUNING) is .Some(top) && top > me.center.y - HALF - 0.5
+}
+
+priv fn Walker.is_done(walker: Walker, world: sky_post.world.World) -> bool {
+    let i = walker.seat
+    let me = world.crew.bodies[i]
+    let partner = world.crew.bodies[1 - i]
+    match walker.at(walker.stride).until {
+        .Here => {
+            let .Some(place) = end_of(walker.at(walker.stride).act) else { return true }
+            me.grounded && math.Vec2.new(place.0 - me.center.x, place.1 - me.center.z).length() < 0.5
+        }
+        .Seconds(seconds) => walker.waited > seconds
+        .Above(height) => me.grounded && me.center.y - HALF > height
+        .Aloft(height) => me.center.y > height
+        .PartnerPast(x) => partner.grounded && partner.center.x > x
+        .PartnerAbove(height) => partner.grounded && partner.center.y - HALF > height
+        .Past(x) => me.grounded && me.center.x > x
+        .Near => partner.grounded && partner.center.distance(me.center) < 4.0
+        .StepUp => world.step_open == 0.0
+        .Unlocked => world.gate_open == 1.0
+        .Lit(lamp) => world.machines.lit[lamp]
+        .Aboard(barge) => me.grounded && sky_post.bot.is_aboard(world, i, barge)
+        .Turning(wheel) => sky_post.bot.paddle_under(world, i, wheel).is_some()
+        .Raised(barge, height) => world.solids[world.first_barge + barge].max.y > height
+        .Delivered => world.delivered
+    }
+}

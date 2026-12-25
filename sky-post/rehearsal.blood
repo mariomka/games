@@ -1,0 +1,102 @@
+/// Plays the route with a scripted person and the companion, and says how it went. A tool for
+/// working on the companion, and what its tests run.
+namespace sky_post.rehearsal
+
+const TIME_LIMIT: f32 = 900.0
+/// More than this and they are going round in circles.
+const MOST_FALLS: u64 = 40
+/// Nobody waits longer than this for anything.
+const LONGEST_WAIT: f32 = 60.0
+const TRACE_EVERY: u64 = 24
+const USAGE: str = "usage: rehearsal pia|olmo upper|lower normal|slow|clumsy|dawdling|backwards|falling [FROM TO]"
+
+pub struct Outcome {
+    pub delivered: bool = false
+    pub seconds: f32 = 0.0
+    pub x: f32 = 0.0
+    pub stride: u64 = 0
+    pub falls: u64 = 0
+    pub rejoins: u64 = 0
+    /// How long the rope held back the person while they ran.
+    pub towed: f32 = 0.0
+    /// Where someone fell or the companion was put back.
+    pub places: str = ""
+    pub trace: str = ""
+}
+
+/// Plays until the mailbox. Notes what both do between `from` and `to`.
+pub fn played(seat: u64, role: sky_post.walker.Role, manner: sky_post.walker.Manner, from: f32, to: f32) -> Outcome {
+    let world = sky_post.world.World.new()
+    let human = sky_post.walker.Walker.new(seat, role, manner)
+    let companion = sky_post.companion.Companion { seat: 1 - seat }
+    let intents: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+    let out = Outcome {}
+    let ticks: u64 = 0
+    let last = ""
+    while !world.delivered && world.seconds < TIME_LIMIT && human.waited < LONGEST_WAIT && out.falls + out.rejoins < MOST_FALLS {
+        intents[seat] = human.play(world)
+        intents[1 - seat] = companion.play(mut world, intents[seat])
+        let x = world.crew.bodies[seat].center.x
+        if companion.rejoins > out.rejoins {
+            out.places.push(" r${x.to_u64()}")
+            if x > from && x < to { out.trace.push("-- put back\n") }
+        }
+        out.rejoins = companion.rejoins
+        let is_traced = ticks % TRACE_EVERY == 0 && x > from && x < to
+        if is_traced {
+            let state = "#${human.stride} ${shown(world, seat, intents[seat])} | ${shown(world, 1 - seat, intents[1 - seat])} | t ${tenths(world.crew.tension())} l ${tenths(world.crew.rope.length)}\n"
+            if state != last { out.trace.push("${tenths(world.seconds)} $state") }
+            last = state
+        }
+        ticks += 1
+        world.step(intents)
+        if world.falls > out.falls { out.places.push(" f${x.to_u64()}") }
+        out.falls = world.falls
+        let is_held_back = world.crew.tension() > 0.15 && world.crew.bodies[seat].grounded && intents[seat].run != math.Vec2.ZERO
+        if is_held_back { out.towed += sky_post.world.DT }
+    }
+    out.delivered = world.delivered
+    out.seconds = world.seconds
+    out.x = world.crew.bodies[seat].center.x
+    out.stride = human.stride
+    out
+}
+
+priv fn tenths(value: f32) -> str {
+    let sign = if value < 0.0 { "-" } else { "" }
+    let whole = (value.abs() * 10.0).round().to_u64()
+    "$sign${whole / 10}.${whole % 10}"
+}
+
+priv fn shown(world: sky_post.world.World, i: u64, intent: engine.input.Intent) -> str {
+    let body = world.crew.bodies[i]
+    let state = if world.crew.carriers[i].bracing { "B" } else if world.crew.carriers[i].hanging { "H" } else if body.grounded { "_" } else { "^" }
+    let jump = if intent.jump_held { "j" } else { " " }
+    let brace = if intent.brace_held { "b" } else { " " }
+    "$state ${tenths(body.center.x)} ${tenths(body.center.y - 0.85)} ${tenths(body.center.z)} v ${tenths(body.velocity.x)} ${tenths(body.velocity.y)} run ${tenths(intent.run.x)} ${tenths(intent.run.y)} $jump$brace"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let seat: u64 = if args[0] == "olmo" { 1 } else { 0 }
+    let role: sky_post.walker.Role = if args[1] == "lower" { .Lower } else { .Upper }
+    let manner: sky_post.walker.Manner = match args[2] {
+        "slow" => .Slow
+        "clumsy" => .Clumsy
+        "dawdling" => .Dawdling
+        "backwards" => .Backwards
+        "falling" => .Falling
+        _ => .Normal
+    }
+    let has_range = args.len() == 5
+    let from: f32 = if has_range { (std.num.parse_f64(args[3]) ?? 0.0).to_f32() } else { 1.0 }
+    let to: f32 = if has_range { (std.num.parse_f64(args[4]) ?? 0.0).to_f32() } else { 0.0 }
+    let out = played(seat, role, manner, from, to)
+    let end = if out.delivered { "ok  " } else { "STOP x ${out.x.to_u64()} stride ${out.stride}" }
+    std.sys.Stdio.eprintln("${out.trace}${args[0]} ${args[1]} ${args[2]}: $end ${out.seconds.to_u64()} s, falls ${out.falls}, rejoins ${out.rejoins}, towed ${tenths(out.towed)} s${out.places}")
+    if out.delivered { 0 } else { 1 }
+}

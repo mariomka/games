@@ -244,6 +244,25 @@ priv fn World.sail(mut world: World) {
     }
 }
 
+/// Where a barge, a paddle or a basket will be. The baskets count as standing still.
+pub fn World.solid_after(world: World, n: u64, seconds: f32) -> math.Aabb {
+    let when = world.seconds + seconds
+    let paddles = sky_post.level.WHEELS.len() * sky_post.level.PADDLES
+    if n >= world.first_barge && n < world.first_moving { return sky_post.level.barges()[n - world.first_barge].at(when) }
+    if n >= world.first_moving && n < world.first_moving + paddles {
+        let paddle = n - world.first_moving
+        return sky_post.level.WHEELS[paddle / sky_post.level.PADDLES].paddle(paddle % sky_post.level.PADDLES, when)
+    }
+    world.solids[n]
+}
+
+/// Whether a loose slab will still be there for someone who steps on it that much later.
+pub fn World.holds(world: World, n: u64, seconds: f32) -> bool {
+    if n < world.first_slab || n >= world.first_barge { return true }
+    let age = world.crumbled[n - world.first_slab]
+    age == 0.0 || age + seconds < CRUMBLE_SECONDS - 0.3
+}
+
 priv fn World.rides(world: World, i: u64, solid: math.Aabb) -> bool {
     let body = world.crew.bodies[i]
     let feet = body.center.y - sky_post.crew.TUNING.half_height()
@@ -368,7 +387,7 @@ priv fn World.rescue(mut world: World) {
         world.dropping = [0.0, 0.0]
         world.falls += 1
         world.moments.push(.Respawned(i))
-        if world.place_beside_partner(i) is .Some(place) {
+        if world.place_beside_partner(i, false) is .Some(place) {
             world.crew.place(i, place)
         } else {
             let places = sky_post.level.checkpoints()[world.checkpoint].places
@@ -397,8 +416,19 @@ priv fn World.lost_grip(mut world: World, i: u64) -> bool {
     lost && engine.physics.ground_below(body.center, world.solids, sky_post.crew.TUNING).is_none()
 }
 
-/// A free spot at the feet of a partner who stands safely.
-priv fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
+/// Puts a carrier beside their partner without counting a fall, even on loose ground. Returns whether
+/// there was room.
+pub fn World.rejoin(mut world: World, i: u64) -> bool {
+    let safe = world.place_beside_partner(i, false)
+    let place = if safe.is_some() { safe } else { world.place_beside_partner(i, true) }
+    let .Some(center) = place else { return false }
+    world.crew.place(i, center)
+    world.moments.push(.Respawned(i))
+    true
+}
+
+/// A free spot at the feet of a partner who stands safely, or on a loose slab when that will do.
+priv fn World.place_beside_partner(world: World, i: u64, takes_loose: bool) -> Option<math.Vec3> {
     let partner = world.crew.bodies[1 - i]
     if !partner.grounded { return .None }
     let feet = partner.center.y - sky_post.crew.TUNING.half_height()
@@ -406,7 +436,7 @@ priv fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
         let place = partner.center.add(offset)
         let margin = sky_post.tuning.RESPAWN_MARGIN
         for n in 0..world.solids.len() {
-            let is_loose = n >= world.first_slab && n < world.first_barge
+            let is_loose = n >= world.first_slab && n < world.first_barge && !takes_loose
             let solid = world.solids[n]
             let is_level = (solid.max.y - feet).abs() < 0.1
             if is_loose || !is_level { continue }

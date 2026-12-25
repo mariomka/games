@@ -331,7 +331,8 @@ static Pad readPad(GCController *controller) {
                               (gamepad.leftShoulder.isPressed || gamepad.rightShoulder.isPressed ||
                                gamepad.leftTrigger.isPressed || gamepad.rightTrigger.isPressed)
                                   << 4 |
-                              gamepad.buttonMenu.isPressed << 5),
+                              gamepad.buttonMenu.isPressed << 5 | gamepad.leftThumbstickButton.isPressed << 6 |
+                              gamepad.rightThumbstickButton.isPressed << 7),
     };
 }
 
@@ -567,7 +568,8 @@ static NSFont *fontFor(uint32_t face, CGFloat size) {
     return [NSFont fontWithDescriptor:round size:size] ?: plain;
 }
 
-// The symbol of "@a", "@b", "@stick" or "@menu" on the controller in use, so a cross shows as a cross.
+// The symbol of "@a", "@b", "@stick", "@menu", "@left" or "@right" on the controller in use, so a cross shows as a
+// cross.
 static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
     GCExtendedGamepad *pad =
         GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
@@ -576,10 +578,14 @@ static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
         @"@b" : @"b.circle.fill",
         @"@stick" : @"l.joystick.fill",
         @"@menu" : @"line.3.horizontal.circle.fill",
+        @"@left" : @"l.joystick.press.down.fill",
+        @"@right" : @"r.joystick.press.down.fill",
     };
     GCControllerElement *element = [name isEqualToString:@"@a"]       ? pad.buttonA
                                    : [name isEqualToString:@"@b"]     ? pad.buttonB
                                    : [name isEqualToString:@"@stick"] ? pad.leftThumbstick
+                                   : [name isEqualToString:@"@left"]  ? pad.leftThumbstickButton
+                                   : [name isEqualToString:@"@right"] ? pad.rightThumbstickButton
                                                                       : pad.buttonMenu;
     NSString *symbol = element.sfSymbolsName ?: plain[name];
     NSImageSymbolConfiguration *look = [NSImageSymbolConfiguration configurationWithPointSize:size
