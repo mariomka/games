@@ -22,13 +22,15 @@ const ALONG: f32 = 6.5
 const LIFT: f32 = 6.0
 const LIFT_AIR: f32 = 3.0
 const HURRY: f32 = 15.0
-/// Out of sight this long, it follows as stiffly as it can.
-const HURRY_SECONDS: f32 = 0.4
 /// Nobody falls this fast after a hop on level ground.
 const FALL_SPEED: f32 = 11.5
 const TURN: f32 = 3.2
+/// How quickly it starts to hurry, per second. At once would be a jolt.
+const RUSH: f32 = 5.0
 /// Goals keep `RIG.clearance` around everyone. Only past this does the picture jump to keep up.
-const LAST_CLEARANCE: f32 = 0.9
+const LAST_CLEARANCE: f32 = 0.7
+/// With someone this close to the edge of the picture it hurries.
+const EDGE_CLEARANCE: f32 = 1.4
 /// Goals make room for this many seconds of everyone's motion.
 const FORESIGHT: f32 = 0.24
 /// A look over each new area, without taking the controls away.
@@ -48,8 +50,8 @@ pub struct Film {
     drift: math.Vec3 = math.Vec3.ZERO
     sidestep: u64 = 0
     settled: f32 = 0.0
-    /// How urgent it is to see everyone again, 0 to 1. It grows, because a sudden pull is a jolt.
-    hurry: f32 = 0.0
+    /// How much it hurries now, from 0 to 1.
+    urgency: f32 = 0.0
     /// Which way it leans to look past someone.
     lean: f32 = 1.0
 }
@@ -71,7 +73,7 @@ pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.worl
     film.zoom = 0.0
     film.yaw_speed = 0.0
     film.pitch_speed = 0.0
-    film.hurry = 0.0
+    film.urgency = 0.0
     film.settled = SETTLE_SECONDS
     rig = RIG
     film.goal(rig, world, take)
@@ -91,13 +93,14 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     if is_far { return film.cut(mut rig, world, take) }
     let is_airborne = !bodies[0].grounded || !bodies[1].grounded
     let is_hiding = !sees_both(rig, shot, take.centers, world.solids)
-    let urge = take.dt / HURRY_SECONDS
+    let edge = engine.camera.Rig { clearance: EDGE_CLEARANCE, ..rig }
+    let is_at_edge = edge.holding(shot, take.centers[0], take.centers[1], take.aspect).distance > shot.distance
     let is_falling = bodies[0].velocity.y.min(bodies[1].velocity.y) < -FALL_SPEED
-    let is_urgent = is_hiding || is_falling
-    film.hurry = (film.hurry + if is_urgent { urge } else { -urge }).clamp(0.0, 1.0)
+    let urgency = if is_hiding || is_at_edge || is_falling { 1.0 } else { 0.0 }
+    film.urgency += (urgency - film.urgency) * (1.0 - (-RUSH * take.dt).exp())
     let calm_lift = if is_airborne { LIFT_AIR } else { LIFT }
-    let along = ALONG + (HURRY - ALONG) * film.hurry
-    let lift = calm_lift + (HURRY - calm_lift) * film.hurry
+    let along = ALONG + (HURRY - ALONG) * film.urgency
+    let lift = calm_lift + (HURRY - calm_lift) * film.urgency
     let next = engine.camera.Shot {
         target: math.Vec3.new(
             spring(shot.target.x, goal.target.x, mut film.speed.x, along, take.dt),
