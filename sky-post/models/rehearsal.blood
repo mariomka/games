@@ -1,0 +1,114 @@
+/// Stage the actual player controls, physics, rope, cast and lighting together.
+/// Each take starts a fresh game. The tighter camera is set only after the last tick.
+namespace sky_post.models.rehearsal
+
+@derive(Copy, Eq)
+pub enum Take { Clap, Lift, Rest, Push, Read, Wave, Swing }
+
+const TAKES: [Take; 7] = [.Clap, .Lift, .Rest, .Push, .Read, .Wave, .Swing]
+const NAMES: [str; 7] = ["high-five", "shoulders", "bench", "parcel", "letter", "wave", "swing"]
+const STILL: engine.input.Snapshot = engine.input.Snapshot { width: 1600, height: 900 }
+
+priv fn hold(mut session: sky_post.session.Session, frames: u64, keys: [u64]) {
+    let input = STILL
+    for key in keys { input.keys[key / 64] |= 1 << (key % 64) }
+    for _ in 0..frames { session.advance(input, 1.0 / 60.0) }
+}
+
+priv fn step_in(mut session: sky_post.session.Session, a: math.Vec3, b: math.Vec3) {
+    session.world.crew.place(0, a)
+    session.world.crew.place(1, b)
+}
+
+pub fn stage(take: Take) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.begin()
+    let a = math.Vec3.new(-0.57, 0.85, 0.0)
+    let b = math.Vec3.new(0.57, 0.85, 0.0)
+    match take {
+        .Clap => {
+            step_in(mut session, a, b)
+            hold(mut session, 16, [])
+            hold(mut session, 24, [engine.input.LEFT_HAND.jump, engine.input.RIGHT_HAND.jump])
+        }
+        .Lift => {
+            step_in(mut session, a, a.add(math.Vec3.Y.scale(1.70)))
+            hold(mut session, 34, [engine.input.LEFT_HAND.brace])
+        }
+        .Rest => {
+            let bench = sky_post.level.BENCHES[1]
+            let front = bench.add(math.Vec3.new(0.0, 0.02, 0.81))
+            step_in(mut session, front.add(a), front.add(b))
+            hold(mut session, 146, [])
+        }
+        .Push => {
+            let foot = sky_post.cargo.parcels()[0].foot
+            step_in(mut session, foot.add(math.Vec3.new(-1.3, 0.85, 0.0)), foot.add(math.Vec3.new(0.17, 0.85, -2.35)))
+            hold(mut session, 12, [])
+            hold(mut session, 29, [engine.input.LEFT_HAND.right])
+        }
+        .Read => {
+            session.visit(sky_post.level.LETTERS[0].x)
+            hold(mut session, 34, [])
+        }
+        .Wave => {
+            step_in(mut session, a, b)
+            hold(mut session, 541, [])
+        }
+        .Swing => {
+            step_in(mut session, math.Vec3.new(43.5, 4.65, -1.0), math.Vec3.new(38.6, 1.45, 0.5))
+            hold(mut session, 18, [engine.input.LEFT_HAND.brace])
+            hold(mut session, 49, [engine.input.LEFT_HAND.brace, engine.input.RIGHT_HAND.right])
+        }
+    }
+    session
+}
+
+priv fn photograph(directory: str) needs { engine.Host } fails { engine.HostError } {
+    let size = engine.WindowSize { width: STILL.width, height: STILL.height }
+    engine.Host.open("Correo del cielo · Rehearsal", size)?
+    engine.Host.fix_size(size)
+    let kit = sky_post.picture.load(sky_post.picture.load_paint()?)?
+    let scene = engine.render.Scene.new()
+    for i in 0..TAKES.len() {
+        let session = stage(TAKES[i])
+        let centers = session.shown_centers()
+        let lift = TAKES[i] == .Lift
+        let push = TAKES[i] == .Push
+        let swing = TAKES[i] == .Swing
+        let focus = if push { centers[0] } else if swing { centers[1] } else { centers[0].lerp(centers[1], 0.5) }
+        let yaw: f32 = if push { -0.54 } else if swing { 0.54 } else { 0.11 }
+        let distance: f32 = if lift { 8.3 } else { 5.3 }
+        for angle in [0u64, 1, 2] {
+            let snapshot = engine.Host.poll()
+            if snapshot.close_requested != 0 { return }
+            if angle > 0 {
+                session.shot = engine.camera.Shot { target: focus.add(math.Vec3.Y.scale(0.17)), distance }
+                session.rig = engine.camera.Rig { yaw: if angle == 2 { if push { -2.13 } else { 2.78 } } else { yaw }, pitch: 0.138, fov_y: 0.52, ..session.rig }
+            }
+            sky_post.picture.draw(mut scene, session, kit)
+            let view = if angle == 0 { "game" } else if angle == 1 { "detail" } else { "back" }
+            engine.Host.save_next("$directory/${NAMES[i]}-$view.png")
+            let _ = engine.Host.draw(sky_post.picture.frame(session, STILL), scene)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: sky-rehearsal DIR")
+        return 2
+    }
+    provide { engine.MacHost, engine.Host.Mac } {
+        try {
+            photograph(args[0])?
+            0
+        } catch {
+            engine.HostError { message } => {
+                std.sys.Stdio.eprintln("rehearsal: $message")
+                1
+            }
+        }
+    }
+}
