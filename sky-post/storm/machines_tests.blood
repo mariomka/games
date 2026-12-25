@@ -1,0 +1,187 @@
+/// The tilt, the circuits and the lightning, met by people who stand still, run on or let go.
+namespace sky_post.storm.machines
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const DT: f32 = 1.0 / 120.0
+
+/// Only the ship, the carriers and the clock.
+struct Trial {
+    crew: sky_post.crew.Crew
+    storm: Storm
+    solids: Vec<math.Aabb>
+    seconds: f32
+}
+
+priv fn aboard(a: math.Vec2, b: math.Vec2, seconds: f32) -> Trial {
+    let storm = Storm.at(a.x.min(b.x), 0)
+    let places: [math.Vec3; 2] = [sky_post.storm.ship.above(a.x, a.y, 0.95, seconds), sky_post.storm.ship.above(b.x, b.y, 0.95, seconds)]
+    let trial = Trial { crew: sky_post.crew.Crew.new(places), solids: storm.solids(seconds), storm, seconds }
+    trial.wait([IDLE, IDLE], 0.1)
+    trial
+}
+
+priv fn Trial.wait(mut trial: Trial, intents: [engine.input.Intent; 2], seconds: f32) {
+    for _ in 0..(seconds / DT).round().to_u64() { trial.step(intents) }
+}
+
+priv fn Trial.step(mut trial: Trial, intents: [engine.input.Intent; 2]) {
+    trial.seconds += DT
+    trial.storm.step(mut trial.crew, mut trial.solids, trial.seconds, DT)
+    let moments: Vec<sky_post.crew.Moment> = []
+    trial.crew.step(intents, trial.solids, DT, mut moments)
+}
+
+priv fn at(x: f32, z: f32) -> math.Vec2 { math.Vec2.new(x, z) }
+
+test "standing on a deck that rocks is smooth, braced or not, anywhere along it" {
+    let deck = sky_post.storm.ship.DECKS[1]
+    for n in 0..13u64 {
+        for intent in [IDLE, BRACE] {
+            let x = 9.4 + n.to_f32() * 1.11
+            let trial = aboard(at(x, -1.0), at(x, 1.0), 0.0)
+            for _ in 0..1440u64 {
+                let before = trial.crew.bodies[0]
+                trial.step([intent, intent])
+                let after = trial.crew.bodies[0]
+                assert after.grounded
+                assert after.center.distance(before.center) / DT < 1.6
+                let floor = deck.height(after.center.x, trial.seconds) + HALF
+                assert (after.center.y - floor).abs() < 0.12
+                if intent.brace_held { assert (after.center.x - before.center.x).abs() < 0.001 }
+            }
+        }
+    }
+}
+
+test "running up and down a tilted deck never leaves the ground" {
+    for start in 0..10u64 {
+        for way in [1.0f32, -1.0] {
+            let x: f32 = if way > 0.0 { 9.5 } else { 23.0 }
+            let trial = aboard(at(x, -1.0), at(x, 1.0), start.to_f32())
+            let run = engine.input.Intent { run: math.Vec2.new(way, 0.0) }
+            let aloft: u64 = 0
+            for _ in 0..210u64 {
+                trial.step([run, run])
+                aloft = if trial.crew.bodies[0].grounded && trial.crew.bodies[1].grounded { 0 } else { aloft + 1 }
+                // One tick in thousands is too short to see, and a jump still works in it.
+                assert aloft < 2
+            }
+            assert (trial.crew.bodies[0].center.x - x).abs() > 8.0
+        }
+    }
+}
+
+test "nobody slides off a deck by standing still" {
+    for deck in sky_post.storm.ship.DECKS {
+        for n in 0..5u64 {
+            let x = deck.from + 0.5 + (deck.to - deck.from - 1.0) * n.to_f32() / 4.0
+            let is_in_a_wall = (x - sky_post.storm.ship.DOOR).abs() < 1.0 || (x - sky_post.storm.ship.HOLD_DOOR).abs() < 1.0
+            if is_in_a_wall || (x - 58.0).abs() < 1.0 { continue }
+            let trial = aboard(at(x, -1.0), at(x, 1.0), 0.0)
+            trial.wait([IDLE, BRACE], 30.0)
+            assert trial.crew.bodies[0].grounded && trial.crew.bodies[1].grounded
+        }
+    }
+}
+
+test "the door opens for a rope from the live post to its motor, either way round, and not for one" {
+    for swapped in [false, true] {
+        let places: [math.Vec2; 2] = [at(29.6, 0.3), at(35.8, -0.3)]
+        let trial = if swapped { aboard(places[1], places[0], 0.0) } else { aboard(places[0], places[1], 0.0) }
+        trial.wait([BRACE, BRACE], 2.4)
+        assert trial.storm.door_gone == 1.0
+    }
+    for x in [30.0f32, 33.0, 36.0] {
+        let trial = aboard(at(x, 0.0), at(x + 1.2, 0.0), 0.0)
+        trial.wait([BRACE, BRACE], 4.0)
+        assert trial.storm.charge == 0.0
+    }
+}
+
+test "what the door has drunk lasts through a short break" {
+    let trial = aboard(at(29.6, 0.3), at(35.8, -0.3), 0.0)
+    trial.wait([BRACE, BRACE], 0.6)
+    let had = trial.storm.charge
+    assert had > 0.3 && had < 1.0
+    trial.crew.place(1, sky_post.storm.ship.above(32.6, 0.0, 0.9, trial.seconds))
+    trial.wait([BRACE, IDLE], 0.8)
+    assert trial.storm.charge > had - 0.2
+}
+
+test "the bulkhead rolls only while one follows the rail and the other the ball" {
+    let trial = aboard(at(48.6, -2.0), at(48.8, 2.2), 0.0)
+    trial.wait([BRACE, BRACE], 1.0)
+    assert trial.storm.cart > sky_post.storm.ship.CART_FROM + 1.0
+    trial.wait([BRACE, BRACE], 6.0)
+    let stopped = trial.storm.cart
+    assert stopped < 54.0
+    trial.wait([BRACE, BRACE], 2.0)
+    assert trial.storm.cart == stopped
+    let alone = aboard(at(48.6, 0.0), at(47.6, 0.0), 0.0)
+    alone.wait([BRACE, BRACE], 3.0)
+    assert alone.storm.cart == sky_post.storm.ship.CART_FROM
+}
+
+test "the launch crosses with both aboard, holds when the rope lets go, and never strands anyone" {
+    let trial = aboard(at(64.0, 0.0), at(64.6, 0.0), 0.0)
+    let deck = trial.storm.launch_deck()
+    trial.crew.place(0, math.Vec3.new(deck.from + 1.0, deck.top + 1.1, 0.0))
+    trial.crew.place(1, math.Vec3.new(deck.to - 1.0, deck.top + 1.3, 0.0))
+    trial.wait([IDLE, IDLE], 0.3)
+    trial.wait([BRACE, BRACE], 1.5)
+    assert trial.storm.launch > 0.1
+    for _ in 0..1200u64 {
+        trial.step([BRACE, BRACE])
+        assert trial.crew.bodies[0].grounded && trial.crew.bodies[1].grounded
+    }
+    assert trial.storm.launch == 1.0
+    // Both back on the near shore: it comes for them.
+    for i in 0..2u64 { trial.crew.place(i, sky_post.storm.ship.above(64.0 + i.to_f32(), 0.0, 0.9, trial.seconds)) }
+    trial.wait([IDLE, IDLE], 8.0)
+    assert trial.storm.launch == 0.0
+}
+
+test "a strike throws whoever stands on its plate back onto the deck, and not whoever is planted" {
+    for n in 0..sky_post.storm.ship.PLATES.len() {
+        let plate = sky_post.storm.ship.PLATES[n]
+        let trial = aboard(at(plate, -1.0), at(plate, 1.0), 0.0)
+        let has_flown = false
+        for _ in 0..720u64 {
+            trial.step([IDLE, BRACE])
+            has_flown = has_flown || !trial.crew.bodies[0].grounded
+            assert trial.crew.bodies[1].grounded
+        }
+        assert has_flown
+        assert trial.crew.bodies[0].grounded
+        assert trial.crew.bodies[0].center.x > sky_post.storm.ship.DECKS[5].from
+    }
+}
+
+test "running straight on over the bridge gets across from any moment" {
+    for start in 0..14u64 {
+        let trial = aboard(at(99.6, -0.8), at(99.2, 0.8), start.to_f32() * 0.4)
+        let took: f32 = 0.0
+        while trial.crew.bodies[0].center.x.min(trial.crew.bodies[1].center.x) < 118.8 && took < 20.0 {
+            // Stops at the far end, or they would run off it.
+            trial.step([if trial.crew.bodies[0].center.x < 119.0 { RIGHT } else { IDLE }, if trial.crew.bodies[1].center.x < 119.0 { RIGHT } else { IDLE }])
+            took += DT
+        }
+        assert took < 9.0
+    }
+}
+
+test "two strikes caught by the rope open the hold" {
+    let trial = aboard(at(126.0, 0.0), at(131.6, 0.0), 0.0)
+    trial.wait([BRACE, BRACE], 5.5)
+    assert trial.storm.caught == 1
+    trial.wait([BRACE, BRACE], 6.5)
+    assert trial.storm.caught == STRIKES && trial.storm.hold_gone == 1.0
+}
+
+test "starting anywhere finds what lies behind done" {
+    assert Storm.at(50.0, 0).door_gone == 1.0
+    assert Storm.at(90.0, 0).launch == 1.0
+    assert Storm.at(90.0, 0).caught == 0
+}

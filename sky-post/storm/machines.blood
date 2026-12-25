@@ -1,0 +1,311 @@
+/// What the airship remembers and does in each step: it rocks, carries whoever stands on it, lets
+/// them slide a little, feeds its machines through the rope and is struck by lightning. Pure.
+namespace sky_post.storm.machines
+
+/// The four circuits, in the order they come.
+pub const DOOR: u64 = 0
+pub const CART: u64 = 1
+pub const LAUNCH: u64 = 2
+pub const ROD: u64 = 3
+
+/// The rope has to feed the door this long. What it got stays for a good while.
+const DOOR_SECONDS: f32 = 1.1
+const LEAK_SECONDS: f32 = 6.0
+const SINK_SECONDS: f32 = 0.9
+const CART_SPEED: f32 = 2.3
+const LAUNCH_SPEED: f32 = 2.7
+/// It comes back empty faster.
+const RETURN_SPEED: f32 = 4.0
+/// How quickly motors get going and run down, in m/s each second.
+const MOTOR: f32 = 3.0
+/// A deck this level does not move anyone.
+const LEVEL: f32 = 0.03
+const SLIDE: f32 = 14.0
+/// Nobody slides over an edge: the last bit of deck is rough.
+const ROUGH: f32 = 1.4
+/// How high over a plate its strike still throws someone.
+const STRIKE_TALL: f32 = 3.0
+const THROWN: math.Vec3 = math.Vec3 { x: -4.6, y: 6.4, z: 0.0 }
+/// Strikes the rope has to catch, and how much too early or late it may close.
+pub const STRIKES: u64 = 2
+const LATE: f32 = 0.6
+const HALF: f32 = 0.85
+
+/// Something to hear or see, reported once.
+@derive(Copy, Eq)
+pub enum News {
+    /// The rope closed this circuit, or it broke.
+    Closed(u64)
+    Broke(u64)
+    /// A door, or the bulkhead, gave way.
+    Opened
+    Docked
+    /// Lightning struck this plate, or the rod.
+    Struck(u64)
+    RodStruck
+    Thrown(u64)
+    Caught
+}
+
+pub struct Storm {
+    /// Where the ship's boxes start in the world's solids.
+    pub first: u64
+    pub closed: [bool; 4] = [false; 4]
+    /// How full of current each circuit looks, from 0 to 1.
+    pub flow: [f32; 4] = [0.0; 4]
+    pub charge: f32 = 0.0
+    pub door_gone: f32 = 0.0
+    pub cart: f32 = sky_post.storm.ship.CART_FROM
+    pub cart_speed: f32 = 0.0
+    pub cart_gone: f32 = 0.0
+    /// How far the launch has gone, from 0 to 1.
+    pub launch: f32 = 0.0
+    pub launch_speed: f32 = 0.0
+    pub caught: u64 = 0
+    pub hold_gone: f32 = 0.0
+    /// Seconds since each plate, and the rod, were last struck.
+    pub struck: [f32; 4] = [100.0; 4]
+    pub rod_struck: f32 = 100.0
+    /// Seconds since the rope last closed the rod's circuit, and since a strike it may still catch.
+    since_closed: f32 = 100.0
+    pending: f32 = 100.0
+    pub news: Vec<News> = []
+}
+
+/// The ship as someone finds it who starts at `x`: what lies behind them is done.
+pub fn Storm.at(x: f32, first: u64) -> Storm {
+    let storm = Storm { first }
+    if x > sky_post.storm.ship.DOOR { storm.charge = 1.0; storm.door_gone = 1.0 }
+    if x > sky_post.storm.ship.CART_TO { storm.cart = sky_post.storm.ship.CART_TO; storm.cart_gone = 1.0 }
+    if x > sky_post.storm.ship.LAUNCH.to { storm.launch = 1.0 }
+    if x > sky_post.storm.ship.HOLD_DOOR { storm.caught = STRIKES; storm.hold_gone = 1.0 }
+    storm
+}
+
+pub fn Storm.launch_deck(storm: Storm) -> sky_post.storm.ship.Deck {
+    let t = storm.launch
+    // Its way starts and ends gently, whatever the propeller does.
+    sky_post.storm.ship.LAUNCH.shifted(sky_post.storm.ship.LAUNCH_TRAVEL.scale(t * t * (3.0 - 2.0 * t)))
+}
+
+/// Everything solid on the ship at a moment, always in the same order.
+pub fn Storm.solids(storm: Storm, seconds: f32) -> Vec<math.Aabb> {
+    let out: Vec<math.Aabb> = []
+    for deck in sky_post.storm.ship.DECKS { deck.lay(seconds, mut out) }
+    storm.launch_deck().lay(seconds, mut out)
+    for trunk in sky_post.storm.ship.TRUNKS { out.push(trunk.at(seconds)) }
+    out.push(sky_post.storm.ship.wall(sky_post.storm.ship.DOOR, storm.door_gone, seconds))
+    out.push(sky_post.storm.ship.wall(storm.cart, storm.cart_gone, seconds))
+    out.push(sky_post.storm.ship.wall(sky_post.storm.ship.HOLD_DOOR, storm.hold_gone, seconds))
+    out
+}
+
+/// Where a circuit's live end and its machine are.
+pub fn Storm.ends(storm: Storm, circuit: u64, seconds: f32) -> [sky_post.storm.current.Terminal; 2] {
+    let waist = sky_post.storm.ship.WAIST
+    let post = sky_post.storm.ship.POST_Z
+    match circuit {
+        DOOR => [standing(sky_post.storm.ship.SWITCH_LIVE, seconds), standing(sky_post.storm.ship.SWITCH_MOTOR, seconds)]
+        CART => {
+            let ball = sky_post.storm.ship.CART_BALL
+            let z = sky_post.storm.ship.RAIL_Z
+            [
+                sky_post.storm.current.Terminal { from: sky_post.storm.ship.above(sky_post.storm.ship.RAIL_FROM, z, waist, seconds), to: sky_post.storm.ship.above(sky_post.storm.ship.RAIL_TO, z, waist, seconds) },
+                sky_post.storm.current.ball(sky_post.storm.ship.above(storm.cart + ball.x, ball.y, waist, seconds)),
+            ]
+        }
+        LAUNCH => {
+            let deck = storm.launch_deck()
+            let near = deck.from + 0.8
+            let far = deck.to - 0.8
+            [
+                sky_post.storm.current.ball(math.Vec3.new(near, deck.height(near, seconds) + waist, post)),
+                sky_post.storm.current.ball(math.Vec3.new(far, deck.height(far, seconds) + waist, post)),
+            ]
+        }
+        _ => [standing(sky_post.storm.ship.ROD, seconds), standing(sky_post.storm.ship.ROD_MOTOR, seconds)]
+    }
+}
+
+priv fn standing(x: f32, seconds: f32) -> sky_post.storm.current.Terminal {
+    sky_post.storm.current.ball(sky_post.storm.ship.above(x, sky_post.storm.ship.POST_Z, sky_post.storm.ship.WAIST, seconds))
+}
+
+/// Whether a circuit still has something to do.
+pub fn Storm.wants(storm: Storm, circuit: u64) -> bool {
+    match circuit {
+        DOOR => storm.charge < 1.0
+        CART => storm.cart < sky_post.storm.ship.CART_TO
+        LAUNCH => storm.launch < 1.0
+        _ => storm.caught < STRIKES
+    }
+}
+
+/// One fixed step, before the carriers take theirs. `seconds` is the world's time after it.
+pub fn Storm.step(mut storm: Storm, mut crew: sky_post.crew.Crew, mut solids: Vec<math.Aabb>, seconds: f32, dt: f32) {
+    storm.wire(crew, solids, seconds, dt)
+    storm.run(crew, solids, dt)
+    storm.carry(mut crew, mut solids, seconds, dt)
+    storm.slide(mut crew, seconds, dt)
+    storm.strike(mut crew, seconds, dt)
+}
+
+/// Finds out which circuits the rope closes.
+priv fn Storm.wire(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], seconds: f32, dt: f32) {
+    let rope = sky_post.storm.current.path(crew)
+    for n in 0..4u64 {
+        let ends = storm.ends(n, seconds)
+        // Only who rides the launch can run it, or it would leave with one ashore.
+        let is_manned = n != LAUNCH || storm.rides_launch(crew, solids, 0) && storm.rides_launch(crew, solids, 1)
+        let closes = storm.wants(n) && is_manned && sky_post.storm.current.closes(rope, ends[0], ends[1], storm.closed[n])
+        if closes && !storm.closed[n] { storm.news.push(.Closed(n)) }
+        if !closes && storm.closed[n] && storm.wants(n) { storm.news.push(.Broke(n)) }
+        storm.closed[n] = closes
+        storm.flow[n] = nearer(storm.flow[n], if closes { 1.0 } else { 0.0 }, dt * (if closes { 6.0 } else { 3.0 }))
+    }
+}
+
+/// Whether someone is over the launch, on it or in the middle of a hop.
+pub fn Storm.rides_launch(storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], i: u64) -> bool {
+    let first = storm.first + launch_index()
+    let at = crew.bodies[i].center
+    let from = solids[first]
+    let to = solids[first + sky_post.storm.ship.LAUNCH.treads() - 1]
+    at.x > from.min.x - 0.2 && at.x < to.max.x + 0.2 && at.y > from.max.y.min(to.max.y) - 0.3 && at.y < from.max.y.max(to.max.y) + 4.0
+}
+
+/// Where the launch's treads start among the ship's solids.
+pub fn launch_index() -> u64 {
+    let count: u64 = 0
+    for deck in sky_post.storm.ship.DECKS { count += deck.treads() }
+    count
+}
+
+/// The machines do what the current lets them. Whatever stops stays where it is.
+priv fn Storm.run(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], dt: f32) {
+    let was_shut = storm.charge < 1.0
+    if was_shut {
+        storm.charge = if storm.closed[DOOR] { (storm.charge + dt / DOOR_SECONDS).min(1.0) } else { (storm.charge - dt / LEAK_SECONDS).max(0.0) }
+        if storm.charge == 1.0 { storm.news.push(.Opened) }
+    } else { storm.door_gone = nearer(storm.door_gone, 1.0, dt / SINK_SECONDS) }
+
+    if storm.cart < sky_post.storm.ship.CART_TO {
+        storm.cart_speed = nearer(storm.cart_speed, if storm.closed[CART] { CART_SPEED } else { 0.0 }, MOTOR * dt)
+        storm.cart = (storm.cart + storm.cart_speed * dt).min(sky_post.storm.ship.CART_TO)
+        if storm.cart == sky_post.storm.ship.CART_TO { storm.news.push(.Opened) }
+    } else { storm.cart_gone = nearer(storm.cart_gone, 1.0, dt / SINK_SECONDS) }
+
+    let is_empty = !storm.rides_launch(crew, solids, 0) && !storm.rides_launch(crew, solids, 1)
+    let shore = sky_post.storm.ship.LAUNCH.from
+    let is_called = is_empty && storm.launch > 0.0 && (crew.bodies[0].center.x < shore || crew.bodies[1].center.x < shore)
+    let goal = if storm.closed[LAUNCH] { LAUNCH_SPEED } else if is_called { -RETURN_SPEED } else { 0.0 }
+    storm.launch_speed = nearer(storm.launch_speed, goal, MOTOR * dt)
+    let before = storm.launch
+    storm.launch = (before + storm.launch_speed / sky_post.storm.ship.LAUNCH_TRAVEL.x * dt).clamp(0.0, 1.0)
+    if storm.launch == 1.0 && before < 1.0 { storm.news.push(.Docked) }
+    if storm.launch == before { storm.launch_speed = 0.0 }
+
+    if storm.caught >= STRIKES { storm.hold_gone = nearer(storm.hold_gone, 1.0, dt / SINK_SECONDS) }
+}
+
+/// Moves the ship, and with it whoever stands on it.
+priv fn Storm.carry(storm: Storm, mut crew: sky_post.crew.Crew, mut solids: Vec<math.Aabb>, seconds: f32, dt: f32) {
+    let carried: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+    let closest: [f32; 2] = [1.0, 1.0]
+    let moved = storm.solids(seconds)
+    for n in 0..moved.len() {
+        let index = storm.first + n
+        let old = solids[index]
+        solids[index] = moved[n]
+        for i in 0..2u64 {
+            let off = standing_off(crew.bodies[i], old)
+            if off < closest[i] {
+                closest[i] = off
+                carried[i] = moved[n].min.sub(old.min)
+            }
+        }
+    }
+    for i in 0..2u64 {
+        if sky_post.partner.on_shoulders(crew.bodies[i], crew.bodies[1 - i]) { carried[i] = carried[1 - i] }
+    }
+    for i in 0..2u64 {
+        crew.bodies[i].center = crew.bodies[i].center.add(carried[i])
+        crew.deck_velocity[i] = crew.deck_velocity[i].add(carried[i].scale(1.0 / dt))
+    }
+}
+
+/// How far beside a box someone who stands on it has their feet, or a lot when they do not.
+priv fn standing_off(body: engine.physics.Body, box: math.Aabb) -> f32 {
+    let feet = body.center.y - HALF
+    if !body.grounded || (feet - box.max.y).abs() > 0.14 { return 100.0 }
+    let x = body.center.x - body.center.x.clamp(box.min.x, box.max.x)
+    let z = body.center.z - body.center.z.clamp(box.min.z, box.max.z)
+    let off = math.Vec2.new(x, z).length()
+    if off > sky_post.tuning.RIDE_REACH { 100.0 } else { off }
+}
+
+/// Which deck is under someone, the launch too.
+pub fn Storm.under(storm: Storm, body: engine.physics.Body) -> sky_post.storm.ship.Deck {
+    let launch = storm.launch_deck()
+    let x = body.center.x
+    if x > launch.from && x < launch.to { launch } else { sky_post.storm.ship.deck_at(x) }
+}
+
+/// How fast a tilt lets someone at `x` slide, in m/s along x.
+pub fn slide_speed(deck: sky_post.storm.ship.Deck, x: f32, seconds: f32) -> f32 {
+    let slope = deck.slope(seconds)
+    let steep = (slope.abs() - LEVEL).max(0.0) * SLIDE
+    let room = if slope > 0.0 { x - deck.from } else { deck.to - x }
+    let grip = ((room - ROUGH * 0.5) / ROUGH).clamp(0.0, 1.0)
+    if slope > 0.0 { -steep * grip } else { steep * grip }
+}
+
+/// Whoever does not plant their feet slips downhill a little.
+priv fn Storm.slide(storm: Storm, mut crew: sky_post.crew.Crew, seconds: f32, dt: f32) {
+    for i in 0..2u64 {
+        let body = crew.bodies[i]
+        if !body.grounded || crew.carriers[i].bracing || body.pinned { continue }
+        crew.bodies[i].center.x += slide_speed(storm.under(body), body.center.x, seconds) * dt
+    }
+}
+
+/// Lightning on the bridge and on the rod.
+priv fn Storm.strike(mut storm: Storm, mut crew: sky_post.crew.Crew, seconds: f32, dt: f32) {
+    for n in 0..sky_post.storm.ship.PLATES.len() {
+        storm.struck[n] += dt
+        let is_due = sky_post.storm.weather.until_plate(n, seconds) > sky_post.storm.weather.until_plate(n, seconds - dt)
+        if !is_due { continue }
+        storm.struck[n] = 0.0
+        storm.news.push(.Struck(n))
+        let plate = sky_post.storm.ship.PLATES[n]
+        let floor = sky_post.storm.ship.deck_at(plate).height(plate, seconds)
+        for i in 0..2u64 {
+            let body = crew.bodies[i]
+            let is_hit = (body.center.x - plate).abs() < sky_post.storm.ship.PLATE_HALF && body.center.y > floor && body.center.y - HALF < floor + STRIKE_TALL
+            if !is_hit || crew.carriers[i].bracing { continue }
+            crew.bodies[i].velocity = THROWN
+            crew.bodies[i].grounded = false
+            storm.news.push(.Thrown(i))
+        }
+    }
+    storm.rod_struck += dt
+    storm.since_closed = if storm.closed[ROD] { 0.0 } else { storm.since_closed + dt }
+    storm.pending += dt
+    let is_rod_due = sky_post.storm.weather.until_rod(seconds) > sky_post.storm.weather.until_rod(seconds - dt)
+    if is_rod_due {
+        storm.rod_struck = 0.0
+        storm.pending = 0.0
+        storm.news.push(.RodStruck)
+    }
+    let is_caught = storm.wants(ROD) && storm.pending < LATE && storm.since_closed < LATE
+    if is_caught {
+        storm.pending = 100.0
+        storm.caught += 1
+        storm.news.push(.Caught)
+        if storm.caught == STRIKES { storm.news.push(.Opened) }
+    }
+}
+
+priv fn nearer(value: f32, goal: f32, change: f32) -> f32 {
+    if value < goal { (value + change).min(goal) } else { (value - change).max(goal) }
+}
