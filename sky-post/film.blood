@@ -13,6 +13,7 @@ const CUT_BACK: f32 = 6.0
 const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
 /// It tries a better place only after this long in the last one, so it never dithers.
 const SETTLE_SECONDS: f32 = 1.0
+const BLIND_SECONDS: f32 = 0.7
 /// How far ahead it looks, as seconds of their motion, and at most how many metres.
 const LEAD_SECONDS: f32 = 0.42
 const LEAD_MOST: f32 = 3.4
@@ -53,6 +54,8 @@ pub struct Film {
     drift: math.Vec3 = math.Vec3.ZERO
     sidestep: u64 = 0
     settled: f32 = 0.0
+    /// How long no place has shown both in full.
+    blind: f32 = 0.0
     /// How much it hurries now, from 0 to 1.
     urgency: f32 = 0.0
     /// Which way it leans to look past someone.
@@ -130,22 +133,39 @@ pub fn Film.goal(mut film: Film, rig: engine.camera.Rig, world: sky_post.world.W
     let current = film.shot_from(rig, world, take, SIDESTEPS[film.sidestep])
     let is_good = sees_both(rig, current, take.centers, world.solids)
     let may_stay = is_good && (film.sidestep == 0 || film.settled < SETTLE_SECONDS)
+    if is_good { film.blind = 0.0 }
     if may_stay { return current }
     film.settled = 0.0
+    let best = film.sidestep
+    let most = parts_seen(rig, current, take.centers, world.solids)
     for n in 0..SIDESTEPS.len() {
         let shot = film.shot_from(rig, world, take, SIDESTEPS[n])
         if sees_both(rig, shot, take.centers, world.solids) {
             film.sidestep = n
+            film.blind = 0.0
             return shot
         }
+        let parts = parts_seen(rig, shot, take.centers, world.solids)
+        if parts > most {
+            best = n
+            most = parts
+        }
     }
-    film.sidestep = 0
-    film.shot_from(rig, world, take, SIDESTEPS[0])
+    // Nowhere shows both in full. Something that only passes by is not worth moving for, but after a
+    // while it stands where most of them shows.
+    film.blind += take.dt
+    film.sidestep = if film.blind > BLIND_SECONDS { best } else { 0 }
+    film.shot_from(rig, world, take, SIDESTEPS[film.sidestep])
 }
 
 pub fn sees_both(rig: engine.camera.Rig, shot: engine.camera.Shot, shown: [math.Vec3; 2], solids: [math.Aabb]) -> bool {
     let eye = rig.eye(shot)
     engine.camera.sees(eye, shown[0], sky_post.crew.TUNING, solids) && engine.camera.sees(eye, shown[1], sky_post.crew.TUNING, solids)
+}
+
+priv fn parts_seen(rig: engine.camera.Rig, shot: engine.camera.Shot, shown: [math.Vec3; 2], solids: [math.Aabb]) -> u64 {
+    let eye = rig.eye(shot)
+    engine.camera.parts_seen(eye, shown[0], sky_post.crew.TUNING, solids) + engine.camera.parts_seen(eye, shown[1], sky_post.crew.TUNING, solids)
 }
 
 priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world.World, take: Take, sidestep: f32) -> engine.camera.Shot {
