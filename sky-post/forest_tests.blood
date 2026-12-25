@@ -236,3 +236,161 @@ test "from every checkpoint two people get to the next one" {
         assert world.checkpoint > point || world.delivered
     }
 }
+
+/// Both beside a lane, who throw what comes down it with this load.
+priv fn thrown_down(t: u64, point: u64, load: f32) -> sky_post.world.World {
+    let track = TRACKS[t]
+    let world = world_with(point, at(track.stand(), track.floor, TRACK_Z), at(track.stand(), track.floor, -TRACK_Z))
+    load_to(mut world, load)
+    for _ in 0..2400u64 {
+        if world.forest.parcels[t].returns > 0 || world.forest.is_home(t) { break }
+        world.step([if world.forest.sling.load < load { PULLING } else { HOLDING }, HOLDING])
+    }
+    world
+}
+
+/// The load that brings the goods of a lane to a point, from where the two of them stand.
+priv fn load_for(t: u64, goal: math.Vec3) -> f32 {
+    let track = TRACKS[t]
+    (range_to(track.leaves(track.stand()), goal) - track.short) / (track.long - track.short)
+}
+
+test "an acorn on the latch lowers the bridge, and one that falls short does not" {
+    let good = thrown_down(TO_LATCH, 7, load_for(TO_LATCH, LATCH))
+    assert good.forest.is_home(TO_LATCH) && good.forest.bridge >= 0.0
+    hold(mut good, [FREE, FREE], BRIDGE_FALLS + 0.2)
+    let middle = at(middle(BRIDGE), BRIDGE.top, 0.0)
+    assert engine.physics.ground_below(middle, good.solids, sky_post.crew.TUNING).is_some()
+    let short = thrown_down(TO_LATCH, 7, 0.12)
+    assert short.forest.bridge < 0.0 && short.forest.parcels[TO_LATCH].returns == 1
+    assert engine.physics.ground_below(middle, short.solids, sky_post.crew.TUNING).is_none()
+}
+
+test "the bell calls the ferry, which waits for both of them" {
+    let world = thrown_down(TO_BELL, 8, load_for(TO_BELL, BELL))
+    assert world.forest.is_home(TO_BELL)
+    hold(mut world, [FREE, FREE], FERRY_SURFACES + 0.3)
+    assert world.forest.rides[FERRY].stage == .Waiting
+    world.crew.place(0, at(RIDES[FERRY].from, RIDES[FERRY].start, 0.6))
+    hold(mut world, [FREE, FREE], 2.0)
+    assert world.forest.rides[FERRY].stage == .Waiting
+    world.crew.place(1, at(RIDES[FERRY].from, RIDES[FERRY].start, -0.6))
+    hold(mut world, [FREE, FREE], 0.5)
+    assert world.forest.rides[FERRY].stage is .Moving(_)
+}
+
+/// Both on the ferry a little before one of its hazards, with the same hands for both.
+priv fn past_hazard(n: u64, leaps: bool, plants: bool) -> sky_post.world.World {
+    let ride = RIDES[FERRY]
+    let x = ride.hazards[n].0 - 5.0
+    let world = world_with(8, at(204.0, STUMP.top, 1.0), at(204.0, STUMP.top, -1.0))
+    world.forest.rides[FERRY] = Riding { at: x, stage: .Moving(2.0) }
+    world.solids[world.forest.first + RIDE_SLOT + FERRY] = ride.box(x)
+    world.crew.place(0, at(x, ride.start, 0.6))
+    world.crew.place(1, at(x, ride.start, -0.6))
+    for _ in 0..150u64 {
+        let gap = ride.hazards[n].0 - world.forest.rides[FERRY].at
+        let own = engine.input.Intent { jump_held: leaps && gap < 1.6, brace_held: plants }
+        world.step([own, own])
+    }
+    world
+}
+
+test "on the ferry a reed takes a jump and a stone takes planted feet" {
+    assert past_hazard(0, true, false).forest.knocks == 0
+    assert past_hazard(0, false, false).forest.knocks > 0
+    assert past_hazard(1, false, true).forest.knocks == 0
+    assert past_hazard(1, false, false).forest.knocks > 0
+}
+
+/// One planted at the near end of a thread, who has pulled it tight, and one out on it.
+priv fn out_on(n: u64) -> sky_post.world.World {
+    let thread = THREADS[n]
+    let world = world_with(if n == 0 { 9 } else { 10 }, at(thread.from - POST_OFF, thread.start, 0.0), at(thread.from - 2.6, thread.start, 0.8))
+    hold(mut world, [PULLING, FREE], 1.0)
+    world.crew.place(1, at(thread.from + 1.0, thread.height(thread.from + 1.0), 0.0))
+    world.crew.rope.length = 13.0
+    world
+}
+
+test "a thread bears one only while the other keeps it tight" {
+    let held = out_on(0)
+    for _ in 0..240u64 { held.step([PULLING, HOLDING]) }
+    assert held.forest.threads[0].is_up && held.crew.bodies[1].grounded && held.falls == 0
+    let left = out_on(0)
+    hold(mut left, [FREE, HOLDING], (1.0 - BEARS) / LET_GO + 0.8)
+    assert !left.forest.threads[0].is_up && left.falls == 1
+}
+
+test "the woodpecker shakes off whoever walks on, and not whoever plants" {
+    let planted = out_on(0)
+    hold(mut planted, [PULLING, HOLDING], KNOCKS + 0.5)
+    assert planted.forest.threads[0].knocked < 1.0 && planted.forest.knocks == 0
+    let loose = out_on(0)
+    hold(mut loose, [PULLING, FREE], KNOCKS + 0.5)
+    assert loose.forest.knocks == 1
+}
+
+test "the old thread breaks behind the first one, and is mended once both are back" {
+    let thread = THREADS[1]
+    let world = out_on(1)
+    world.crew.place(0, at(thread.from - 0.3, thread.start, 0.0))
+    world.crew.place(1, at(thread.to + 0.6, thread.end, 0.0))
+    world.crew.rope.length = 14.0
+    hold(mut world, [FREE, FREE], WEARS + 0.3)
+    assert world.forest.threads[1].cut >= 0.0 && !world.forest.threads[1].is_up
+    world.crew.place(1, at(thread.from - 2.6, thread.start, 0.8))
+    hold(mut world, [FREE, FREE], RESPUN + 0.5)
+    assert world.forest.threads[1].cut < 0.0
+}
+
+/// Both in the niches with this load as the owl comes by.
+priv fn under_owl(load: f32, heading: f32) -> sky_post.world.World {
+    let x = middle(NICHES[0])
+    let world = world_with(14, at(x, BOUGH.top, 3.1), at(x, BOUGH.top, -3.1))
+    world.forest.owl = Owl { wing: .Perched(100.0) }
+    load_to(mut world, load)
+    world.forest.owl = Owl { at: v(x - 9.0 * heading, sweep_height(x - 9.0 * heading), 0.0), heading, wing: .Sweeping }
+    hold(mut world, [HOLDING, HOLDING], 1.6)
+    world
+}
+
+test "only a very tight rope fells the owl, and only on its way home" {
+    let tight = under_owl(0.85, 1.0)
+    assert tight.forest.owl.wing is .Falling(_) | .Lying(_)
+    assert tight.forest.knocks == 0
+    let loose = under_owl(0.4, 1.0)
+    assert loose.forest.knocks >= 2 && !(loose.forest.owl.wing is .Falling(_) | .Lying(_))
+    assert under_owl(0.85, -1.0).forest.knocks >= 2
+}
+
+test "two lanterns bring the snail, and one does not" {
+    let world = world_with(12, at(376.4, GLADE.top, TRACK_Z), at(376.4, GLADE.top, -TRACK_Z))
+    for _ in 0..7200u64 {
+        if world.forest.is_home(TO_SNAIL) { break }
+        if world.forest.parcels[TO_SNAIL].arrived == 1 { assert world.forest.rides[SNAIL].stage == .Away }
+        world.step([able(world, 0, .First), able(world, 1, .Second)])
+    }
+    assert world.forest.parcels[TO_SNAIL].arrived == 2
+    assert world.forest.rides[SNAIL].stage is .Coming(_)
+}
+
+test "the round ends when the table has its top, and not before" {
+    let early = world_with(16, at(DOOR.x, DOOR.y, 0.8), at(DOOR.x, DOOR.y, -0.8))
+    hold(mut early, [FREE, FREE], 1.0)
+    assert !early.delivered
+    let world = thrown_down(TO_TABLE, 16, load_for(TO_TABLE, v(middle(TERRACE), TERRACE.top, 0.0)))
+    assert world.forest.has_parcel() && !world.delivered
+    hold(mut world, [FREE, FREE], SITS_DOWN + 0.2)
+    assert world.delivered
+}
+
+test "a cap beside the nest sounds once for each landing" {
+    let world = world_with(9, at(278.0, CHIMES[1].top, CHIMES[1].z), at(276.0, NEST.top, 1.0))
+    let rung: u64 = 0
+    for n in 0..240u64 {
+        world.step([engine.input.Intent { jump_held: n > 60 && n < 80 }, FREE])
+        for moment in world.take_moments() { if moment is .Woods(.Rang(1)) { rung += 1 } }
+    }
+    assert rung == 2
+}
