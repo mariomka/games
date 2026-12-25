@@ -25,10 +25,19 @@ const UNDER_LANTERN: f32 = 2.3
 const ENOUGH_LIGHT: f32 = 8.0
 /// Where the run on to the high end of a seesaw starts.
 const RUN_UP: f32 = 3.0
+/// How far they keep from where a small stone comes down, and how long before.
+const DODGES: f32 = 1.7
+const DODGE_SECONDS: f32 = 0.85
 const RESTING: engine.input.Intent = engine.input.Intent {}
 const PLANTED: engine.input.Intent = engine.input.Intent { brace_held: true }
 
-priv fn ground(n: u64) -> sky_post.moon.Rock { sky_post.moon.STOPS[n].ground }
+/// Where stop `n` is now: a stone on its string never is where it was.
+priv fn ground(world: sky_post.world.World, n: u64) -> sky_post.moon.Rock {
+    let stop = sky_post.moon.STOPS[n]
+    let .Stone(stone) = stop.kind else { return stop.ground }
+    let now = sky_post.moon.stone_at(stone, world.seconds)
+    sky_post.moon.Rock { from: now.min.x, to: now.max.x, top: now.max.y, wide: stop.ground.wide }
+}
 
 priv fn lane(i: u64) -> f32 { if i == 0 { 0.9 } else { -0.9 } }
 
@@ -48,7 +57,12 @@ priv fn planted_at(body: engine.physics.Body, i: u64, x: f32) -> engine.input.In
 /// What carrier `i` does well. `hero` is the person, when there is only one.
 pub fn able(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine.input.Intent {
     let me = world.crew.bodies[i]
-    if me.grounded { standing(world, i, hero) } else { flying(world, i, hero) }
+    if !me.grounded { return flying(world, i, hero) }
+    if is_in_danger(world, i) is .Some(shower) {
+        let side: f32 = if me.center.x > shower.at.x { 1.0 } else { -1.0 }
+        return go(me, shower.at.x + side * (DODGES + 0.3), me.center.z)
+    }
+    standing(world, i, hero)
 }
 
 /// Who jumps from the edge when both jump together.
@@ -61,8 +75,8 @@ priv fn flying(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine
     let is_climbing_out = sky_post.moon.feet(me) < -0.5 && me.center.x > sky_post.moon.CRATER.from && me.center.x < sky_post.moon.CRATER.to
     let is_over_crater = from == 0 && world.moon.waited > 0.0 && is_climbing_out
     let to = if from + 1 < sky_post.moon.STOPS.len() { from + 1 } else { from }
-    let there = ground(to)
-    let here = ground(from)
+    let there = ground(world, to)
+    let here = ground(world, from)
     // Straight up on their own rock, or back down on it.
     let is_hop = me.center.x < here.to - if sky_post.moon.STOPS[from].way == .Step { 1.0 } else { SECOND_SPOT + 2.0 }
     let is_aiming = mounting(world, i, from)
@@ -109,7 +123,7 @@ priv fn next_hook(world: sky_post.world.World, i: u64, n: u64) -> Option<u64> {
     let ahead = world.crew.bodies[i].center.x.max(world.crew.bodies[1 - i].center.x)
     for h in 0..sky_post.moon.HOOKS.len() {
         let hook = sky_post.moon.HOOKS[h]
-        let is_on_way = hook.x > ground(n).to && hook.x < ground(n + 1).from + 1.0
+        let is_on_way = hook.x > ground(world, n).to && hook.x < ground(world, n + 1).from + 1.0
         if is_on_way && !world.moon.has_used(i, h) && hook.x > ahead + 0.4 { return .Some(h) }
     }
     .None
@@ -134,7 +148,7 @@ priv fn standing(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engi
     let are_down = sky_post.moon.is_in_crater(you) || (!you.grounded && you.center.x > sky_post.moon.CRATER.from && you.center.x < sky_post.moon.CRATER.to && sky_post.moon.feet(you) < 0.0)
     if am_down { return in_crater(world, i, hero, m, are_down) }
     if are_down && n == 0 { return go(me, sky_post.moon.CRATER.from + 6.0, lane(i)) }
-    let here = ground(n)
+    let here = ground(world, n)
     if n > m && sky_post.moon.STOPS[m].way == .Step { return go(me, (here.from + if is_first(i, hero) { 3.8 } else { 2.2 }).min(here.to - 0.8), lane(i)) }
     if n > m {
         // They are across: plant, and bring the other in once they fly.
@@ -149,22 +163,22 @@ priv fn standing(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engi
     if way == .Step { return stepping(world, i, hero, n, n == m && !are_gone) }
     if n < m {
         let is_ready = world.crew.carriers[1 - i].bracing
-        return if is_ready || sky_post.moon.is_crust(n) { leaping(me, i, here.to - 0.6) } else { planted_at(me, i, here.to - 1.6) }
+        return if is_ready || sky_post.moon.is_hollow(n) { leaping(me, i, here.to - 0.6) } else { planted_at(me, i, here.to - 1.6) }
     }
     match way {
         .Step => RESTING
         .Together => together(world, i, hero, here.to, SECOND_SPOT, are_gone)
-        .Sling => together(world, i, hero, here.to, CLOSE_SPOT, are_gone)
+        .Sling => if world.moon.holder is .Some(laden) { swinging(world, i, laden, here.to, are_gone) } else { together(world, i, hero, here.to, CLOSE_SPOT, are_gone) }
         .Home => go(me, sky_post.moon.END.x, lane(i))
         .Seesaw(seesaw) => tipping(world, i, sky_post.moon.SEESAWS[seesaw], here.to)
         .Relay => {
             if world.moon.holder == .Some(i) { return planted_at(me, i, here.to - 1.6) }
-            let is_wall = ground(n + 1).from - here.to < 1.0
+            let is_wall = ground(world, n + 1).from - here.to < 1.0
             let edge = here.to - if is_wall { 1.8 } else { 0.6 }
             if you.center.x > here.to - 5.0 { leaping(me, i, edge) } else { go(me, here.to - 2.0, lane(i)) }
         }
         .Whip => {
-            let is_hollow = sky_post.moon.is_crust(n)
+            let is_hollow = sky_post.moon.is_hollow(n)
             let is_laden = world.moon.holder == .Some(i)
             let spot = here.to - if is_laden { 3.0 } else { FIRST_SPOT }
             if is_laden {
@@ -182,7 +196,7 @@ priv fn standing(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engi
 priv fn stepping(world: sky_post.world.World, i: u64, hero: Option<u64>, n: u64, waits: bool) -> engine.input.Intent {
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
-    let here = ground(n)
+    let here = ground(world, n)
     if dark_lantern(world, n) is .Some(lantern) { return lighting(world, i, hero, sky_post.moon.LANTERNS[lantern].at.x) }
     let goes_first = is_first(i, hero)
     if waits && !goes_first { return go(me, here.to - SECOND_SPOT, lane(i)) }
@@ -196,7 +210,7 @@ priv fn dark_lantern(world: sky_post.world.World, n: u64) -> Option<u64> {
     let .Flower(flower) = sky_post.moon.STOPS[n + 1].kind else { return .None }
     let lantern = sky_post.moon.lantern_of(flower)
     let x = sky_post.moon.LANTERNS[lantern].at.x
-    let is_over_it = x > ground(n).from && x < ground(n).to
+    let is_over_it = x > ground(world, n).from && x < ground(world, n).to
     if is_over_it && world.moon.lanterns[lantern] < ENOUGH_LIGHT { .Some(lantern) } else { .None }
 }
 
@@ -240,6 +254,27 @@ priv fn tipping(world: sky_post.world.World, i: u64, seesaw: sky_post.moon.Seesa
     if are_ready && (is_running || is_near(me, seesaw.heavy - RUN_UP)) { engine.input.Intent { run: sky_post.bot.steer(me, seesaw.heavy, 0.0), jump_held: me.center.x > seesaw.heavy - RUN_UP + 0.7 } } else { go(me, seesaw.heavy - RUN_UP, 0.0) }
 }
 
+/// With the parcel, the laden one goes first and low, and the light one leaps right after.
+priv fn swinging(world: sky_post.world.World, i: u64, laden: u64, edge: f32, are_gone: bool) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if i != laden { return if are_gone { leaping(me, i, edge - 20.0) } else { go(me, edge - CLOSE_SPOT, lane(i)) } }
+    let are_ready = you.grounded && is_near(you, edge - CLOSE_SPOT)
+    let has_begun = me.center.x > edge - FIRST_SPOT + SNUG && me.velocity.x > 1.0
+    if has_begun || (are_ready && is_near(me, edge - FIRST_SPOT)) { leaping(me, i, edge - 0.5) } else { go(me, edge - FIRST_SPOT, lane(i)) }
+}
+
+/// Whether a small stone is about to come down where somebody would walk next.
+priv fn is_in_danger(world: sky_post.world.World, i: u64) -> Option<sky_post.moon.Shower> {
+    let me = world.crew.bodies[i]
+    for shower in sky_post.moon.SHOWERS {
+        let ahead = shower.at.x - me.center.x
+        let is_close = ahead > -DODGES && ahead < DODGES + 0.8 && (me.center.y - shower.at.y).abs() < 2.5
+        if is_close && sky_post.moon.falls_in(shower, world.seconds) < DODGE_SECONDS { return .Some(shower) }
+    }
+    .None
+}
+
 priv fn together(world: sky_post.world.World, i: u64, hero: Option<u64>, edge: f32, second: f32, are_gone: bool) -> engine.input.Intent {
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
@@ -279,7 +314,7 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     intent.reel_held = intent.reel_held && is_hanging && world.moon.is_spent[seat]
     if !me.grounded { return .Some(intent) }
     let n = sky_post.moon.stop_of(me)
-    let here = ground(n)
+    let here = ground(world, n)
     let is_together = n == world.moon.stood[1 - seat] && !sky_post.moon.is_in_crater(me)
     // Beside the person until they come to the edge.
     let far = here.to - you.center.x
@@ -301,8 +336,8 @@ pub fn is_left(world: sky_post.world.World, seat: u64) -> bool {
 pub fn sights(world: sky_post.world.World) -> Vec<math.Vec3> {
     let n = std.num.min(world.moon.stood[0], world.moon.stood[1])
     if n + 1 >= sky_post.moon.STOPS.len() { return [] }
-    let here = ground(n)
-    let next = ground(n + 1)
+    let here = ground(world, n)
+    let next = ground(world, n + 1)
     let ahead = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
     if dark_lantern(world, n) is .Some(lantern) {
         let at = sky_post.moon.LANTERNS[lantern].at
