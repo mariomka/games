@@ -8,6 +8,12 @@ const ROCK: math.Vec3 = math.Vec3 { x: 0.56, y: 0.50, z: 0.80 }
 const GREEN: math.Vec3 = math.Vec3 { x: 0.36, y: 1.0, z: 0.68 }
 const VIOLET: math.Vec3 = math.Vec3 { x: 0.80, y: 0.46, z: 1.0 }
 const PLAIN: u64 = engine.render.NO_OUTLINE
+/// The kinds of woven light, as `engine.render.WOVEN` tells them apart.
+const CLOTH: f32 = 0.0
+const CURTAIN: f32 = 1.0
+const RING: f32 = 2.0
+/// How far threads hang from the border of a bridge.
+const FRINGE: f32 = 0.7
 
 /// How far a slope climbs behind the way, as in the lanes.
 const RISE: f32 = 7.0
@@ -52,7 +58,8 @@ pub struct Kit {
     owl_head: u32
     bobbin: u32
     thread: u32
-    plank: u32
+    cloth: u32
+    glint: u32
     veil: u32
     platform: u32
     mast: u32
@@ -95,7 +102,8 @@ pub fn load(shared: Shared, wood_paint: u32) -> Kit needs { engine.Host } fails 
         owl_head: engine.Host.upload(sky_post.peaks_models.owl_head())?,
         bobbin: engine.Host.upload(sky_post.peaks_models.bobbin())?,
         thread: engine.Host.upload(sky_post.peaks_models.thread())?,
-        plank: engine.Host.upload(sky_post.peaks_models.plank())?,
+        cloth: engine.Host.upload(sky_post.peaks_models.cloth())?,
+        glint: engine.Host.upload(sky_post.peaks_models.glint())?,
         veil: engine.Host.upload(sky_post.peaks_models.veil())?,
         platform: engine.Host.upload(sky_post.peaks_models.platform())?,
         mast: engine.Host.upload(sky_post.peaks_models.mast())?,
@@ -319,18 +327,13 @@ priv fn Kit.lights(kit: Kit, mut scene: engine.render.Scene, world: sky_post.wor
             let part = (skein.wound - k.to_f32()).clamp(0.0, 1.0)
             if left > 0.0 {
                 let is_dim = left < sky_post.skein.FLICKERS && (time * 16.0).sin() < 0.0
-                let shine: f32 = if is_dim { -0.45 } else { 0.10 + (time * 2.0 + k.to_f32()).sin() * 0.05 }
-                scene.add_unshaded(kit.plank, thing(top, v(road.half.x * 0.97, road.half.y * 2.0, road.half.z), color, PLAIN).made_of(engine.render.GLOW, 0.0, 0.0).glowing(shine))
-                // Paler threads along the way.
-                for t in 0..4u64 {
-                    let z = top.z + ((t.to_f32() + 0.5) / 4.0 - 0.5) * road.half.z * 1.7
-                    scene.add_unshaded(kit.plank, thing(v(top.x, top.y + 0.012, z), v(road.half.x * 0.93, 0.02, 0.07 + (time * 1.7 + (t * 3 + k).to_f32()).sin() * 0.03), color.lerp(WHITE, 0.55), PLAIN).made_of(engine.render.GLOW, 0.0, 0.0).glowing(shine))
-                }
-                let high = 1.3 + (time * 1.6 + k.to_f32() * 1.3).sin() * 0.3
-                let veil = thing(v(top.x, top.y + 0.02, box.min.z + 0.1), v(road.half.x * 2.0, high, 1.0), color, PLAIN).made_of(engine.render.GLOW, 0.0, 0.0).glowing(shine * 0.6)
-                scene.add_unshaded(kit.veil, veil.fading(0.5))
+                let shine: f32 = if is_dim { -0.45 } else { 0.16 + (time * 2.0 + k.to_f32()).sin() * 0.05 }
+                let whole = 0.55 + 0.45 * (left / sky_post.skein.FLICKERS).min(1.0)
+                scene.add_unshaded(kit.cloth, thing(top, v(road.step.x * 0.5, FRINGE, road.half.z), color, PLAIN).made_of(engine.render.WOVEN, CLOTH, whole).glowing(shine))
+                let high = 1.5 + (time * 1.6 + k.to_f32() * 1.3).sin() * 0.25
+                scene.add_unshaded(kit.veil, thing(v(top.x, top.y + 0.02, box.min.z + 0.1), v(road.step.x, high, 1.0), color, PLAIN).made_of(engine.render.WOVEN, CURTAIN, 1.0).glowing(shine * 0.6))
             } else if turning.is_some() && part > 0.0 {
-                scene.add_unshaded(kit.plank, thing(top, v(road.half.x * part, road.half.y, road.half.z * part), color, PLAIN).made_of(engine.render.GLOW, 0.0, 0.0))
+                scene.add_unshaded(kit.cloth, thing(top, v(road.step.x * 0.5, FRINGE * part, road.half.z), color, PLAIN).made_of(engine.render.WOVEN, CLOTH, part * 0.7).glowing(-0.25))
             } else {
                 // Where the plank would be.
                 for c in 0..4u64 {
@@ -341,6 +344,12 @@ priv fn Kit.lights(kit: Kit, mut scene: engine.render.Scene, world: sky_post.wor
         }
     }
     group
+}
+
+/// The ring that opens in the light under a foot. `left` goes from 1 to 0.
+pub fn Kit.ring(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, left: f32) {
+    let color = color_of(sky_post.peaks.road_at(at) ?? 0)
+    scene.add_unshaded(kit.glint, thing(at.add(v(0.0, 0.015, 0.0)), v(0.95, 1.0, 0.95), color, PLAIN).made_of(engine.render.WOVEN, RING, left).glowing(0.35))
 }
 
 /// A curtain of light along the circle behind whoever turns.
@@ -355,8 +364,8 @@ priv fn Kit.ribbon(kit: Kit, mut scene: engine.render.Scene, world: sky_post.wor
         let angle = turn.angle - turn.sense * (0.25 + (k.to_f32() + 0.5) * span)
         let at = v(hub.x + angle.cos() * turn.radius, rider.y - 0.5 + t * 0.5, hub.z + angle.sin() * turn.radius)
         let high = (1.0 - t) * 1.7 * strength * (0.85 + (time * 5.0 + k.to_f32()).sin() * 0.15)
-        let shown = engine.render.Instance.at(at, math.Quat.from_rotation_y(-angle + std.f32.PI * 0.5), v(turn.radius * span * 1.06, high, 0.4), color, PLAIN).made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.20 * (1.0 - t))
-        scene.add_unshaded(kit.veil, if t > 0.34 { shown.fading(0.5) } else { shown })
+        let shown = engine.render.Instance.at(at, math.Quat.from_rotation_y(-angle + std.f32.PI * 0.5), v(turn.radius * span * 1.06, high, 0.4), color, PLAIN).made_of(engine.render.WOVEN, CURTAIN, 1.0 - t * 0.6).glowing(0.20 * (1.0 - t))
+        scene.add_unshaded(kit.veil, shown)
     }
 }
 

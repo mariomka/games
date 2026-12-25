@@ -49,6 +49,8 @@ pub enum Moment {
     Unhooked
     /// An awning threw them up.
     Bounced(u64)
+    /// Pulled at the rope on the moon, and it threw somebody.
+    Tugged(u64)
 }
 
 /// What holds a carrier for one step, set from outside before `Crew.step`.
@@ -112,6 +114,8 @@ pub struct Crew {
     pub carriers: [Carrier; 2]
     pub rope: sky_post.rope.Rope
     pub grips: [Grip; 2] = [.Firm, .Firm]
+    /// How each of them runs, jumps and falls. A map may change it before every step.
+    pub legs: [engine.physics.Tuning; 2] = [TUNING, TUNING]
     /// Lamps, rocks and the like: they stop bodies, but the rope passes them.
     pub props: Vec<math.Aabb>
     /// Whether something else moves both now, such as the cable they hang from.
@@ -145,6 +149,17 @@ pub fn Crew.carry(mut crew: Crew, centers: [math.Vec3; 2], hook: Option<math.Vec
         crew.carriers[i] = Carrier { hanging: hook.is_some(), climbing: intents[i].reels(), bracing: intents[i].brace_held && hook.is_some(), jump_was_held: intents[i].jump_held, reel_was_held: intents[i].reels() }
     }
     crew.rope.hang_over(hook, centers)
+}
+
+/// Sends one carrier off through the air. No button cuts this flight short.
+pub fn Crew.throw(mut crew: Crew, i: u64, velocity: math.Vec3) {
+    crew.bodies[i].velocity = velocity
+    crew.bodies[i].grounded = false
+    crew.bodies[i].pinned = false
+    crew.carriers[i].jump = .None
+    crew.carriers[i].coyote = 0.0
+    crew.carriers[i].buffer = 0.0
+    crew.carriers[i].bracing = false
 }
 
 /// Lets both go on by themselves from where they are.
@@ -361,7 +376,7 @@ priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: 
     if can_vault {
         let reach = if was_hung { sky_post.tuning.VAULT_REACH } else { sky_post.tuning.SCRAMBLE_REACH }
         if around(body.center, toward, crew.bodies[1 - i].center, reach, solids, crew.props) is .Some(ledge) {
-            let speed = (2.0 * TUNING.gravity * (ledge.rise + sky_post.tuning.VAULT_CLEARANCE)).sqrt()
+            let speed = (2.0 * crew.legs[i].gravity * (ledge.rise + sky_post.tuning.VAULT_CLEARANCE)).sqrt()
             // A jump already clearing this lip needs no help or forced steering.
             if body.velocity.y < speed {
                 crew.bodies[i].velocity.y = speed
@@ -482,7 +497,7 @@ priv fn Carrier.takes_off(mut carrier: Carrier, body: engine.physics.Body, inten
 
 priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, is_pushed: bool, dt: f32, mut moments: Vec<Moment>) {
     if crew.is_guided(i) {
-        let fall = if crew.grips[i] == .Thrown { TUNING.gravity * dt } else { 0.0 }
+        let fall = if crew.grips[i] == .Thrown { crew.legs[i].gravity * dt } else { 0.0 }
         crew.bodies[i].velocity.y -= fall
         crew.bodies[i].yaw = crew.bodies[i].velocity.x.atan2(crew.bodies[i].velocity.z)
         crew.deck_velocity[i] = math.Vec3.ZERO
@@ -495,7 +510,9 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     let is_vaulting = carrier.mantling()
     let run = if is_vaulting { carrier.vault_toward } else { intent.run }
     let is_idle = run == math.Vec2.ZERO
-    let tuning = TUNING
+    let tuning = crew.legs[i]
+    // Where they weigh less, everything that ends a flight early is weaker too.
+    let weight = tuning.gravity / TUNING.gravity
     if body.grounded {
         let aboard = sky_post.partner.on_shoulders(body, crew.bodies[1 - i])
         // A grazing contact can leave the feet with a little upward speed.
@@ -505,7 +522,7 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
         carrier.boosted = carrier.jumped_from_partner && crew.carriers[1 - i].bracing
     }
     if jumps && carrier.jumped_from_partner {
-        if carrier.boosted { tuning.jump_speed = sky_post.tuning.BOOST_SPEED }
+        if carrier.boosted { tuning.jump_speed += sky_post.tuning.BOOST_SPEED - TUNING.jump_speed }
         crew.rope.length = crew.rope.length.max(sky_post.tuning.FULL_LENGTH)
     }
     let deck = crew.deck_velocity[i]
@@ -516,7 +533,7 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     if turns { tuning.ground_accel = sky_post.tuning.TURN_ACCEL }
     if is_idle {
         tuning.ground_accel = sky_post.tuning.STOP_ACCEL
-        tuning.air_accel = sky_post.tuning.AIR_COAST
+        tuning.air_accel = sky_post.tuning.AIR_COAST * weight * weight
     }
     let slows = speed.length() > tuning.run_speed * run.length()
     if slows { tuning.ground_accel += carrier.landing * sky_post.tuning.LANDING_BRAKE }
@@ -524,7 +541,7 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     if runs_out { tuning.ground_accel = sky_post.tuning.DECK_BRAKE }
     crew.deck_velocity[i] = math.Vec3.ZERO
     carrier.landing = if jumps || !body.grounded { 0.0 } else { (carrier.landing - dt / sky_post.tuning.LANDING_RECOVERY).max(0.0) }
-    if carrier.jump == .Released { tuning.gravity += sky_post.tuning.JUMP_CUT }
+    if carrier.jump == .Released { tuning.gravity += sky_post.tuning.JUMP_CUT * weight }
     if is_taut && is_idle { tuning.ground_accel = sky_post.tuning.IDLE_GRIP }
     if is_pushed { tuning.ground_accel = sky_post.tuning.PUSH_BRAKE }
     let is_towing = is_taut && body.grounded && crew.bodies[1 - i].grounded && !crew.carriers[1 - i].bracing

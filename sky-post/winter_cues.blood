@@ -1,0 +1,204 @@
+/// When the second half of the winter sounds: the wood, the lake and the ridge.
+namespace sky_post.sounds
+
+/// The big snowballs and the lights are heard from further away than small things.
+const FAR_OFF: f32 = 26.0
+/// How much a ball that comes nearer sounds higher, and lower once it has passed.
+const PASSING: f32 = 0.10
+/// One key for each plank of light, further up the longer the bridge, in the scale of the tune.
+const RISING: [u32; 6] = [74, 76, 78, 81, 83, 86]
+/// What the loop of the lights sounds at its own pace.
+const AURORA_KEY: u32 = 62
+
+struct PeakCues {
+    boulders: [u64; 2]
+    dug: u64
+    burst: u64
+    bend: u64
+    plunge: u64
+    groan: u64
+    cleave: u64
+    aurora: u64
+    snuff: u64
+    ignite: u64
+    blaze: u64
+    /// Balls that lay in the way a moment ago, and the planks of light that were there.
+    caught: [Option<sky_post.avalanche.Caught>; 7] = [.None; 7]
+    planks: [u64; 4] = [0; 4]
+    whole: [bool; 4] = [false; 4]
+}
+
+pub fn PeakCues.new(mut mixer: engine.mixer.Mixer) -> PeakCues {
+    PeakCues {
+        boulders: [mixer.add(sky_post.foley.boulder(0)), mixer.add(sky_post.foley.boulder(1))],
+        dug: mixer.add(sky_post.foley.dug()), burst: mixer.add(sky_post.foley.burst()),
+        bend: mixer.add(sky_post.foley.bend()), plunge: mixer.add(sky_post.foley.plunge()),
+        groan: mixer.add(sky_post.foley.groan()), cleave: mixer.add(sky_post.foley.cleave()),
+        aurora: mixer.add(sky_post.foley.aurora()), snuff: mixer.add(sky_post.foley.snuff()),
+        ignite: mixer.add(sky_post.foley.ignite()), blaze: mixer.add(sky_post.foley.blaze()),
+    }
+}
+
+priv fn closeness(session: sky_post.session.Session, at: math.Vec3) -> f32 { (1.0 - session.shot.target.distance(at) / FAR_OFF).max(0.0) }
+
+/// What never stops in the wood and on the ridge.
+fn Sounds.peaks(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+    let is_here = session.world.route.map == .Winter
+    sounds.boulders(session, is_here && playing && !session.world.delivered)
+    sounds.lights(session, is_here && playing && !session.world.delivered)
+    let burns = is_here && playing && session.world.delivered
+    let fire = sky_post.peaks.BEACON
+    let caught = ((session.world.seconds - session.world.letter_seconds - 0.5) / 1.2).clamp(0.0, 1.0)
+    let gain = if burns { 0.46 * caught * closeness(session, fire) } else { 0.0 }
+    sounds.mixer.loop_sound(sounds.cues.peaks.blaze, engine.mixer.Play { gain, pan: pan(session, fire) })
+}
+
+/// Two voices are enough: lanes beside each other take turns with them, and each has its loudest ball.
+priv fn Sounds.boulders(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+    let world = session.world
+    for voice in 0..2u64 {
+        let loudest: f32 = 0.0
+        let place = math.Vec3.ZERO
+        let rate: f32 = 1.0
+        for n in 0..sky_post.peaks.LANES.len() {
+            let is_mine = n % 2 == voice
+            if !playing || !is_mine || world.winter.peaks.caught[n].is_some() { continue }
+            let lane = sky_post.peaks.LANES[n]
+            for k in 0..sky_post.avalanche.BALLS {
+                let .Some(foot) = lane.ball(k, world.seconds) else { continue }
+                let near = closeness(session, foot)
+                if near <= loudest { continue }
+                loudest = near
+                place = foot
+                let to = session.shot.target.sub(foot)
+                let away = math.Vec2.new(to.x, to.z)
+                let nears = lane.way(k, world.seconds).dot(away.scale(1.0 / away.length().max(3.0)))
+                rate = (1.32 - 0.24 * lane.radius) * (1.0 + PASSING * nears)
+            }
+        }
+        sounds.mixer.loop_sound(sounds.cues.peaks.boulders[voice], engine.mixer.Play { gain: 1.15 * loudest * loudest, rate, pan: pan(session, place) })
+    }
+}
+
+/// The lights hum higher with each plank, ring out when the bridge is whole and go out one by one.
+priv fn Sounds.lights(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+    let skating = session.world.winter.skating
+    let hum: f32 = 0.0
+    let key = RISING[0]
+    let at = math.Vec3.ZERO
+    for n in 0..sky_post.peaks.LOOMS.len() {
+        let loom = sky_post.peaks.LOOMS[n]
+        let skein = session.world.winter.peaks.skeins[n]
+        let there: u64 = 0
+        let next: u64 = loom.road.count
+        for k in 0..loom.road.count {
+            if skein.left(k) <= 0.0 { continue }
+            there += 1
+            next = std.num.min(next, k)
+        }
+        let before = sounds.cues.peaks.planks[n]
+        let is_whole = skein.is_whole(loom.road)
+        let has_grown = playing && there == before + 1
+        // All of them gone at once is a new start, not a bridge that runs out.
+        let has_lost_one = playing && there + 1 == before
+        if has_grown {
+            let place = pan(session, loom.road.plank(there - 1).center())
+            sounds.chime(.Bell, RISING[there - 1], 0.17, place, 0.0)
+            sounds.chime(.Mallet, RISING[there - 1] - 12, 0.15, place, 0.0)
+        }
+        // They may let go at that very moment, but one that was there long before is no news.
+        let is_done = playing && is_whole && skein.loose < 0.2 && !sounds.cues.peaks.whole[n]
+        if is_done { sounds.span(pan(session, loom.road.plank(loom.road.count / 2).center())) }
+        if has_lost_one {
+            let gone = loom.road.count - before
+            let plank = loom.road.plank(gone).center()
+            let near = closeness(session, plank)
+            sounds.effect(sounds.cues.peaks.snuff, 0.36 * near, pan(session, plank), 1.0)
+            sounds.chime(.Bell, RISING[before - 1] - 12, 0.13 * near, pan(session, plank), 0.0)
+        }
+        sounds.cues.peaks.planks[n] = there
+        sounds.cues.peaks.whole[n] = is_whole
+        if !playing || there == 0 { continue }
+        let is_turning = skating.whirl is .Turning(turn) && turn.rink == loom.rink && skein.loose == 0.0
+        let middle = loom.road.plank(next).center()
+        // Lights that wait for more turns are silent.
+        let gain = if is_turning { 0.15 } else if is_whole { 0.07 * closeness(session, middle) } else { 0.0 }
+        if gain <= hum { continue }
+        hum = gain
+        key = RISING[there - 1] - 12
+        at = middle
+    }
+    let rate = engine.sound.pitch(key) / engine.sound.pitch(AURORA_KEY)
+    sounds.mixer.loop_sound(sounds.cues.peaks.aurora, engine.mixer.Play { gain: hum, rate, pan: pan(session, at) * 0.6 })
+}
+
+/// A bridge of light is whole.
+priv fn Sounds.span(mut sounds: Sounds, place: f32) {
+    sounds.mixer.duck_for(0.30)
+    sounds.chime(.Bell, 74, 0.20, place - 0.12, 0.07)
+    sounds.chime(.Bell, 81, 0.22, place, 0.16)
+    sounds.chime(.Bell, 86, 0.24, place + 0.12, 0.26)
+    sounds.chime(.Guitar, 62, 0.22, place, 0.07)
+    sounds.chime(.Guitar, 69, 0.18, place, 0.13)
+}
+
+/// Whether the light that charged is a plank on its bridge, which `lights` hears by itself.
+fn is_winding(session: sky_post.session.Session) -> bool { session.world.route.map == .Winter && session.world.winter.skating.whirl is .Turning(_) }
+
+/// The beacon is lit, and the call goes up with it.
+fn Sounds.beacon(mut sounds: Sounds, session: sky_post.session.Session) {
+    let place = pan(session, sky_post.peaks.BEACON)
+    sounds.effect(sounds.cues.peaks.ignite, 0.75, place, 1.0)
+    sounds.chime(.Guitar, 50, 0.24, place, 0.30)
+    sounds.chime(.Bell, 69, 0.26, place, 0.34)
+    sounds.chime(.Bell, 74, 0.30, place, 0.62)
+    sounds.chime(.Bell, 81, 0.26, place, 0.92)
+}
+
+priv fn sheet_at(session: sky_post.session.Session, place: math.Vec3) -> Option<u64> {
+    if session.world.route.map != .Winter { return .None }
+    for n in 0..sky_post.peaks.SHEETS.len() { if sky_post.peaks.SHEETS[n].center().distance(place) < 0.1 { return .Some(n) } }
+    .None
+}
+
+/// Ice that is about to give way. Lake ice bends, the thick one groans and the rest cracks.
+fn Sounds.warned(mut sounds: Sounds, session: sky_post.session.Session, place: math.Vec3) {
+    let position = pan(session, place)
+    match sheet_at(session, place) {
+        .None => sounds.effect(sounds.cues.winter.crack, 0.62, position, 1.0)
+        .Some(sky_post.peaks.PLUG) => sounds.effect(sounds.cues.peaks.groan, 0.85, position, 1.0)
+        .Some(_) => sounds.effect(sounds.cues.peaks.bend, 0.66, position, 1.0)
+    }
+}
+
+/// A snowball knocks someone over.
+fn Sounds.bowled(mut sounds: Sounds, position: f32, speed: f32) {
+    sounds.effect(sounds.cues.peaks.dug, 0.78, position, 1.24 * speed)
+    sounds.effect(sounds.cues.peaks.burst, 0.48, position, 1.12 * speed)
+}
+
+/// What gave way there, if it is of the lake or the wood. False when it is something else.
+fn Sounds.gave_way(mut sounds: Sounds, session: sky_post.session.Session, place: math.Vec3) -> bool {
+    if session.world.route.map != .Winter { return false }
+    let position = pan(session, place)
+    if sheet_at(session, place) is .Some(n) {
+        if n == sky_post.peaks.PLUG {
+            sounds.mixer.duck_for(0.55)
+            sounds.effect(sounds.cues.peaks.cleave, 1.15, position, 1.0)
+        } else { sounds.effect(sounds.cues.peaks.plunge, 0.68, position, 1.0) }
+        return true
+    }
+    for n in 0..sky_post.peaks.LANES.len() {
+        let is_stopped = session.world.winter.peaks.caught[n] is .Some(caught) && caught.at.distance(place) < sky_post.peaks.LANES[n].radius + 0.1
+        if is_stopped {
+            sounds.effect(sounds.cues.peaks.dug, 1.05, position, 1.0)
+            return true
+        }
+        let has_burst = sounds.cues.peaks.caught[n] is .Some(caught) && caught.at.distance(place) < 0.1
+        if has_burst {
+            sounds.effect(sounds.cues.peaks.burst, 0.80, position, 1.0)
+            return true
+        }
+    }
+    false
+}
