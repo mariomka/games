@@ -119,7 +119,7 @@ pub struct Draw {
     pub count: u32
     /// 1 when it throws a shadow.
     pub shades: u32
-    /// 1 when its picture has holes.
+    /// 1 when its picture has holes, 2 while it turns into another version of itself.
     pub holes: u32
     /// 1 when it shows as stripes behind walls.
     pub ghosts: u32
@@ -167,6 +167,34 @@ pub fn Instance.has_holes(instance: Instance) -> bool {
     material == CARD || material == BLADES || material == PUFF || material == WATER
 }
 
+/// Draws only a part of each pixel, so two versions of a thing can turn into each other. A `share`
+/// above 0 takes that part, one below 0 what the same positive share leaves.
+pub fn Instance.fading(instance: Instance, share: f32) -> Instance {
+    let scale = std.simd.f32x4.to_array(instance.scale)
+    Instance { scale: std.simd.f32x4.from_array([scale[0], scale[1], scale[2], share]), ..instance }
+}
+
+/// A mesh and where it goes.
+@derive(Copy)
+pub struct Version {
+    pub mesh: u32
+    pub instance: Instance
+}
+
+/// How many steps a change has: as many as a pixel has samples.
+const FADE_STEPS: f32 = 4.0
+
+/// Draws a thing with much detail, with little, or on its way between them. `share` is how much of
+/// the detailed one shows, from 0 to 1.
+pub fn Scene.add_between(mut scene: Scene, fine: Version, plain: Version, share: f32, has_shadow: bool = true) {
+    let shades: u32 = if has_shadow { 1 } else { 0 }
+    let step = (share.clamp(0.0, 1.0) * FADE_STEPS).round() / FADE_STEPS
+    if step == 1.0 { return scene.push(fine.mesh, fine.instance, shades) }
+    if step == 0.0 { return scene.push(plain.mesh, plain.instance, shades) }
+    scene.push(fine.mesh, fine.instance.fading(step), shades)
+    scene.push(plain.mesh, plain.instance.fading(-step), 0)
+}
+
 /// Consecutive instances of the same mesh share a draw.
 pub fn Scene.add(mut scene: Scene, mesh: u32, instance: Instance) { scene.push(mesh, instance, 1) }
 
@@ -184,11 +212,11 @@ priv fn Scene.push(mut scene: Scene, mesh: u32, instance: Instance, shades: u32)
     let first = scene.instances.len().to_u32()
     scene.instances.push(instance)
     let last = scene.draws.len()
-    let extends_last = last > 0 && scene.draws[last - 1].mesh == mesh && scene.draws[last - 1].shades == shades && scene.draws[last - 1].batch == 0
+    let holes: u32 = if instance.has_holes() { 1 } else if std.simd.f32x4.to_array(instance.scale)[3] != 0.0 { 2 } else { 0 }
+    let extends_last = last > 0 && scene.draws[last - 1].holes == holes && scene.draws[last - 1].mesh == mesh && scene.draws[last - 1].shades == shades && scene.draws[last - 1].batch == 0
     if extends_last {
         scene.draws[last - 1].count += 1
     } else {
-        let holes: u32 = if instance.has_holes() { 1 } else { 0 }
         let ghosts: u32 = if instance.material() == CAST { 1 } else { 0 }
         scene.draws.push(Draw { mesh, batch: 0, first, count: 1, shades, holes, ghosts })
     }
