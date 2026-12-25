@@ -20,6 +20,31 @@ _Static_assert(offsetof(Pad, stick_y) == 12, "Pad.stick_y: offset");
 _Static_assert(offsetof(Pad, buttons) == 16, "Pad.buttons: offset");
 _Static_assert(offsetof(Pad, reserved) == 20, "Pad.reserved: offset");
 
+typedef struct Mouse {
+    float x;
+    float y;
+    float pressed_x;
+    float pressed_y;
+    float wheel;
+    uint32_t is_inside;
+    uint32_t has_moved;
+    uint32_t has_pressed;
+    uint32_t is_down;
+    uint32_t reserved;
+} Mouse;
+_Static_assert(sizeof(Mouse) == 40, "Mouse: size");
+_Static_assert(_Alignof(Mouse) == 4, "Mouse: align");
+_Static_assert(offsetof(Mouse, x) == 0, "Mouse.x: offset");
+_Static_assert(offsetof(Mouse, y) == 4, "Mouse.y: offset");
+_Static_assert(offsetof(Mouse, pressed_x) == 8, "Mouse.pressed_x: offset");
+_Static_assert(offsetof(Mouse, pressed_y) == 12, "Mouse.pressed_y: offset");
+_Static_assert(offsetof(Mouse, wheel) == 16, "Mouse.wheel: offset");
+_Static_assert(offsetof(Mouse, is_inside) == 20, "Mouse.is_inside: offset");
+_Static_assert(offsetof(Mouse, has_moved) == 24, "Mouse.has_moved: offset");
+_Static_assert(offsetof(Mouse, has_pressed) == 28, "Mouse.has_pressed: offset");
+_Static_assert(offsetof(Mouse, is_down) == 32, "Mouse.is_down: offset");
+_Static_assert(offsetof(Mouse, reserved) == 36, "Mouse.reserved: offset");
+
 typedef struct Snapshot {
     uint64_t keys[2];
     Pad pads[4];
@@ -28,8 +53,9 @@ typedef struct Snapshot {
     uint32_t height;
     uint32_t close_requested;
     uint64_t commanded[2];
+    Mouse mouse;
 } Snapshot;
-_Static_assert(sizeof(Snapshot) == 144, "Snapshot: size");
+_Static_assert(sizeof(Snapshot) == 184, "Snapshot: size");
 _Static_assert(_Alignof(Snapshot) == 8, "Snapshot: align");
 _Static_assert(offsetof(Snapshot, keys) == 0, "Snapshot.keys: offset");
 _Static_assert(offsetof(Snapshot, pads) == 16, "Snapshot.pads: offset");
@@ -38,6 +64,7 @@ _Static_assert(offsetof(Snapshot, width) == 116, "Snapshot.width: offset");
 _Static_assert(offsetof(Snapshot, height) == 120, "Snapshot.height: offset");
 _Static_assert(offsetof(Snapshot, close_requested) == 124, "Snapshot.close_requested: offset");
 _Static_assert(offsetof(Snapshot, commanded) == 128, "Snapshot.commanded: offset");
+_Static_assert(offsetof(Snapshot, mouse) == 144, "Snapshot.mouse: offset");
 
 #ifndef blood_f32x4_defined
 #define blood_f32x4_defined
