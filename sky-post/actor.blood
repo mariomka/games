@@ -14,9 +14,26 @@ pub struct Actor {
     /// Seconds since the action began.
     elapsed: f32 = 0.0
     clock: f32 = 0.0
+    ready: bool = false
     /// Where in the run cycle they are, in radians.
     stride: f32 = 0.0
     pace: f32 = 0.0
+    /// The last requested direction and the shorter turn left to show.
+    heading: f32 = 0.0
+    pivot: f32 = 0.0
+    turn: f32 = 0.0
+    skid: f32 = 0.0
+    blocked: f32 = 0.0
+    waiting: f32 = 0.0
+    fatigue: f32 = 0.0
+    glance: f32 = 0.0
+    pitch: f32 = 0.0
+    tension: f32 = 0.0
+    cloth: f32 = 0.0
+    /// Fall height comes from the actual apex, including steps off a ledge.
+    peak: f32 = 0.0
+    impact: f32 = 0.0
+    last_center: math.Vec3 = math.Vec3.ZERO
     yaw: f32 = 1.2
     landed: f32 = 1.0
     was_grounded: bool = true
@@ -36,65 +53,200 @@ pub fn load() -> Kit needs { engine.Host } fails { engine.HostError } {
 /// The colour a carrier is known by.
 pub fn coat(player: u64) -> math.Vec3 { sky_post.models.rgb(if player == 0 { 0xef5647 } else { 0x23859a }) }
 
-pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, center: math.Vec3, partner: math.Vec3, dt: f32) {
+priv fn wrap(angle: f32) -> f32 { angle - (angle / std.f32.TAU).round() * std.f32.TAU }
+
+priv fn chase(old: f32, goal: f32, rate: f32, dt: f32) -> f32 {
+    goal + (old - goal) * (-rate * dt).exp()
+}
+
+/// Choose opposite hands even when the partners line up in depth.
+priv fn inside_hand(player: u64, gap: math.Vec3) -> f32 {
+    if gap.x.abs() < 0.001 { return if player == 0 { 1.0 } else { -1.0 } }
+    if gap.x > 0.0 { 1.0 } else { -1.0 }
+}
+
+priv fn speed_of(body: engine.physics.Body) -> f32 { math.Vec2.new(body.velocity.x, body.velocity.z).length() }
+
+/// Test just the reach of the gloves, and only on a sudden stop. An encounter
+/// with furniture can make the carriers put out their hands for a moment.
+priv fn in_reach(body: engine.physics.Body, solids: [math.Aabb]) -> bool {
+    let at = body.center.add(math.Vec3.new(body.yaw.sin(), 0.0, body.yaw.cos()).scale(0.491))
+    for solid in solids {
+        if at.x < solid.min.x || at.x > solid.max.x || at.z < solid.min.z || at.z > solid.max.z { continue }
+        if at.y >= solid.min.y && at.y <= solid.max.y { return true }
+    }
+    false
+}
+
+priv fn Actor.track(mut actor: Actor, body: engine.physics.Body, obstacles: [math.Aabb], dt: f32) {
+    let speed = speed_of(body)
+    let change = wrap(body.yaw - actor.heading)
+    actor.elapsed += dt
+    actor.clock += dt
+    actor.landed += dt
+    actor.pivot = (actor.pivot - dt).max(0.0)
+    actor.skid = (actor.skid - dt).max(0.0)
+    actor.blocked = (actor.blocked - dt).max(0.0)
+    if !actor.ready || actor.was_grounded { actor.peak = body.center.y }
+    actor.peak = actor.peak.max(body.center.y)
+    let landing = body.grounded && !actor.was_grounded
+    if landing {
+        actor.impact = ((actor.peak - body.center.y).max(0.0) / 5.2).sqrt().min(1.0)
+        actor.landed = 0.0
+    }
+
+    let on_ground = actor.ready && actor.was_grounded && body.grounded
+    let reversal = change.abs() > 2.19 && actor.pace > 0.617
+    let braking = speed < 1.82 && actor.pace > 0.543
+    let turning = speed > 0.367 && change.abs() > 0.847
+    if on_ground && actor.skid <= 0.0 && (braking || reversal) {
+        if braking && in_reach(body, obstacles) { actor.blocked = 0.36 }
+        else { actor.skid = if reversal { 0.174 } else { 0.257 } }
+    } else if on_ground && turning && actor.skid <= 0.0 {
+        actor.pivot = 0.218
+    }
+    if !body.grounded {
+        actor.pivot = 0.0
+        actor.skid = 0.0
+        actor.blocked = 0.0
+    }
+    let resting = body.grounded && speed < 0.45
+    actor.waiting = if resting { actor.waiting + dt } else { 0.0 }
+    let effort: f32 = if speed > 4.5 { 0.31 } else if resting { -0.216 } else { -0.079 }
+    actor.fatigue = (actor.fatigue + effort * dt).clamp(0.0, 1.0)
+    actor.pace = chase(actor.pace, (speed / HURRY).min(1.0), 12.0, dt)
+    actor.was_grounded = body.grounded
+    actor.heading = body.yaw
+    actor.last_center = body.center
+}
+
+/// Begin the gesture while rising, so the palms meet at the apex instead of
+/// chasing it afterwards. A moving or tethered carrier keeps their own jump.
+priv fn greeting(world: sky_post.world.World, gap: math.Vec3) -> bool {
+    let apart = math.Vec2.new(gap.x, gap.z).length()
+    if apart < 0.64 || apart > 1.50 || gap.y.abs() >= 0.5 { return false }
+    for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        if body.grounded || world.crew.carriers[i].hanging || speed_of(body) >= 1.5 { return false }
+        if body.velocity.y < -6.4 || body.velocity.y > 10.1 { return false }
+    }
+    world.crew.bodies[0].velocity.y + world.crew.bodies[1].velocity.y > -12.0
+}
+
+priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap: math.Vec3) -> sky_post.models.Action {
     let body = world.crew.bodies[player]
     let state = world.crew.carriers[player]
-    let speed = math.Vec2.new(body.velocity.x, body.velocity.z).length()
-    actor.clock += dt
-    actor.elapsed += dt
-    actor.landed += dt
-    let has_landed = body.grounded && !actor.was_grounded
-    if has_landed { actor.landed = 0.0 }
-    actor.was_grounded = body.grounded
+    let speed = speed_of(body)
+    let age = world.seconds - world.letter_seconds
+    if world.delivered && body.grounded {
+        if age <= 1.024 { return if player == 0 { .Wave } else { .Cheerful } }
+        return .Celebrate
+    }
+    if state.hanging { return if state.climbing { .Climb } else { .Hang } }
+    if state.bracing { return .Brace }
+    if !body.grounded {
+        let rising = body.velocity.y > 0.0 || actor.action == .HighFive
+        if rising && greeting(world, gap) { return .HighFive }
+        return if body.velocity.y < -4.34 { .Fall } else { .Jump }
+    }
+    let settle = 0.072 + actor.impact * (LAND_SECONDS - 0.072)
+    let length = if speed < 2.0 { settle } else { settle * 0.54 }
+    if actor.landed < length && actor.impact > 0.096 { return .Land }
+    if actor.blocked > 0.0 && speed < 1.4 { return .Push }
+    if actor.skid > 0.0 { return .Skid }
+    if actor.pivot > 0.0 { return .Turn }
+    let letter = world.letters_found() > 0 && age >= 0.0 && age < 1.11
+    if letter && player == 0 { return .Carry }
+    if speed > 0.45 { return .Run }
+    if letter { return .Cheerful }
+    if actor.fatigue > 0.47 { return .Tired }
+    let rest = (actor.waiting + player.to_f32() * 1.78).rem_euclid(12.4)
+    if rest > 8.2 && rest < 9.91 { return .Wave }
+    if rest > 4.48 && rest < 7.07 { return .Cheerful }
+    .Idle
+}
 
-    let is_running = body.grounded && speed > 0.5
-    let is_landing = actor.landed < LAND_SECONDS && speed < 2.0
-    let action: sky_post.models.Action =
-        if world.delivered && body.grounded { .Celebrate }
-        else if state.climbing && state.hanging { .Climb }
-        else if state.hanging { .Hang }
-        else if state.bracing { .Brace }
-        else if !body.grounded { if body.velocity.y < -7.5 { .Fall } else { .Jump } }
-        else if is_landing { .Land }
-        else if is_running { .Run }
-        else { .Idle }
+priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.Vec3, player: u64, dt: f32) {
+    let distance = math.Vec2.new(gap.x, gap.z).length()
+    let beside = distance > 0.24
+    let toward = gap.x.atan2(gap.z)
+    let pulling = action == .Brace || action == .Hang || action == .Climb
+    actor.hold = chase(actor.hold, if pulling { 1.0 } else { 0.0 }, 20.0, dt)
+    let front = wrap(actor.heading)
+    let side = inside_hand(player, gap)
+    let goal = match action {
+        .HighFive => (-gap.z * side).atan2(gap.x * side)
+        .Sit => 0.0
+        .Idle | .Tired | .Cheerful | .Wave => front * 0.52
+        .Celebrate => front * 0.15
+        .Skid => if actor.elapsed < 0.061 { actor.yaw } else { front }
+        _ => if pulling && beside { toward } else { front }
+    }
+    let change = wrap(goal - actor.yaw)
+    let rate: f32 = if action == .HighFive { 27.0 } else if action == .Turn { 17.0 } else { 13.0 }
+    actor.yaw = if !actor.ready { goal } else { wrap(actor.yaw + change * (1.0 - (-rate * dt).exp())) }
+    let turn = if action == .Turn || action == .Run || action == .Skid { change.clamp(-1.0, 1.0) } else { 0.0 }
+    actor.turn = chase(actor.turn, turn, 11.0, dt)
+    let phase = actor.clock * 1.56 + player.to_f32() * 2.27
+    let attentive = action == .HighFive || action == .Sit || pulling || actor.tension > 0.345
+    let at_rest = actor.waiting > 0.541 && phase.sin() > 0.246
+    let near = beside && distance < 8.0
+    let faces_partner = near && (attentive || at_rest)
+    let relaxed = (phase * 0.31).sin() * 0.17 * (1.0 - actor.pace)
+    let camera = if actor.yaw.abs() > 2.2 { 0.0 } else { -actor.yaw * 0.521 + relaxed }
+    let follow = wrap(toward - actor.yaw).clamp(-0.959, 0.959)
+    let view = if faces_partner { camera * 0.26 + follow * 0.74 } else { camera }
+    let pitch = if faces_partner { -gap.y.atan2(distance).clamp(-0.38, 0.38) } else { 0.0 }
+    actor.glance = chase(actor.glance, view, 9.8, dt)
+    actor.pitch = chase(actor.pitch, pitch, 8.4, dt)
+}
+
+pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, center: math.Vec3, partner: math.Vec3, dt: f32) {
+    let body = world.crew.bodies[player]
+    let speed = speed_of(body)
+    let gap = partner.sub(center)
+    let jumped = actor.ready && actor.last_center.distance(body.center) > 2.2 + 32.0 * dt
+    if jumped { actor = Actor { clock: actor.clock } }
+    actor.track(body, world.crew.props, dt)
+    actor.tension = chase(actor.tension, world.crew.tension(), 15.0, dt)
+    let action = actor.choose(world, player, gap)
     if action != actor.action {
         actor.from = actor.joints
         actor.action = action
         actor.elapsed = if action == .Land { actor.landed } else { 0.0 }
     }
-    let pace = (speed / HURRY).min(1.0)
-    actor.pace = pace + (actor.pace - pace) * (-12.0 * dt).exp()
     let steps: f32 = if player == 0 { 2.95 } else { 2.45 }
-    if is_running { actor.stride += speed * steps * dt }
+    if body.grounded { actor.stride = (actor.stride + speed * steps * dt).rem_euclid(std.f32.TAU) }
+    actor.look(action, gap, player, dt)
+    let wind = (actor.pace * 0.54 - body.velocity.y * 0.048 + actor.turn.abs() * 0.18).clamp(0.0, 1.0)
+    actor.cloth = chase(actor.cloth, wind, 6.8, dt)
 
-    // Pullers face the pull. Someone at rest turns a little towards the viewer.
-    let away = partner.sub(center)
-    let is_pulling = action == .Brace || action == .Hang || action == .Climb
-    let hold: f32 = if is_pulling { 1.0 } else { 0.0 }
-    actor.hold = hold + (actor.hold - hold) * (-20.0 * dt).exp()
-    let is_beside = math.Vec2.new(away.x, away.z).length() > 0.5
-    let heading = if is_pulling && is_beside { away.x.atan2(away.z) } else { body.yaw }
-    let front = heading - (heading / (std.f32.PI * 2.0)).round() * std.f32.PI * 2.0
-    let goal = match action {
-        .Idle => front * 0.55
-        .Celebrate => front * 0.15
-        _ => front
-    }
-    let turn = goal - actor.yaw
-    let short = turn - (turn / (std.f32.PI * 2.0)).round() * std.f32.PI * 2.0
-    actor.yaw += short * (1.0 - (-13.0 * dt).exp())
-    let shown = actor.yaw - (actor.yaw / (std.f32.PI * 2.0)).round() * std.f32.PI * 2.0
-    // Heads turn towards the viewer, or a side view would never show a face.
-    let glance = (actor.clock * 0.45 + player.to_f32() * 2.0).sin() * 0.2 * (1.0 - actor.pace)
-    let look = if shown.abs() > 2.2 { 0.0 } else { -shown * 0.55 + glance }
-
-    let pose = sky_post.models.pose(if player == 0 { .Pia } else { .Olmo }, sky_post.models.Motion {
-        action, seconds: actor.clock + player.to_f32() * 1.7, elapsed: actor.elapsed, stride: actor.stride,
-        speed: actor.pace, look, letter: player == 0 && world.letters_found() > 0 && !world.delivered,
+    let who = if player == 0 { sky_post.models.Carrier.Pia } else { sky_post.models.Carrier.Olmo }
+    let letter = player == 0 && world.letters_found() > 0 && (!world.delivered || action == .Wave)
+    let clap = action == .HighFive
+    let up = (body.velocity.y + world.crew.bodies[1 - player].velocity.y) * 0.5
+    let elapsed = if clap { (0.413 - up / sky_post.crew.TUNING.gravity).clamp(0.0, 0.81) } else { actor.elapsed }
+    let side = inside_hand(player, gap)
+    let pose = sky_post.models.pose(who, sky_post.models.Motion {
+        action, seconds: actor.clock + player.to_f32() * 1.7, elapsed, stride: actor.stride,
+        speed: actor.pace, look: actor.glance, pitch: actor.pitch, letter,
+        impact: actor.impact, tension: actor.tension, cloth: actor.cloth, turn: actor.turn,
+        side: if clap { side } else { -side }, span: math.Vec2.new(gap.x, gap.z).length() * 0.5 / SIZE,
+        meet_height: 1.315 + gap.y * 0.5 / SIZE,
     })
-    let t = (actor.elapsed / BLEND_SECONDS).min(1.0)
-    for n in 0..sky_post.models.JOINTS { actor.joints[n] = if t < 1.0 { actor.from[n].towards(pose.parts[n], t) } else { pose.parts[n] } }
+    let duration: f32 = match action {
+        .Land => 0.06
+        .Jump => 0.051
+        .Sit | .Tired | .Cheerful => 0.24
+        _ => BLEND_SECONDS
+    }
+    let joining = actor.ready && actor.elapsed < duration
+    actor.joints = if joining { sky_post.models.blend(who, actor.from, pose.parts, actor.elapsed / duration) } else { pose.parts }
+    if !actor.ready {
+        actor.from = actor.joints
+        actor.elapsed = duration
+        actor.ready = true
+    }
 }
 
 /// Where the drawn rope leaves the belt and where it leaves the carrier: the belt again, or the hands.
