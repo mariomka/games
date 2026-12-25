@@ -4,22 +4,13 @@ namespace sky_post.session
 
 /// A carrier who moves further than this in one step was put somewhere else, not moved.
 const TELEPORT: f32 = 2.0
-/// Beyond this the camera cuts instead of travelling.
-const CUT: f32 = 20.0
-/// Where the camera may stand, sideways from the carriers, best first. The route runs to the
-/// right, so it shows a little more of that side unless a wall would hide someone.
-const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
 /// How long the demo admires the ending before it starts again.
-const CURTAIN_SECONDS: f32 = 9.0
+const CURTAIN_SECONDS: f32 = 14.0
 /// Advice stays at least this long.
 const TIP_SECONDS: f32 = 1.4
 /// The opening flight, from choosing to play until the carriers can move.
 const LANDING_SECONDS: f32 = 3.2
 const DEMO_TITLE_SECONDS: f32 = 5.0
-pub const RIG: engine.camera.Rig = engine.camera.Rig {
-    pitch: 0.29, fov_y: 0.58, min_distance: 13.0, clearance: 1.7, follow_rate: 4.5, near: 0.5, far: 420.0,
-}
-
 @derive(Copy, Eq)
 pub enum Stage {
     /// The title over a view of the islands.
@@ -33,6 +24,7 @@ pub struct Session {
     pub world: sky_post.world.World
     pub shot: engine.camera.Shot
     pub rig: engine.camera.Rig
+    film: sky_post.film.Film
     /// Plays instead of people in the demo.
     pub bot: Option<sky_post.bot.Bot>
     pub stage: Stage
@@ -42,6 +34,8 @@ pub struct Session {
     /// The area they are in, and for how long.
     pub area: u64
     pub area_seconds: f32
+    /// Whether they came here on foot, so the camera may look around.
+    has_walked_in: bool = false
     /// The advice on show, and for how long. It stays long enough to be read.
     pub tip: sky_post.words.Hint = .None
     tip_seconds: f32 = 0.0
@@ -72,7 +66,8 @@ pub fn Session.new(is_demo: bool) -> Session {
     Session {
         world,
         shot: opening_shot(0.0),
-        rig: RIG,
+        rig: sky_post.film.RIG,
+        film: sky_post.film.Film.new(opening_shot(0.0)),
         bot: if is_demo { .Some(sky_post.bot.Bot {}) } else { .None },
         stage: .Title,
         stage_seconds: 0.0,
@@ -99,7 +94,7 @@ pub fn Session.begin(mut session: Session) {
     session.stage_seconds = 0.0
     session.menu.place = .Closed
     session.curtain.closed = 0.0
-    session.shot = session.clear_shot(session.shown_centers(), 1.6)
+    session.shot = session.film.cut(mut session.rig, session.world, session.take_of(1.6, 0.0))
 }
 
 /// Puts both carriers at the last checkpoint before `x`, for looking at a place.
@@ -231,6 +226,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let area = sky_post.level.area_at(last_x)
     if session.stage == .Playing { session.area_seconds += moving_dt }
     if area > session.area || area == 0 && session.area > 0 {
+        session.has_walked_in = area > 0 && session.stage == .Playing && session.stage_seconds > 1.0
         session.area = area
         session.area_seconds = 0.0
     }
@@ -255,7 +251,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
 
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let shown = session.shown_centers()
-    session.film(shown, aspect, moving_dt)
+    session.shoot(aspect, moving_dt)
     let news = session.world.take_moments()
     session.effects.answer(session.world, news)
     for moment in news { session.moments.push(moment) }
@@ -275,11 +271,18 @@ priv fn opening_shot(seconds: f32) -> engine.camera.Shot {
     engine.camera.Shot { target: math.Vec3.new(18.0 + (seconds * 0.12).sin() * 6.0, 3.4, -6.0), distance: 50.0 - (seconds * 0.10).sin() * 4.0 }
 }
 
-priv fn Session.film(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
-    let goal = session.clear_shot(shown, aspect)
+priv fn Session.take_of(session: Session, aspect: f32, dt: f32) -> sky_post.film.Take {
+    // The first area already had the opening flight.
+    let has_vista = session.area > 0 && session.stage == .Playing && session.has_walked_in
+    sky_post.film.Take { centers: session.shown_centers(), aspect, dt, vista: if has_vista { session.area_seconds } else { -1.0 } }
+}
+
+priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
+    let take = session.take_of(aspect, dt)
     match session.stage {
         .Title => {
             session.shot = opening_shot(session.stage_seconds)
+            session.rig = sky_post.film.RIG
             let is_demo_due = session.bot.is_some() && session.stage_seconds > DEMO_TITLE_SECONDS
             if is_demo_due { session.take_off() }
         }
@@ -287,43 +290,19 @@ priv fn Session.film(mut session: Session, shown: [math.Vec3; 2], aspect: f32, d
             let t = (session.stage_seconds / LANDING_SECONDS).min(1.0)
             let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
             let from = session.takeoff
+            let goal = session.film.cut(mut session.rig, session.world, take)
             session.shot = engine.camera.Shot { target: from.target.lerp(goal.target, eased), distance: from.distance.lerp(goal.distance, eased) }
             if t == 1.0 {
                 session.stage = .Playing
                 session.stage_seconds = 0.0
             }
         }
-        .Playing => {
-            let is_far = session.shot.target.distance(goal.target) > CUT
-            let shot = if is_far { goal } else { session.rig.follow(session.shot, goal, dt) }
-            session.shot = session.rig.holding(shot, shown[0], shown[1], aspect)
-        }
+        .Playing => session.shot = session.film.follow(mut session.rig, session.shot, session.world, take)
     }
-}
-
-/// The first shot that sees both carriers in full, or the usual one when none does.
-priv fn Session.clear_shot(session: Session, shown: [math.Vec3; 2], aspect: f32) -> engine.camera.Shot {
-    for sidestep in SIDESTEPS {
-        let shot = session.shot_from(shown, sidestep, aspect)
-        if session.sees_both(shot, shown) { return shot }
-    }
-    session.shot_from(shown, SIDESTEPS[0], aspect)
-}
-
-priv fn Session.shot_from(session: Session, shown: [math.Vec3; 2], sidestep: f32, aspect: f32) -> engine.camera.Shot {
-    let close = session.rig.frame_pair(shown[0], shown[1], aspect)
-    // The finale steps back to show the tree and the sunset.
-    let is_over = session.world.delivered
-    let room: f32 = if is_over { 4.5 } else { 0.0 }
-    let rise: f32 = if is_over { 1.6 } else { 0.55 }
-    let moved = engine.camera.Shot { target: close.target.add(math.Vec3.new(sidestep, rise, 0.0)), distance: close.distance + room }
-    session.rig.holding(moved, shown[0], shown[1], aspect)
 }
 
 pub fn Session.sees_both(session: Session, shot: engine.camera.Shot, shown: [math.Vec3; 2]) -> bool {
-    let eye = session.rig.eye(shot)
-    let solids = session.world.solids
-    engine.camera.sees(eye, shown[0], sky_post.crew.TUNING, solids) && engine.camera.sees(eye, shown[1], sky_post.crew.TUNING, solids)
+    sky_post.film.sees_both(session.rig, shot, shown, session.world.solids)
 }
 
 /// Carrier centres blended between the last two steps, so motion is smooth at any refresh rate.
