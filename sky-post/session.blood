@@ -92,6 +92,10 @@ pub struct Session {
     wish: Option<sky_post.menu.Order> = .None
     /// The press that closed a menu must not make anyone jump.
     is_muted: [bool; 2] = [false, false]
+    /// Controllers whose B went back in a menu and has not come up since, so it braces nobody yet.
+    goes_back: [bool; 4] = [false; 4]
+    /// Whether the last jump of each came from a button that only jumps.
+    only_jumped: [bool; 2] = [false, false]
     /// Where the opening flight starts.
     takeoff: engine.camera.Shot
     takeoff_rig: engine.camera.Rig
@@ -460,15 +464,16 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         session.area_seconds = 0.0
     }
     session.seats = session.seats.update(snapshot)
+    let played = session.without_back(snapshot, was_open || is_paused)
     let held: [engine.input.Intent; 2] = [
-        engine.input.intent(snapshot, session.seats, 0),
-        engine.input.intent(snapshot, session.seats, 1),
+        engine.input.intent(played, session.seats, 0),
+        engine.input.intent(played, session.seats, 1),
     ]
     if session.solo is .Some(playing) {
         let was_called = playing.companion.called
         let solo = playing
         if was_open || is_paused { solo.pause(snapshot) } else if session.stage == .Playing {
-            let read = solo.read(snapshot, dt)
+            let read = solo.read(played, dt)
             held = read.0
             if read.1 { session.is_muted = [true, true] }
             let is_heard = solo.guest.is_none() && solo.companion.called > was_called
@@ -486,7 +491,10 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     }
     let is_playing = session.stage == .Playing && !is_paused
     if is_playing {
-        for i in 0..engine.input.PLAYERS { session.latches[i] = session.latches[i].observe(held[i].jump_held) }
+        for i in 0..engine.input.PLAYERS {
+            session.latches[i] = session.latches[i].observe(held[i].jump_held)
+            if held[i].jump_held { session.only_jumped[i] = held[i].only_jumps }
+        }
     }
     let steps: u64 = if is_paused { 0 } else { session.clock.advance(elapsed) }
     for _ in 0..steps { if is_playing { session.step(held) } }
@@ -511,6 +519,17 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let dim = session.curtain.dim
     session.curtain.dim = dim.lerp(sky_post.pages.dim(session.menu.place), 1.0 - (-9.0 * dt).exp())
     session.curtain.text = (session.curtain.text + dt * 4.0).min(1.0)
+}
+
+/// What the devices report, without the B that has just gone back in a menu.
+priv fn Session.without_back(mut session: Session, snapshot: engine.input.Snapshot, is_open: bool) -> engine.input.Snapshot {
+    let out = snapshot
+    for p in 0..engine.input.MAX_PADS {
+        let is_held = (snapshot.pads[p].buttons & engine.input.PAD_B) != 0
+        session.goes_back[p] = is_held && (is_open || session.goes_back[p])
+        if session.goes_back[p] { out.pads[p].buttons = snapshot.pads[p].buttons & ~engine.input.PAD_B }
+    }
+    out
 }
 
 pub fn Session.take_moments(mut session: Session) -> Vec<sky_post.crew.Moment> { std.mem.take(mut session.moments) }
@@ -589,7 +608,10 @@ pub fn Session.blend_seconds(session: Session) -> f32 {
 priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
     let intents = held
     // A tap shorter than a frame still counts once.
-    for i in 0..2u64 { intents[i].jump_held = session.latches[i].take() || held[i].jump_held }
+    for i in 0..2u64 {
+        let is_tap = session.latches[i].take() && !held[i].jump_held
+        if is_tap { intents[i] = engine.input.Intent { jump_held: true, only_jumps: session.only_jumped[i], ..held[i] } }
+    }
     if session.bot is .Some(playing) {
         let bot = playing
         intents = bot.play(session.world)
