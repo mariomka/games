@@ -1,0 +1,119 @@
+/// Shared joinery for the post office, mill and route furniture.
+namespace sky_post.models
+
+priv const WALNUT: u32 = 0x734336
+priv const OAK: u32 = 0xa86542
+priv const PINE: u32 = 0xc08054
+priv const CUT: u32 = 0xe7a364
+priv const IRON: u32 = 0x43364a
+priv const ROPE: u32 = 0xf3cb87
+priv const TERRA: u32 = 0xde5e3b
+priv const TILE: u32 = 0xf88a4d
+priv const TILE_SHADE: u32 = 0x9d4240
+priv const STONE: u32 = 0xceb6af
+priv const PLASTER: u32 = 0xffe5c1
+priv const MORTAR: u32 = 0x9d8390
+priv const LIMESTONE: u32 = 0xf2cfad
+priv const SHUTTER: u32 = 0x489595
+
+priv fn beam(mut model: Model, frame: Local, color: u32, a: math.Vec3, b: math.Vec3, width: f32, depth: f32) {
+    let span = b.sub(a)
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, span.normalize_or_zero())
+    let timber = place(frame, a.lerp(b, 0.5), turn)
+    board(mut model, timber, color, math.Vec3.ZERO, v(width, span.length(), depth), width.min(depth) * 0.18)
+}
+
+priv fn bolt(mut model: Model, frame: Local, at: math.Vec3, radius: f32) {
+    trim(mut model, place(frame, at, rx(std.f32.HALF_PI)), IRON, radius, radius, radius * 0.74, 8)
+}
+
+/// A closed, bevelled extrusion with a semicircular head. The spring line is
+/// at y = rise. A separate arch ring can wrap the same profile.
+priv fn vault(mut model: Model, frame: Local, color: u32, radius: f32, rise: f32, depth: f32, bevel: f32) {
+    let index = batch(mut model, frame, color)
+    let start = model.surfaces[index].vertices.len()
+    let first_index = model.surfaces[index].indices.len()
+    let layers: [(f32, f32); 4] = [
+        (-depth * 0.5, bevel), (-depth * 0.5 + bevel, 0.0),
+        (depth * 0.5 - bevel, 0.0), (depth * 0.5, bevel),
+    ]
+    let sides: u64 = 23
+    for i in 0..layers.len() {
+        let inset = layers[i].1
+        let z = layers[i].0
+        let r = radius - inset
+        let row = model.surfaces[index].vertices.len()
+        for j in 0..sides {
+            let sign: f32 = if j == 0 { -1.0 } else { 1.0 }
+            let angle = (j.to_f32() - 2.0) * std.f32.PI / 20.0
+            let x = if j < 2 { sign * r } else { r * angle.cos() }
+            let y = if j < 2 { inset } else { rise + r * angle.sin() }
+            vertex(mut model.surfaces[index], frame, v(x, y, z), math.Vec3.ZERO, x / radius * 0.5 + 0.5, y / (rise + radius))
+        }
+        if i > 0 { join(mut model.surfaces[index], row - sides, row, sides, false, false) }
+    }
+    let centers = model.surfaces[index].vertices.len()
+    for z in [-0.5f32, 0.5] {
+        vertex(mut model.surfaces[index], frame, v(0.0, rise * 0.66, z * depth), math.Vec3.ZERO, 0.5, 0.5)
+    }
+    join(mut model.surfaces[index], centers, start, sides, true, false)
+    join(mut model.surfaces[index], start + 3 * sides, centers + 1, sides, false, true)
+    smooth(mut model.surfaces[index], start, first_index)
+}
+
+/// Each voussoir is swept around the opening with four chamfered edges and
+/// its own mortar gap. Angle zero is the right spring.
+priv fn arch_stone(mut model: Model, frame: Local, color: u32, inner: f32, outer: f32, depth: f32, lo: f32, hi: f32) {
+    let index = batch(mut model, frame, color)
+    let start = model.surfaces[index].vertices.len()
+    let first_index = model.surfaces[index].indices.len()
+    let b = ((outer - inner) * 0.13).min(depth * 0.14)
+    let half = depth * 0.5
+    let corners: [(f32, f32); 8] = [
+        (inner + b, half), (outer - b, half), (outer, half - b), (outer, -half + b),
+        (outer - b, -half), (inner + b, -half), (inner, -half + b), (inner, half - b),
+    ]
+    let middle = (inner + outer) * 0.5
+    let rows: u64 = 4
+    for i in 0..=rows {
+        let t = i.to_f32() / rows.to_f32()
+        let angle = lo.lerp(hi, t)
+        let radial = v(angle.cos(), angle.sin(), 0.0)
+        let row = model.surfaces[index].vertices.len()
+        for corner in corners {
+            let point = radial.scale(corner.0).add(v(0.0, 0.0, corner.1))
+            vertex(mut model.surfaces[index], frame, point, math.Vec3.ZERO, t, corner.1 / depth + 0.5)
+        }
+        if i > 0 { join(mut model.surfaces[index], row - 8, row, 8, false, false) }
+    }
+    let end = model.surfaces[index].vertices.len()
+    for angle in [lo, hi] {
+        let point = v(angle.cos(), angle.sin(), 0.0).scale(middle)
+        vertex(mut model.surfaces[index], frame, point, math.Vec3.ZERO, 0.5, 0.5)
+    }
+    join(mut model.surfaces[index], end, start, 8, true, false)
+    join(mut model.surfaces[index], start + rows * 8, end + 1, 8, false, true)
+    smooth(mut model.surfaces[index], start, first_index)
+}
+
+priv fn arch_ring(mut model: Model, frame: Local, radius: f32, thickness: f32, depth: f32, stones: u64) {
+    let colors: [u32; 4] = [LIMESTONE, 0xe8c0a3, PLASTER, 0xf3ceba]
+    for i in 0..stones {
+        let key = i == stones / 2
+        let width = if key { thickness * 1.19 } else { thickness }
+        let length = if key { depth * 1.08 } else { depth }
+        let pitch = std.f32.PI / stones.to_f32()
+        let lo = pitch * (i.to_f32() + 0.012)
+        let hi = pitch * (i.to_f32() + 0.988)
+        let stone = Local { ink: frame.ink + i % 2, ..frame }
+        arch_stone(mut model, stone, colors[i % 4], radius, radius + width, length, lo, hi)
+    }
+}
+
+priv fn stamped_letter(mut model: Model, frame: Local, width: f32) {
+    patch(mut model, frame, PAPER, math.Vec3.ZERO, v(width, width * 0.65, width * 0.10), width * 0.048)
+    tube(mut model, frame, OAK, [
+        v(-width * 0.46, width * 0.26, width * 0.05), v(0.0, -width * 0.06, width * 0.051), v(width * 0.46, width * 0.26, width * 0.05),
+    ], width * 0.017, 6)
+    drop(mut model, frame, CORAL, v(0.0, -width * 0.06, width * 0.055), v(width * 0.10, width * 0.10, width * 0.037), 9)
+}
