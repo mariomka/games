@@ -1,6 +1,6 @@
 namespace sky_post
 
-const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--reel DIR] [--visit X] [--solo pia|olmo] [--checkpoints] [--page NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
+const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--reel DIR] [--visit X] [--solo pia|olmo] [--checkpoints] [--map NAME] [--stretches] [--page NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
 const SCRIPT_FRAME: f64 = 1.0 / 60.0
 /// A film keeps every second frame.
 const FILM_EVERY: u64 = 2
@@ -23,6 +23,9 @@ struct Options {
     hero: Option<u64> = .None
     /// Open the page that starts from any checkpoint.
     checkpoints: bool = false
+    map: sky_post.maps.Map = .Islands
+    /// Open the page to choose a test stretch.
+    stretches: bool = false
     /// Open this page of the menu, to look at it: title, pause, options, solo, controls, letters or album.
     page: str = ""
     /// Pixels drawn, whatever size the window has. 0 follows the window.
@@ -71,6 +74,12 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
                 }
             }
             "--checkpoints" => options.checkpoints = true
+            "--map" => {
+                i += 1
+                let .Some(map) = sky_post.maps.named(value(args, i)?) else { fail BadUsage {} }
+                options.map = map
+            }
+            "--stretches" => options.stretches = true
             "--page" => {
                 i += 1
                 options.page = value(args, i)?
@@ -126,7 +135,7 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
     engine.Host.open("Correo del cielo", engine.WindowSize { width: 1600, height: 900 })?
     engine.Host.fix_size(options.size)
     let paint = sky_post.picture.load_paint()?
-    let kit = sky_post.picture.load(paint)?
+    let kit = sky_post.picture.load(paint, options.stretches || options.map != .Islands)?
     let art = sky_post.pages.load_art(paint.stamps)?
     let sounds = sky_post.sounds.load()
     if options.reel.len() > 0 {
@@ -135,6 +144,11 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
     }
     let session = sky_post.session.Session.new(options.demo)
     let is_visiting = options.visit > -1000.0
+    let is_on_stretch = options.map != .Islands
+    if is_on_stretch {
+        session.go_to(options.map)
+        session.begin()
+    }
     session.play_as(options.hero)
     if options.hero is .Some(hero) {
         if is_visiting { session.visit(options.visit) } else if !options.demo { session.begin() }
@@ -143,9 +157,15 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
     // Only people keep their game: no bots, no visits.
     let is_keeping = !options.demo && !is_visiting && !is_scripted && !options.checkpoints && options.hero.is_none()
     let home = std.sys.Env.var("HOME") ?? ""
-    if is_keeping { session.remember(sky_post.save.load(home)) }
+    if is_keeping {
+        session.remember(sky_post.save.load(home, .Islands))
+        if options.stretches || is_on_stretch { for map in sky_post.maps.STRETCHES { session.shelf.push(sky_post.save.load(home, map)) } }
+        if is_on_stretch { session.progress = sky_post.save.load(home, options.map) }
+    }
+    if options.stretches { session.choose_stretch() }
     if options.checkpoints { session.test_places() }
     let kept = session.progress
+    let kept_map = session.world.route.map
     if options.meter { session.menu.settings.meter = true }
     let page_is_due = options.page.len() > 0
     let scene = engine.render.Scene.new()
@@ -184,11 +204,16 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         let wish = session.take_wish()
         if wish == .Some(.Quit) { break }
         if wish == .Some(.FullScreen) { engine.Host.toggle_fullscreen() }
+        let map = session.world.route.map
+        if map != kept_map {
+            kept_map = map
+            kept = session.progress
+        }
         let is_worth_keeping = is_keeping && session.progress != kept
         if is_worth_keeping {
             kept = session.progress
             // A full disk must not stop the game.
-            sky_post.save.store(home, kept) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
+            sky_post.save.store(home, map, kept) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
         }
 
         let moments = session.take_moments()

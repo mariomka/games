@@ -20,6 +20,7 @@ const SHELTER_REACH: f32 = 2.6
 const ENDING_SECONDS: f32 = 1.5
 
 pub struct World {
+    pub route: sky_post.maps.Route
     pub crew: sky_post.crew.Crew
     pub reactions: sky_post.reactions.Reactions
     pub planks: Vec<sky_post.planks.Section>
@@ -56,34 +57,44 @@ pub struct World {
     pub first_barge: u64
     pub first_moving: u64
     pub first_leaf: u64
+    /// What the map remembers for itself. Only the map being played uses its own.
+    pub roofs: sky_post.roofs.State = sky_post.roofs.State {}
 }
 
-pub fn World.new() -> World {
-    let blocks = sky_post.level.blocks()
-    let solids: Vec<math.Aabb> = [block.solid for block in blocks]
-    let planks = sky_post.planks.sections(blocks)
+/// The start of a map.
+pub fn World.on(map: sky_post.maps.Map) -> World {
+    let route = sky_post.maps.route(map)
+    let has_machines = map == .Islands
+    let solids: Vec<math.Aabb> = [block.solid for block in route.blocks]
+    let planks = sky_post.planks.sections(route.blocks)
     for plank in planks {
         if plank.index == solids.len() { solids.push(plank.rest) } else { solids[plank.index] = plank.rest }
     }
-    for at in sky_post.reactions.POSTS { solids.push(sky_post.reactions.post(at)) }
-    for court in sky_post.level.courts() { solids.push(court) }
+    if has_machines {
+        for at in sky_post.reactions.POSTS { solids.push(sky_post.reactions.post(at)) }
+        for court in sky_post.level.courts() { solids.push(court) }
+    }
     let first_slab = solids.len()
-    for slab in sky_post.level.crumbling() { solids.push(slab) }
+    if has_machines { for slab in sky_post.level.crumbling() { solids.push(slab) } }
     let first_barge = solids.len()
-    for barge in sky_post.level.barges() { solids.push(barge.at(0.0)) }
+    if has_machines { for barge in sky_post.level.barges() { solids.push(barge.at(0.0)) } }
     let machines = sky_post.machines.Machines.new()
     let first_moving = solids.len()
-    for solid in machines.moving(0.0) { solids.push(solid) }
+    if has_machines { for solid in machines.moving(0.0) { solids.push(solid) } }
     let first_leaf = solids.len()
-    let leaves = sky_post.level.leaves()
-    for n in 0..leaves.len() { solids.push(machines.leaf(n, leaves[n])) }
-    solids.push(sky_post.level.GATE.at(0.0))
-    solids.push(sky_post.level.STEP.at(1.0))
-    let crew = sky_post.crew.Crew.new(sky_post.level.checkpoints()[0].places)
-    crew.props = sky_post.props.solids()
-    let cargo = sky_post.cargo.Cargo.new(mut crew, sky_post.cargo.parcels())
-    let reactions = sky_post.reactions.Reactions.new(crew.bodies)
-    World {
+    if has_machines {
+        let leaves = sky_post.level.leaves()
+        for n in 0..leaves.len() { solids.push(machines.leaf(n, leaves[n])) }
+        solids.push(sky_post.level.GATE.at(0.0))
+        solids.push(sky_post.level.STEP.at(1.0))
+    }
+    let crew = sky_post.crew.Crew.new(route.checkpoints[0].places)
+    crew.props = route.props.clone()
+    let parcels: Vec<sky_post.cargo.Crate> = if has_machines { [box for box in sky_post.cargo.parcels()] } else { [] }
+    let cargo = sky_post.cargo.Cargo.new(mut crew, parcels)
+    let reactions = sky_post.reactions.Reactions.new(crew.bodies, route.gusts)
+    let world = World {
+        route,
         crew,
         reactions,
         planks,
@@ -110,37 +121,52 @@ pub fn World.new() -> World {
         first_moving,
         first_leaf,
     }
+    sky_post.maps.start(mut world)
+    world
 }
+
+/// Whether this is the first map, whose machines live in this file and in `machines`.
+priv fn World.has_machines(world: World) -> bool { world.route.map == .Islands }
 
 /// One fixed step.
 pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     let is_press = (intents[0].jump_held && !world.jump_was_held[0]) || (intents[1].jump_held && !world.jump_was_held[1])
     if world.can_restart() && is_press {
-        world = World.new()
+        world = World.on(world.route.map)
         world.crew.remember_jumps(intents)
     }
     world.jump_was_held = [intents[0].jump_held, intents[1].jump_held]
     world.seconds += DT
 
     let mine: [engine.input.Intent; 2] = if world.delivered { [engine.input.Intent {}, engine.input.Intent {}] } else { intents }
-    world.haul(mine)
-    world.sail()
+    let has_machines = world.has_machines()
+    world.crew.deck_velocity = [math.Vec3.ZERO, math.Vec3.ZERO]
+    if has_machines {
+        world.haul(mine)
+        world.sail()
+    }
     world.flex()
     world.blow()
-    world.crumble()
+    if has_machines { world.crumble() }
     world.cargo.step(mut world.crew, world.solids, mine)
-    world.machines.amuse(mut world.crew, DT, mut world.moments)
+    if has_machines { world.machines.amuse(mut world.crew, DT, mut world.moments) }
+    sky_post.maps.before(mut world, mut mine)
     world.crew.step(mine, world.solids, DT, mut world.moments)
-    world.balance(mine)
+    sky_post.maps.after(mut world, mine)
+    if has_machines { world.balance(mine) }
     world.rescue()
     world.reach_checkpoint()
-    world.move_lifts()
-    world.shine()
+    if has_machines {
+        world.move_lifts()
+        world.shine()
+    }
     world.gather()
     let gust = world.gust_strength()
     world.reactions.step(world.crew.bodies, world.seconds, gust)
-    world.reactions.fittings(world.crew.bodies, world.machines.rung)
-    world.reactions.ring_posts(world.crew, mut world.moments)
+    if has_machines {
+        world.reactions.fittings(world.crew.bodies, world.machines.rung)
+        world.reactions.ring_posts(world.crew, mut world.moments)
+    }
 }
 
 priv fn World.flex(mut world: World) {
@@ -222,11 +248,16 @@ priv fn World.shine(mut world: World) {
 
 /// Moves the barges, the paddles and the baskets, and with them whoever stands on one.
 priv fn World.sail(mut world: World) {
-    let carried: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
     let moving = [barge.at(world.seconds) for barge in sky_post.level.barges()]
     for solid in world.machines.moving(world.seconds) { moving.push(solid) }
+    world.carry(world.first_barge, moving)
+}
+
+/// Moves the solids from `first` on to where they are next, and with them whoever stands on one.
+pub fn World.carry(mut world: World, first: u64, moving: [math.Aabb]) {
+    let carried: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
     for n in 0..moving.len() {
-        let index = world.first_barge + n
+        let index = first + n
         let old = world.solids[index]
         world.solids[index] = moving[n]
         for i in 0..2u64 {
@@ -240,12 +271,13 @@ priv fn World.sail(mut world: World) {
     }
     for i in 0..2u64 {
         world.crew.bodies[i].center = world.crew.bodies[i].center.add(carried[i])
-        world.crew.deck_velocity[i] = carried[i].scale(1.0 / DT)
+        world.crew.deck_velocity[i] = world.crew.deck_velocity[i].add(carried[i].scale(1.0 / DT))
     }
 }
 
 /// Where a barge, a paddle or a basket will be. The baskets count as standing still.
 pub fn World.solid_after(world: World, n: u64, seconds: f32) -> math.Aabb {
+    if !world.has_machines() { return world.solids[n] }
     let when = world.seconds + seconds
     let paddles = sky_post.level.WHEELS.len() * sky_post.level.PADDLES
     if n >= world.first_barge && n < world.first_moving { return sky_post.level.barges()[n - world.first_barge].at(when) }
@@ -292,15 +324,12 @@ priv fn World.gust_clock(world: World) -> f32 { (world.seconds / GUST_PERIOD).fr
 
 /// Where a carrier stands in the wind's way, if one does.
 pub fn World.windy_place(world: World) -> Option<math.Vec3> {
-    for body in world.crew.bodies { if gust_at(body.center.x).is_some() { return .Some(body.center) } }
+    for body in world.crew.bodies { if world.gust_at(body.center.x).is_some() { return .Some(body.center) } }
     .None
 }
 
 /// The gust a place lies in.
-pub fn gust_at(x: f32) -> Option<sky_post.level.Gust> {
-    for gust in sky_post.level.GUSTS { if x > gust.from && x < gust.to { return .Some(gust) } }
-    .None
-}
+pub fn World.gust_at(world: World, x: f32) -> Option<sky_post.level.Gust> { world.route.gust_at(x) }
 
 /// Carries off everyone who neither braces nor hides.
 priv fn World.blow(mut world: World) {
@@ -308,7 +337,7 @@ priv fn World.blow(mut world: World) {
     if strength == 0.0 { return }
     for i in 0..2u64 {
         let center = world.crew.bodies[i].center
-        let .Some(gust) = gust_at(center.x) else { continue }
+        let .Some(gust) = world.gust_at(center.x) else { continue }
         if world.crew.carriers[i].bracing || world.is_sheltered(center, gust.push) { continue }
         world.crew.bodies[i].center = center.add(gust.push.scale(strength * DT))
     }
@@ -390,7 +419,7 @@ priv fn World.rescue(mut world: World) {
         if world.place_beside_partner(i, false) is .Some(place) {
             world.crew.place(i, place)
         } else {
-            let places = sky_post.level.checkpoints()[world.checkpoint].places
+            let places = world.route.checkpoints[world.checkpoint].places
             for p in 0..2u64 { world.crew.place(p, places[p]) }
             return
         }
@@ -398,7 +427,7 @@ priv fn World.rescue(mut world: World) {
 }
 
 priv fn World.fall_limit(world: World) -> f32 {
-    sky_post.level.checkpoints()[world.checkpoint].places[0].y - sky_post.level.FALL_DEPTH
+    world.route.checkpoints[world.checkpoint].places[0].y - world.route.fall_depth
 }
 
 /// A moving support can strain the rope before anyone has actually fallen.
@@ -451,10 +480,10 @@ priv fn World.place_beside_partner(world: World, i: u64, takes_loose: bool) -> O
 }
 
 priv fn World.reach_checkpoint(mut world: World) {
-    let points = sky_post.level.checkpoints()
     let next = world.checkpoint + 1
-    if next == points.len() { return }
-    let both_beyond = world.crew.bodies[0].center.x > points[next].from && world.crew.bodies[1].center.x > points[next].from
+    if next == world.route.checkpoints.len() { return }
+    let from = world.route.checkpoints[next].from
+    let both_beyond = world.crew.bodies[0].center.x > from && world.crew.bodies[1].center.x > from
     let both_stand = world.crew.bodies[0].grounded && world.crew.bodies[1].grounded
     if both_beyond && both_stand { world.checkpoint = next }
 }
@@ -521,27 +550,32 @@ priv fn is_passing(center: math.Vec3, letter: math.Vec3) -> bool {
 priv fn World.gather(mut world: World) {
     for i in 0..2u64 {
         let center = world.crew.bodies[i].center
-        for n in 0..world.letters.len() {
-            let is_found = !world.letters[n] && is_passing(center, sky_post.level.LETTERS[n])
+        for n in 0..world.route.letters.len() {
+            let is_found = !world.letters[n] && is_passing(center, world.route.letters[n])
             if !is_found { continue }
             world.letters[n] = true
             world.reading = .Some(n)
             world.letter_seconds = world.seconds
             world.moments.push(.PickedUp)
         }
-        for n in 0..world.stamps.len() {
-            let is_found = !world.stamps[n] && center.distance(sky_post.level.STAMPS[n]) < sky_post.level.STAMP_REACH
+        for n in 0..world.route.stamps.len() {
+            let is_found = !world.stamps[n] && center.distance(world.route.stamps[n]) < sky_post.level.STAMP_REACH
             if !is_found { continue }
             world.stamps[n] = true
             world.moments.push(.Stamped)
         }
     }
-    if world.delivered || world.letters_found() == 0 { return }
-    if world.both_near(sky_post.level.MAILBOX, sky_post.level.MAILBOX_REACH) {
-        world.delivered = true
-        world.letter_seconds = world.seconds
-        world.moments.push(.Delivered)
-    }
+    let finish = world.route.finish
+    let is_missing_letter = finish.needs_letter && world.letters_found() == 0
+    if world.delivered || is_missing_letter { return }
+    if world.both_near(finish.place, finish.reach) { world.finish() }
+}
+
+/// Ends the map.
+pub fn World.finish(mut world: World) {
+    world.delivered = true
+    world.letter_seconds = world.seconds
+    world.moments.push(.Delivered)
 }
 
 pub fn World.letters_found(world: World) -> u64 {

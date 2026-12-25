@@ -82,6 +82,8 @@ pub struct Session {
     pub menu: sky_post.menu.Menu = sky_post.menu.Menu {}
     /// What was ever found, and where to go on.
     pub progress: sky_post.save.Progress = sky_post.save.Progress {}
+    /// The same for each stretch in `sky_post.maps.STRETCHES`, while another one is played.
+    pub shelf: Vec<sky_post.save.Progress> = []
     /// How long a word about an older save still shows.
     pub notice_seconds: f32 = 0.0
     /// What only the program can do: leave, or change the window.
@@ -99,8 +101,8 @@ pub struct Session {
 }
 
 /// A new world with both carriers already standing on the ground.
-priv fn fresh_world() -> sky_post.world.World {
-    let world = sky_post.world.World.new()
+priv fn fresh_world(map: sky_post.maps.Map) -> sky_post.world.World {
+    let world = sky_post.world.World.on(map)
     let still: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
     for _ in 0..SETTLE_STEPS { world.step(still) }
     let _ = world.take_moments()
@@ -108,7 +110,7 @@ priv fn fresh_world() -> sky_post.world.World {
 }
 
 pub fn Session.new(is_demo: bool) -> Session {
-    let world = fresh_world()
+    let world = fresh_world(.Islands)
     let places: [math.Vec3; 2] = [world.crew.bodies[0].center, world.crew.bodies[1].center]
     Session {
         world,
@@ -145,12 +147,37 @@ pub fn Session.begin(mut session: Session) {
     session.shot = session.film.cut(mut session.rig, session.world, session.take_of(1.6, 0.0))
 }
 
+/// Moves the game to the start of another map, with what was saved of it.
+pub fn Session.go_to(mut session: Session, map: sky_post.maps.Map) {
+    for n in 0..session.shelf.len() {
+        if sky_post.maps.STRETCHES[n] == session.world.route.map { session.shelf[n] = session.progress }
+    }
+    session.progress = sky_post.save.Progress {}
+    for n in 0..session.shelf.len() { if sky_post.maps.STRETCHES[n] == map { session.progress = session.shelf[n] } }
+    session.menu.can_continue = session.progress.has_game()
+    session.menu.is_stretch = map != .Islands
+    session.world = fresh_world(map)
+    session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+    session.started = 0
+    session.area = 0
+    session.area_seconds = 0.0
+}
+
+/// Opens the page to choose a stretch, over the one it points at.
+pub fn Session.choose_stretch(mut session: Session) {
+    session.play_as(.None)
+    let row = session.menu.row
+    session.go_to(sky_post.maps.STRETCHES[session.menu.stretch])
+    session.begin()
+    session.menu.open(.Stretches)
+    session.menu.row = row
+}
+
 /// Puts both carriers at the last checkpoint before `x`, for looking at a place.
 pub fn Session.visit(mut session: Session, x: f32) {
-    let points = sky_post.level.checkpoints()
-    for p in 0..points.len() { if points[p].from <= x { session.world.checkpoint = p } }
+    for p in 0..session.world.route.checkpoints.len() { if session.world.route.checkpoints[p].from <= x { session.world.checkpoint = p } }
     for i in 0..2u64 {
-        session.world.crew.place(i, points[session.world.checkpoint].places[i])
+        session.world.crew.place(i, session.world.route.checkpoints[session.world.checkpoint].places[i])
         session.previous[i] = session.world.crew.bodies[i].center
     }
     session.begin()
@@ -164,6 +191,11 @@ pub fn Session.play_as(mut session: Session, hero: Option<u64>) {
 
 /// Lets a scripted person play next to the companion from here on.
 pub fn Session.show_solo(mut session: Session, hero: u64) {
+    // The walker knows only the islands. Elsewhere the bot plays the person's half.
+    if session.world.route.map != .Islands {
+        session.bot = .Some(sky_post.bot.Bot { seat: .Some(hero) })
+        return
+    }
     // The pictures of the demo expect Olmo to be the one who swings.
     let role: sky_post.walker.Role = if hero == 0 { .Upper } else { .Lower }
     let walker = sky_post.walker.Walker.new(hero, role, .Normal)
@@ -182,10 +214,10 @@ pub fn Session.test_places(mut session: Session) {
 /// Starts at a checkpoint with the letters that lie on the way there, since nothing can be delivered
 /// without any, and the stamps ever found there.
 pub fn Session.start_at(mut session: Session, checkpoint: u64) {
-    let x = sky_post.level.checkpoints()[checkpoint].from
-    session.world = fresh_world()
-    for n in 0..session.world.letters.len() { session.world.letters[n] = sky_post.level.LETTERS[n].x < x }
-    for n in 0..session.world.stamps.len() { session.world.stamps[n] = session.progress.stamps[n] && sky_post.level.STAMPS[n].x < x }
+    let x = session.world.route.checkpoints[checkpoint].from
+    session.world = fresh_world(session.world.route.map)
+    for n in 0..session.world.route.letters.len() { session.world.letters[n] = session.world.route.letters[n].x < x }
+    for n in 0..session.world.route.stamps.len() { session.world.stamps[n] = session.progress.stamps[n] && session.world.route.stamps[n].x < x }
     session.started = checkpoint
     session.arrive(x + 0.1)
 }
@@ -194,7 +226,7 @@ pub fn Session.start_at(mut session: Session, checkpoint: u64) {
 priv fn Session.arrive(mut session: Session, x: f32) {
     session.world.gate_unlocked = x > sky_post.level.GATE.rest.max.x
     session.visit(x)
-    session.area = sky_post.level.area_at(session.world.crew.bodies[0].center.x)
+    session.area = session.world.route.area_at(session.world.crew.bodies[0].center.x)
     session.area_seconds = 0.0
     session.curtain.closed = 1.0
 }
@@ -213,6 +245,10 @@ pub fn Session.join(mut session: Session, x: f32) {
 
 /// Opens a page of the menu over a game with a few things found, for looking at it.
 pub fn Session.show_page(mut session: Session, name: str) {
+    if name == "stretches" {
+        session.choose_stretch()
+        return
+    }
     session.menu.can_continue = true
     session.progress.letters = [true, true, true, false, false, false]
     session.progress.stamps = [true, true, false, true, true, true, false, true, false, false]
@@ -241,7 +277,7 @@ pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) 
 /// Goes on from the last checkpoint reached, with what that game had found.
 priv fn Session.go_on(mut session: Session) {
     let x = session.progress.place.to_f32() / 10.0 + 0.1
-    session.world = fresh_world()
+    session.world = fresh_world(session.world.route.map)
     session.world.letters = session.progress.run_letters
     session.world.stamps = session.progress.run_stamps
     if session.progress.is_rebuilt {
@@ -269,6 +305,8 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
     let buttons = if is_landing { sky_post.menu.Buttons {} } else { sky_post.menu.read(snapshot) }
     let before = session.menu.at_rest()
     let order = session.menu.update(buttons)
+    let has_other_stretch = session.menu.stretch != before.stretch
+    if has_other_stretch { session.choose_stretch() }
     let has_changed = session.menu.at_rest() != before
     if has_changed { session.is_muted = [true, true] }
     let is_opening_letters = session.menu.place == .Letters && before.place != .Letters
@@ -280,7 +318,7 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
             .Play => {
                 session.play_as(.None)
                 session.started = 0
-                session.world = fresh_world()
+                session.world = fresh_world(session.world.route.map)
                 session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
                 session.area = 0
                 session.area_seconds = 0.0
@@ -292,10 +330,10 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot) ->
             }
             .Continue => session.go_on()
             .Resume => ()
-            .ToTitle => {
+            .ToTitle => if session.menu.is_stretch { session.choose_stretch() } else {
                 session.play_as(.None)
                 if !session.menu.is_testing { session.menu.last_start = sky_post.level.area_at(session.progress.reached.to_f32() / 10.0 + 6.0) }
-                session.world = fresh_world()
+                session.world = fresh_world(session.world.route.map)
                 session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
                 session.stage = .Title
                 session.stage_seconds = 0.0
@@ -328,7 +366,7 @@ priv fn Session.advise(mut session: Session, dt: f32) {
     session.tip_seconds += dt
     session.notice_seconds = (session.notice_seconds - dt).max(0.0)
     let has_notice = session.notice_seconds > 0.0
-    let wanted = if has_notice { sky_post.words.Hint.Rebuilt } else { sky_post.words.hint(session.world) }
+    let wanted = if has_notice { sky_post.words.Hint.Rebuilt } else { sky_post.maps.hint(session.world) }
     let is_free = wanted != .Move && wanted != .LetGo && wanted != .PullUp && wanted != .Crumble
     let is_introducing = session.solo.is_some() && !has_notice && session.introduced < COMPANY_SECONDS && is_free
     if is_introducing {
@@ -378,10 +416,9 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
 /// Notes what they have found. A new game replaces the one to go on with at its first checkpoint,
 /// all at once, so the place and the finds always belong together.
 priv fn Session.keep_progress(mut session: Session) {
-    let points = sky_post.level.checkpoints()
     let has_moved_on = session.world.checkpoint > session.started
     if has_moved_on {
-        session.progress.place = (points[session.world.checkpoint].from * 10.0).to_u64()
+        session.progress.place = (session.world.route.checkpoints[session.world.checkpoint].from * 10.0).to_u64()
         session.progress.hero = if session.solo is .Some(solo) { .Some(solo.hero) } else { .None }
         if session.progress.reached < session.progress.place { session.progress.reached = session.progress.place }
         session.progress.run_letters = session.world.letters
@@ -401,7 +438,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let moving_dt: f32 = if is_paused { 0.0 } else { dt }
     session.stage_seconds += moving_dt
     let last_x = session.world.crew.bodies[0].center.x.min(session.world.crew.bodies[1].center.x)
-    let area = sky_post.level.area_at(last_x)
+    let area = session.world.route.area_at(last_x)
     if session.stage == .Playing { session.area_seconds += moving_dt }
     if area > session.area || area == 0 && session.area > 0 {
         session.has_walked_in = area > 0 && session.stage == .Playing && session.stage_seconds > 1.0
@@ -545,8 +582,8 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
         session.bot = .Some(bot)
         let is_over = session.world.delivered && session.world.seconds - session.world.letter_seconds > CURTAIN_SECONDS
         if is_over {
-            session.world = fresh_world()
-            session.bot = .Some(sky_post.bot.Bot {})
+            session.world = fresh_world(session.world.route.map)
+            session.bot = .Some(sky_post.bot.Bot { seat: bot.seat })
         }
     }
     if session.walker is .Some(playing) {
