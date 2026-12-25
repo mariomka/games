@@ -17,17 +17,20 @@ priv struct Gallery {
     pia: Asset
     olmo: Asset
     props: Vec<Asset>
+    islands: Vec<Asset>
+    clouds: Asset
     shadow: u32
     cord: u32
 }
 
-priv const SHEETS: [str; 27] = [
+priv const SHEETS: [str; 33] = [
     "01-couriers", "02-turnaround", "03-faces", "04-satchels", "05-run",
     "06-jump-fall", "07-brace-hang", "08-climb-land", "09-celebrate", "10-blink",
     "11-orchard", "12-post-office", "13-mill-yard",
     "14-pear-tree", "15-broadleaf", "16-bush", "17-mailbox", "18-windmill",
     "19-arch", "20-wall", "21-counter", "22-sorting-shelves", "23-fence",
     "24-signpost", "25-lantern", "26-crate", "27-bridge",
+    "28-trail", "29-undercroft", "30-summit", "31-courtyard", "32-mill-island", "33-crossing",
 ]
 
 priv fn upload(model: sky_post.models.Model, name: str) -> Asset needs { engine.Host, std.sys.Stdio } fails { engine.HostError } {
@@ -90,28 +93,38 @@ priv struct Camera {
     height: f32 = 2.35
     target: f32 = 0.96
     pitch: f32 = 0.10
+    orbit: f32 = 0.0
+    sky: bool = false
+    sunset: bool = false
+    left: math.Vec3 = math.Vec3.ZERO
+    right: math.Vec3 = math.Vec3.ZERO
 }
 
 priv fn frame(camera: Camera, snapshot: engine.input.Snapshot) -> engine.render.Frame {
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let half = camera.height * 0.5
     let center = math.Vec3.new(0.0, camera.target, 0.0)
-    let eye = center.add(math.Vec3.new(0.0, camera.pitch.sin(), camera.pitch.cos()).scale(30.0))
+    let axis = math.Vec3.new(0.0, camera.pitch.sin(), camera.pitch.cos())
+    let eye = center.add(math.Quat.from_rotation_y(camera.orbit).mul_vec3(axis).scale(45.0))
     let view = math.Mat4.look_at_rh(eye, center, math.Vec3.Y)
     let projection = math.Mat4.orthographic_rh_zo(-half * aspect, half * aspect, -half, half, 0.1, 100.0)
-    let off = std.simd.f32x4.from_array([0.0, -100.0, 0.0, 0.0])
+    let sky_top: u32 = if camera.sunset { 0x9475b3 } else if camera.sky { 0x44d3fd } else { 0xffefd7 }
+    let horizon: u32 = if camera.sunset { 0xffb759 } else if camera.sky { 0xd9f3f4 } else { 0xfff8ea }
+    let shadow_a = std.simd.f32x4.from_array([camera.left.x, 0.0, camera.left.z, camera.left.y])
+    let shadow_b = std.simd.f32x4.from_array([camera.right.x, 0.0, camera.right.z, camera.right.y])
     engine.render.Frame {
         view_projection: engine.render.columns(projection.mul(view)),
-        light: engine.mesh.lanes(math.Vec3.new(-0.49, 0.68, 0.82).normalize_or_zero(), 0.0),
+        light: engine.mesh.lanes(math.Vec3.new(-0.45, if camera.sky { 0.91 } else { 0.68 }, 0.82).normalize_or_zero(), 0.0),
         outline_color: engine.mesh.lanes(sky_post.models.rgb(0x241d35), 1.0),
-        sky_top: engine.mesh.lanes(sky_post.models.rgb(0xffefd7), 1.0),
-        sky_horizon: engine.mesh.lanes(sky_post.models.rgb(0xfff8ea), 1.0),
+        sky_top: engine.mesh.lanes(sky_post.models.rgb(sky_top), 1.0),
+        sky_horizon: engine.mesh.lanes(sky_post.models.rgb(horizon), 1.0),
         viewport: std.simd.f32x4.from_array([snapshot.width.to_f32(), snapshot.height.to_f32(), 2.1, 260.0]),
-        shadows: [off, off],
+        shadows: [shadow_a, shadow_b],
     }
 }
 
 priv fn sheet(mut scene: engine.render.Scene, gallery: Gallery, page: u64, time: f32, yaw: f32) -> Camera {
+    if page >= 27 { return diorama(mut scene, gallery, page, time, yaw) }
     if page >= 10 { return scenery(mut scene, gallery, page, time, yaw) }
     let camera = Camera {}
     let left = sky_post.models.Motion { seconds: time }
@@ -261,6 +274,117 @@ priv fn scenery(mut scene: engine.render.Scene, gallery: Gallery, page: u64, tim
     }
 }
 
+priv const ISLANDS: [sky_post.models.Island; 4] = [
+    sky_post.models.Island { width: 12.6, depth: 7.4, thickness: 5.2, seed: 9, ground: .Trail },
+    sky_post.models.Island { width: 12.8, depth: 7.9, thickness: 5.7, seed: 27, ground: .Courtyard },
+    sky_post.models.Island { width: 9.45, depth: 7.0, thickness: 5.74, seed: 41 },
+    sky_post.models.Island { width: 4.52, depth: 4.6, thickness: 3.78, seed: 24, ground: .Trail },
+]
+
+priv fn land(mut scene: engine.render.Scene, gallery: Gallery, i: u64, x: f32, z: f32, turn: f32, group: u64) {
+    put(mut scene, gallery.islands[i], sky_post.models.Pose {}, math.Vec3.new(x, 0.0, z), turn, 1.0, group)
+}
+
+priv fn duo(mut scene: engine.render.Scene, gallery: Gallery, time: f32, x: f32, y: f32, z: f32, gap: f32, running: bool) {
+    let a = math.Vec3.new(x, y, z)
+    let b = math.Vec3.new(x + gap, y, z - 0.21)
+    let motion = sky_post.models.Motion { action: if running { .Run } else { .Idle }, seconds: time }
+    let pia = sky_post.models.pose(.Pia, motion)
+    let olmo = sky_post.models.pose(.Olmo, sky_post.models.Motion { seconds: time + 0.27, letter: !running, ..motion })
+    put(mut scene, gallery.pia, pia, a, if running { 1.35 } else { 0.84 }, 1.0, 2)
+    put(mut scene, gallery.olmo, olmo, b, if running { 1.57 } else { 2.45 }, 1.0, 34)
+    let first = a.add(pia.waist())
+    let last = b.add(olmo.waist())
+    let previous = first
+    for i in 1..=24u64 {
+        let t = i.to_f32() / 24.0
+        let sag = -0.53 * (t * std.f32.PI).sin()
+        let next = first.lerp(last, t).add(math.Vec3.new(0.0, sag, 0.0))
+        line(mut scene, gallery.cord, previous, next)
+        previous = next
+    }
+}
+
+priv fn diorama(mut scene: engine.render.Scene, gallery: Gallery, page: u64, time: f32, yaw: f32) -> Camera {
+    match page {
+        27 => {
+            land(mut scene, gallery, 0, 0.0, 0.0, -0.21, 100)
+            Camera { height: 9.81, target: -1.60, pitch: 0.45, orbit: yaw, sky: true }
+        }
+        28 => {
+            land(mut scene, gallery, 3, -5.12, 0.0, 0.41, 100)
+            land(mut scene, gallery, 2, 3.21, 0.0, -0.29, 130)
+            Camera { height: 11.86, target: -2.52, pitch: -0.19, orbit: yaw, sky: true }
+        }
+        29 => {
+            land(mut scene, gallery, 0, 0.0, 0.0, 0.0, 100)
+            item(mut scene, gallery, .PearTree, math.Vec3.new(2.92, 0.0, -1.72), -0.14, time, 130)
+            item(mut scene, gallery, .Mailbox, math.Vec3.new(0.87, 0.0, -0.09), -0.51, time, 160)
+            item(mut scene, gallery, .Fence, math.Vec3.new(-3.92, 0.0, -2.26), 0.06, time, 190)
+            item(mut scene, gallery, .Bush, math.Vec3.new(4.79, 0.0, -0.41), 0.27, time, 220)
+            item(mut scene, gallery, .Bush, math.Vec3.new(-5.72, 0.0, -1.91), -0.43, time, 250)
+            duo(mut scene, gallery, time, -3.35, 0.015, 0.88, 2.40, false)
+            Camera { height: 8.67, target: 2.60, pitch: 0.33, orbit: yaw - 0.10, sky: true, sunset: true,
+                left: math.Vec3.new(-3.35, 0.37, 0.88), right: math.Vec3.new(-0.95, 0.37, 0.67) }
+        }
+        30 => {
+            land(mut scene, gallery, 1, 0.0, 0.0, 0.0, 100)
+            item(mut scene, gallery, .Arch, math.Vec3.new(0.0, 0.0, -2.80), 0.0, time, 130)
+            item(mut scene, gallery, .Wall, math.Vec3.new(4.20, 0.0, -1.52), -0.61, time, 160)
+            item(mut scene, gallery, .SortingShelves, math.Vec3.new(-4.42, 0.0, -1.31), 0.66, time, 190)
+            item(mut scene, gallery, .Counter, math.Vec3.new(-3.68, 0.0, 0.32), 0.68, time, 220)
+            item(mut scene, gallery, .Crate, math.Vec3.new(-1.97, 0.0, -0.09), 0.27, time, 250)
+            item(mut scene, gallery, .Bush, math.Vec3.new(4.24, 0.0, 0.09), 0.12, time, 280)
+            item(mut scene, gallery, .Crate, math.Vec3.new(-4.78, 0.0, 1.98), 0.14, time, 310)
+            item(mut scene, gallery, .Lantern, math.Vec3.new(-4.78, 0.88, 1.98), 0.10, time, 340)
+            duo(mut scene, gallery, time, -0.82, 0.027, 1.87, 2.98, true)
+            Camera { height: 10.77, target: 1.51, pitch: 0.49, orbit: yaw + 0.20, sky: true,
+                left: math.Vec3.new(-0.82, 0.36, 1.87), right: math.Vec3.new(2.16, 0.36, 1.66) }
+        }
+        31 => {
+            land(mut scene, gallery, 2, 0.0, 0.0, 0.0, 100)
+            item(mut scene, gallery, .Windmill, math.Vec3.new(-0.65, 0.0, -0.68), -0.16, time + 2.10, 130)
+            item(mut scene, gallery, .Fence, math.Vec3.new(3.43, 0.0, 0.64), 1.26, time, 160)
+            item(mut scene, gallery, .Bush, math.Vec3.new(-3.32, 0.0, 0.27), -0.07, time, 190)
+            item(mut scene, gallery, .Signpost, math.Vec3.new(1.95, 0.0, 1.20), -0.11, time, 220)
+            item(mut scene, gallery, .Crate, math.Vec3.new(-2.51, 0.0, 1.79), 0.20, time, 250)
+            Camera { height: 16.19, target: 1.68, pitch: 0.21, orbit: yaw + 0.35, sky: true }
+        }
+        _ => {
+            land(mut scene, gallery, 3, -5.23, 0.0, 0.0, 100)
+            land(mut scene, gallery, 3, 5.23, 0.0, std.f32.PI, 130)
+            item(mut scene, gallery, .Bridge, math.Vec3.ZERO, 0.0, time, 160)
+            item(mut scene, gallery, .Broadleaf, math.Vec3.new(-5.97, 0.0, -1.28), 0.78, time, 190)
+            item(mut scene, gallery, .Signpost, math.Vec3.new(4.23, 0.0, -1.37), -0.33, time, 220)
+            item(mut scene, gallery, .Fence, math.Vec3.new(5.43, 0.0, 1.70), -0.04, time, 250)
+            item(mut scene, gallery, .Bush, math.Vec3.new(6.23, 0.0, -0.78), -0.45, time, 280)
+            duo(mut scene, gallery, time, -1.67, -0.058, 0.23, 3.17, true)
+            Camera { height: 12.36, target: 1.18, pitch: 0.33, orbit: yaw - 0.28, sky: true }
+        }
+    }
+}
+
+priv fn horizon(mut scene: engine.render.Scene, clouds: Asset, camera: Camera) {
+    let axis = math.Quat.from_rotation_y(camera.orbit).mul(math.Quat.from_rotation_x(-camera.pitch))
+    let center = math.Vec3.new(0.0, camera.target, 0.0)
+    let banks: [(f32, f32, f32); 10] = [
+        (-0.78, 0.27, 0.089), (-0.41, 0.18, 0.044), (0.71, 0.18, 0.093),
+        (-0.57, -0.073, 0.077), (0.38, 0.07, 0.050), (0.01, -0.024, 0.121),
+        (-0.78, -0.29, 0.185), (0.85, -0.13, 0.16), (-0.21, -0.45, 0.163), (0.54, -0.385, 0.19),
+    ]
+    let sky = if camera.sunset { math.Vec3.new(1.78, 1.27, 1.12) } else { math.Vec3.new(1.54, 1.73, 1.62) }
+    for i in 0..banks.len() {
+        let cloud = banks[i]
+        let delta = math.Vec3.new(cloud.0 * camera.height, cloud.1 * camera.height, -28.0 + i.to_f32())
+        let point = center.add(axis.mul_vec3(delta))
+        let scale = math.Vec3.new(1.0, 0.91, 1.0).scale(camera.height * cloud.2)
+        let turn = axis.mul(math.Quat.from_rotation_y(i.to_f32() * 2.92))
+        for batch in clouds.batches {
+            scene.add(batch.mesh, engine.render.Instance.at(point, turn, scale, sky, engine.render.NO_OUTLINE))
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     let save = args.len() == 2 && args[0] == "--shots"
@@ -286,8 +410,11 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
     engine.Host.open("Sky Post    /    A D turn    W S tilt    arrows browse    space pause    Esc close", engine.WindowSize { width: 1600, height: 900 })?
     let props: Vec<Asset> = []
     for kind in sky_post.models.PROPS { props.push(upload(sky_post.models.prop(kind), "$kind")?) }
+    let islands: Vec<Asset> = []
+    for i in 0..ISLANDS.len() { islands.push(upload(sky_post.models.island(ISLANDS[i]), "Island $i")?) }
     let gallery = Gallery {
-        props,
+        props, islands,
+        clouds: upload(sky_post.models.cloud(), "Cloud")?,
         pia: upload(sky_post.models.carrier(.Pia), "Pia")?,
         olmo: upload(sky_post.models.carrier(.Olmo), "Olmo")?,
         shadow: engine.Host.upload(engine.mesh.unit_cylinder(48))?,
@@ -327,6 +454,7 @@ priv fn view(directory: str) needs { engine.Host, std.sys.Stdio } fails { engine
         scene.clear()
         let camera = sheet(mut scene, gallery, page, time, yaw)
         camera.pitch += pitch
+        if page >= 29 { horizon(mut scene, gallery.clouds, camera) }
         if save { engine.Host.save_next("$directory/${SHEETS[page]}.png") }
         let _ = engine.Host.draw(frame(camera, input), scene)?
         if save {
