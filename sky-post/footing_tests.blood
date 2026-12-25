@@ -10,30 +10,38 @@ priv fn hold(mut session: sky_post.session.Session, key: Option<u64>, frames: u6
     for _ in 0..frames { session.advance(input, 1.0 / 60.0) }
 }
 
-priv fn at_bank(visit: f32, frames: u64, x: f32) {
+priv fn at_bank(player: u64, visit: f32, frames: u64) -> f32 {
     let session = sky_post.session.Session.new(false)
     session.visit(visit)
-    let keys = engine.input.RIGHT_HAND
-    hold(mut session, .Some(keys.left), frames)
+    let keys = if player == 0 { engine.input.LEFT_HAND } else { engine.input.RIGHT_HAND }
+    let toward = if player == 0 { keys.right } else { keys.left }
+    hold(mut session, .Some(toward), frames)
     hold(mut session, .None, 180)
-    let at = session.world.crew.bodies[1]
-    assert (at.center.x - x).abs() < 0.1
+    let at = session.world.crew.bodies[player]
     assert at.grounded
     hold(mut session, .Some(keys.brace), 83)
-    assert session.world.crew.carriers[1].bracing
+    assert session.world.crew.carriers[player].bracing
     hold(mut session, .None, 25)
     hold(mut session, .Some(keys.jump), 12)
-    let jumped = session.world.crew.bodies[1]
+    let jumped = session.world.crew.bodies[player]
     assert jumped.center.y > at.center.y + 1.0 && jumped.velocity.y > 4.0
     assert session.world.falls == 0
+    at.center.x
 }
 
 test "Olmo can brace and jump between the last loose slab and the summit bank" {
-    at_bank(421.0, 15, 418.624)
+    assert (at_bank(1, 421.0, 15) - 418.624).abs() < 0.1
 }
 
 test "Olmo can brace and jump between the last loose slab and the sorting office" {
-    at_bank(131.0, 17, 129.0)
+    assert (at_bank(1, 131.0, 17) - 129.0).abs() < 0.1
+}
+
+test "Pía can brace and jump between the sorting office bank and the first basket" {
+    for frames in 56..77u64 {
+        let x = at_bank(0, 131.0, frames)
+        assert x > 137.4 && x < sky_post.level.PULLEYS[0].baskets[0].min.x
+    }
 }
 
 priv fn across(x: f32, y: f32, z: f32, sideways: bool) -> math.Vec3 {
@@ -48,6 +56,10 @@ priv fn check_gap(width: f32, rise: f32, sideways: bool, reversed: bool, split: 
     let crew = sky_post.crew.Crew.new([across(width * 0.5, rise + 0.9, 0.0, sideways), across(-2.0, 0.85, 0.0, sideways)])
     let second = if reversed { low } else { high }
     if split { crew.props.push(second) } else { solids.push(second) }
+    check_escape(mut crew, solids, width, low.max.y)
+}
+
+priv fn check_escape(mut crew: sky_post.crew.Crew, solids: [math.Aabb], width: f32, lower: f32) {
     let moments: Vec<sky_post.crew.Moment> = []
     let fits = width >= 2.0 * sky_post.tuning.CARRIER.radius
     for tick in 0..240u64 {
@@ -56,7 +68,7 @@ priv fn check_gap(width: f32, rise: f32, sideways: bool, reversed: bool, split: 
         if fits { assert !body.grounded }
         // A near-tangent drop can slip clear. Anyone still between the
         // faces must have continuous footing for the last half second.
-        if body.center.y < -1.0 {
+        if body.center.y < lower - 1.0 {
             assert !body.grounded && body.velocity.y < -1.0
             return
         }
@@ -68,6 +80,43 @@ priv fn check_gap(width: f32, rise: f32, sideways: bool, reversed: bool, split: 
     }
     crew.step([JUMP, IDLE], solids, sky_post.world.DT, mut moments)
     assert crew.bodies[0].velocity.y > 9.0
+}
+
+/// Approach the bank on the actual last half second of each deck's travel.
+/// Leave the deck there to catch any foot trapped after the movement ends.
+priv fn arrivals() -> Vec<[math.Aabb; 4]> {
+    let barges = sky_post.level.barges()
+    let frames: Vec<[math.Aabb; 4]> = []
+    for tick in 0..61u64 {
+        let left = (60 - tick).to_f32() * sky_post.world.DT
+        frames.push([
+            sky_post.level.PULLEYS[0].at(left / 1.9)[0],
+            sky_post.level.STEP.at(1.0 - left / 0.7),
+            barges[0].at(left),
+            barges[1].at(left),
+        ])
+    }
+    frames
+}
+
+test "a moving basket, lift or barge leaves a way out where it meets a bank" {
+    let frames = arrivals()
+    for i in 0..4u64 {
+        let deck = frames[60][i]
+        for width in [0.5f32, 0.6, 0.65, 0.7, 0.74, 0.78, 0.81] {
+            for rise in [-0.7f32, -0.25, -0.1, 0.0, 0.1, 0.25, 0.7] {
+                let edge = math.Vec3.new(deck.min.x - width, deck.max.y - rise, deck.center().z)
+                let bank = math.Aabb.new(edge.sub(math.Vec3.new(4.0, 4.0, 2.0)), edge.add(math.Vec3.new(0.0, 0.0, 2.0)))
+                let at = edge.add(math.Vec3.new(width * 0.5, rise.max(0.0) + 0.9, 0.0))
+                let crew = sky_post.crew.Crew.new([at, edge.add(math.Vec3.new(-2.0, 0.85, 0.0))])
+                let moments: Vec<sky_post.crew.Moment> = []
+                for frame in frames {
+                    crew.step([IDLE, IDLE], [bank, frame[i]], sky_post.world.DT, mut moments)
+                }
+                check_escape(mut crew, [bank, deck], width, bank.max.y.min(deck.max.y))
+            }
+        }
+    }
 }
 
 test "a foot caught between two rims can brace and jump but a wide gap still lets it fall" {
