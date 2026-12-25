@@ -1,0 +1,265 @@
+/// Builds richer meshes from parts: rounded, bent, bevelled and coloured per vertex.
+namespace engine.shape
+
+/// Adds parts to one mesh. Set the paint and the place, then add shapes.
+pub struct Pen {
+    pub mesh: engine.mesh.Mesh
+    at: math.Vec3
+    turn: math.Quat
+    size: math.Vec3
+    tint: f32
+    /// An outline separates parts with different faces.
+    face: f32
+}
+
+pub fn Pen.new() -> Pen {
+    Pen {
+        mesh: engine.mesh.Mesh { vertices: [], indices: [] },
+        at: math.Vec3.ZERO, turn: math.Quat.IDENTITY, size: math.Vec3.ONE, tint: 1.0, face: 0.0,
+    }
+}
+
+/// Packs a colour into one number that `engine.shader` unpacks. 1 means no colour.
+pub fn packed(color: math.Vec3) -> f32 {
+    let r = (color.x.clamp(0.0, 1.0) * 255.0).round().to_u32()
+    let g = (color.y.clamp(0.0, 1.0) * 255.0).round().to_u32()
+    let b = (color.z.clamp(0.0, 1.0) * 127.0).round().to_u32()
+    ((r << 15) + (g << 7) + b + 2).to_f32()
+}
+
+pub fn Pen.paint(mut pen: Pen, color: math.Vec3) { pen.tint = packed(color) }
+
+pub fn Pen.part(mut pen: Pen, face: u64) { pen.face = face.to_f32() }
+
+pub fn Pen.place(mut pen: Pen, at: math.Vec3, turn: math.Quat, size: math.Vec3) {
+    pen.at = at
+    pen.turn = turn
+    pen.size = size
+}
+
+pub fn Pen.home(mut pen: Pen) { pen.place(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE) }
+
+pub fn Pen.vertex(mut pen: Pen, point: math.Vec3, normal: math.Vec3) -> u32 {
+    let position = pen.at.add(pen.turn.mul_vec3(point.mul(pen.size)))
+    let slope = math.Vec3.new(normal.x / pen.size.x, normal.y / pen.size.y, normal.z / pen.size.z)
+    let direction = pen.turn.mul_vec3(slope).normalize_or_zero()
+    let index = pen.mesh.vertices.len().to_u32()
+    pen.mesh.vertices.push(engine.mesh.Vertex {
+        position: engine.mesh.lanes(position, pen.tint),
+        normal: engine.mesh.lanes(direction, pen.face),
+    })
+    index
+}
+
+pub fn Pen.link(mut pen: Pen, a: u32, b: u32, c: u32) {
+    for index in [a, b, c] { pen.mesh.indices.push(index) }
+}
+
+/// A flat triangle that faces `outward`, whichever way its corners run.
+pub fn Pen.flat(mut pen: Pen, a: math.Vec3, b: math.Vec3, c: math.Vec3, outward: math.Vec3) {
+    let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let is_flipped = normal.dot(outward) < 0.0
+    let facing = if is_flipped { normal.neg() } else { normal }
+    let first = pen.vertex(a, facing)
+    let second = pen.vertex(b, facing)
+    let third = pen.vertex(c, facing)
+    if is_flipped { pen.link(first, third, second) } else { pen.link(first, second, third) }
+}
+
+pub fn Pen.quad(mut pen: Pen, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, outward: math.Vec3) {
+    pen.flat(a, b, c, outward)
+    pen.flat(a, c, d, outward)
+}
+
+/// A thin leaf or petal seen from both sides.
+pub fn Pen.both(mut pen: Pen, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    pen.flat(a, b, c, math.Vec3.new(0.3, 1.0, 0.5))
+    pen.flat(a, b, c, math.Vec3.new(-0.3, -1.0, -0.5))
+}
+
+pub fn Pen.ball(mut pen: Pen, center: math.Vec3, radii: math.Vec3, sides: u32) {
+    let rings = if sides < 6 { 3u32 } else { sides / 2 }
+    let first = pen.mesh.vertices.len().to_u32()
+    for r in 0..(rings + 1) {
+        let polar = std.f32.PI * r.to_f32() / rings.to_f32()
+        for s in 0..(sides + 1) {
+            let around = std.f32.PI * 2.0 * s.to_f32() / sides.to_f32()
+            let way = math.Vec3.new(polar.sin() * around.sin(), polar.cos(), polar.sin() * around.cos())
+            let slope = math.Vec3.new(way.x / radii.x, way.y / radii.y, way.z / radii.z)
+            let _ = pen.vertex(center.add(way.mul(radii)), slope)
+        }
+    }
+    pen.weave(first, sides, rings)
+}
+
+/// Turns a profile of (radius, height) points, listed from top to bottom, about the upright axis.
+pub fn Pen.lathe(mut pen: Pen, profile: [(f32, f32)], sides: u32) {
+    let first = pen.mesh.vertices.len().to_u32()
+    for r in 0..profile.len() {
+        let above = profile[if r == 0 { 0 } else { r - 1 }]
+        let below = profile[if r + 1 == profile.len() { r } else { r + 1 }]
+        // Across the profile, away from the axis.
+        let slope = math.Vec2.new(above.1 - below.1, below.0 - above.0).normalize_or_zero()
+        for s in 0..(sides + 1) {
+            let around = std.f32.PI * 2.0 * s.to_f32() / sides.to_f32()
+            let way = math.Vec3.new(around.sin(), 0.0, around.cos())
+            let point = way.scale(profile[r].0).add(math.Vec3.Y.scale(profile[r].1))
+            let _ = pen.vertex(point, way.scale(slope.x).add(math.Vec3.Y.scale(slope.y)))
+        }
+    }
+    pen.weave(first, sides, (profile.len() - 1).to_u32())
+}
+
+/// A round limb along `points`, as thick as `radii` at each, closed at both ends.
+pub fn Pen.tube(mut pen: Pen, points: [math.Vec3], radii: [f32], sides: u32) {
+    let first = pen.mesh.vertices.len().to_u32()
+    let last = points.len() - 1
+    let hint = if points[last].sub(points[0]).normalize_or_zero().y.abs() > 0.9 { math.Vec3.Z } else { math.Vec3.Y }
+    for p in 0..points.len() {
+        let along = points[if p == last { p } else { p + 1 }].sub(points[if p == 0 { 0 } else { p - 1 }]).normalize_or_zero()
+        let side = along.cross(hint).normalize_or_zero()
+        let front = side.cross(along)
+        for s in 0..(sides + 1) {
+            let around = std.f32.PI * 2.0 * s.to_f32() / sides.to_f32()
+            let way = side.scale(around.cos()).add(front.scale(around.sin()))
+            let _ = pen.vertex(points[p].add(way.scale(radii[p])), way)
+        }
+    }
+    pen.weave(first, sides, last.to_u32())
+    for end in [0u64, last] {
+        let has_cap = radii[end] > 0.01
+        if has_cap {
+            let inner = if end == 0 { points[1] } else { points[last - 1] }
+            let out = points[end].sub(inner).normalize_or_zero()
+            let middle = pen.vertex(points[end].add(out.scale(radii[end] * 0.45)), out)
+            let row = first + end.to_u32() * (sides + 1)
+            for s in 0..sides {
+                if end == 0 { pen.link(middle, row + s, row + s + 1) } else { pen.link(middle, row + s + 1, row + s) }
+            }
+        }
+    }
+}
+
+/// A box with its edges cut off by `bevel`.
+pub fn Pen.slab(mut pen: Pen, center: math.Vec3, half: math.Vec3, bevel: f32) {
+    let cut = bevel.min(half.x * 0.9).min(half.y * 0.9).min(half.z * 0.9)
+    let inner = half.sub(math.Vec3.splat(cut))
+    for axis in 0..3u64 {
+        for side in [-1.0f32, 1.0] {
+            let out = axis_of(axis).scale(side)
+            let u = axis_of((axis + 1) % 3)
+            let v = axis_of((axis + 2) % 3)
+            let middle = center.add(out.mul(half))
+            let across = u.mul(inner)
+            let along = v.mul(inner)
+            pen.quad(
+                middle.sub(across).sub(along), middle.add(across).sub(along),
+                middle.add(across).add(along), middle.sub(across).add(along), out,
+            )
+            // The cut edges towards the next axis, both ways.
+            for other in [-1.0f32, 1.0] {
+                let next = u.scale(other)
+                let a = center.add(out.mul(half)).add(next.mul(inner))
+                let b = center.add(out.mul(inner)).add(next.mul(half))
+                pen.quad(a.sub(along), a.add(along), b.add(along), b.sub(along), out.add(next))
+            }
+        }
+    }
+    for x in [-1.0f32, 1.0] {
+        for y in [-1.0f32, 1.0] {
+            for z in [-1.0f32, 1.0] {
+                let sign = math.Vec3.new(x, y, z)
+                pen.flat(
+                    center.add(sign.mul(math.Vec3.new(half.x, inner.y, inner.z))),
+                    center.add(sign.mul(math.Vec3.new(inner.x, half.y, inner.z))),
+                    center.add(sign.mul(math.Vec3.new(inner.x, inner.y, half.z))), sign,
+                )
+            }
+        }
+    }
+}
+
+/// Joins rows of `sides + 1` vertices, listed from top to bottom.
+priv fn Pen.weave(mut pen: Pen, first: u32, sides: u32, rows: u32) {
+    for r in 0..rows {
+        for s in 0..sides {
+            let upper = first + r * (sides + 1) + s
+            let lower = upper + sides + 1
+            pen.link(lower, lower + 1, upper + 1)
+            pen.link(lower, upper + 1, upper)
+        }
+    }
+}
+
+priv fn axis_of(axis: u64) -> math.Vec3 {
+    match axis {
+        0 => math.Vec3.X
+        1 => math.Vec3.Y
+        _ => math.Vec3.Z
+    }
+}
+
+/// Always the same number between 0 and 1 for the same input.
+pub fn chance(seed: u64) -> f32 {
+    let x = seed.to_u32() ^ 0x9E37_79B9
+    x = (x ^ (x >> 16)).wrapping_mul(0x45D9_F3B)
+    x = (x ^ (x >> 16)).wrapping_mul(0x45D9_F3B)
+    x = x ^ (x >> 16)
+    (x >> 8).to_f32() / 16777216.0
+}
+
+/// Smooth random hills between 0 and 1, about one per unit.
+pub fn hills(x: f32, y: f32) -> f32 {
+    let column = x.floor()
+    let row = y.floor()
+    let u = eased(x - column)
+    let v = eased(y - row)
+    let low = corner(column, row).lerp(corner(column + 1.0, row), u)
+    let high = corner(column, row + 1.0).lerp(corner(column + 1.0, row + 1.0), u)
+    low.lerp(high, v)
+}
+
+priv fn corner(x: f32, y: f32) -> f32 {
+    chance(((x + 4096.0).to_u64()) * 8191 + ((y + 4096.0).to_u64()) * 131)
+}
+
+priv fn eased(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// Links three vertices so that the triangle faces `outward`.
+pub fn Pen.link_out(mut pen: Pen, a: u32, b: u32, c: u32, outward: math.Vec3) {
+    let p = pen.point(a)
+    let normal = pen.point(b).sub(p).cross(pen.point(c).sub(p))
+    if normal.dot(outward) < 0.0 { pen.link(a, c, b) } else { pen.link(a, b, c) }
+}
+
+priv fn Pen.point(pen: Pen, index: u32) -> math.Vec3 {
+    let p = std.simd.f32x4.to_array(pen.mesh.vertices[index.to_u64()].position)
+    math.Vec3.new(p[0], p[1], p[2])
+}
+
+/// A diamond-shaped leaf that is lit as part of the round crown it grows from.
+pub fn Pen.leaf(mut pen: Pen, root: math.Vec3, along: math.Vec3, side: math.Vec3, light: math.Vec3) {
+    let tip = pen.vertex(root.add(along), light)
+    let stem = pen.vertex(root, light)
+    let left = pen.vertex(root.add(along.scale(0.45)).sub(side), light)
+    let right = pen.vertex(root.add(along.scale(0.45)).add(side), light)
+    pen.link(stem, right, tip)
+    pen.link(stem, tip, left)
+    pen.link(stem, tip, right)
+    pen.link(stem, left, tip)
+}
+
+/// Part of a picture on a flat card, seen from both sides and lit as if it faced `light`. `from` and
+/// `to` are the picture's corners, from the top left (0, 0) to the bottom right (1, 1).
+pub fn Pen.card(mut pen: Pen, center: math.Vec3, side: math.Vec3, up: math.Vec3, light: math.Vec3, from: math.Vec2, to: math.Vec2, brightness: f32) {
+    let corners: [(f32, f32, f32, f32); 4] = [(-1.0, -1.0, from.x, to.y), (1.0, -1.0, to.x, to.y), (1.0, 1.0, to.x, from.y), (-1.0, 1.0, from.x, from.y)]
+    let first = pen.mesh.vertices.len().to_u32()
+    for corner in corners {
+        pen.tint = packed(math.Vec3.new(corner.2, corner.3, brightness))
+        let _ = pen.vertex(center.add(side.scale(corner.0)).add(up.scale(corner.1)), light)
+    }
+    pen.link(first, first + 1, first + 2)
+    pen.link(first, first + 2, first + 3)
+    pen.link(first, first + 2, first + 1)
+    pen.link(first, first + 3, first + 2)
+}

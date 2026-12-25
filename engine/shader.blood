@@ -1,0 +1,482 @@
+/// The Metal side of the look: sun shadows, soft cel tones, moving leaves and grass, water, sky,
+/// contact shade, glow, and ink lines in the colour of whatever they surround.
+///
+/// The scene pass writes colour, plus a normal, a depth and a surface number for every sample.
+/// The finish pass draws ink where those differ between neighbours.
+namespace engine.shader
+
+pub const SOURCE: str = r"
+using namespace metal;
+
+constant uint FOLIAGE = 1, GRASS = 2, CLOUD = 3, WATER = 4, GLOSS = 5, GLOW = 6, FAR = 7, ROPE = 8, CARD = 9, BLADES = 10,
+              TURF = 11, PUFF = 12, CAST = 13;
+// Pictures with holes are drawn by their own pipeline, because holes slow everything else down.
+constant bool HOLES [[function_constant(0)]];
+constant float FAR_AWAY = 5000.0;
+
+struct Varying {
+    float4 clip [[position]];
+    float3 world;
+    float3 normal;
+    float3 color;
+    float3 local;
+    float phase [[flat]];
+    float glow [[flat]];
+    float length [[flat]];
+    uint surface [[flat]];
+    uint paint [[flat]];
+    uint material [[flat]];
+};
+
+struct Painted {
+    float4 color [[color(0)]];
+    // Normal x and y, distance along the view, surface number. The sign of the normal's z is
+    // folded into the surface number.
+    float4 shape [[color(1)]];
+    uint kept [[sample_mask, function_constant(HOLES)]];
+};
+
+static float3 turned(float3 v, float4 q) {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+static float4 through(constant float4 *columns, float3 p) {
+    return columns[0] * p.x + columns[1] * p.y + columns[2] * p.z + columns[3];
+}
+
+// A vertex carries its own tint in the position's w. 1 means none.
+static float3 tint_of(float w) {
+    if (w < 1.5) return float3(1.0);
+    uint bits = uint(w) - 2;
+    return float3(float((bits >> 15) & 255), float((bits >> 7) & 255), float(bits & 127) * 2.00787) / 255.0;
+}
+
+static float hash(float2 p) {
+    float3 q = fract(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+static float noise(float2 p) {
+    float2 cell = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(cell), hash(cell + float2(1, 0)), f.x),
+               mix(hash(cell + float2(0, 1)), hash(cell + float2(1, 1)), f.x), f.y);
+}
+
+static float layered(float2 p) {
+    float sum = 0.0, size = 0.5;
+    for (int i = 0; i < 4; i++) {
+        sum += noise(p) * size;
+        p = p * 2.03 + 17.1;
+        size *= 0.5;
+    }
+    return sum;
+}
+
+// Where a vertex stands now, with the wind and the carriers taken into account.
+static float3 standing(Vertex v, Instance inst, constant Frame &frame) {
+    float3 local = v.position.xyz * inst.scale.xyz;
+    float3 world = turned(local, inst.rotation) + inst.placement.xyz;
+    uint material = uint(inst.extra.x);
+    float time = frame.eye.w;
+    float2 way = frame.wind.xy;
+    if (material == GRASS || material == BLADES) {
+        float height = max(local.y, 0.0);
+        float gust = sin(dot(world.xz, way) * 0.42 - time * 2.1) * 0.5 + 0.5;
+        float flutter = sin(world.x * 2.3 + world.z * 1.7 + time * 4.0 + inst.extra.w) * 0.18;
+        float bend = (0.25 + gust * 0.8 + flutter) * frame.wind.z * height * inst.extra.y;
+        world.xz += way * bend;
+        world.y -= bend * bend * 0.35;
+        for (int p = 0; p < 2; p++) {
+            float2 off = inst.placement.xz - frame.players[p].xz;
+            float near = 1.0 - smoothstep(0.25, 0.95, length(off));
+            near *= 1.0 - smoothstep(0.2, 0.9, abs(inst.placement.y - frame.players[p].y));
+            world.xz += normalize(off + 0.0001) * near * height * 0.9;
+            world.y -= near * height * 0.6;
+        }
+    } else if (material == FOLIAGE || material == CARD) {
+        float reach = max(local.y, 0.0) * inst.extra.y;
+        float swing = sin(time * 1.25 + inst.extra.w + world.x * 0.3) * 0.6 + sin(time * 2.7 + inst.extra.w * 2.0) * 0.25 + 0.4;
+        world.xz += way * swing * reach * frame.wind.z;
+        world.y += sin(time * 3.1 + dot(world, float3(1.7, 2.3, 1.1))) * 0.02 * min(inst.extra.y * 10.0, 1.0);
+    } else if (material == CLOUD || material == PUFF) {
+        world.x += sin(time * 0.07 + inst.extra.w) * inst.scale.x * 0.16;
+        world.y += sin(time * 0.23 + inst.extra.w * 1.7) * inst.scale.y * 0.03;
+    }
+    return world;
+}
+
+vertex Varying scene_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                            constant Vertex *vertices [[buffer(0)]],
+                            constant Instance *instances [[buffer(1)]],
+                            constant Frame &frame [[buffer(2)]]) {
+    Instance inst = instances[i];
+    Varying out;
+    out.world = standing(vertices[v], inst, frame);
+    out.clip = through(frame.view_projection, out.world);
+    out.normal = turned(vertices[v].normal.xyz / max(inst.scale.xyz, 0.0001), inst.rotation);
+    // A card's tint says where on its picture a corner is, and how light it is.
+    float3 tint = tint_of(vertices[v].position.w);
+    bool is_card = uint(inst.extra.x) == CARD || uint(inst.extra.x) == BLADES || uint(inst.extra.x) == PUFF;
+    out.color = inst.color.rgb * (is_card ? float3(tint.z) : tint);
+    out.local = is_card ? tint : vertices[v].position.xyz;
+    out.paint = uint(inst.color.w);
+    out.material = uint(inst.extra.x);
+    out.glow = inst.extra.z;
+    out.phase = inst.extra.w;
+    out.length = inst.extra.y;
+    uint group = uint(inst.placement.w);
+    out.surface = group < 2 ? group : 2 + (group * 8 + uint(vertices[v].normal.w)) % 1000;
+    return out;
+}
+
+struct Shade {
+    float4 clip [[position]];
+    float2 uv;
+    uint paint [[flat]];
+};
+
+vertex Shade shade_cut_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                              constant Vertex *vertices [[buffer(0)]],
+                              constant Instance *instances [[buffer(1)]],
+                              constant Frame &frame [[buffer(2)]]) {
+    return { through(frame.sun_projection, standing(vertices[v], instances[i], frame)),
+             tint_of(vertices[v].position.w).xy, uint(instances[i].color.w) };
+}
+
+fragment void shade_cut_fragment(Shade in [[stage_in]], array<texture2d<float>, 28> paints [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    if (paints[in.paint - 1].sample(smooth, in.uv).a < 0.5) discard_fragment();
+}
+
+vertex float4 shade_vertex(uint v [[vertex_id]], uint i [[instance_id]],
+                           constant Vertex *vertices [[buffer(0)]],
+                           constant Instance *instances [[buffer(1)]],
+                           constant Frame &frame [[buffer(2)]]) {
+    return through(frame.sun_projection, standing(vertices[v], instances[i], frame));
+}
+
+static float3 sky(float3 ray, constant Frame &frame) {
+    float rise = ray.y + frame.sky_top.w;
+    float3 color = mix(frame.sky_horizon.rgb, frame.sky_top.rgb, smoothstep(0.0, 0.26, rise));
+    color = mix(color, frame.sky_low.rgb, smoothstep(0.0, -0.30, rise));
+    float3 lifted = normalize(float3(ray.x, ray.y + frame.sky_top.w, ray.z));
+    float toward = max(dot(lifted, frame.sun_seen.xyz), 0.0);
+    color += frame.sky_glow.rgb * (pow(toward, 6.0) * 0.35 + pow(toward, 40.0) * 0.5) * frame.sky_glow.w;
+    return color;
+}
+
+static float sunlit(float3 world, float3 normal, constant Frame &frame, depth2d<float> shade) {
+    float4 at = through(frame.sun_projection, world + normal * 0.07);
+    float2 uv = at.xy * float2(0.5, -0.5) + 0.5;
+    float2 border = abs(at.xy);
+    if (max(border.x, border.y) > 0.98 || at.z > 1.0) return 1.0;
+    constexpr sampler compare(filter::linear, compare_func::less_equal, address::clamp_to_edge);
+    float texel = 1.0 / float(shade.get_width());
+    float sum = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            sum += shade.sample_compare(compare, uv + float2(x, y) * texel * 1.1, at.z - 0.0006);
+    return smoothstep(0.25, 0.75, sum / 9.0);
+}
+
+static float3 painted(float3 world, float3 normal, uint paint, float3 color, array<texture2d<float>, 28> paints) {
+    constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
+    float3 weight = pow(abs(normal), 6.0);
+    weight /= weight.x + weight.y + weight.z;
+    float2 top = world.xz / 5.0, side = float2(world.x, -world.y) / 5.0, end = float2(world.z, -world.y) / 5.0;
+    texture2d<float> image = paints[paint - 1];
+    float3 sum = image.sample(repeating, top).rgb * weight.y + image.sample(repeating, side).rgb * weight.z
+               + image.sample(repeating, end).rgb * weight.x;
+    return color * sum;
+}
+
+fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]],
+                                array<texture2d<float>, 28> paints [[texture(0)]],
+                                depth2d<float> shade [[texture(28)]]) {
+    float3 normal = normalize(in.normal);
+    float3 to_eye = frame.eye.xyz - in.world;
+    float away = length(to_eye);
+    float3 view = to_eye / away;
+    float3 sun = frame.light.xyz;
+    float time = frame.eye.w;
+    float3 albedo = in.color;
+    uint kept = 15;
+    bool is_card = HOLES;
+    if (HOLES) {
+        constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
+        float4 seen = paints[in.paint - 1].sample(smooth, in.local.xy);
+        float solid = saturate((seen.a - 0.5) / max(fwidth(seen.a), 0.02) + 0.5);
+        kept = (1u << uint(solid * 4.0 + 0.5)) - 1u;
+        if (kept == 0) discard_fragment();
+        albedo *= seen.rgb / max(seen.a, 0.01);
+    } else if (in.material == TURF) {
+        albedo = painted(in.world, normal, in.paint, albedo, paints);
+        // A trodden way wanders along the middle. `sky_post.terrain.way` is the same curve.
+        float middle = sin(in.world.x * 0.31) * 0.75 + sin(in.world.x * 0.83 + 1.7) * 0.3;
+        float ragged = (layered(in.world.xz * 1.6) - 0.47) * 1.5 + (noise(in.world.xz * 7.0) - 0.5) * 0.25;
+        float off = abs(in.world.z - middle) + ragged;
+        float trodden = (1.0 - smoothstep(1.02, 1.10, off)) * step(0.9, normal.y) * in.length;
+        float3 dirt = painted(in.world, normal, in.paint + 1, float3(0.99, 1.0, 1.22), paints);
+        albedo = mix(albedo * (1.0 - 0.16 * (1.0 - smoothstep(1.10, 1.32, off)) * in.length), dirt, trodden);
+    } else if (in.paint > 0) albedo = painted(in.world, normal, in.paint, albedo, paints);
+
+    if (in.material == ROPE) {
+        float around = atan2(in.local.x, in.local.z) / 6.2832;
+        float along = (in.phase + (in.local.y + 0.5) * in.length) * 5.5;
+        float strand = fract(along + around * 2.0);
+        albedo *= mix(0.62, 1.06, smoothstep(0.02, 0.22, strand) * smoothstep(1.0, 0.80, strand));
+        normal = normalize(normal + float3(0.0, (strand - 0.5) * 0.9, 0.0));
+    }
+
+    float facing = dot(normal, sun);
+    float lit, tone;
+    float shadow = in.material == CLOUD || in.material == PUFF || in.material == FAR ? 1.0 : sunlit(in.world, normal, frame, shade);
+    if (in.material == GRASS) {
+        lit = shadow;
+        float drift = noise(in.world.xz * 0.35 + time * 0.12 * frame.wind.xy);
+        tone = 0.78 + 0.22 * smoothstep(0.35, 0.65, drift);
+    } else if (is_card) {
+        lit = shadow * smoothstep(-0.25, 0.15, facing);
+        tone = 0.88 + 0.12 * smoothstep(0.35, 0.65, noise(in.world.xz * 0.35 + time * 0.12 * frame.wind.xy));
+    } else if (in.material == CLOUD) {
+        lit = smoothstep(-0.55, 0.45, facing + (noise(in.world.xy * 0.4) - 0.5) * 0.2);
+        tone = 1.0;
+    } else if (in.material == FOLIAGE) {
+        lit = min(smoothstep(-0.12, 0.10, facing), shadow);
+        tone = 0.80 + 0.20 * smoothstep(0.42, 0.56, facing);
+    } else {
+        lit = min(smoothstep(0.0, 0.07, facing), shadow);
+        tone = 0.86 + 0.14 * smoothstep(0.50, 0.60, facing);
+    }
+
+    // The rope is what matters most, so it stays light in the shade.
+    if (in.material == ROPE) lit = max(lit, 0.6);
+    if (in.material == WATER) {
+        float2 flow = float2(in.local.x * 5.0 + in.phase, in.local.y * 7.0);
+        float streak = noise(float2(flow.x * 2.2, flow.y * 0.45 + time * 3.2)) * 0.65
+                     + noise(float2(flow.x * 5.0, flow.y * 0.9 + time * 5.0)) * 0.35;
+        albedo = mix(albedo * 0.72, albedo, smoothstep(0.38, 0.42, streak));
+        albedo = mix(albedo, float3(1.05), smoothstep(0.58, 0.62, streak));
+        albedo = mix(albedo, float3(1.05), smoothstep(0.40, 0.47, abs(in.local.x) + (streak - 0.5) * 0.12));
+        lit = max(lit, 0.55);
+    }
+
+    // Shade is cooler and a little richer than light, never just darker.
+    float up = normal.y * 0.5 + 0.5;
+    float3 ambient = mix(frame.bounce.rgb, frame.shade.rgb, up);
+    float grey = dot(albedo, float3(0.3, 0.59, 0.11));
+    float3 deep = max(mix(float3(grey), albedo, 1.18), 0.0) * ambient;
+    float3 bright = albedo * frame.sun_color.rgb * tone;
+    float3 color = mix(deep, bright, lit);
+
+    // The picture has the light and shade of a cloud. The sky decides their colours.
+    if (in.material == PUFF) color = mix(frame.cloud_shade.rgb, frame.cloud.rgb, smoothstep(0.62, 0.97, grey)) * in.glow;
+
+    float edge = 1.0 - max(dot(normal, view), 0.0);
+    bool has_rim = in.paint == 0 && in.material != GRASS && in.material != FAR && normal.y < 0.8;
+    if (has_rim) {
+        float rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + float3(0, 0.4, -0.7))));
+        color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * (in.material == CAST ? 0.8 : 0.35) * (0.25 + albedo);
+    }
+    if (in.material == GLOSS) {
+        float shine = pow(max(dot(normal, normalize(sun + view)), 0.0), 60.0);
+        color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
+    }
+    if (in.material == FOLIAGE || in.material == GRASS || in.material == CARD || in.material == BLADES) {
+        float glow = pow(max(dot(-view, sun), 0.0), 3.0);
+        color += albedo * frame.sun_color.rgb * glow * 0.35 * shadow;
+    }
+    if (in.material != PUFF) color += albedo * in.glow;
+
+    // Distance takes on the colour of the sky behind it. The deep below is a sea of mist.
+    float3 air = sky(-view, frame);
+    float haze = 1.0 - exp(-max(away - frame.fog.x, 0.0) * frame.fog.y);
+    float mist = smoothstep(frame.fog.z, frame.fog.w, in.world.y);
+    haze = 1.0 - (1.0 - min(haze, 0.93)) * (1.0 - mist);
+    if (in.material == GLOW) haze *= 0.6;
+    if (in.material == PUFF) haze *= 0.45;
+    color = mix(color, air, haze);
+
+    Painted out;
+    out.color = float4(color, 1.0);
+    float3 plain = in.material == GRASS || is_card ? float3(0, 1, 0) : normal;
+    out.shape = float4(plain.xy, 1.0 / in.clip.w, plain.z < 0.0 ? -float(in.surface) : float(in.surface));
+    if (HOLES) out.kept = kept;
+    return out;
+}
+
+struct Screen {
+    float4 clip [[position]];
+    float2 uv;
+};
+
+vertex Screen screen_vertex(uint v [[vertex_id]]) {
+    float2 uv = float2((v << 1) & 2, v & 2);
+    return { float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0), uv };
+}
+
+static float3 ray_through(float2 uv, constant Frame &frame) {
+    return frame.forward.xyz + frame.right.xyz * (uv.x * 2.0 - 1.0) + frame.above.xyz * (1.0 - uv.y * 2.0);
+}
+
+fragment Painted sky_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
+    float3 ray = normalize(ray_through(in.uv, frame));
+    float3 color = sky(ray, frame);
+    float3 lifted = normalize(float3(ray.x, ray.y + frame.sky_top.w, ray.z));
+    float disk = smoothstep(0.9984, 0.9988, dot(lifted, frame.sun_seen.xyz));
+    color += frame.sky_glow.rgb * disk * 2.2 * frame.sky_glow.w;
+    // High thin clouds, painted in two flat tones.
+    float height = max(lifted.y, 0.02);
+    float2 plane = lifted.xz / (height + 0.12) * float2(0.9, 2.2) + frame.eye.xz * 0.004 + frame.eye.w * 0.006;
+    float wisp = layered(plane * 1.4 + layered(plane * 0.7) * 1.5);
+    float veil = smoothstep(0.02, 0.22, lifted.y);
+    color = mix(color, frame.cloud.rgb, smoothstep(0.52, 0.56, wisp) * 0.30 * veil);
+    color = mix(color, frame.cloud.rgb, smoothstep(0.60, 0.63, wisp) * 0.42 * veil);
+    Painted out;
+    out.color = float4(color, 1.0);
+    out.shape = float4(0.0, 0.0, FAR_AWAY, 0.0);
+    return out;
+}
+
+static float3 normal_of(float4 shape) {
+    float z = sqrt(max(1.0 - dot(shape.xy, shape.xy), 0.0));
+    return float3(shape.xy, shape.w < 0.0 ? -z : z);
+}
+
+fragment float contact_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
+                                texture2d_ms<float> shapes [[texture(0)]]) {
+    float2 size = float2(shapes.get_width(), shapes.get_height());
+    float4 here = shapes.read(uint2(in.uv * size), 0);
+    // Cards and clouds have no shape to shade.
+    if (here.z >= FAR_AWAY * 0.5 || abs(here.w) < 1.5) return 1.0;
+    float3 normal = normal_of(here);
+    float3 place = ray_through(in.uv, frame) * here.z;
+    float reach = 0.75;
+    float spread = reach / (here.z * length(frame.above.xyz));
+    float turn = hash(in.clip.xy) * 6.283;
+    float hidden = 0.0;
+    const int TAPS = 12;
+    for (int i = 0; i < TAPS; i++) {
+        float out = sqrt((float(i) + 0.5) / float(TAPS));
+        float angle = turn + float(i) * 2.4;
+        float2 uv = in.uv + float2(cos(angle) * size.y / size.x, sin(angle)) * out * spread * 0.5;
+        float4 there = shapes.read(uint2(clamp(uv, 0.0, 0.9999) * size), 0);
+        float3 gap = ray_through(uv, frame) * there.z - place;
+        float distance = length(gap);
+        float rise = dot(gap, normal) / max(distance, 0.001);
+        hidden += smoothstep(0.12, 0.6, rise) * (1.0 - smoothstep(reach * 0.5, reach * 1.4, distance));
+    }
+    return 1.0 - hidden / float(TAPS);
+}
+
+fragment float4 bright_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
+                                texture2d<float> from [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float3 color = from.sample(smooth, in.uv).rgb;
+    float top = max(color.r, max(color.g, color.b));
+    return float4(min(color * smoothstep(frame.finish.x, frame.finish.x + 0.45, top), 4.0), 1.0);
+}
+
+fragment float4 shrink_fragment(Screen in [[stage_in]], texture2d<float> from [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float2 step = 1.0 / float2(from.get_width(), from.get_height());
+    float3 sum = from.sample(smooth, in.uv).rgb * 4.0;
+    for (int n = 0; n < 4; n++) {
+        float2 off = float2(n & 1 ? 1.0 : -1.0, n & 2 ? 1.0 : -1.0);
+        sum += from.sample(smooth, in.uv + off * step).rgb;
+    }
+    return float4(sum / 8.0, 1.0);
+}
+
+fragment float4 grow_fragment(Screen in [[stage_in]], texture2d<float> from [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float2 step = 1.0 / float2(from.get_width(), from.get_height());
+    float3 sum = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            sum += from.sample(smooth, in.uv + float2(x, y) * step).rgb * float((2 - abs(x)) * (2 - abs(y)));
+    return float4(sum / 16.0 * 0.85, 1.0);
+}
+
+// How much two samples of the scene differ enough for an ink line between them, 0 to 1.
+static float parted(float4 here, float4 there) {
+    float a = abs(here.w), b = abs(there.w);
+    // Grass, flowers and clouds have no line of their own.
+    if ((here.z < there.z ? a : b) < 1.5) return 0.0;
+    float nearest = min(here.z, there.z);
+    if (a != b) return 1.0;
+    if (abs(here.z - there.z) > 0.35 + nearest * 0.02) return 0.9;
+    float bend = dot(normal_of(here), normal_of(there));
+    return 0.55 * (1.0 - smoothstep(0.55, 0.75, bend));
+}
+
+fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
+                                texture2d<float> scene [[texture(0)]],
+                                texture2d_ms<float> shapes [[texture(1)]],
+                                texture2d<float> overlay [[texture(2)]],
+                                texture2d<float> contact [[texture(3)]],
+                                texture2d<float> bloom [[texture(4)]]) {
+    int2 at = int2(in.clip.xy);
+    int2 last = int2(shapes.get_width(), shapes.get_height()) - 1;
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float3 color = scene.read(uint2(at)).rgb;
+
+    float2 soft = 1.0 / float2(contact.get_width(), contact.get_height());
+    float open = 0.0;
+    for (int n = 0; n < 4; n++)
+        open += contact.sample(smooth, in.uv + float2(n & 1 ? 1.0 : -1.0, n & 2 ? 1.0 : -1.0) * soft).r;
+    float covered = smoothstep(0.08, 0.75, 1.0 - open * 0.25) * frame.finish.z;
+    color *= mix(float3(1.0), frame.shade.rgb * 0.75, covered);
+
+    // The line grows inward and outward from an edge. Near things get a thick one.
+    const int2 around[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    uint samples = shapes.get_num_samples();
+    float line = 0.0;
+    float closest = FAR_AWAY;
+    int2 source = at;
+    for (uint s = 0; s < samples; s++) {
+        float4 here = shapes.read(uint2(at), s);
+        if (here.z < closest) closest = here.z;
+        float strongest = 0.0;
+        for (int ring = 1; ring <= 3; ring++) {
+            for (int n = 0; n < 4; n++) {
+                int2 place = clamp(at + around[n] * ring, int2(0), last);
+                float4 there = shapes.read(uint2(place), s);
+                float apart = parted(here, there);
+                if (apart <= 0.0) continue;
+                float depth = min(here.z, there.z);
+                float wide = clamp(frame.viewport.z * 26.0 / depth, 0.55, 1.35) * frame.viewport.y / 1080.0 * (apart < 0.6 ? 0.7 : 1.0);
+                float ink = apart * saturate(wide - float(ring) + 1.0);
+                if (ink > strongest) strongest = ink;
+                if (there.z < closest - 0.05) { closest = there.z; source = place; }
+            }
+        }
+        line += strongest;
+    }
+    line /= float(samples);
+    float far = 1.0 - exp(-max(closest - frame.fog.x, 0.0) * frame.fog.y * 1.6);
+    float3 body = scene.read(uint2(source)).rgb;
+    float3 ink = body * body * 0.30 * frame.ink.rgb + frame.ink.rgb * 0.045;
+    color = mix(color, ink, line * frame.ink.w * (1.0 - 0.85 * saturate(far)));
+
+    color += bloom.sample(smooth, in.uv).rgb * frame.finish.y;
+
+    // Grade: roll off the brightest light, tint the darks and lights, then the corners.
+    color = color * (1.0 + color * 0.10) / (1.0 + color * 0.16);
+    float bright = dot(color, float3(0.3, 0.59, 0.11));
+    color = mix(float3(bright), color, frame.grade_light.w);
+    color *= mix(frame.grade_dark.rgb, frame.grade_light.rgb, smoothstep(0.0, 0.8, bright));
+    color = saturate((color - 0.5) * frame.grade_dark.w + 0.5);
+    float2 corner = (in.uv - 0.5) * float2(1.0, 0.85);
+    color *= 1.0 - frame.finish.w * smoothstep(0.25, 0.95, dot(corner, corner) * 2.2);
+    color += (hash(in.clip.xy) - 0.5) / 255.0;
+
+    float4 text = overlay.sample(smooth, in.uv);
+    color = mix(color, color * 0.2, frame.curtain.x);
+    color = color * (1.0 - text.a * frame.curtain.y) + text.rgb * frame.curtain.y;
+    color = mix(color, frame.curtain_color.rgb, frame.curtain.z);
+    return float4(color, 1.0);
+}
+"

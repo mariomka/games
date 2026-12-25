@@ -1,0 +1,123 @@
+/// Dust, leaves in the wind and sparkles. For the eye only.
+namespace sky_post.effects
+
+const MOST: u64 = 260
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Dust
+    Leaf
+    Spark
+    Chip
+}
+
+@derive(Copy)
+pub struct Speck {
+    pub at: math.Vec3
+    pub velocity: math.Vec3
+    pub age: f32 = 0.0
+    pub life: f32
+    pub size: f32
+    pub kind: Kind
+    pub seed: f32
+}
+
+pub struct Effects {
+    pub specks: Vec<Speck>
+    /// How far the wind has carried the drifting petals.
+    pub drift: math.Vec3
+    count: u64
+}
+
+pub fn Effects.new() -> Effects { Effects { specks: [], drift: math.Vec3.ZERO, count: 0 } }
+
+priv fn Effects.luck(mut effects: Effects) -> f32 {
+    effects.count += 1
+    engine.shape.chance(effects.count)
+}
+
+priv fn Effects.throw(mut effects: Effects, at: math.Vec3, spread: f32, up: f32, kind: Kind, size: f32, life: f32) {
+    if effects.specks.len() >= MOST { return }
+    let angle = effects.luck() * 6.2832
+    let reach = spread * (0.5 + effects.luck() * 0.7)
+    let velocity = math.Vec3.new(angle.cos() * reach, up * (0.4 + effects.luck() * 0.8), angle.sin() * reach)
+    let seed = effects.luck()
+    effects.specks.push(Speck { at, velocity, life: life * (0.7 + effects.luck() * 0.6), size: size * (0.6 + seed * 0.8), kind, seed })
+}
+
+/// Starts whatever the moments of the last steps call for.
+pub fn Effects.answer(mut effects: Effects, world: sky_post.world.World, moments: [sky_post.crew.Moment]) {
+    for moment in moments {
+        match moment {
+            .Landed(player) => effects.puff(world, player, 11, 2.6)
+            .Jumped(player) => effects.puff(world, player, 5, 1.4)
+            .Braced(player) => effects.puff(world, player, 6, 1.6)
+            .Respawned(player) => effects.sparkle(world.crew.bodies[player].center, 16)
+            .PickedUp => if world.reading is .Some(letter) { effects.sparkle(sky_post.level.LETTERS[letter], 26) }
+            .Stamped => for body in world.crew.bodies { effects.sparkle(body.center, 8) }
+            .Delivered => effects.sparkle(sky_post.level.MAILBOX.add(math.Vec3.new(0.0, 2.0, 0.0)), 50)
+            .Opened => effects.sparkle(math.Vec3.new(32.3, 2.0, 1.0), 14)
+            .Crumbled => effects.chips(world)
+            _ => ()
+        }
+    }
+}
+
+priv fn Effects.puff(mut effects: Effects, world: sky_post.world.World, player: u64, count: u64, spread: f32) {
+    let feet = world.crew.bodies[player].center.sub(math.Vec3.new(0.0, 0.78, 0.0))
+    for _ in 0..count { effects.throw(feet, spread, 0.8, .Dust, 0.24, 0.5) }
+}
+
+priv fn Effects.sparkle(mut effects: Effects, at: math.Vec3, count: u64) {
+    for _ in 0..count { effects.throw(at, 3.0, 4.0, .Spark, 0.10, 0.9) }
+}
+
+priv fn Effects.chips(mut effects: Effects, world: sky_post.world.World) {
+    let slabs = sky_post.level.crumbling()
+    for n in 0..slabs.len() {
+        let has_just_started = world.crumbled[n] > 0.0 && world.crumbled[n] < 0.1
+        if !has_just_started { continue }
+        for _ in 0..12u64 {
+            let at = slabs[n].center().add(math.Vec3.new((effects.luck() - 0.5) * 2.0, -0.2, (effects.luck() - 0.5) * 3.0))
+            effects.throw(at, 0.7, 0.3, .Chip, 0.13, 1.0)
+        }
+    }
+}
+
+pub fn Effects.update(mut effects: Effects, world: sky_post.world.World, center: math.Vec3, dt: f32) {
+    let wind = math.Vec3.new(1.5, -0.35, 0.5)
+    let push = math.Vec3.ZERO
+    if sky_post.world.gust_at(center.x) is .Some(gust) {
+        push = gust.push
+        let warned = world.gust_warning()
+        let is_streaming = warned > 0.0 && world.gust_strength() + warned > 0.2
+        if is_streaming {
+            for _ in 0..(1 + (warned * 2.9).to_u64()) {
+                let up = push.normalize_or_zero()
+                let at = center.sub(up.scale(9.0 + effects.luck() * 5.0)).add(math.Vec3.new((effects.luck() - 0.5) * 16.0 * up.z.abs(), effects.luck() * 4.0 - 1.0, (effects.luck() - 0.5) * 7.0 * (1.0 - up.z.abs())))
+                if effects.specks.len() < MOST {
+                    let fast = up.scale(9.0 + warned * 9.0)
+                    effects.specks.push(Speck { at, velocity: fast.add(math.Vec3.new(0.0, effects.luck() - 0.4, 0.0)), life: 1.4, size: 0.13, kind: .Leaf, seed: effects.luck() })
+                }
+            }
+        }
+    }
+    effects.drift = effects.drift.add(wind.add(push.scale(world.gust_strength() * 1.6)).scale(dt))
+    let kept: Vec<Speck> = []
+    for old in effects.specks {
+        let speck = old
+        speck.age += dt
+        if speck.age >= speck.life { continue }
+        let pull: f32 = match speck.kind {
+            .Dust => 0.6
+            .Leaf => 0.0
+            .Spark => -5.0
+            .Chip => -16.0
+        }
+        let drag: f32 = if speck.kind == .Dust { 4.5 } else if speck.kind == .Spark { 1.8 } else { 0.0 }
+        speck.velocity = speck.velocity.scale((-drag * dt).exp()).add(math.Vec3.new(0.0, pull * dt, 0.0))
+        speck.at = speck.at.add(speck.velocity.scale(dt))
+        kept.push(speck)
+    }
+    effects.specks = kept
+}

@@ -1,0 +1,137 @@
+/// Each new obstacle, met by people who are slow, clumsy or do nothing at all.
+namespace sky_post.route
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+
+priv fn standing(a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.new()
+    world.crew.place(0, a)
+    world.crew.place(1, b)
+    world
+}
+
+priv fn wait(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) {
+    for _ in 0..(seconds / sky_post.world.DT).to_u64() { world.step(intents) }
+}
+
+/// Both run to the right and jump at every edge. The second starts late, and each stops to think
+/// for a moment every second.
+priv fn strolls(from: f32, height: f32, to: f32, late: f32, pause: f32) -> bool {
+    let world = standing(math.Vec3.new(from, height + 0.85, -0.5), math.Vec3.new(from - 1.2, height + 0.85, 0.5))
+    while world.seconds < 30.0 && world.falls == 0 {
+        let is_across = world.crew.bodies[0].center.x > to && world.crew.bodies[1].center.x > to
+        if is_across { return true }
+        let intents: [engine.input.Intent; 2] = [IDLE, IDLE]
+        for i in 0..2u64 {
+            let body = world.crew.bodies[i]
+            let is_waiting = world.seconds < i.to_f32() * late || world.seconds.fract() < pause
+            if is_waiting && body.grounded { continue }
+            let run = math.Vec2.new(1.0, 0.0)
+            let jump_held = !body.grounded && body.velocity.y > 0.0 || body.grounded && ends_ahead(world, body)
+            intents[i] = engine.input.Intent { run, jump_held }
+        }
+        world.step(intents)
+    }
+    false
+}
+
+priv fn ends_ahead(world: sky_post.world.World, body: engine.physics.Body) -> bool {
+    let feet = body.center.y - 0.85
+    for solid in world.solids {
+        let x = body.center.x + 0.55
+        let is_ahead = x > solid.min.x && x < solid.max.x && body.center.z > solid.min.z && body.center.z < solid.max.z
+        if is_ahead && (solid.max.y - feet).abs() < 0.2 { return false }
+    }
+    true
+}
+
+test "hesitant runners still cross every row of loose slabs" {
+    for row in [(103.0f32, 1.8f32, 113.2f32), (119.0, 1.8, 129.8), (282.0, 11.2, 292.4)] {
+        for late in [0.0f32, 0.25, 0.5] {
+            for pause in [0.0f32, 0.15, 0.3] { assert strolls(row.0, row.1, row.2, late, pause) }
+        }
+    }
+}
+
+test "a loose slab waits a little, drops, and comes back" {
+    let slab = sky_post.level.crumbling()[0]
+    let top = slab.center().add(math.Vec3.new(0.0, 1.1, 0.0))
+    let world = standing(top, math.Vec3.new(102.0, 2.65, 0.0))
+    wait(mut world, [IDLE, IDLE], 0.6)
+    assert world.crew.bodies[0].grounded
+    wait(mut world, [IDLE, BRACE], 0.8)
+    assert !world.crew.bodies[0].grounded
+    // The braced partner holds them, so nobody falls.
+    wait(mut world, [IDLE, BRACE], 2.0)
+    assert world.falls == 0
+    world.crew.place(0, math.Vec3.new(101.0, 2.65, 1.0))
+    wait(mut world, [IDLE, IDLE], 4.0)
+    assert world.crumbled[0] == 0.0 && world.solids[world.first_slab] == slab
+}
+
+test "a gust moves whoever stands loose, and nobody who braces or takes shelter" {
+    let from = math.Vec3.new(168.0, 6.05, 3.0)
+    let behind = math.Vec3.new(166.6, 6.05, -1.0)
+    let loose = standing(from, behind)
+    wait(mut loose, [IDLE, IDLE], 5.6)
+    assert loose.crew.bodies[0].center.x < from.x - 2.0
+    let braced = standing(from, behind)
+    wait(mut braced, [BRACE, BRACE], 5.6)
+    assert (braced.crew.bodies[0].center.x - from.x).abs() < 0.1
+    // The first shelter keeps off the wind that blows towards it.
+    let lee = math.Vec3.new(164.3, 6.05, -1.0)
+    let hidden = standing(lee, lee.add(math.Vec3.new(0.0, 0.0, -1.5)))
+    wait(mut hidden, [IDLE, IDLE], 5.6)
+    assert (hidden.crew.bodies[0].center.x - lee.x).abs() < 0.1
+}
+
+test "barges carry idle passengers and never throw them off" {
+    let barges = sky_post.level.barges()
+    for n in 0..barges.len() {
+        let deck = barges[n].at(0.0)
+        let middle = math.Vec3.new(deck.center().x, deck.max.y + 0.87, 0.0)
+        let world = standing(middle.add(math.Vec3.new(0.0, 0.0, -0.7)), middle.add(math.Vec3.new(0.0, 0.0, 0.7)))
+        wait(mut world, [IDLE, IDLE], 12.0)
+        let now = world.solids[world.first_barge + n]
+        for body in world.crew.bodies {
+            assert body.grounded
+            assert body.center.x > now.min.x && body.center.x < now.max.x
+        }
+        assert world.falls == 0
+    }
+}
+
+test "standing still at any checkpoint is safe" {
+    for point in sky_post.level.checkpoints() {
+        let world = standing(point.places[0], point.places[1])
+        wait(mut world, [IDLE, IDLE], 7.0)
+        assert world.falls == 0
+        assert world.crew.bodies[0].center.distance(point.places[0]) < 1.5
+    }
+}
+
+test "islands look as wide and as high as the ground they stand for" {
+    let blocks = sky_post.level.blocks()
+    for b in 0..blocks.len() {
+        let solid = blocks[b].solid
+        let is_island = blocks[b].ground == .Grass || blocks[b].ground == .Stone
+        if !is_island { continue }
+        let land = sky_post.terrain.island(solid, b + 1, blocks[b].ground == .Stone)
+        let low = math.Vec3.splat(1000.0)
+        let high = math.Vec3.splat(-1000.0)
+        for vertex in land.turf.vertices {
+            let p = std.simd.f32x4.to_array(vertex.position)
+            low = math.Vec3.new(low.x.min(p[0]), low.y.min(p[1]), low.z.min(p[2]))
+            high = math.Vec3.new(high.x.max(p[0]), high.y.max(p[1]), high.z.max(p[2]))
+        }
+        assert (high.y - solid.max.y).abs() < 0.001
+        for gap in [high.x - solid.max.x, solid.min.x - low.x, high.z - solid.max.z, solid.min.z - low.z] {
+            assert gap >= -0.001 && gap < sky_post.terrain.TOLERANCE
+        }
+        for vertex in land.rock.vertices {
+            let p = std.simd.f32x4.to_array(vertex.position)
+            assert p[0] > solid.min.x - 0.35 && p[0] < solid.max.x + 0.35 && p[1] < solid.max.y
+        }
+    }
+}

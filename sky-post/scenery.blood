@@ -1,0 +1,481 @@
+/// Everything that never moves, placed once and kept on the GPU in pieces. Only the pieces near the
+/// camera are drawn.
+namespace sky_post.scenery
+
+const PIECE: f32 = 16.0
+/// How far outside the picture's middle something can stand and still show.
+const NEAR_REACH: f32 = 40.0
+
+/// Instances waiting to be kept, by mesh.
+struct Pile {
+    from: f32
+    to: f32
+    meshes: Vec<u32>
+    lists: Vec<Vec<engine.render.Instance>>
+    shades: Vec<u32>
+    holes: Vec<u32>
+}
+
+pub struct Piece {
+    from: f32
+    to: f32
+    reach: f32
+    draws: Vec<engine.render.Draw>
+}
+
+pub struct Scenery { pieces: Vec<Piece> }
+
+priv fn Pile.new(from: f32, to: f32) -> Pile { Pile { from, to, meshes: [], lists: [], shades: [], holes: [] } }
+
+priv fn Pile.add(mut pile: Pile, mesh: u32, instance: engine.render.Instance, has_shadow: bool) {
+    let shades: u32 = if has_shadow { 1 } else { 0 }
+    for m in 0..pile.meshes.len() {
+        if pile.meshes[m] == mesh && pile.shades[m] == shades {
+            pile.lists[m].push(instance)
+            return
+        }
+    }
+    pile.meshes.push(mesh)
+    pile.shades.push(shades)
+    pile.holes.push(if instance.has_holes() { 1 } else { 0 })
+    pile.lists.push([instance])
+}
+
+priv fn Pile.keep(pile: Pile, reach: f32) -> Piece needs { engine.Host } fails { engine.HostError } {
+    let all: Vec<engine.render.Instance> = []
+    let draws: Vec<engine.render.Draw> = []
+    for m in 0..pile.meshes.len() {
+        draws.push(engine.render.Draw { mesh: pile.meshes[m], batch: 0, first: all.len().to_u32(), count: pile.lists[m].len().to_u32(), shades: pile.shades[m], holes: pile.holes[m] })
+        for instance in pile.lists[m] { all.push(instance) }
+    }
+    if all.len() > 0 {
+        let batch = engine.Host.keep(all)?
+        for draw in mut draws { draw.batch = batch }
+    }
+    Piece { from: pile.from, to: pile.to, reach, draws }
+}
+
+pub fn Scenery.draw(scenery: Scenery, mut scene: engine.render.Scene, x: f32) {
+    for piece in scenery.pieces {
+        let is_near = x > piece.from - piece.reach && x < piece.to + piece.reach
+        if is_near { scene.reuse(piece.draws) }
+    }
+}
+
+/// How high the path runs at `x`, for things that keep a distance from it.
+pub fn path_height(x: f32) -> f32 {
+    let points: [(f32, f32); 12] = [
+        (-20.0, 0.0), (50.0, 0.2), (62.0, 2.8), (100.0, 1.8), (118.0, 1.9), (131.0, 5.2),
+        (200.0, 5.2), (208.0, 8.4), (243.0, 8.4), (250.0, 11.2), (300.0, 12.4), (400.0, 11.6),
+    ]
+    for p in 1..points.len() {
+        let is_here = x < points[p].0
+        if is_here {
+            let t = ((x - points[p - 1].0) / (points[p].0 - points[p - 1].0)).clamp(0.0, 1.0)
+            return points[p - 1].1.lerp(points[p].1, t)
+        }
+    }
+    points[points.len() - 1].1
+}
+
+/// Meshes for everything that grows, and the pictures they carry.
+struct Plants {
+    paint: sky_post.picture.Paint
+    tuft: u32
+    tall_tuft: u32
+    flower: u32
+    trees: Vec<(u32, u32)>
+    pines: Vec<u32>
+    bushes: Vec<u32>
+    boulders: Vec<u32>
+    ivy: u32
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn plants(paint: sky_post.picture.Paint) -> Plants needs { engine.Host } fails { engine.HostError } {
+    let trees: Vec<(u32, u32)> = []
+    let pines: Vec<u32> = []
+    let bushes: Vec<u32> = []
+    let boulders: Vec<u32> = []
+    let ground = sky_post.terrain.palette(0)
+    for n in 0..3u64 {
+        let tree = sky_post.flora.tree(5.6 + n.to_f32() * 0.9, v(0.62, 0.40, 0.32), 10 + n)
+        trees.push((engine.Host.upload(tree.wood)?, engine.Host.upload(tree.leaves)?))
+        pines.push(engine.Host.upload(sky_post.flora.pine(5.6 + n.to_f32() * 0.9, v(0.18, 0.40, 0.34), v(0.60, 0.68, 0.32), 30 + n))?)
+        bushes.push(engine.Host.upload(sky_post.flora.bush(5 + n))?)
+        boulders.push(engine.Host.upload(sky_post.flora.boulder(ground.stone_light, ground.stone_dark, 7 + n))?)
+    }
+    Plants {
+        paint, trees, pines, bushes, boulders,
+        tuft: engine.Host.upload(sky_post.flora.sprig(math.Vec2.new(0.62, 0.40), 2))?,
+        tall_tuft: engine.Host.upload(sky_post.flora.sprig(math.Vec2.new(0.80, 0.66), 2))?,
+        flower: engine.Host.upload(sky_post.flora.sprig(math.Vec2.new(0.50, 0.50), 2))?,
+        ivy: engine.Host.upload(sky_post.flora.ivy())?,
+    }
+}
+
+priv fn standing(at: math.Vec3, yaw: f32, size: f32, group: u64) -> engine.render.Instance {
+    engine.render.Instance.at(at, math.Quat.from_rotation_y(yaw), math.Vec3.splat(size), math.Vec3.ONE, group)
+}
+
+/// Something with a picture that has holes, tinted.
+priv fn card(at: math.Vec3, yaw: f32, size: f32, color: math.Vec3, image: u32, material: u64, sway: f32) -> engine.render.Instance {
+    engine.render.Instance.at(at, math.Quat.from_rotation_y(yaw), math.Vec3.splat(size), color, engine.render.NO_OUTLINE).made_of(material, sway, at.x * 1.7 + at.z).painted(image)
+}
+
+priv fn Pile.plant_tree(mut pile: Pile, plants: Plants, at: math.Vec3, yaw: f32, size: f32, area: u64, kind: u64, group: u64) {
+    let is_pine = area == 2 && kind % 3 != 0
+    if is_pine {
+        pile.add(plants.pines[kind % 3], standing(at, yaw, size, group).made_of(engine.render.FOLIAGE, 0.012, at.x), true)
+        return
+    }
+    let tree = plants.trees[kind % 3]
+    pile.add(tree.0, standing(at, yaw, size, group).made_of(engine.render.FOLIAGE, 0.006, at.x), true)
+    pile.add(tree.1, card(at, yaw, size, sky_post.terrain.palette(area).leaves, plants.paint.leaves, engine.render.CARD, 0.006), true)
+}
+
+/// An island with its two images. `way` is 1 where people have trodden it.
+priv fn Pile.lay(mut pile: Pile, solid: math.Aabb, area: u64, seed: u64, is_wall: bool, way: f32, paint: sky_post.picture.Paint, group: u64) needs { engine.Host } fails { engine.HostError } {
+    let land = sky_post.terrain.island(solid, seed, is_wall)
+    let colors = sky_post.terrain.palette(area)
+    let turf = engine.render.Instance.at(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE, colors.turf, group)
+    let rock = engine.render.Instance.at(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE, colors.rock, group + 1)
+    pile.add(engine.Host.upload(land.turf)?, turf.painted(paint.turf).made_of(engine.render.TURF, way, 0.0), true)
+    pile.add(engine.Host.upload(land.rock)?, rock.painted(paint.rock), true)
+}
+
+pub fn load(paint: sky_post.picture.Paint) -> Scenery needs { engine.Host } fails { engine.HostError } {
+    let groups: u64 = 200
+    let piles: Vec<Pile> = []
+    let first = -48.0
+    for n in 0..29u64 { piles.push(Pile.new(first + n.to_f32() * PIECE, first + (n + 1).to_f32() * PIECE)) }
+    let far = Pile.new(-100.0, 440.0)
+    let plants = plants(paint)?
+    let fence = engine.Host.upload(sky_post.cast.mesh_of(sky_post.models.prop(.Fence), 0))?
+    let mushroom = engine.Host.upload(sky_post.flora.mushroom())?
+    let lamp = engine.Host.upload(sky_post.landmarks.lamp())?
+    let sign = engine.Host.upload(sky_post.cast.mesh_of(sky_post.models.prop(.Signpost), 0))?
+    let broken = engine.Host.upload(sky_post.landmarks.broken_column())?
+
+    let blocks = sky_post.level.blocks()
+    for b in 0..blocks.len() {
+        let solid = blocks[b].solid
+        let middle = solid.center()
+        let area = sky_post.level.area_at(middle.x)
+        groups += 2
+        let home = engine.render.Instance.at(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, groups)
+        let pile = piece_of(piles, middle.x)
+        match blocks[b].ground {
+            .Grass => {
+                piles[pile].lay(solid, area, b + 1, false, 1.0, paint, groups)?
+                groups = sow(mut piles, solid, plants, area, b, groups + 1, blocks, true)
+            }
+            .Stone => {
+                piles[pile].lay(solid, area, b + 1, true, 0.0, paint, groups)?
+                groups = sow(mut piles, solid, plants, area, b, groups + 1, blocks, false)
+            }
+            .Wood => piles[pile].add(engine.Host.upload(sky_post.terrain.planks(solid, b))?, home, true)
+            .Shelter => piles[pile].add(engine.Host.upload(sky_post.terrain.rubble(solid, b))?, home, true)
+            .Tile => {
+                piles[pile].add(engine.Host.upload(sky_post.terrain.paving(solid, b))?, home, true)
+                groups += 1
+                let under = math.Aabb.new(solid.min.add(v(0.5, 0.0, 0.5)), solid.max.sub(v(0.5, 1.1, 0.5)))
+                let rock = engine.render.Instance.at(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE, sky_post.terrain.palette(area).rock, groups)
+                piles[pile].add(engine.Host.upload(sky_post.terrain.cliff(under, b + 1, false))?, rock.painted(paint.rock), true)
+                groups += 1
+                piles[pile].add(broken, standing(v(solid.max.x - 1.6, solid.max.y, -3.4), 0.4, 0.8, groups), true)
+                for n in 0..(solid.extents().x * 5.0).to_u64() {
+                    let at = v(solid.min.x + 0.2 + engine.shape.chance(b * 91 + n) * (solid.extents().x - 0.4), solid.max.y - 0.01, solid.min.z + 0.2 + engine.shape.chance(b * 57 + n * 3) * 7.6)
+                    let is_flower = n % 5 == 0 && at.z.abs() > 2.4
+                    let grass = card(at, n.to_f32(), 0.75, sky_post.terrain.palette(area).turf, paint.blades, engine.render.BLADES, 0.5)
+                    let place = piece_of(piles, at.x)
+                    piles[place].add(plants.tuft, grass, false)
+                    if is_flower { piles[place].add(plants.flower, card(at, 0.0, 1.0, math.Vec3.ONE, paint.flowers[n % 4], engine.render.BLADES, 0.4), true) }
+                }
+                hang_ivy(mut piles, solid, plants, area, b)
+            }
+        }
+    }
+
+    // Small islands behind the path, with the trees nobody can reach.
+    let count: u64 = 21
+    for n in 0..count {
+        let luck = engine.shape.chance(n * 77 + 9)
+        let x = -16.0 + n.to_f32() * 17.6 + luck * 5.0
+        let half = v(2.8 + luck * 2.0, 2.0, 2.2 + engine.shape.chance(n * 3) * 1.0)
+        if is_building_site(x, half.x) { continue }
+        let area = sky_post.level.area_at(x)
+        let is_low = n % 3 == 1
+        let high = path_height(x) - (if is_low { 4.6 } else { 2.2 }) + engine.shape.chance(n * 31) * 1.6
+        let z = -12.5 - engine.shape.chance(n * 13 + 1) * 6.0
+        let solid = math.Aabb.new(v(x - half.x, high - 4.0, z - half.z), v(x + half.x, high, z + half.z))
+        groups += 2
+        let pile = piece_of(piles, x)
+        piles[pile].lay(solid, area, n + 60, false, 0.0, paint, groups)?
+        groups += 2
+        let trees: u64 = if is_low { 1 } else { 2 }
+        for t in 0..trees {
+            let at = v(x + (t.to_f32() * 1.2 - 0.4) * half.x * 0.7, high - 0.05, z - 0.5 + t.to_f32() * 1.2)
+            groups += 1
+            piles[pile].plant_tree(plants, at, luck * 6.0 + t.to_f32(), 0.72 + engine.shape.chance(n * 5 + t) * 0.35, area, n + t, groups)
+        }
+        for t in 0..4u64 {
+            let at = v(x - half.x * 0.8 + t.to_f32() * half.x * 0.52, high - 0.04, z + half.z * 0.62)
+            piles[pile].add(plants.bushes[t % 3], card(at, 0.0, 0.8 + luck * 0.5, sky_post.terrain.palette(area).leaves, paint.leaves, engine.render.CARD, 0.02), true)
+        }
+        for t in 0..34u64 {
+            let at = v(x + (engine.shape.chance(n * 211 + t) * 2.0 - 1.0) * (half.x - 0.3), high, z + (engine.shape.chance(n * 223 + t * 3) * 2.0 - 1.0) * (half.z - 0.3))
+            piles[pile].add(plants.tuft, card(at, t.to_f32(), 1.2, sky_post.terrain.palette(area).turf, paint.blades, engine.render.BLADES, 1.0), false)
+        }
+        hang_ivy(mut piles, solid, plants, area, n + 200)
+    }
+
+    // Buildings.
+    groups += 1
+    piles[piece_of(piles, -3.0)].add(engine.Host.upload(sky_post.landmarks.hut())?, standing(v(-2.0, path_height(-2.0) + 0.4, -8.4), 0.12, 1.25, groups), true)
+    // The post office stands open at the back of both its courtyards.
+    let furniture: [(sky_post.models.Prop, f32, f32, f32, f32, f32); 17] = [
+        (.Arch, 101.0, 0.6, -7.6, 0.0, 1.45), (.Wall, 96.6, 0.6, -7.2, 0.25, 1.25), (.Wall, 105.8, 0.6, -7.6, -0.2, 1.3), (.SortingShelves, 109.6, 0.6, -7.0, -0.35, 1.2),
+        (.Arch, 133.6, 4.4, -7.4, 0.0, 1.5), (.SortingShelves, 128.6, 4.4, -6.8, 0.3, 1.25), (.Wall, 138.6, 4.4, -7.4, -0.15, 1.35), (.Counter, 138.0, 4.4, -5.9, -0.1, 1.1),
+        (.Wall, 116.8, 0.4, -7.6, 0.1, 1.4), (.Crate, 112.9, 0.4, -6.6, 0.4, 1.0), (.Crate, 113.9, 0.4, -7.0, 0.1, 1.2), (.Arch, 146.5, 2.6, -9.0, 0.12, 1.3),
+        (.Crate, 173.6, 2.0, -11.6, 0.3, 1.2), (.Crate, 196.0, 3.4, -8.6, 0.5, 1.1), (.Bush, 203.4, 3.4, -8.2, 0.0, 1.0), (.Bush, 181.2, 2.0, -11.4, 0.0, 1.2), (.Fence, 180.0, 2.0, -11.0, 0.2, 1.2),
+    ]
+    for piece in furniture {
+        groups += 4
+        let mesh = engine.Host.upload(sky_post.cast.mesh_of(sky_post.models.prop(piece.0), 0))?
+        piles[piece_of(piles, piece.1)].add(mesh, standing(v(piece.1, piece.2, piece.3), piece.4, piece.5, groups), true)
+    }
+    for base in [(-2.0f32, 0.4f32, -8.6f32, 3.4f32), (103.0, 0.6, -7.7, 8.8), (133.6, 4.4, -7.7, 7.4), (115.6, 0.4, -7.7, 3.6), (146.5, 2.6, -9.0, 4.0), (199.6, 3.4, -10.4, 4.8), (177.4, 2.0, -13.4, 5.2)] {
+        let area = sky_post.level.area_at(base.0)
+        let solid = math.Aabb.new(v(base.0 - base.3, base.1 - 4.0, base.2 - 2.9), v(base.0 + base.3, base.1, base.2 + 2.6))
+        groups += 2
+        let pile = piece_of(piles, base.0)
+        let seed = base.0.abs().to_u64()
+        piles[pile].lay(solid, area, seed, false, 0.0, paint, groups)?
+        groups = sow(mut piles, solid, plants, area, seed + 300, groups + 1, [], false)
+    }
+    for place in [(-4.6f32, 0.0f32, -3.3f32), (22.0, 0.6, -3.4), (82.6, 1.8, -3.3), (98.0, 1.8, -3.4), (160.0, 5.2, -3.4), (220.0, 8.4, -3.4), (279.0, 11.2, -3.4), (320.0, 11.4, -3.3), (324.6, 11.4, -3.3)] {
+        groups += 1
+        piles[piece_of(piles, place.0)].add(lamp, standing(v(place.0, place.1, place.2), 0.0, 1.0, groups).glowing(if place.0 > 215.0 { 0.35 } else { 0.05 }), true)
+    }
+    for place in [(2.6f32, 0.0f32), (90.6, 1.8), (166.8, 5.2), (221.6, 8.4), (281.0, 11.2)] {
+        groups += 1
+        piles[piece_of(piles, place.0)].add(sign, standing(v(place.0, place.1, -3.1), 0.0, 1.0, groups), true)
+    }
+    for x in [-4.4f32, -1.4, 1.4, 58.9, 88.0, 91.2, 159.8, 206.0, 209.0, 219.0, 277.0, 320.6] {
+        groups += 4
+        piles[piece_of(piles, x)].add(fence, standing(v(x, ground_height(x, blocks), -3.8), 0.0, 1.0, groups), true)
+    }
+    for place in [(12.6f32, 0.6f32, 3.2f32), (12.9, 0.6, 3.45), (56.2, -0.4, -3.2), (84.4, 1.8, 3.4), (239.6, 8.4, -3.3), (240.1, 8.4, -3.5), (249.4, 11.2, 3.3)] {
+        groups += 1
+        piles[piece_of(piles, place.0)].add(mushroom, standing(v(place.0, place.1, place.2), place.0, 1.1, groups), true)
+    }
+
+    // Far islands. They hang lower the further they are, because the horizon is lowered too.
+    let shapes: Vec<(u32, u32)> = []
+    for n in 0..4u64 {
+        let solid = math.Aabb.new(v(-5.0 - n.to_f32() * 1.6, -5.0, -4.0), v(5.0 + n.to_f32() * 1.6, 0.0, 4.0))
+        let land = sky_post.terrain.island(solid, n + 300, false)
+        shapes.push((engine.Host.upload(land.turf)?, engine.Host.upload(land.rock)?))
+    }
+    let ruin = engine.Host.upload(sky_post.landmarks.arch())?
+    let water = engine.Host.upload(sky_post.landmarks.cascade())?
+    for n in 0..34u64 {
+        let luck = engine.shape.chance(n * 19 + 4)
+        let x = -50.0 + n.to_f32() * 13.4 + luck * 8.0
+        let area = sky_post.level.area_at(x)
+        let colors = sky_post.terrain.palette(area)
+        let depth = 55.0 + engine.shape.chance(n * 7) * 110.0
+        let size = 0.40 + engine.shape.chance(n * 23) * 0.5 + depth * 0.003
+        let at = v(x, path_height(x) - 1.0 - depth * 0.15 + (engine.shape.chance(n * 41) - 0.4) * depth * 0.14, -depth)
+        let turn = math.Quat.from_rotation_y((luck - 0.5) * 0.9)
+        let scale = math.Vec3.new(size, size * (0.9 + luck * 0.5), size)
+        let shape = shapes[n % 4]
+        far.add(shape.0, engine.render.Instance.at(at, turn, scale, colors.turf, engine.render.NO_OUTLINE).made_of(engine.render.FAR, 0.0, 0.0).painted(paint.turf), false)
+        far.add(shape.1, engine.render.Instance.at(at, turn, scale, colors.rock, engine.render.NO_OUTLINE).made_of(engine.render.FAR, 0.0, 0.0).painted(paint.rock), false)
+        for t in 0..3u64 {
+            let off = turn.mul_vec3(v((t.to_f32() - 1.0) * 3.0 * size, 0.0, (engine.shape.chance(n * 3 + t) - 0.5) * 3.0 * size))
+            let place = at.add(off)
+            let is_ruin = t == 1 && n % 3 == 1
+            if is_ruin {
+                far.add(ruin, engine.render.Instance.at(place, turn, math.Vec3.splat(size), math.Vec3.ONE, engine.render.NO_OUTLINE).made_of(engine.render.FAR, 0.0, 0.0), false)
+            } else {
+                far.plant_tree(plants, place, luck * 5.0 + t.to_f32(), size * (0.45 + 0.3 * engine.shape.chance(n + t * 9)), area, n + t, engine.render.NO_OUTLINE)
+            }
+        }
+        let has_water = n % 5 == 0 || area == 3 && n % 2 == 0
+        if has_water {
+            let edge = at.add(turn.mul_vec3(v((luck - 0.5) * 5.0 * size, 0.02, 4.0 * size)))
+            far.add(water, engine.render.Instance.at(edge, turn, math.Vec3.new(1.9 * size, 26.0 * size, size), math.Vec3.ONE, engine.render.NO_OUTLINE).made_of(engine.render.WATER, 0.0, n.to_f32() * 3.0), false)
+        }
+    }
+    // Waterfalls near the path.
+    for fall in [(28.0f32, 0.55f32, 4.05f32, 2.2f32), (87.0, 1.75, 4.05, 2.0), (220.6, 8.35, 4.05, 3.0), (240.2, 8.35, 4.05, 2.6), (251.8, 11.15, 4.05, 3.2), (325.0, 11.35, 4.05, 2.4)] {
+        let pile = piece_of(piles, fall.0)
+        groups += 1
+        piles[pile].add(water, engine.render.Instance.at(v(fall.0, fall.1, fall.2 - 0.02), math.Quat.IDENTITY, v(fall.3, 22.0, 0.8), math.Vec3.ONE, groups).made_of(engine.render.WATER, 0.0, fall.0), false)
+    }
+    // A sea of clouds, and a few that stand above the horizon.
+    let puffs: Vec<u32> = []
+    for n in 0..4u64 { puffs.push(engine.Host.upload(sky_post.flora.cloud(n))?) }
+    for n in 0..520u64 {
+        let x = -110.0 + engine.shape.chance(n * 3 + 1) * 560.0
+        let near = engine.shape.chance(n * 5 + 2)
+        let depth = 4.0 + near * near * 210.0
+        let size = 6.0 + engine.shape.chance(n * 7 + 3) * 5.0 + depth * 0.085
+        let y = path_height(x) - 9.5 - engine.shape.chance(n * 11) * 4.0 - depth * 0.155
+        let is_mirrored = n % 2 == 0
+        far.add(puffs[(n * 7 % 11) % 4], puff(v(x, y, -depth), size, is_mirrored, paint), false)
+    }
+    for n in 0..34u64 {
+        let x = -110.0 + n.to_f32() * 17.0 + engine.shape.chance(n * 5) * 9.0
+        let depth = 120.0 + engine.shape.chance(n * 29) * 90.0
+        let size = 9.0 + engine.shape.chance(n * 9) * 15.0
+        let at = v(x, path_height(x) + 4.0 - depth * 0.155 + size * 0.42 + engine.shape.chance(n * 17) * 9.0, -depth)
+        far.add(puffs[if n % 3 == 0 { 1 } else { n % 4 }], puff(at, size, n % 2 == 1, paint), false)
+    }
+
+    let pieces: Vec<Piece> = []
+    for pile in piles { pieces.push(pile.keep(NEAR_REACH)?) }
+    pieces.push(far.keep(1000.0)?)
+    Scenery { pieces }
+}
+
+priv fn puff(at: math.Vec3, size: f32, is_mirrored: bool, paint: sky_post.picture.Paint) -> engine.render.Instance {
+    let across = if is_mirrored { -size } else { size }
+    engine.render.Instance.at(at, math.Quat.IDENTITY, v(across, size * 1.05, 1.0), math.Vec3.ONE, engine.render.NO_OUTLINE).made_of(engine.render.PUFF, 0.0, at.x).glowing(1.0).painted(paint.clouds)
+}
+
+priv fn piece_of(piles: Vec<Pile>, x: f32) -> u64 {
+    for p in 0..piles.len() { if x < piles[p].to { return p } }
+    piles.len() - 1
+}
+
+/// Where a building already stands, so no tree grows through it.
+priv fn is_building_site(x: f32, half: f32) -> bool {
+    for site in [-2.0f32, 103.0, 116.0, 133.6, 146.5, 177.4, 199.6] { if (x - site).abs() < half + 5.0 { return true } }
+    false
+}
+
+/// Ivy over the front edge and the left end, in patches.
+priv fn hang_ivy(mut piles: Vec<Pile>, solid: math.Aabb, plants: Plants, area: u64, seed: u64) {
+    let size = solid.extents()
+    let color = sky_post.terrain.palette(area).leaves
+    for n in 0..(size.x / 0.62).to_u64() {
+        let x = solid.min.x + 0.5 + n.to_f32() * 0.62
+        let luck = engine.shape.chance(seed * 733 + n)
+        let is_patch = engine.shape.hills(x * 0.36 + seed.to_f32() * 3.0, 9.0) > 0.52
+        if !is_patch || x > solid.max.x - 0.5 { continue }
+        let at = v(x, solid.max.y - 0.10 - luck * 0.2, solid.max.z + 0.20 + luck * 0.05)
+        let pile = piece_of(piles, x)
+        piles[pile].add(plants.ivy, card(at, (luck - 0.5) * 0.5, 0.95 + luck * 0.75, color, plants.paint.ivy, engine.render.CARD, 0.0), true)
+    }
+    for n in 0..(size.z / 0.8).to_u64() {
+        let luck = engine.shape.chance(seed * 617 + n)
+        if luck < 0.45 { continue }
+        for end in [-1.0f32, 1.0] {
+            let x = if end < 0.0 { solid.min.x - 0.2 } else { solid.max.x + 0.2 }
+            let at = v(x, solid.max.y - 0.12, solid.min.z + 0.6 + n.to_f32() * 0.8)
+            let pile = piece_of(piles, x)
+            piles[pile].add(plants.ivy, card(at, end * 1.45, 0.9 + luck * 0.6, color, plants.paint.ivy, engine.render.CARD, 0.0), true)
+        }
+    }
+}
+
+/// Grass, flowers and small plants over one island. Tall things stay at the back and the edges, and
+/// the trodden way stays clear.
+priv fn sow(mut piles: Vec<Pile>, solid: math.Aabb, plants: Plants, area: u64, seed: u64, group: u64, blocks: [sky_post.level.Block], has_way: bool) -> u64 {
+    let groups = group
+    let size = solid.extents()
+    let colors = sky_post.terrain.palette(area)
+    let count = (size.x * size.z * 7.0).to_u64()
+    for n in 0..count {
+        let x = solid.min.x + 0.15 + engine.shape.chance(seed * 7919 + n * 2) * (size.x - 0.30)
+        let z = solid.min.z + 0.15 + engine.shape.chance(seed * 6007 + n * 3) * (size.z - 0.30)
+        if is_built_over(x, z, solid.max.y, blocks) { continue }
+        let off = (z - sky_post.terrain.way(x)).abs()
+        if has_way && off < 1.35 { continue }
+        let thick = engine.shape.hills(x * 0.45 + 50.0, z * 0.6 + 50.0)
+        let luck = engine.shape.chance(n * 11 + seed)
+        let is_edge = z < solid.min.z + 1.0 || z > solid.max.z - 0.7
+        // Bare patches, so the painted ground shows.
+        if thick < 0.55 && luck > 0.22 && !is_edge { continue }
+        if is_edge && luck > 0.75 { continue }
+        let is_tall = is_edge && luck > 0.3
+        let at = v(x, solid.max.y - 0.03, z)
+        let pile = piece_of(piles, x)
+        let grass = card(at, luck * 6.28, 0.75 + luck * 0.5, colors.turf, plants.paint.blades, engine.render.BLADES, 1.0)
+        piles[pile].add(if is_tall { plants.tall_tuft } else { plants.tuft }, grass, false)
+    }
+    // Flowers grow in drifts of one kind.
+    let drifts = (size.x * 0.75).to_u64() + 1
+    for d in 0..drifts {
+        let luck = engine.shape.chance(seed * 211 + d * 7)
+        let is_front = engine.shape.chance(seed * 97 + d) > 0.45
+        let middle_x = solid.min.x + 0.8 + (d.to_f32() + luck * 0.5) / drifts.to_f32() * (size.x - 1.2)
+        let middle_z = if is_front { solid.max.z - 0.75 - luck * 0.7 } else { solid.min.z + 0.9 + luck * 0.8 }
+        let kinds: [u64; 6] = match area {
+            0 => [0, 1, 2, 0, 1, 0]
+            1 => [0, 3, 1, 3, 0, 2]
+            2 => [1, 2, 1, 0, 2, 1]
+            3 => [0, 1, 0, 3, 2, 0]
+            _ => [2, 0, 1, 0, 2, 0]
+        }
+        let kind = kinds[(d + seed) % 6]
+        let many: u64 = if kind == 2 { 4 } else { 8 }
+        for n in 0..many {
+            let a = n.to_f32() * 2.4 + luck * 6.0
+            let r = 0.18 + 0.24 * n.to_f32().sqrt()
+            let x = middle_x + a.cos() * r
+            let z = middle_z + a.sin() * r * 0.75
+            let is_off = x < solid.min.x + 0.2 || x > solid.max.x - 0.2 || z < solid.min.z + 0.2 || z > solid.max.z - 0.1
+            if is_off || is_built_over(x, z, solid.max.y, blocks) || (has_way && (z - sky_post.terrain.way(x)).abs() < 1.3) { continue }
+            let tall = (if kind == 2 { 1.25 } else if kind == 3 { 1.5 } else { 0.92 }) * (0.8 + engine.shape.chance(n * 3 + d) * 0.4)
+            let at = v(x, solid.max.y - 0.02, z)
+            let pile = piece_of(piles, x)
+            piles[pile].add(plants.flower, card(at, (luck - 0.5) * 0.8, tall, math.Vec3.ONE, plants.paint.flowers[kind], engine.render.BLADES, 0.7), true)
+        }
+    }
+    let spots = (size.x / 2.2).to_u64()
+    for n in 0..spots {
+        let luck = engine.shape.chance(seed * 401 + n)
+        let x = solid.min.x + 0.8 + (n.to_f32() + luck * 0.6) * 2.2
+        let is_front = luck > 0.66
+        let z = if is_front { solid.max.z - 0.45 } else { solid.min.z + 0.5 }
+        if x > solid.max.x - 0.6 || is_built_over(x, z, solid.max.y, blocks) { continue }
+        let at = v(x, solid.max.y - 0.04, z)
+        let pile = piece_of(piles, x)
+        if n % 2 == 1 {
+            groups += 1
+            piles[pile].add(plants.boulders[n % 3], standing(at, luck * 6.0, if is_front { 0.36 } else { 0.70 + luck * 0.6 }, groups), true)
+        } else if !is_front {
+            piles[pile].add(plants.bushes[n % 3], card(at, luck * 1.0, 0.75 + luck * 0.6, colors.leaves, plants.paint.leaves, engine.render.CARD, 0.02), true)
+        }
+    }
+    hang_ivy(mut piles, solid, plants, area, seed)
+    groups
+}
+
+/// The top of the ground in the middle of the path at `x`.
+priv fn ground_height(x: f32, blocks: [sky_post.level.Block]) -> f32 {
+    for block in blocks { if x > block.solid.min.x && x < block.solid.max.x && block.solid.max.z > 3.0 { return block.solid.max.y } }
+    0.0
+}
+
+/// Whether another block stands on this spot.
+priv fn is_built_over(x: f32, z: f32, y: f32, blocks: [sky_post.level.Block]) -> bool {
+    for block in blocks {
+        let solid = block.solid
+        let is_under = x > solid.min.x - 0.1 && x < solid.max.x + 0.1 && z > solid.min.z - 0.1 && z < solid.max.z + 0.1
+        if is_under && solid.max.y > y + 0.1 && solid.min.y < y + 0.6 { return true }
+    }
+    for solid in [sky_post.level.GATE.rest, sky_post.level.STEP.rest] {
+        let is_under = x > solid.min.x - 0.1 && x < solid.max.x + 0.1 && z > solid.min.z - 0.1 && z < solid.max.z + 0.1
+        if is_under && (y - 0.6).abs() < 0.1 { return true }
+    }
+    for plate in sky_post.level.PLATES {
+        if (y - plate.y).abs() < 0.1 && math.Vec2.new(x - plate.x, z - plate.z).length() < 1.1 { return true }
+    }
+    false
+}

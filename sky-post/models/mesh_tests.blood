@@ -1,0 +1,89 @@
+namespace sky_post.models
+
+priv fn valid_mesh(model: Model, limit: u64) {
+    let count: u64 = 0
+    for surface in model.surfaces { count += surface.vertices.len() }
+    assert count > 0 && count < limit
+    for surface in model.surfaces {
+        assert surface.vertices.len() >= 4
+        assert surface.indices.len() % 3 == 0
+        for vertex in surface.vertices {
+            assert vertex.position.is_finite()
+            assert vertex.normal.is_finite()
+            assert vertex.uv.is_finite()
+            assert (vertex.normal.length_sq() - 1.0).abs() < 0.0001
+        }
+        assert_winding(surface)
+        for i in 0..surface.indices.len() / 3 {
+            let a = surface.vertices[surface.indices[i * 3].to_u64()]
+            let b = surface.vertices[surface.indices[i * 3 + 1].to_u64()]
+            let c = surface.vertices[surface.indices[i * 3 + 2].to_u64()]
+            let face = b.position.sub(a.position).cross(c.position.sub(a.position))
+            assert face.length_sq() > 0.00000000000000000001
+            let direction = a.normal.add(b.normal).add(c.normal)
+            assert face.dot(direction) > 0.0
+        }
+    }
+}
+
+/// Each contiguous connected component from a sweep, board, or lathe is
+/// independent. A closed component must enclose positive signed volume.
+/// Edge balance distinguishes intentionally open cloth and painted patches.
+priv fn assert_winding(surface: Surface) {
+    let count = surface.vertices.len()
+    let edges = Vec.filled<i64>(count, 0)
+    let first: u64 = 0
+    let high: u64 = 0
+    let volume: f32 = 0.0
+    for i in 0..surface.indices.len() / 3 {
+        let a = surface.indices[3 * i].to_u64()
+        let b = surface.indices[3 * i + 1].to_u64()
+        let c = surface.indices[3 * i + 2].to_u64()
+        let lo = std.num.min(a, std.num.min(b, c))
+        let hi = std.num.max(a, std.num.max(b, c))
+        let next = i > 0 && lo > high
+        if next {
+            assert_volume(edges, first, high, volume)
+            first = lo
+            volume = 0.0
+        }
+        high = std.num.max(high, hi)
+        edges[a] += b.to_i64() - c.to_i64()
+        edges[b] += c.to_i64() - a.to_i64()
+        edges[c] += a.to_i64() - b.to_i64()
+        let origin = surface.vertices[first].position
+        let p = surface.vertices[a].position.sub(origin)
+        let q = surface.vertices[b].position.sub(origin)
+        let r = surface.vertices[c].position.sub(origin)
+        volume += p.dot(q.cross(r))
+    }
+    assert_volume(edges, first, high, volume)
+}
+
+priv fn assert_volume(edges: [i64], first: u64, high: u64, volume: f32) {
+    for index in first..=high {
+        let border = edges[index] != 0
+        if border { return }
+    }
+    assert volume > 0.0
+}
+
+test "both carriers fit their budgets with all joints and the optional letter" {
+    for who in [Carrier.Pia, Carrier.Olmo] {
+        let model = carrier(who)
+        valid_mesh(model, 15000)
+    }
+}
+
+test "lathe poles, bevels and swept sections have unit normals and outward winding" {
+    let model = Model {}
+    let frame = Local {}
+    board(mut model, frame, 1, math.Vec3.ZERO, v(1.0, 0.3, 0.2), 0.04)
+    trim(mut model, frame, 2, 0.5, 0.4, 0.25, 16)
+    drop(mut model, frame, 3, math.Vec3.ZERO, math.Vec3.ONE, 12)
+    tube(mut model, frame, 4, [math.Vec3.NEG_Y, math.Vec3.ZERO, math.Vec3.Y], 0.08, 12)
+    valid_mesh(model, 500)
+    for surface in model.surfaces {
+        for vertex in surface.vertices { assert vertex.position.dot(vertex.normal) > 0.0 }
+    }
+}

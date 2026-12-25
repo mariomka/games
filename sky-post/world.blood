@@ -7,12 +7,24 @@ const LIFT_SECONDS: f32 = 0.7
 /// Falling this far below a partner who stands but does not brace counts as a fall. So does hanging
 /// from one who can no longer hold on, so a missed jump does not drag them down as well.
 const LOST_DEPTH: f32 = 6.0
+/// A slab that someone stands on shakes this long before it drops, and stays away for a while.
+pub const CRUMBLE_SECONDS: f32 = 0.9
+const GONE_SECONDS: f32 = 3.2
+/// Far enough down that nothing can touch a dropped slab.
+const GONE_DEPTH: f32 = 400.0
+/// A gust lulls, warns, then blows.
+const GUST_PERIOD: f32 = 5.5
+const GUST_WARNS: f32 = 2.6
+const GUST_BLOWS: f32 = 3.6
+const GUST_RAMP: f32 = 0.25
+/// A wall this close upwind keeps the wind off.
+const SHELTER_REACH: f32 = 2.6
 /// How long the ending stays before a jump starts again.
 const ENDING_SECONDS: f32 = 1.5
 
 pub struct World {
     pub crew: sky_post.crew.Crew
-    /// What the carriers can touch now. The gate and the step come last.
+    /// What the carriers can touch now: the blocks, the crumbling slabs, the barges, the gate, the step.
     pub solids: Vec<math.Aabb>
     /// How far each lift has sunk, from 0 to 1.
     pub gate_open: f32
@@ -20,20 +32,32 @@ pub struct World {
     pub gate_unlocked: bool
     pub pressed: [bool; 3]
     pub checkpoint: u64
-    /// Who carries the letter.
-    pub letter: Option<u64>
+    /// How long ago someone stepped on each crumbling slab, or 0.
+    pub crumbled: Vec<f32>
+    /// Which letters and stamps have been found.
+    pub letters: [bool; 5]
+    pub stamps: [bool; 10]
+    /// The letter found last.
+    pub reading: Option<u64>
     pub delivered: bool
     pub seconds: f32
-    /// When the letter was picked up or delivered, whichever came last.
+    /// When a letter was picked up or delivered, whichever came last.
     pub letter_seconds: f32
     pub falls: u64
     /// What happened since the last `take_moments`.
     moments: Vec<sky_post.crew.Moment>
     jump_was_held: bool
+    /// Where the slabs and the barges start in `solids`.
+    pub first_slab: u64
+    pub first_barge: u64
 }
 
 pub fn World.new() -> World {
     let solids: Vec<math.Aabb> = [block.solid for block in sky_post.level.blocks()]
+    let first_slab = solids.len()
+    for slab in sky_post.level.crumbling() { solids.push(slab) }
+    let first_barge = solids.len()
+    for barge in sky_post.level.barges() { solids.push(barge.at(0.0)) }
     solids.push(sky_post.level.GATE.at(0.0))
     solids.push(sky_post.level.STEP.at(1.0))
     World {
@@ -44,13 +68,18 @@ pub fn World.new() -> World {
         gate_unlocked: false,
         pressed: [false, false, false],
         checkpoint: 0,
-        letter: .None,
+        crumbled: Vec.filled<f32>(first_barge - first_slab, 0.0),
+        letters: [false, false, false, false, false],
+        stamps: [false, false, false, false, false, false, false, false, false, false],
+        reading: .None,
         delivered: false,
         seconds: 0.0,
         letter_seconds: 0.0,
         falls: 0,
         moments: [],
         jump_was_held: false,
+        first_slab,
+        first_barge,
     }
 }
 
@@ -63,11 +92,115 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     world.seconds += DT
 
     let mine: [engine.input.Intent; 2] = if world.delivered { [engine.input.Intent {}, engine.input.Intent {}] } else { intents }
+    world.sail()
+    world.blow()
+    world.crumble()
     world.crew.step(mine, world.solids, DT, mut world.moments)
     world.rescue()
     world.reach_checkpoint()
     world.move_lifts()
-    world.carry_letter()
+    world.gather()
+}
+
+/// Moves the barges, and with them whoever stands on one.
+priv fn World.sail(mut world: World) {
+    let barges = sky_post.level.barges()
+    let carried: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+    for n in 0..barges.len() {
+        let index = world.first_barge + n
+        let old = world.solids[index]
+        let new = barges[n].at(world.seconds)
+        world.solids[index] = new
+        for i in 0..2u64 {
+            if world.rides(i, old) { carried[i] = new.min.sub(old.min) }
+        }
+    }
+    for i in 0..2u64 {
+        let is_on_partner = carried[i] == math.Vec3.ZERO && world.stands_on_partner(i)
+        let by = if is_on_partner { carried[1 - i] } else { carried[i] }
+        world.crew.bodies[i].center = world.crew.bodies[i].center.add(by)
+    }
+}
+
+priv fn World.rides(world: World, i: u64, solid: math.Aabb) -> bool {
+    let body = world.crew.bodies[i]
+    let feet = body.center.y - sky_post.crew.TUNING.half_height()
+    let reach = sky_post.crew.TUNING.radius * 0.9
+    body.grounded && (feet - solid.max.y).abs() < 0.12
+        && body.center.x > solid.min.x - reach && body.center.x < solid.max.x + reach
+        && body.center.z > solid.min.z - reach && body.center.z < solid.max.z + reach
+}
+
+priv fn World.stands_on_partner(world: World, i: u64) -> bool {
+    let gap = world.crew.bodies[i].center.sub(world.crew.bodies[1 - i].center)
+    world.crew.bodies[i].grounded && gap.y > 1.2 && gap.y < 2.0 && math.Vec2.new(gap.x, gap.z).length() < 0.8
+}
+
+/// How hard a gust blows now, 0 to 1.
+pub fn World.gust_strength(world: World) -> f32 {
+    let at = world.gust_clock()
+    if at < GUST_BLOWS { return 0.0 }
+    ((at - GUST_BLOWS) / GUST_RAMP).min((GUST_PERIOD - at) / GUST_RAMP).clamp(0.0, 1.0)
+}
+
+/// Rises from 0 to 1 while leaves start to fly, before the gust itself, and stays at 1 through it.
+pub fn World.gust_warning(world: World) -> f32 {
+    ((world.gust_clock() - GUST_WARNS) / (GUST_BLOWS - GUST_WARNS)).clamp(0.0, 1.0)
+}
+
+priv fn World.gust_clock(world: World) -> f32 { (world.seconds / GUST_PERIOD).fract() * GUST_PERIOD }
+
+/// The gust a place lies in.
+pub fn gust_at(x: f32) -> Option<sky_post.level.Gust> {
+    for gust in sky_post.level.GUSTS { if x > gust.from && x < gust.to { return .Some(gust) } }
+    .None
+}
+
+/// Carries off everyone who neither braces nor hides.
+priv fn World.blow(mut world: World) {
+    let strength = world.gust_strength()
+    if strength == 0.0 { return }
+    for i in 0..2u64 {
+        let center = world.crew.bodies[i].center
+        let .Some(gust) = gust_at(center.x) else { continue }
+        if world.crew.carriers[i].bracing || world.is_sheltered(center, gust.push) { continue }
+        world.crew.bodies[i].center = center.add(gust.push.scale(strength * DT))
+    }
+}
+
+pub fn World.is_sheltered(world: World, center: math.Vec3, push: math.Vec3) -> bool {
+    let upwind = center.sub(push.normalize_or_zero().scale(SHELTER_REACH))
+    for solid in world.solids {
+        if engine.physics.crosses(center, upwind, solid) { return true }
+    }
+    false
+}
+
+priv fn World.crumble(mut world: World) {
+    let slabs = sky_post.level.crumbling()
+    for n in 0..slabs.len() {
+        let index = world.first_slab + n
+        let is_stepped_on = world.rides(0, slabs[n]) || world.rides(1, slabs[n])
+        let age = world.crumbled[n]
+        if age == 0.0 && is_stepped_on { world.moments.push(.Crumbled) }
+        if age > 0.0 || is_stepped_on { age += DT }
+        let is_away = age > CRUMBLE_SECONDS
+        // It waits for anyone who hangs in its place.
+        if age > CRUMBLE_SECONDS + GONE_SECONDS && world.is_clear(slabs[n]) {
+            age = 0.0
+            is_away = false
+        }
+        world.crumbled[n] = age
+        world.solids[index] = if is_away { sky_post.level.moved(slabs[n], math.Vec3.new(0.0, -GONE_DEPTH, 0.0)) } else { slabs[n] }
+    }
+}
+
+priv fn World.is_clear(world: World, solid: math.Aabb) -> bool {
+    for body in world.crew.bodies {
+        let near = body.center.sub(body.center.clamp(solid.min, solid.max)).length()
+        if near < 1.3 { return false }
+    }
+    true
 }
 
 pub fn World.can_restart(world: World) -> bool {
@@ -81,7 +214,7 @@ pub fn World.take_moments(mut world: World) -> Vec<sky_post.crew.Moment> {
 /// Carriers who fell come back beside their partner, or both at the last checkpoint.
 priv fn World.rescue(mut world: World) {
     for i in 0..2u64 {
-        let has_fallen = world.crew.bodies[i].center.y < sky_post.level.FALL_LIMIT
+        let has_fallen = world.crew.bodies[i].center.y < world.fall_limit()
         if !has_fallen && !world.is_lost(i) { continue }
         world.falls += 1
         world.moments.push(.Respawned(i))
@@ -92,6 +225,10 @@ priv fn World.rescue(mut world: World) {
             for p in 0..2u64 { world.crew.place(p, places[p]) }
         }
     }
+}
+
+priv fn World.fall_limit(world: World) -> f32 {
+    sky_post.level.checkpoints()[world.checkpoint].places[0].y - sky_post.level.FALL_DEPTH
 }
 
 priv fn World.is_lost(world: World, i: u64) -> bool {
@@ -110,7 +247,7 @@ priv fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
     let feet = partner.center.y - sky_post.crew.TUNING.half_height()
     for offset in [math.Vec3.new(-1.2, 0.0, 0.0), math.Vec3.new(1.2, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.2), math.Vec3.new(0.0, 0.0, -1.2)] {
         let place = partner.center.add(offset).add(math.Vec3.new(0.0, 0.05, 0.0))
-        let ground = engine.physics.ground_below(place, world.solids, sky_post.crew.TUNING) ?? sky_post.level.FALL_LIMIT
+        let ground = engine.physics.ground_below(place, world.solids, sky_post.crew.TUNING) ?? std.f32.NEG_INFINITY
         let is_level = (ground - feet).abs() < 0.1
         if is_level && sky_post.crew.is_free(place, world.solids) { return .Some(place) }
     }
@@ -155,23 +292,43 @@ priv fn World.stands_on(world: World, plate: math.Vec3) -> bool {
     false
 }
 
-priv fn World.carry_letter(mut world: World) {
-    if world.letter.is_none() {
-        if world.both_near(sky_post.level.LETTER, sky_post.level.LETTER_REACH) {
-            let a = world.crew.bodies[0].center.distance(sky_post.level.LETTER)
-            let b = world.crew.bodies[1].center.distance(sky_post.level.LETTER)
-            world.letter = .Some(if a <= b { 0 } else { 1 })
+/// Letters, stamps and the mailbox.
+priv fn World.gather(mut world: World) {
+    for i in 0..2u64 {
+        let center = world.crew.bodies[i].center
+        for n in 0..world.letters.len() {
+            let is_found = !world.letters[n] && center.distance(sky_post.level.LETTERS[n]) < sky_post.level.LETTER_REACH
+            if !is_found { continue }
+            world.letters[n] = true
+            world.reading = .Some(n)
             world.letter_seconds = world.seconds
             world.moments.push(.PickedUp)
         }
-        return
+        for n in 0..world.stamps.len() {
+            let is_found = !world.stamps[n] && center.distance(sky_post.level.STAMPS[n]) < sky_post.level.STAMP_REACH
+            if !is_found { continue }
+            world.stamps[n] = true
+            world.moments.push(.Stamped)
+        }
     }
-    if world.delivered { return }
+    if world.delivered || world.letters_found() == 0 { return }
     if world.both_near(sky_post.level.MAILBOX, sky_post.level.MAILBOX_REACH) {
         world.delivered = true
         world.letter_seconds = world.seconds
         world.moments.push(.Delivered)
     }
+}
+
+pub fn World.letters_found(world: World) -> u64 {
+    let count: u64 = 0
+    for is_found in world.letters { if is_found { count += 1 } }
+    count
+}
+
+pub fn World.stamps_found(world: World) -> u64 {
+    let count: u64 = 0
+    for is_found in world.stamps { if is_found { count += 1 } }
+    count
 }
 
 priv fn World.both_near(world: World, place: math.Vec3, reach: f32) -> bool {
