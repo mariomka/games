@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Draws the map of the journey of the second season, its postmarks and the pictures that hold the
-place of a painting. Needs rsvg-convert.
+"""Draws the map of the journey of the second season, its postmarks and the wrapped cards of its
+scenes that have no painting. Needs rsvg-convert.
 
     tools/draw_season_two.py [NAME...]     all of them, or only those, such as mark-sea
 """
@@ -146,29 +146,13 @@ def bow(x, y):
 
 
 def wrapped(picture, sky):
-    """Kraft paper and twine around a big stamp. It holds the place of a painting."""
+    """Kraft paper and twine around a big stamp."""
     grain, sheet = paper(1536, 1024, "#dba766", 11)
     folds = path("M0 210 L150 330 L150 700 L0 830 M1536 210 L1386 330 L1386 700 L1536 830", stroke="#b98348", width=5)
     teeth = "".join(disc(x, y, 15, fill="#dba766", stroke="none", width=0) for x in range(368, 1169, 40) for y in (192, 832)) + "".join(disc(x, y, 15, fill="#dba766", stroke="none", width=0) for y in range(192, 833, 40) for x in (368, 1168))
     stamp = f'<rect x="374" y="200" width="800" height="640" fill="#8a5a2e" opacity="0.35"/>' + f'<rect x="368" y="192" width="800" height="640" fill="#fff8e8"/>' + teeth + box(420, 244, 696, 536, sky, 6)
     strings = twine("M0 100 H1536") + twine("M232 0 V1024") + bow(232, 100)
     return svg(1536, 1024, sheet + f'<g filter="url(#rough)">{folds}{stamp}{picture}{strings}</g>', grain + ROUGH.format(6))
-
-
-def heap():
-    """The mountain of parcels before the post office."""
-    colors = ("#e3b071", "#d39a5a", "#efc98f", "#c98a4e")
-    out = ""
-    for row in range(5):
-        count = 6 - row
-        for n in range(count):
-            wide, tall = 100, 76
-            x, y = 768 + (n - (count - 1) / 2) * (wide + 3) - wide / 2, 726 - (row + 1) * tall
-            tie = "#d9614a" if (n * 3 + row) % 4 == 0 else "#8c5a2c"
-            out += box(x, y, wide, tall, colors[(n * 7 + row * 3) % 4]) + path(f"M{x + wide * 0.4} {y + 3} V{y + tall - 3} M{x + 3} {y + tall * 0.45} H{x + wide - 3}", stroke=tie, width=4) + box(x + wide * 0.58, y + tall * 0.58, 26, 16, "#fff8e8", 1, width=2)
-    sun = disc(768, 520, 236, fill="#ffd98f", stroke="none", width=0)
-    ground = path("M423 720 Q600 696 768 706 Q960 694 1113 720 V777 H423 Z", "#7fb457")
-    return sun + ground + out
 
 
 def four_cups():
@@ -183,11 +167,10 @@ def four_cups():
 
 
 CARDS = {
-    "parcels": lambda: wrapped(heap(), "#f7b98a"),
     "forest": lambda: wrapped(at(768, 536, forest(), 2.0), "#cfe8b6"),
     "sea": lambda: wrapped(at(768, 500, sea(), 2.0), "#bfe3ea"),
     "moon": lambda: wrapped(at(768, 512, moon(), 1.9), "#8f80cf"),
-    "gift": lambda: wrapped(four_cups(), "#e8b277"),
+    "four-cups": lambda: wrapped(four_cups(), "#e8b277"),
 }
 
 
