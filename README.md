@@ -4,7 +4,7 @@ Small games written in [Blood](https://github.com/anomalyco/blood), one per fold
 
 ```sh
 just setup   # install the pinned Blood compiler, once
-just run     # play the sandbox
+just play    # play the game
 ```
 
 You need [just](https://just.systems) and the Xcode Command Line Tools (Clang).
@@ -12,6 +12,19 @@ You need [just](https://just.systems) and the Xcode Command Line Tools (Clang).
 | Folder | What it is |
 |---|---|
 | `engine/` | Shared 3D engine: window, Metal, input, physics, camera |
+| `sky-post/` | First game, for two: rookie postal carriers tied by an elastic rope |
 | `sandbox/` | Throwaway app that exercises the engine. Not a game |
 
-Sandbox controls: red uses WASD and Space, blue uses the arrow keys and Return. Game controllers join in the order they connect. Esc quits.
+## Playing sky-post
+
+| | Pía (coral) | Olmo (teal) | Controller |
+|---|---|---|---|
+| Move | WASD | Arrows | Left stick |
+| Jump | Space | Return | A |
+| Brace (hold) | Left Shift | Right Shift | B, X, Y or a shoulder |
+
+- Brace to become an anchor. Hold jump while bracing to pull the rope in.
+- Hanging from a braced partner, press and hold jump to climb. Hold a direction to swing further.
+- Letting go while your partner swings upwards flings them.
+
+F toggles full screen, Esc quits. Controllers join in the order they connect: the first is Pía.

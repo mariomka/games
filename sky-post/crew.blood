@@ -9,7 +9,11 @@ const BUFFER_SECONDS: f32 = 0.14
 /// Someone standing still on a taut rope slides sooner than someone who runs against it.
 const IDLE_GRIP: f32 = 18.0
 /// Enough to build up a swing, not enough to fly.
-const HANGING_STEER: f32 = 9.0
+const HANGING_STEER: f32 = 12.0
+/// Pushing along a swing builds it up to this speed.
+const PUMPED_SPEED: f32 = 10.0
+/// Upward speed a rising carrier gains when their partner lets go.
+const FLING_SPEED: f32 = 4.0
 const REEL_SPEED: f32 = 3.0
 const SLACK_REEL_SPEED: f32 = 14.0
 const REGROW_SPEED: f32 = 8.0
@@ -112,9 +116,18 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
 /// Bracing needs ground underfoot, and holds the carrier still whatever the rope does.
 priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, mut moments: Vec<Moment>) {
     let is_bracing = intent.brace_held && crew.bodies[i].grounded
+    let lets_go = crew.carriers[i].bracing && !is_bracing
+    if lets_go && crew.carriers[1 - i].hanging { crew.fling(1 - i) }
     if is_bracing && !crew.carriers[i].bracing { moments.push(.Braced(i)) }
     crew.carriers[i].bracing = is_bracing
     crew.bodies[i].pinned = is_bracing
+}
+
+/// The whole rope runs free at once, so it cannot hold back someone who was just let go.
+priv fn Crew.fling(mut crew: Crew, i: u64) {
+    crew.rope.length = sky_post.rope.FULL_LENGTH
+    let velocity = crew.bodies[i].velocity
+    if velocity.y > 0.0 { crew.bodies[i].velocity = velocity.add(math.Vec3.Y.scale(FLING_SPEED)) }
 }
 
 priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, solids: [math.Aabb], dt: f32) {
@@ -176,15 +189,17 @@ priv fn Crew.reel(mut crew: Crew, intents: [engine.input.Intent; 2], dt: f32) {
 }
 
 /// The rope has just caught a carrier in the air. Bends all their speed along the arc: losing the
-/// part that points down the rope would stop most leaps dead under the anchor.
+/// part that points down the rope would stop most leaps dead under the anchor. The arc follows where
+/// the carrier was heading, so an anchor who stands to one side does not whip them sideways.
 priv fn Crew.swing_out(mut crew: Crew, i: u64) {
     if !crew.carriers[i].hanging { return }
     let velocity = crew.bodies[i].velocity
     let outward = crew.bodies[i].center.sub(crew.bodies[1 - i].center).normalize_or_zero()
     let away = velocity.dot(outward)
-    let along = velocity.sub(outward.scale(away))
-    let is_swinging = away > 0.0 && along.length() > SWING_SPEED
-    if is_swinging { crew.bodies[i].velocity = along.scale(velocity.length() / along.length()) }
+    let heading = math.Vec3.new(velocity.x, 0.0, velocity.z)
+    let along = heading.sub(outward.scale(heading.dot(outward))).normalize_or_zero()
+    let is_swinging = away > 0.0 && heading.length() > SWING_SPEED
+    if is_swinging { crew.bodies[i].velocity = along.scale(velocity.length()) }
 }
 
 priv fn Crew.is_catching(crew: Crew, i: u64) -> bool {
@@ -214,6 +229,7 @@ priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut:
     if is_dangling {
         tuning.air_accel = if is_idle { 0.0 } else { HANGING_STEER }
         tuning.air_brake = 0.0
+        tuning.run_speed = PUMPED_SPEED
     }
     let moved = body.steered(engine.physics.Command { run, jump: jumps }, tuning, dt)
     if carrier.bracing {

@@ -10,10 +10,13 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | `just lint` | Blood lint, plus clang-format on the shim |
 | `just fmt` | Whitespace only for `.blood`: Blood has no formatter yet |
 | `just test engine/physics_tests.blood` | One test file. No argument runs all |
-| `just build` | Release build in `build/sandbox` |
-| `just run --demo` | Scripted play: red through GameController, blue through key events |
-| `just run --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
-| `just run --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |
+| `just build` | Release builds in `build/` |
+| `just play` | The game, `sky-post`. `--demo` lets the bot play, `--mute` silences it |
+| `just play --shots DIR` | Bot run that saves six PNGs to `DIR` and quits. `DIR` must exist |
+| `just play --frames 1800 --demo` | Prints frame times and where the slowest frame went |
+| `just sandbox --demo` | Engine test: scripted play: red through GameController, blue through key events |
+| `just sandbox --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
+| `just sandbox --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |
 | `just types` | Regenerates `engine/mac/types.h` |
 
 ## Rules
@@ -23,7 +26,9 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 - C and Metal struct layouts come from the Blood structs. After changing one that crosses over, run `just types`; a test fails if you forget.
 - `physics`, `camera`, `input`, `clock`, `mesh` and a game's world are pure, so test them without a window.
 - Physics runs at a fixed 120 Hz. Never pass it the frame time.
-- Check visual changes with `just run --shots DIR` and look at the images.
+- Check visual changes with `just play --shots DIR` and look at the images.
+
+- In `sky-post`, the bot proves the island can be finished and `swing_tests` that clumsy players can swing. After changing the rope, the carriers or the level, run both.
 
 ## Blood
 
