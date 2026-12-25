@@ -1,0 +1,93 @@
+/// The elastic rope between the two carriers. It only ever pulls, and only when it is taut.
+///
+/// The pull is solved for the end of the step rather than its start. That keeps it stable however
+/// stiff it is, and means it can lose energy but never create it.
+namespace sky_post.rope
+
+/// Length between the carriers' waists before the rope starts to pull.
+pub const FULL_LENGTH: f32 = 7.0
+pub const SHORTEST: f32 = 1.3
+/// How far past its length the rope can ever stretch.
+pub const MAX_STRETCH: f32 = 1.4
+/// Pull per metre of stretch, for a carrier of mass 1. Hanging still stretches it about 0.4 m.
+const STIFFNESS: f32 = 60.0
+/// How much stiffer it is at full stretch, so it firms up instead of hitting a wall.
+const FIRMING: f32 = 3.0
+const DAMPING: f32 = 6.0
+
+@derive(Copy, Eq)
+pub struct Rope {
+    pub length: f32 = FULL_LENGTH
+}
+
+/// How tense the rope is, from 0 when slack to 1 at full stretch.
+pub fn Rope.tension(rope: Rope, a: math.Vec3, b: math.Vec3) -> f32 {
+    ((a.distance(b) - rope.length) / MAX_STRETCH).clamp(0.0, 1.0)
+}
+
+/// Changes the velocities of both ends for one step. A pinned end does not move.
+pub fn Rope.pull(rope: Rope, mut bodies: [engine.physics.Body; 2], dt: f32) {
+    let span = bodies[1].center.sub(bodies[0].center)
+    let distance = span.length()
+    let stretch = distance - rope.length
+    let mobility = weight(bodies[0]) + weight(bodies[1])
+    if stretch <= 0.0 || mobility == 0.0 { return }
+    let direction = span.scale(1.0 / distance)
+    let parting = bodies[1].velocity.sub(bodies[0].velocity).dot(direction)
+    let firmness = stretch / MAX_STRETCH
+    let stiffness = STIFFNESS * (1.0 + FIRMING * firmness * firmness)
+    let response = stiffness * dt + DAMPING
+    let force = (stiffness * stretch + response * parting) / (1.0 + mobility * dt * response)
+    if force <= 0.0 { return }
+    shove(mut bodies, direction.scale(force * dt))
+}
+
+/// Brings the ends back within the longest stretch, after they have moved.
+pub fn Rope.limit(rope: Rope, mut bodies: [engine.physics.Body; 2]) {
+    let span = bodies[1].center.sub(bodies[0].center)
+    let distance = span.length()
+    let excess = distance - rope.length - MAX_STRETCH
+    let mobility = weight(bodies[0]) + weight(bodies[1])
+    if excess <= 0.0 || mobility == 0.0 { return }
+    let direction = span.scale(1.0 / distance)
+    let step = direction.scale(excess / mobility)
+    bodies[0].center = bodies[0].center.add(step.scale(weight(bodies[0])))
+    bodies[1].center = bodies[1].center.sub(step.scale(weight(bodies[1])))
+    let parting = bodies[1].velocity.sub(bodies[0].velocity).dot(direction)
+    if parting > 0.0 { shove(mut bodies, direction.scale(parting / mobility)) }
+}
+
+/// Points along the rope for drawing. A slack rope sags, and rests on whatever is under it.
+pub fn Rope.curve(rope: Rope, a: math.Vec3, b: math.Vec3, solids: [math.Aabb]) -> [math.Vec3; 17] {
+    let distance = a.distance(b)
+    let spare = (rope.length - distance).max(0.0)
+    let sag = (0.375 * distance.max(0.5) * spare).sqrt()
+    let points: [math.Vec3; 17] = [a; 17]
+    for i in 0..points.len() {
+        let t = i.to_f32() / 16.0
+        let straight = a.lerp(b, t)
+        let hanging = straight.sub(math.Vec3.Y.scale(sag * 4.0 * t * (1.0 - t)))
+        points[i] = resting(hanging, straight.y, solids)
+    }
+    points
+}
+
+/// Lifts a point out of any box whose top is not above the straight line between the ends by more
+/// than a ledge, so the rope bends over edges instead of passing through them.
+priv fn resting(point: math.Vec3, ceiling: f32, solids: [math.Aabb]) -> math.Vec3 {
+    let height = point.y
+    for solid in solids {
+        let is_inside = point.x > solid.min.x && point.x < solid.max.x
+            && point.z > solid.min.z && point.z < solid.max.z
+            && height < solid.max.y + 0.06 && ceiling > solid.min.y
+        if is_inside { height = height.max(solid.max.y + 0.06) }
+    }
+    math.Vec3 { y: height, ..point }
+}
+
+priv fn weight(body: engine.physics.Body) -> f32 { if body.pinned { 0.0 } else { 1.0 } }
+
+priv fn shove(mut bodies: [engine.physics.Body; 2], impulse: math.Vec3) {
+    bodies[0].velocity = bodies[0].velocity.add(impulse.scale(weight(bodies[0])))
+    bodies[1].velocity = bodies[1].velocity.sub(impulse.scale(weight(bodies[1])))
+}

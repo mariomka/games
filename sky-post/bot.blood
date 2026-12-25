@@ -1,0 +1,145 @@
+/// Plays the whole island with the same inputs a person has. It proves the level can be finished,
+/// and it is the demo.
+namespace sky_post.bot
+
+@derive(Copy)
+pub enum Act {
+    Rest
+    /// Run to a point on the ground plane, jumping gaps and steps on the way.
+    Run(f32, f32)
+    /// Climb onto the partner's head.
+    Mount
+    Brace
+    /// Brace and pull the rope in.
+    Reel
+    /// Brace until the partner swings past this `x` on the way up.
+    Anchor(f32)
+}
+
+@derive(Copy)
+pub enum Until {
+    /// The carrier stands within half a metre of where their `Run` ends.
+    There(u64)
+    Both
+    /// The carrier stands at least this high.
+    Above(u64, f32)
+    Unlocked
+    Seconds(f32)
+    Delivered
+}
+
+@derive(Copy)
+struct Beat {
+    acts: [Act; 2]
+    until: Until
+}
+
+@derive(Copy)
+pub struct Bot {
+    pub beat: u64 = 0
+    waited: f32 = 0.0
+}
+
+const BEATS: [Beat; 25] = [
+    Beat { acts: [.Rest, .Rest], until: .Seconds(1.0) },
+    Beat { acts: [.Run(6.0, -1.0), .Run(5.0, 1.0)], until: .Both },
+    Beat { acts: [.Run(13.0, -1.0), .Run(12.0, 1.0)], until: .Both },
+    Beat { acts: [.Run(20.0, -1.0), .Run(19.0, 1.0)], until: .Both },
+    Beat { acts: [.Run(30.3, 0.0), .Run(22.5, 0.0)], until: .Unlocked },
+    Beat { acts: [.Run(33.5, -2.0), .Run(33.5, 2.0)], until: .Both },
+    // One holds the plate, the other climbs to the ledge.
+    Beat { acts: [.Run(33.5, -2.4), .Run(37.8, 2.0)], until: .Both },
+    Beat { acts: [.Rest, .Rest], until: .Seconds(0.8) },
+    Beat { acts: [.Run(35.3, -2.4), .Rest], until: .Above(0, 2.9) },
+    Beat { acts: [.Run(38.0, -2.4), .Rest], until: .Above(0, 4.5) },
+    Beat { acts: [.Run(45.0, -1.1), .Run(39.2, 0.5)], until: .Both },
+    Beat { acts: [.Brace, .Rest], until: .Seconds(0.6) },
+    Beat { acts: [.Anchor(47.6), .Run(51.0, 0.0)], until: .There(1) },
+    Beat { acts: [.Run(52.0, -1.0), .Rest], until: .There(0) },
+    // Up on a partner's head, then pull the partner up.
+    Beat { acts: [.Run(55.5, 0.0), .Run(57.2, 0.0)], until: .Both },
+    Beat { acts: [.Mount, .Brace], until: .Above(0, 1.9) },
+    Beat { acts: [.Run(60.0, 0.0), .Brace], until: .There(0) },
+    Beat { acts: [.Reel, .Run(60.0, 0.0)], until: .Above(1, 3.6) },
+    Beat { acts: [.Run(63.8, -2.0), .Run(65.2, -2.0)], until: .Both },
+    // All of it once more.
+    Beat { acts: [.Mount, .Brace], until: .Above(0, 5.1) },
+    Beat { acts: [.Run(68.0, -2.0), .Brace], until: .There(0) },
+    Beat { acts: [.Run(75.0, -1.1), .Run(69.2, 0.5)], until: .Both },
+    Beat { acts: [.Brace, .Rest], until: .Seconds(0.6) },
+    Beat { acts: [.Anchor(77.6), .Run(81.0, 0.0)], until: .There(1) },
+    Beat { acts: [.Run(85.8, 0.0), .Run(86.5, 0.6)], until: .Delivered },
+]
+
+/// What both carriers do for the next step.
+pub fn Bot.play(mut bot: Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    if bot.beat < BEATS.len() && bot.is_done(world) {
+        bot.beat += 1
+        bot.waited = 0.0
+    }
+    bot.waited += sky_post.world.DT
+    if bot.beat == BEATS.len() { return [engine.input.Intent {}, engine.input.Intent {}] }
+    let acts = BEATS[bot.beat].acts
+    [performed(world, 0, acts[0]), performed(world, 1, acts[1])]
+}
+
+priv fn Bot.is_done(bot: Bot, world: sky_post.world.World) -> bool {
+    match BEATS[bot.beat].until {
+        .There(i) => bot.has_arrived(world, i)
+        .Both => bot.has_arrived(world, 0) && bot.has_arrived(world, 1)
+        .Above(i, height) => world.crew.bodies[i].grounded && world.crew.bodies[i].center.y > height
+        .Unlocked => world.gate_open == 1.0
+        .Seconds(seconds) => bot.waited > seconds
+        .Delivered => world.delivered
+    }
+}
+
+priv fn Bot.has_arrived(bot: Bot, world: sky_post.world.World, i: u64) -> bool {
+    let .Run(x, z) = BEATS[bot.beat].acts[i] else { return true }
+    let body = world.crew.bodies[i]
+    let is_near = math.Vec2.new(x - body.center.x, z - body.center.z).length() < 0.5
+    is_near && body.grounded
+}
+
+priv fn performed(world: sky_post.world.World, i: u64, act: Act) -> engine.input.Intent {
+    let body = world.crew.bodies[i]
+    let partner = world.crew.bodies[1 - i]
+    match act {
+        .Rest => engine.input.Intent {}
+        .Run(x, z) => {
+            let run = steer(body, x, z)
+            let jumps = if body.grounded { is_blocked(world, body, run) } else { body.velocity.y > 0.0 && !world.crew.carriers[i].hanging }
+            engine.input.Intent { run, jump_held: jumps }
+        }
+        .Mount => {
+            let run = steer(body, partner.center.x, partner.center.z)
+            let is_close = math.Vec2.new(partner.center.x - body.center.x, partner.center.z - body.center.z).length() < 1.3
+            engine.input.Intent { run, jump_held: if body.grounded { is_close } else { body.velocity.y > 0.0 } }
+        }
+        .Brace => engine.input.Intent { brace_held: true }
+        .Reel => engine.input.Intent { brace_held: true, jump_held: true }
+        .Anchor(x) => engine.input.Intent { brace_held: partner.center.x < x }
+    }
+}
+
+priv fn steer(body: engine.physics.Body, x: f32, z: f32) -> math.Vec2 {
+    let way = math.Vec2.new(x - body.center.x, z - body.center.z)
+    let distance = way.length()
+    if distance < 0.1 { return math.Vec2.ZERO }
+    way.scale((distance * 1.5).min(1.0) / distance)
+}
+
+/// Whether the ground just ahead ends or steps up, so that going on takes a jump.
+priv fn is_blocked(world: sky_post.world.World, body: engine.physics.Body, run: math.Vec2) -> bool {
+    if run.length() < 0.9 { return false }
+    let feet = body.center.y - sky_post.crew.TUNING.half_height()
+    let ahead = run.normalize_or_zero().scale(0.6)
+    let x = body.center.x + ahead.x
+    let z = body.center.z + ahead.y
+    let top = feet - 100.0
+    for solid in world.solids {
+        let is_ahead = x > solid.min.x && x < solid.max.x && z > solid.min.z && z < solid.max.z
+        if is_ahead && solid.min.y < feet + 1.0 { top = top.max(solid.max.y) }
+    }
+    (top - feet).abs() > 0.3
+}

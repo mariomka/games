@@ -1,0 +1,161 @@
+namespace sky_post.crew
+
+const DT: f32 = 1.0 / 120.0
+const STAND: f32 = 0.85
+
+priv fn box(x0: f32, x1: f32, top: f32) -> math.Aabb {
+    math.Aabb.new(math.Vec3.new(x0, top - 20.0, -4.0), math.Vec3.new(x1, top, 4.0))
+}
+
+priv fn held(x: f32, jump: bool, brace: bool) -> engine.input.Intent {
+    engine.input.Intent { run: math.Vec2.new(x, 0.0), jump_held: jump, brace_held: brace }
+}
+
+priv fn on(x0: f32, y0: f32, x1: f32, y1: f32) -> Crew {
+    Crew.new([math.Vec3.new(x0, y0 + STAND, 0.0), math.Vec3.new(x1, y1 + STAND, 0.0)])
+}
+
+priv fn run(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [math.Aabb], seconds: f32) -> Vec<Moment> {
+    let moments: Vec<Moment> = []
+    for _ in 0..(seconds / DT).to_u64() { crew.step(intents, solids, DT, mut moments) }
+    moments
+}
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+
+test "a jump just after leaving an edge still counts, a late one does not" {
+    for wait in [0.08f32, 0.25] {
+        let solids: [math.Aabb; 1] = [box(-10.0, 0.0, 0.0)]
+        let crew = on(-0.5, 0.0, -2.0, 0.0)
+        let moments = run(mut crew, [held(1.0, false, false), IDLE], solids, 0.05)
+        while crew.bodies[0].grounded { crew.step([held(1.0, false, false), IDLE], solids, DT, mut moments) }
+        run(mut crew, [held(1.0, false, false), IDLE], solids, wait)
+        run(mut crew, [held(1.0, true, false), IDLE], solids, 0.05)
+        assert (crew.bodies[0].velocity.y > 5.0) == (wait < 0.12)
+    }
+}
+
+test "a jump pressed just before landing happens on landing" {
+    let solids: [math.Aabb; 1] = [box(-10.0, 10.0, 0.0)]
+    let crew = on(0.0, 0.5, 3.0, 0.0)
+    run(mut crew, [IDLE, IDLE], solids, 0.1)
+    let moments = run(mut crew, [held(0.0, true, false), IDLE], solids, 0.2)
+    assert moments.contains(.Jumped(0))
+}
+
+test "a braced carrier stops a running partner at the end of the rope and does not move" {
+    let solids: [math.Aabb; 1] = [box(-20.0, 20.0, 0.0)]
+    let crew = on(0.0, 0.0, 2.0, 0.0)
+    run(mut crew, [IDLE, IDLE], solids, 0.1)
+    run(mut crew, [held(0.0, false, true), held(1.0, false, false)], solids, 4.0)
+    assert crew.bodies[0].center.x.abs() < 0.001
+    let reach = crew.bodies[1].center.x
+    assert reach > sky_post.rope.FULL_LENGTH && reach < sky_post.rope.FULL_LENGTH + sky_post.rope.MAX_STRETCH
+    assert crew.bodies[1].velocity.length() < 0.05
+}
+
+test "a runner drags a partner who does not brace" {
+    let solids: [math.Aabb; 1] = [box(-20.0, 40.0, 0.0)]
+    let crew = on(0.0, 0.0, 2.0, 0.0)
+    run(mut crew, [IDLE, held(1.0, false, false)], solids, 4.0)
+    assert crew.bodies[0].center.x > 3.0
+}
+
+test "a braced partner holds someone who falls off, and both stay put" {
+    let solids: [math.Aabb; 1] = [box(-20.0, 0.0, 0.0)]
+    let crew = on(-1.0, 0.0, -2.5, 0.0)
+    run(mut crew, [IDLE, IDLE], solids, 0.1)
+    run(mut crew, [held(0.0, false, true), held(0.0, false, true)], solids, 0.1)
+    crew.bodies[1].center = math.Vec3.new(1.0, STAND, 0.0)
+    run(mut crew, [held(0.0, false, true), IDLE], solids, 8.0)
+    assert crew.carriers[1].hanging
+    assert crew.bodies[1].velocity.length() < 0.2
+    assert crew.bodies[0].center.x == -1.0
+}
+
+test "pulling the rope in lifts a hanging partner over the edge" {
+    let solids: [math.Aabb; 2] = [box(-20.0, 0.0, 0.0), box(0.0, 20.0, -3.2)]
+    for reeler in [0u64, 1] {
+        let crew = on(-1.5, 0.0, 1.0, -3.2)
+        run(mut crew, [IDLE, IDLE], solids, 0.1)
+        let climbs = reeler == 1
+        if climbs {
+            // Hang first: shorten the rope a little, then let the lower carrier climb alone.
+            run(mut crew, [held(0.0, true, true), IDLE], solids, 0.6)
+            run(mut crew, [held(0.0, false, true), IDLE], solids, 0.1)
+            run(mut crew, [held(0.0, false, true), held(0.0, true, false)], solids, 3.0)
+        } else {
+            run(mut crew, [held(0.0, true, true), IDLE], solids, 4.0)
+        }
+        assert crew.bodies[1].center.x < 0.0
+        assert crew.bodies[1].grounded && crew.bodies[1].center.y > STAND - 0.05
+    }
+}
+
+test "a swing from a high anchor crosses a gap nobody can jump, once the anchor lets go" {
+    let solids: [math.Aabb; 3] = [box(-20.0, 0.0, 0.6), box(9.0, 30.0, -0.4), math.Aabb.new(math.Vec3.new(-3.0, 3.3, -4.0), math.Vec3.new(5.5, 3.8, -0.6))]
+    // The anchor has a wide window to let go in, and letting go is only needed once.
+    for release in [7.2f32, 7.6, 8.0] {
+        let crew = Crew.new([math.Vec3.new(5.0, 4.65, -1.0), math.Vec3.new(-1.0, 1.45, 0.0)])
+        run(mut crew, [IDLE, IDLE], solids, 0.1)
+        let moments: Vec<Moment> = []
+        let lowest: f32 = 1.45
+        for _ in 0..360u64 {
+            let x = crew.bodies[1].center.x
+            crew.step([held(0.0, false, x < release), held(if x < 10.5 { 1.0 } else { 0.0 }, x > -0.3 && x < 5.0, false)], solids, DT, mut moments)
+            lowest = lowest.min(crew.bodies[1].center.y)
+        }
+        assert crew.bodies[1].grounded && crew.bodies[1].center.x > 9.0
+        assert lowest > -2.0
+    }
+}
+
+test "letting go of a stretched rope never throws anyone out of control" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let solids: [math.Aabb; 2] = [box(-20.0, 0.0, 0.0), box(6.0, 26.0, 1.0)]
+    let crew = on(-1.0, 0.0, -3.0, 0.0)
+    let moments: Vec<Moment> = []
+    for _ in 0..60u64 {
+        let intents: [engine.input.Intent; 2] = [IDLE, IDLE]
+        for intent in mut intents {
+            intent.run = math.Vec2.new(tape.pick(3).to_f32() - 1.0, 0.0)
+            intent.jump_held = tape.pick(2) == 1
+            intent.brace_held = tape.pick(2) == 1
+        }
+        for _ in 0..30u64 {
+            crew.step(intents, solids, DT, mut moments)
+            assert crew.bodies[0].center.distance(crew.bodies[1].center) < crew.rope.length + sky_post.rope.MAX_STRETCH + 0.5
+            for body in crew.bodies { assert body.velocity.length() < 45.0 }
+        }
+    }
+}
+
+test "the rope catching a leap turns its speed along the arc and adds none" {
+    let solids: [math.Aabb; 1] = [box(-20.0, 0.0, 0.0)]
+    let crew = on(-1.0, 0.0, -2.0, 0.0)
+    run(mut crew, [held(0.0, false, true), IDLE], solids, 0.1)
+    crew.bodies[1].center = math.Vec3.new(1.0, -4.0, 0.0)
+    crew.bodies[1].velocity = math.Vec3.new(6.0, -8.0, 0.0)
+    crew.bodies[1].grounded = false
+    let fastest: f32 = 0.0
+    let highest: f32 = -10.0
+    for _ in 0..90u64 {
+        run(mut crew, [held(0.0, false, true), IDLE], solids, 0.0084)
+        fastest = fastest.max(crew.bodies[1].velocity.length())
+        highest = highest.max(crew.bodies[1].center.y)
+    }
+    assert crew.bodies[1].center.x > 2.5
+    // 10 m/s at the start, plus what falling from there to the lowest point of the rope gives.
+    assert fastest < 14.0
+    assert highest < -4.0 + 100.0 / 56.0 + 0.1
+}
+
+test "a jump that falls just short scrambles over the edge, a much higher edge stays out of reach" {
+    for top in [2.6f32, 3.2] {
+        let solids: [math.Aabb; 2] = [box(-20.0, 0.0, 0.0), box(0.0, 20.0, top)]
+        let crew = on(-1.5, 0.0, -4.0, 0.0)
+        run(mut crew, [IDLE, IDLE], solids, 0.1)
+        run(mut crew, [held(1.0, true, false), IDLE], solids, 1.5)
+        assert (crew.bodies[0].center.y > top + STAND - 0.05) == (top < 3.0)
+    }
+}

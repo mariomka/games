@@ -1,0 +1,184 @@
+/// The rules of a delivery: plates, falls, checkpoints, the letter and the mailbox. Pure.
+namespace sky_post.world
+
+pub const STEP_HZ: f64 = 120.0
+pub const DT: f32 = 1.0 / 120.0
+const LIFT_SECONDS: f32 = 0.7
+/// Falling this far below a partner who stands but does not brace counts as a fall. It is less than
+/// the rope's length, so a missed jump does not drag the partner down as well.
+const LOST_DEPTH: f32 = 6.0
+/// How long the ending stays before a jump starts again.
+const ENDING_SECONDS: f32 = 1.5
+
+pub struct World {
+    pub crew: sky_post.crew.Crew
+    /// What the carriers can touch now. The gate and the step come last.
+    pub solids: Vec<math.Aabb>
+    /// How far each lift has sunk, from 0 to 1.
+    pub gate_open: f32
+    pub step_open: f32
+    pub gate_unlocked: bool
+    pub pressed: [bool; 3]
+    pub checkpoint: u64
+    /// Who carries the letter.
+    pub letter: Option<u64>
+    pub delivered: bool
+    pub seconds: f32
+    /// When the letter was picked up or delivered, whichever came last.
+    pub letter_seconds: f32
+    pub falls: u64
+    /// What happened since the last `take_moments`.
+    moments: Vec<sky_post.crew.Moment>
+    jump_was_held: bool
+}
+
+pub fn World.new() -> World {
+    let solids: Vec<math.Aabb> = [block.solid for block in sky_post.level.blocks()]
+    solids.push(sky_post.level.GATE.at(0.0))
+    solids.push(sky_post.level.STEP.at(1.0))
+    World {
+        crew: sky_post.crew.Crew.new(sky_post.level.checkpoints()[0].places),
+        solids,
+        gate_open: 0.0,
+        step_open: 1.0,
+        gate_unlocked: false,
+        pressed: [false, false, false],
+        checkpoint: 0,
+        letter: .None,
+        delivered: false,
+        seconds: 0.0,
+        letter_seconds: 0.0,
+        falls: 0,
+        moments: [],
+        jump_was_held: false,
+    }
+}
+
+/// One fixed step.
+pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
+    let jump_is_held = intents[0].jump_held || intents[1].jump_held
+    let is_press = jump_is_held && !world.jump_was_held
+    if world.can_restart() && is_press { world = World.new() }
+    world.jump_was_held = jump_is_held
+    world.seconds += DT
+
+    let mine: [engine.input.Intent; 2] = if world.delivered { [engine.input.Intent {}, engine.input.Intent {}] } else { intents }
+    world.crew.step(mine, world.solids, DT, mut world.moments)
+    world.rescue()
+    world.reach_checkpoint()
+    world.move_lifts()
+    world.carry_letter()
+}
+
+pub fn World.can_restart(world: World) -> bool {
+    world.delivered && world.seconds - world.letter_seconds > ENDING_SECONDS
+}
+
+pub fn World.take_moments(mut world: World) -> Vec<sky_post.crew.Moment> {
+    let taken = world.moments.clone()
+    world.moments.clear()
+    taken
+}
+
+/// Carriers who fell come back beside their partner, or both at the last checkpoint.
+priv fn World.rescue(mut world: World) {
+    for i in 0..2u64 {
+        let has_fallen = world.crew.bodies[i].center.y < sky_post.level.FALL_LIMIT
+        if !has_fallen && !world.is_lost(i) { continue }
+        world.falls += 1
+        world.moments.push(.Respawned(i))
+        if world.place_beside_partner(i) is .Some(place) {
+            world.crew.place(i, place)
+        } else {
+            let places = sky_post.level.checkpoints()[world.checkpoint].places
+            for p in 0..2u64 { world.crew.place(p, places[p]) }
+        }
+    }
+}
+
+priv fn World.is_lost(world: World, i: u64) -> bool {
+    let body = world.crew.bodies[i]
+    let partner = world.crew.bodies[1 - i]
+    let is_held = world.crew.carriers[1 - i].bracing
+    let is_low = body.center.y < partner.center.y - LOST_DEPTH
+    let is_dropping = !body.grounded && partner.grounded && is_low && !is_held
+    is_dropping && engine.physics.ground_below(body.center, world.solids, sky_post.crew.TUNING).is_none()
+}
+
+/// A free spot at the feet of a partner who stands safely.
+priv fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
+    let partner = world.crew.bodies[1 - i]
+    if !partner.grounded { return .None }
+    let feet = partner.center.y - sky_post.crew.TUNING.half_height()
+    for offset in [math.Vec3.new(-1.2, 0.0, 0.0), math.Vec3.new(1.2, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.2), math.Vec3.new(0.0, 0.0, -1.2)] {
+        let place = partner.center.add(offset).add(math.Vec3.new(0.0, 0.05, 0.0))
+        let ground = engine.physics.ground_below(place, world.solids, sky_post.crew.TUNING) ?? sky_post.level.FALL_LIMIT
+        let is_level = (ground - feet).abs() < 0.1
+        if is_level && sky_post.crew.is_free(place, world.solids) { return .Some(place) }
+    }
+    .None
+}
+
+priv fn World.reach_checkpoint(mut world: World) {
+    let points = sky_post.level.checkpoints()
+    let next = world.checkpoint + 1
+    if next == points.len() { return }
+    let both_beyond = world.crew.bodies[0].center.x > points[next].from && world.crew.bodies[1].center.x > points[next].from
+    let both_stand = world.crew.bodies[0].grounded && world.crew.bodies[1].grounded
+    if both_beyond && both_stand { world.checkpoint = next }
+}
+
+priv fn World.move_lifts(mut world: World) {
+    for p in 0..world.pressed.len() {
+        let is_pressed = world.stands_on(sky_post.level.PLATES[p])
+        if is_pressed && !world.pressed[p] { world.moments.push(.Pressed) }
+        world.pressed[p] = is_pressed
+    }
+    let unlocks = !world.gate_unlocked && world.pressed[0] && world.pressed[1]
+    if unlocks {
+        world.gate_unlocked = true
+        world.moments.push(.Opened)
+    }
+    let change = DT / LIFT_SECONDS
+    world.gate_open = towards(world.gate_open, world.gate_unlocked, change)
+    world.step_open = towards(world.step_open, !world.pressed[2], change)
+    let last = world.solids.len() - 1
+    world.solids[last - 1] = sky_post.level.GATE.at(world.gate_open)
+    world.solids[last] = sky_post.level.STEP.at(world.step_open)
+}
+
+priv fn World.stands_on(world: World, plate: math.Vec3) -> bool {
+    for body in world.crew.bodies {
+        let is_over = (body.center.x - plate.x).abs() < sky_post.level.PLATE_REACH
+            && (body.center.z - plate.z).abs() < sky_post.level.PLATE_REACH
+        let feet = body.center.y - sky_post.crew.TUNING.half_height()
+        if is_over && body.grounded && (feet - plate.y).abs() < 0.1 { return true }
+    }
+    false
+}
+
+priv fn World.carry_letter(mut world: World) {
+    if world.letter.is_none() {
+        for i in 0..2u64 {
+            let reaches = world.crew.bodies[i].center.distance(sky_post.level.LETTER) < sky_post.level.LETTER_REACH
+            if reaches && world.crew.bodies[i].grounded && world.letter.is_none() {
+                world.letter = .Some(i)
+                world.letter_seconds = world.seconds
+                world.moments.push(.PickedUp)
+            }
+        }
+        return
+    }
+    if world.delivered { return }
+    let both_there = world.crew.bodies[0].center.distance(sky_post.level.MAILBOX) < sky_post.level.MAILBOX_REACH
+        && world.crew.bodies[1].center.distance(sky_post.level.MAILBOX) < sky_post.level.MAILBOX_REACH
+    if both_there {
+        world.delivered = true
+        world.letter_seconds = world.seconds
+        world.moments.push(.Delivered)
+    }
+}
+
+priv fn towards(value: f32, opens: bool, change: f32) -> f32 {
+    if opens { (value + change).min(1.0) } else { (value - change).max(0.0) }
+}

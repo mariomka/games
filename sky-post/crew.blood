@@ -1,0 +1,253 @@
+/// The two carriers and the rope between them: jumping, bracing, hanging, reeling and vaulting.
+namespace sky_post.crew
+
+pub const TUNING: engine.physics.Tuning = engine.physics.Tuning {}
+/// A jump still works this long after running off an edge.
+const COYOTE_SECONDS: f32 = 0.12
+/// A jump pressed this early still happens on landing.
+const BUFFER_SECONDS: f32 = 0.14
+/// Someone standing still on a taut rope slides sooner than someone who runs against it.
+const IDLE_GRIP: f32 = 18.0
+/// Enough to build up a swing, not enough to fly.
+const HANGING_STEER: f32 = 9.0
+const REEL_SPEED: f32 = 3.0
+const SLACK_REEL_SPEED: f32 = 14.0
+const REGROW_SPEED: f32 = 8.0
+/// The highest edge, measured from the feet, that a hanging carrier scrambles over.
+const VAULT_REACH: f32 = 1.3
+/// The same without a rope to help: enough to forgive a jump that falls just short.
+const SCRAMBLE_REACH: f32 = 0.7
+const VAULT_SECONDS: f32 = 0.45
+/// How long after hanging a carrier can still scramble over an edge.
+const HUNG_SECONDS: f32 = 0.25
+/// A braced carrier takes in slack once their partner falls this fast and this far below them, so
+/// a leap turns into a swing instead of a drop with a jerk at the end.
+const CATCH_SPEED: f32 = 2.0
+const CATCH_DEPTH: f32 = 0.5
+const SHORTEST_CATCH: f32 = 4.5
+/// A leap that is moving sideways at least this fast swings. Slower ones just hang.
+const SWING_SPEED: f32 = 2.0
+/// Falls slower than this land silently.
+const LOUD_LANDING: f32 = 4.0
+
+/// Something worth a sound or a puff, reported once.
+@derive(Copy, Eq)
+pub enum Moment {
+    Jumped(u64)
+    Landed(u64)
+    Braced(u64)
+    /// The rope went from slack to taut.
+    Snapped
+    Respawned(u64)
+    Pressed
+    Opened
+    PickedUp
+    Delivered
+}
+
+@derive(Copy, Eq)
+pub struct Carrier {
+    pub bracing: bool = false
+    /// In the air on a taut rope whose other end is braced.
+    pub hanging: bool = false
+    /// Climbing the rope they hang from.
+    pub climbing: bool = false
+    coyote: f32 = 0.0
+    buffer: f32 = 0.0
+    hung: f32 = 0.0
+    vault_left: f32 = 0.0
+    vault_toward: math.Vec2 = math.Vec2.ZERO
+    jump_was_held: bool = false
+}
+
+pub struct Crew {
+    pub bodies: [engine.physics.Body; 2]
+    pub carriers: [Carrier; 2]
+    pub rope: sky_post.rope.Rope
+    was_taut: bool
+}
+
+pub fn Crew.new(places: [math.Vec3; 2]) -> Crew {
+    let bodies: [engine.physics.Body; 2] = [standing(places[0]), standing(places[1])]
+    Crew { bodies, carriers: [Carrier {}, Carrier {}], rope: sky_post.rope.Rope {}, was_taut: false }
+}
+
+/// Puts one carrier somewhere else at rest, on a fresh rope.
+pub fn Crew.place(mut crew: Crew, player: u64, center: math.Vec3) {
+    crew.bodies[player] = standing(center)
+    crew.carriers[player] = Carrier {}
+    crew.rope = sky_post.rope.Rope {}
+}
+
+pub fn Crew.tension(crew: Crew) -> f32 {
+    crew.rope.tension(crew.bodies[0].center, crew.bodies[1].center)
+}
+
+pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [math.Aabb], dt: f32, mut moments: Vec<Moment>) {
+    let is_taut = crew.tension() > 0.0
+    let has_snapped = is_taut && !crew.was_taut
+    crew.was_taut = is_taut
+    for i in 0..2u64 { crew.brace(i, intents[i], mut moments) }
+    for i in 0..2u64 { crew.hang(i, intents[i], is_taut, solids, dt) }
+    if has_snapped {
+        moments.push(.Snapped)
+        for i in 0..2u64 { crew.swing_out(i) }
+    }
+    crew.reel(intents, dt)
+
+    for i in 0..2u64 { crew.steer(i, intents[i], is_taut, dt, mut moments) }
+    crew.rope.pull(mut crew.bodies, dt)
+    let falling: [f32; 2] = [-crew.bodies[0].velocity.y, -crew.bodies[1].velocity.y]
+    let was_grounded: [bool; 2] = [crew.bodies[0].grounded, crew.bodies[1].grounded]
+    for body in mut crew.bodies { body = body.travelled(dt) }
+    crew.rope.limit(mut crew.bodies)
+    engine.physics.collide(mut crew.bodies, solids, TUNING)
+    for i in 0..2u64 {
+        let has_landed = crew.bodies[i].grounded && !was_grounded[i]
+        if has_landed && falling[i] > LOUD_LANDING { moments.push(.Landed(i)) }
+        crew.carriers[i].jump_was_held = intents[i].jump_held
+    }
+}
+
+/// Bracing needs ground underfoot, and holds the carrier still whatever the rope does.
+priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, mut moments: Vec<Moment>) {
+    let is_bracing = intent.brace_held && crew.bodies[i].grounded
+    if is_bracing && !crew.carriers[i].bracing { moments.push(.Braced(i)) }
+    crew.carriers[i].bracing = is_bracing
+    crew.bodies[i].pinned = is_bracing
+}
+
+priv fn Crew.hang(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, solids: [math.Aabb], dt: f32) {
+    let body = crew.bodies[i]
+    let carrier = crew.carriers[i]
+    let partner_braces = crew.carriers[1 - i].bracing
+    carrier.hanging = is_taut && partner_braces && !body.grounded
+    carrier.hung = if carrier.hanging { HUNG_SECONDS } else { (carrier.hung - dt).max(0.0) }
+    let was_hung = carrier.hung > 0.0 && partner_braces && !body.grounded
+    let is_press = intent.jump_held && !carrier.jump_was_held
+    carrier.climbing = was_hung && intent.jump_held && (carrier.climbing || is_press)
+    carrier.vault_left = if body.grounded { 0.0 } else { (carrier.vault_left - dt).max(0.0) }
+
+    let is_pushing = intent.run.length_sq() > 0.1
+    let to_partner = crew.bodies[1 - i].center.sub(body.center)
+    let toward = if is_pushing { intent.run.normalize_or_zero() } else { math.Vec2.new(to_partner.x, to_partner.z).normalize_or_zero() }
+    let partner_reels = partner_braces && crew.carriers[1 - i].jump_was_held
+    let wants_up = is_pushing || (was_hung && (carrier.climbing || partner_reels))
+    let can_vault = wants_up && !body.grounded && carrier.vault_left == 0.0
+    if can_vault {
+        let reach = if was_hung { VAULT_REACH } else { SCRAMBLE_REACH }
+        if ledge_ahead(body.center, toward, reach, solids) is .Some(rise) {
+            let speed = (2.0 * TUNING.gravity * (rise + 0.25)).sqrt()
+            crew.bodies[i].velocity = math.Vec3 { y: body.velocity.y.max(speed), ..body.velocity }
+            carrier.vault_left = VAULT_SECONDS
+            carrier.vault_toward = toward
+        }
+    }
+    crew.carriers[i] = carrier
+}
+
+/// The braced carrier pulls the rope in by holding jump, and the hanging one climbs the same way.
+/// The rope returns to full length when nobody braces.
+priv fn Crew.reel(mut crew: Crew, intents: [engine.input.Intent; 2], dt: f32) {
+    let is_held = crew.carriers[0].bracing || crew.carriers[1].bracing
+    if !is_held {
+        crew.rope.length = (crew.rope.length + REGROW_SPEED * dt).min(sky_post.rope.FULL_LENGTH)
+        return
+    }
+    for i in 0..2u64 {
+        if crew.is_catching(i) {
+            let distance = crew.bodies[0].center.distance(crew.bodies[1].center)
+            crew.rope.length = crew.rope.length.min(distance.max(SHORTEST_CATCH))
+        }
+    }
+    let hands: f32 = 0.0
+    for i in 0..2u64 {
+        let is_pulling = crew.carriers[i].climbing || (crew.carriers[i].bracing && intents[i].jump_held)
+        if is_pulling { hands += 1.0 }
+    }
+    if hands == 0.0 { return }
+    let distance = crew.bodies[0].center.distance(crew.bodies[1].center)
+    let is_slack = distance < crew.rope.length
+    let speed = if is_slack { SLACK_REEL_SPEED } else { REEL_SPEED * hands }
+    // Never pull in faster than the load follows, or the stretch would keep growing.
+    let floor = sky_post.rope.SHORTEST.max(distance - sky_post.rope.MAX_STRETCH * 0.6)
+    let target = (crew.rope.length - speed * dt).max(floor)
+    crew.rope.length = crew.rope.length.min(target)
+}
+
+/// The rope has just caught a carrier in the air. Bends all their speed along the arc: losing the
+/// part that points down the rope would stop most leaps dead under the anchor.
+priv fn Crew.swing_out(mut crew: Crew, i: u64) {
+    if !crew.carriers[i].hanging { return }
+    let velocity = crew.bodies[i].velocity
+    let outward = crew.bodies[i].center.sub(crew.bodies[1 - i].center).normalize_or_zero()
+    let away = velocity.dot(outward)
+    let along = velocity.sub(outward.scale(away))
+    let is_swinging = away > 0.0 && along.length() > SWING_SPEED
+    if is_swinging { crew.bodies[i].velocity = along.scale(velocity.length() / along.length()) }
+}
+
+priv fn Crew.is_catching(crew: Crew, i: u64) -> bool {
+    let partner = crew.bodies[1 - i]
+    let is_below = partner.center.y < crew.bodies[i].center.y - CATCH_DEPTH
+    crew.carriers[i].bracing && !partner.grounded && is_below && partner.velocity.y < -CATCH_SPEED
+}
+
+priv fn Crew.steer(mut crew: Crew, i: u64, intent: engine.input.Intent, is_taut: bool, dt: f32, mut moments: Vec<Moment>) {
+    let body = crew.bodies[i]
+    let carrier = crew.carriers[i]
+    let is_press = intent.jump_held && !carrier.jump_was_held
+    carrier.coyote = if body.grounded { COYOTE_SECONDS } else { (carrier.coyote - dt).max(0.0) }
+    carrier.buffer = if is_press { BUFFER_SECONDS } else { (carrier.buffer - dt).max(0.0) }
+    let jumps = carrier.buffer > 0.0 && carrier.coyote > 0.0 && !carrier.bracing
+    if jumps {
+        carrier.buffer = 0.0
+        carrier.coyote = 0.0
+        moments.push(.Jumped(i))
+    }
+    let is_vaulting = carrier.vault_left > 0.0
+    let run = if is_vaulting { carrier.vault_toward } else { intent.run }
+    let is_idle = run == math.Vec2.ZERO
+    let tuning = TUNING
+    if is_taut && is_idle { tuning.ground_accel = IDLE_GRIP }
+    let is_dangling = is_taut && !body.grounded && !is_vaulting
+    if is_dangling {
+        tuning.air_accel = if is_idle { 0.0 } else { HANGING_STEER }
+        tuning.air_brake = 0.0
+    }
+    let moved = body.steered(engine.physics.Command { run, jump: jumps }, tuning, dt)
+    if carrier.bracing {
+        moved.velocity = math.Vec3.new(0.0, moved.velocity.y, 0.0)
+        moved.yaw = body.yaw
+    }
+    crew.bodies[i] = moved
+    crew.carriers[i] = carrier
+}
+
+/// How far above the feet the edge in front is, if a carrier could scramble onto it and stand.
+priv fn ledge_ahead(center: math.Vec3, toward: math.Vec2, climb: f32, solids: [math.Aabb]) -> Option<f32> {
+    let feet = center.y - TUNING.half_height()
+    let reach = TUNING.radius + 0.25
+    let x = center.x + toward.x * reach
+    let z = center.z + toward.y * reach
+    let top: Option<f32> = .None
+    for solid in solids {
+        let is_ahead = x > solid.min.x && x < solid.max.x && z > solid.min.z && z < solid.max.z
+        let is_reachable = solid.max.y > feet + 0.05 && solid.max.y <= feet + climb
+        if is_ahead && is_reachable { top = .Some(solid.max.y.max(top ?? solid.max.y)) }
+    }
+    let .Some(height) = top else { return .None }
+    let landing = math.Vec3.new(x, height + TUNING.half_height() + 0.02, z)
+    if !is_free(landing, solids) { return .None }
+    .Some(height - feet)
+}
+
+/// Whether a carrier fits here without touching anything solid.
+pub fn is_free(center: math.Vec3, solids: [math.Aabb]) -> bool {
+    for solid in solids {
+        if engine.physics.capsule_box(center, TUNING, solid).is_some() { return false }
+    }
+    true
+}
+
+priv fn standing(center: math.Vec3) -> engine.physics.Body { engine.physics.Body { center, yaw: std.f32.PI * 0.5 } }

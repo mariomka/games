@@ -1,0 +1,114 @@
+namespace sky_post.rope
+
+const DT: f32 = 1.0 / 120.0
+const GRAVITY: f32 = 28.0
+
+priv fn at(x: f32, y: f32) -> engine.physics.Body { engine.physics.Body { center: math.Vec3.new(x, y, 0.0) } }
+
+priv fn anchor() -> engine.physics.Body { engine.physics.Body { pinned: true, ..at(0.0, 0.0) } }
+
+/// The same order as the game: gravity, rope, movement, limit. No steering, floor or friction.
+priv fn swing(mut bodies: [engine.physics.Body; 2], rope: Rope) {
+    for body in mut bodies {
+        if !body.pinned { body.velocity = body.velocity.sub(math.Vec3.Y.scale(GRAVITY * DT)) }
+    }
+    rope.pull(mut bodies, DT)
+    for body in mut bodies { body.center = body.center.add(body.velocity.scale(DT)) }
+    rope.limit(mut bodies)
+}
+
+/// Motion plus height plus what the stretched rope stores, never less than the true amount stored.
+priv fn energy(bodies: [engine.physics.Body; 2], rope: Rope) -> f32 {
+    let total: f32 = 0.0
+    for body in bodies {
+        if !body.pinned { total += body.velocity.length_sq() * 0.5 + GRAVITY * body.center.y }
+    }
+    let stretch = (bodies[0].center.distance(bodies[1].center) - rope.length).max(0.0)
+    let firmness = stretch / MAX_STRETCH
+    total + 0.5 * STIFFNESS * stretch * stretch * (1.0 + 0.5 * FIRMING * firmness * firmness)
+}
+
+test "a slack rope does nothing" {
+    let bodies: [engine.physics.Body; 2] = [at(0.0, 0.0), at(5.0, 0.0)]
+    let rope = Rope {}
+    let before = bodies
+    rope.pull(mut bodies, DT)
+    rope.limit(mut bodies)
+    assert bodies[0] == before[0] && bodies[1] == before[1]
+}
+
+test "nothing stretches the rope past its limit" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let rope = Rope { length: 2.0 + tape.pick(5).to_f32() }
+    let bodies: [engine.physics.Body; 2] = [at(0.0, 0.0), at(1.0, 0.0)]
+    for i in 0..600u64 {
+        if i % 40 == 0 {
+            let kick = math.Vec3.new(tape.pick(81).to_f32() - 40.0, tape.pick(81).to_f32() - 40.0, tape.pick(81).to_f32() - 40.0)
+            bodies[1].velocity = kick
+        }
+        swing(mut bodies, rope)
+        assert bodies[0].center.distance(bodies[1].center) < rope.length + MAX_STRETCH + 0.001
+    }
+}
+
+test "a swing on an anchor crosses to the other side and never gains energy" {
+    let rope = Rope {}
+    let bodies: [engine.physics.Body; 2] = [anchor(), at(-6.0, -3.6)]
+    let most = energy(bodies, rope)
+    let furthest: f32 = -6.0
+    for _ in 0..2400u64 {
+        swing(mut bodies, rope)
+        furthest = furthest.max(bodies[1].center.x)
+        assert energy(bodies, rope) < most + 1.0
+    }
+    assert furthest > 5.0
+    assert bodies[0].center == math.Vec3.ZERO
+}
+
+test "a hanging partner comes to rest, stretching the rope a little" {
+    let bodies: [engine.physics.Body; 2] = [anchor(), at(0.0, -7.0)]
+    for _ in 0..1200u64 { swing(mut bodies, Rope {}) }
+    let still = bodies[1].center.y
+    assert still < -7.2 && still > -7.6
+    for _ in 0..240u64 {
+        swing(mut bodies, Rope {})
+        assert (bodies[1].center.y - still).abs() < 0.001
+    }
+}
+
+test "both partners in the air fall together without gaining speed from the rope" {
+    let bodies: [engine.physics.Body; 2] = [at(-4.2, 0.0), at(4.2, 0.0)]
+    let start = energy(bodies, Rope {})
+    for i in 1..=240u64 {
+        swing(mut bodies, Rope {})
+        let middle = bodies[0].center.add(bodies[1].center).scale(0.5)
+        assert middle.x.abs() < 0.001
+        let fallen = 0.5 * GRAVITY * (i.to_f32() * DT) * ((i + 1).to_f32() * DT)
+        assert (middle.y + fallen).abs() < 0.05
+        assert energy(bodies, Rope {}) < start + 1.0
+    }
+}
+
+test "a stretched rope flings a partner towards the anchor" {
+    let bodies: [engine.physics.Body; 2] = [anchor(), at(8.4, 0.0)]
+    let fastest: f32 = 0.0
+    for _ in 0..60u64 {
+        swing(mut bodies, Rope {})
+        fastest = fastest.max(-bodies[1].velocity.x)
+    }
+    assert fastest > 7.0 && fastest < 25.0
+}
+
+test "tension reads 0 when slack and 1 at the limit" {
+    let rope = Rope {}
+    assert rope.tension(math.Vec3.ZERO, math.Vec3.new(6.0, 0.0, 0.0)) == 0.0
+    assert rope.tension(math.Vec3.ZERO, math.Vec3.new(8.4, 0.0, 0.0)) > 0.99
+}
+
+test "a slack rope lies on the ground between the carriers" {
+    let floor = math.Aabb.new(math.Vec3.new(-10.0, -1.0, -10.0), math.Vec3.new(10.0, 0.0, 10.0))
+    let points = Rope {}.curve(math.Vec3.new(-2.0, 0.85, 0.0), math.Vec3.new(2.0, 0.85, 0.0), [floor])
+    assert points[0].y == 0.85 && points[16].y == 0.85
+    for point in points { assert point.y > 0.0 }
+    assert points[8].y < 0.1
+}
