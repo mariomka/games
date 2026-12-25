@@ -9,7 +9,7 @@ pub const SOURCE: str = r"
 using namespace metal;
 
 constant uint FOLIAGE = 1, GRASS = 2, CLOUD = 3, WATER = 4, GLOSS = 5, GLOW = 6, FAR = 7, ROPE = 8, CARD = 9, BLADES = 10,
-              TURF = 11, PUFF = 12, CAST = 13, WORN = 14, BUILT = 15, SNOW = 16, ICE = 17;
+              TURF = 11, PUFF = 12, CAST = 13, WORN = 14, BUILT = 15, SNOW = 16, ICE = 17, WOVEN = 18;
 // Pictures with holes are drawn by their own pipeline, because holes slow everything else down.
 constant bool HOLES [[function_constant(0)]];
 constant float FAR_AWAY = 5000.0;
@@ -213,7 +213,7 @@ static float sunlit(float3 world, float3 normal, constant Frame &frame, depth2d<
 static float overcast(float3 world, constant Frame &frame) {
     float2 at = (world.xz + frame.light.xz * world.y) * 0.085 - frame.wind.xy * frame.eye.w * 0.028;
     float cover = noise(at) * 0.65 + noise(at * 2.3 + 7.0) * 0.35;
-    return 1.0 - smoothstep(0.60, 0.68, cover);
+    return max(1.0 - smoothstep(0.60, 0.68, cover), frame.wind.w);
 }
 
 // The marks of a material as a light and dark over a colour, about 1 on average. It reads the place on
@@ -359,6 +359,63 @@ static float spray(float2 local, float phase, float time, thread float2 &foamy) 
     return (1.0 - smoothstep(-0.008, 0.008, off)) * (1.0 - smoothstep(0.35, 0.95, age)) * smoothstep(0.0, 0.08, age);
 }
 
+// Threads of light laid over and under each other, with colour that runs along them. Returns how much
+// of the surface there is. `local` is the place on the mesh, where cloth reaches from -1 to 1.
+static float woven(float3 local, float3 world, float kind, float whole, float time, thread float3 &color) {
+    float3 cool = mix(color, float3(0.25, 0.62, 1.0), 0.55);
+    float3 pale = mix(color, float3(1.0), 0.62);
+    if (kind > 1.5) {
+        // A ring that opens where a foot came down.
+        float off = length(local.xz), age = 1.0 - whole;
+        float ring = 1.0 - smoothstep(0.02, 0.11, abs(off - 0.18 - age * 0.66));
+        float heart = (1.0 - smoothstep(0.0, 0.34, off)) * whole * 0.6;
+        color = pale * 1.15;
+        return max(ring, heart) * whole * 0.8;
+    }
+    if (kind > 0.5) {
+        // Strands that rise and thin out, the way the lights in the sky do.
+        float strand = noise(float2(world.x * 2.6 + world.z * 1.9 - time * 0.7, time * 0.4));
+        float fine = noise(float2(world.x * 9.0 + world.z * 7.0 + time * 0.5, 3.0));
+        float up = saturate(local.y);
+        color = mix(mix(pale, color, smoothstep(0.0, 0.22, up)), cool, smoothstep(0.25, 0.9, up));
+        return exp(-up * (5.0 - 3.6 * strand)) * (1.0 - smoothstep(0.75, 1.0, up)) * (0.45 + 0.40 * strand + 0.25 * fine) * whole * 0.75;
+    }
+    // Two sets of strands run along the bridge and wind round each other, once over and once under.
+    // Colour travels along them, further ahead in some.
+    float wave = sin(world.x * 2.3), lane = world.z * 2.7;
+    float2 lanes = float2(lane + wave * 0.55, lane - wave * 0.55 + 0.5);
+    float2 strand_at = floor(lanes), off = abs(fract(lanes) - 0.5);
+    float2 thick = 1.0 - smoothstep(0.20, 0.42, off);
+    bool is_over = cos(world.x * 2.3) > 0.0;
+    int top = (is_over ? thick.x : thick.y) > 0.35 ? (is_over ? 0 : 1) : (is_over ? 1 : 0);
+    float round = thick[top];
+    float own = hash(float2(strand_at[top], float(top) * 7.0 + 3.0));
+    float run = noise(float2(world.x * 0.42 - time * 1.1, world.z * 0.45 + own * 0.5));
+    float pulse = smoothstep(0.55, 0.88, noise(float2(world.x * 0.75 - time * (2.0 + own * 1.4), own * 40.0)));
+    float fibre = noise(float2(world.x * 1.7 - time * 0.8, lanes[top] * 9.0));
+    float3 cloth = mix(cool, color, smoothstep(0.28, 0.60, run));
+    cloth *= mix(0.76, 1.04, round) * mix(0.90, 1.10, fibre);
+    cloth = mix(cloth, pale, round * (0.16 * fibre + 0.80 * pulse));
+    float solid = mix(0.62, 0.90, round);
+    // The borders are a bright cord: up to there it bears. Past it only a breath of light.
+    float side = abs(local.z);
+    float cord = smoothstep(0.915, 0.945, side) * (1.0 - smoothstep(0.985, 1.0, side));
+    cloth = mix(cloth, pale * (1.05 + 0.25 * pulse), cord);
+    solid = mix(solid, 1.0, cord);
+    // Threads come loose one after another while it is wound up or goes out.
+    solid *= whole >= 1.0 ? 1.0 : smoothstep(own - 0.08, own + 0.08, whole);
+    if (side > 1.0) solid = 0.42 * pow(saturate(1.0 - (side - 1.0) / 0.16), 2.0) * whole;
+    // The fringe that hangs from the front.
+    if (local.y < -0.02) {
+        float hang = saturate(-local.y);
+        float strand = hash(float2(floor(world.x * 9.0), 2.0));
+        cloth = mix(pale, cool, smoothstep(0.0, 0.5, hang));
+        solid = (1.0 - smoothstep(0.25 + strand * 0.45, 0.45 + strand * 0.55, hang)) * (0.80 - hang * 0.45) * whole;
+    }
+    color = cloth;
+    return solid;
+}
+
 fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]],
                                 array<texture2d<float>, 96> paints [[texture(0)]],
                                 depth2d<float> shade [[texture(96)]]) {
@@ -373,7 +430,14 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     bool is_water = HOLES && in.material == WATER;
     bool is_card = HOLES && (in.material == CARD || in.material == BLADES || in.material == PUFF);
     float2 foamy = 0.0;
-    if (is_water) {
+    bool is_woven = HOLES && in.material == WOVEN;
+    if (is_woven) {
+        float solid = woven(in.local, in.world, in.length, in.phase, time, albedo);
+        // More steps than a pixel has samples, spread over its neighbours.
+        float spread = fract(52.9829189 * fract(dot(floor(in.clip.xy), float2(0.06711056, 0.00583715))));
+        kept = (1u << uint(saturate(solid) * 4.0 + spread * 0.98)) - 1u;
+        if (kept == 0) discard_fragment();
+    } else if (is_water) {
         float solid = in.glow > 0.0 ? spray(in.local.xy, in.phase, time, foamy) : falls(in.local, in.phase, time, albedo, foamy);
         kept = (1u << uint(saturate(solid) * 4.0 + 0.5)) - 1u;
         if (kept == 0) discard_fragment();
@@ -437,7 +501,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     }
 
     // Cloud shadows drift over everything that stands on the ground.
-    bool is_airborne = in.material == PUFF || in.material == CLOUD || in.material == GLOW || in.material == ROPE || is_water;
+    bool is_airborne = in.material == PUFF || in.material == CLOUD || in.material == GLOW || in.material == ROPE || is_water || is_woven;
     float open_sky = is_airborne ? 1.0 : overcast(in.world, frame);
     lit *= mix(in.material == CAST ? 0.75 : 0.40, 1.0, open_sky);
 
@@ -470,6 +534,9 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     float3 bright = albedo * sunlight * tone;
     float3 color = mix(deep, bright, lit);
 
+    // Light needs no light. The carriers still throw a soft shadow on it, so one sees where they stand.
+    if (is_woven) color = albedo * mix(0.62, 0.92, in.length > 0.5 ? 1.0 : shadow);
+
     // The picture has the light and shade of a cloud. The sky decides their colours.
     if (in.material == PUFF) color = mix(frame.cloud_shade.rgb, frame.cloud.rgb, smoothstep(0.62, 0.97, grey)) * in.glow;
 
@@ -477,7 +544,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     if (is_water) color = mix(color, mix(frame.cloud_shade.rgb, frame.cloud.rgb, foamy.y), foamy.x);
 
     float edge = 1.0 - max(dot(normal, view), 0.0);
-    bool has_rim = (in.paint == 0 || in.material == WORN || in.material == BUILT) && !is_water && in.material != GRASS && in.material != FAR && normal.y < 0.8;
+    bool has_rim = (in.paint == 0 || in.material == WORN || in.material == BUILT) && !is_water && !is_woven && in.material != GRASS && in.material != FAR && normal.y < 0.8;
     if (has_rim) {
         float rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + float3(0, 0.4, -0.7))));
         color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * (in.material == CAST ? 0.8 : 0.35) * (0.25 + albedo);
@@ -521,14 +588,14 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     float haze = 1.0 - exp(-max(away - frame.fog.x, 0.0) * frame.fog.y);
     float mist = smoothstep(frame.fog.z, frame.fog.w, in.world.y);
     haze = 1.0 - (1.0 - min(haze, 0.93)) * (1.0 - mist);
-    if (in.material == GLOW) haze *= 0.6;
+    if (in.material == GLOW || is_woven) haze *= 0.6;
     if (in.material == PUFF) haze *= 0.32;
     if (in.material == FAR) haze *= 0.80;
     color = mix(color, air, haze);
 
     Painted out;
     out.color = float4(color, 1.0);
-    float3 plain = in.material == GRASS || in.material == ROPE || is_card || is_water ? float3(0, 1, 0) : normal;
+    float3 plain = in.material == GRASS || in.material == ROPE || is_card || is_water || is_woven ? float3(0, 1, 0) : normal;
     out.shape = float4(plain.xy, 1.0 / in.clip.w, plain.z < 0.0 ? -float(in.surface) : float(in.surface));
     if (HOLES) {
         // Always the same samples, so ink still finds whole things on both sides of a change.
