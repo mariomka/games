@@ -34,7 +34,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 - In `sky-post`, every number that shapes the rope's feel is in `tuning.blood`. `bends.blood` decides where the rope bends over edges, `rope.blood` how it pulls and is drawn.
 - In `sky-post`, `level.blood` is the route and its collision, `props.blood` places lamps, signs, fences and rocks and makes them solid to bodies but not to the rope, `scenery.blood` dresses it all, `looks.blood` lights each area and `words.blood` holds all text, in Spanish. What people see must match where they can stand: `route_tests` checks it.
 - In `sky-post`, `menu.blood` decides what the menus do, `pages.blood` draws them, `film.blood` moves the camera and `save.blood` keeps the game in `~/Library/Application Support/Correo del cielo`. Bots, visits and shots neither read nor write that file.
-- The shader sees only the first 29 images loaded, so load what is only drawn on pages last.
+- The shader sees only the first 48 images loaded, so load what is only drawn on pages last.
 - In `sky-post`, `models/` builds the carriers and props from code and `art/` holds the paintings. Both are original. No third-party assets.
 - In `sky-post`, the bot proves the route can be finished and `swing_tests` and `route_tests` that clumsy players can too. After changing the rope, the carriers or the level, run all three.
 
