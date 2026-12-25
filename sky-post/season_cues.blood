@@ -1,0 +1,154 @@
+/// When the maps of the second season sound: the desert, the bottom of the sea and the moon.
+namespace sky_post.sounds
+
+/// Quicksand gulps once for so many metres that it takes.
+const GULP: f32 = 0.26
+/// Whoever had sunk this deep comes out with a pop.
+const HELD_AT: f32 = 0.42
+const OUT_AT: f32 = 0.12
+/// Nobody climbs out this fast in one frame: they were put back.
+const TAKEN_BACK: f32 = 0.6
+
+struct SeasonCues {
+    unfurl: u64
+    furl: u64
+    gulp: u64
+    swallow: u64
+    unstuck: u64
+    trade: u64
+    sting: u64
+    breath: u64
+    stroke: u64
+    shift: u64
+    subside: u64
+    tug: u64
+    crust: u64
+    cave_in: u64
+    /// How deep each of them was a moment ago, at the last gulp, and at the worst.
+    depths: [f32; 2] = [0.0; 2]
+    gulped: [f32; 2] = [0.0; 2]
+    deepest: [f32; 2] = [0.0; 2]
+}
+
+pub fn SeasonCues.new(mut mixer: engine.mixer.Mixer) -> SeasonCues {
+    SeasonCues {
+        unfurl: mixer.add(sky_post.foley.unfurl()), furl: mixer.add(sky_post.foley.furl()),
+        gulp: mixer.add(sky_post.foley.gulp()), swallow: mixer.add(sky_post.foley.swallow()), unstuck: mixer.add(sky_post.foley.unstuck()),
+        trade: mixer.add(sky_post.foley.trade()), sting: mixer.add(sky_post.foley.sting()), breath: mixer.add(sky_post.foley.breath()),
+        stroke: mixer.add(sky_post.foley.stroke_of_water()), shift: mixer.add(sky_post.foley.shift()), subside: mixer.add(sky_post.foley.subside()),
+        tug: mixer.add(sky_post.foley.tug()), crust: mixer.add(sky_post.foley.hollow_crust()), cave_in: mixer.add(sky_post.foley.cave_in()),
+    }
+}
+
+/// What the cloth and the sand of the desert do.
+fn Sounds.blown(mut sounds: Sounds, session: sky_post.session.Session, news: sky_post.desert.News) {
+    let hits = sounds.cues.hits
+    match news {
+        .Opened(i) => sounds.effect(sounds.cues.season.unfurl, 0.62, pan(session, session.world.crew.bodies[i].center), voice(i))
+        .Folded(i) => sounds.effect(sounds.cues.season.furl, 0.48, pan(session, session.world.crew.bodies[i].center), voice(i))
+        .Pulled(n) => {
+            let position = pan(session, sky_post.bazaar.TASSELS[n])
+            if sky_post.bazaar.DECKS[n].kind == .Tower {
+                sounds.chime(.Bell, if n % 2 == 0 { 62 } else { 69 }, 0.30, position, 0.0)
+                sounds.effect(sounds.cues.land, 0.42, position, 0.62)
+            } else {
+                sounds.effect(sounds.cues.brace, 0.34, position, 1.10)
+                sounds.effect(sounds.cues.shoes.step(.Canvas, hits), 0.70, position, 0.72)
+            }
+        }
+        .Bumped(place) => {
+            let position = pan(session, place)
+            sounds.effect(sounds.cues.land, 0.52, position, 0.94)
+            sounds.effect(sounds.cues.shoes.step(.Canvas, hits), 0.60, position, 0.80)
+        }
+        .Kicked(place) => sounds.effect(sounds.cues.shoes.step(.Canvas, hits), 0.62, pan(session, place), 1.25)
+        .Swallowed(place) => sounds.effect(sounds.cues.season.swallow, 0.62, pan(session, place), 1.0)
+    }
+}
+
+priv fn voice(i: u64) -> f32 { if i == 0 { 1.06 } else { 0.94 } }
+
+/// Quicksand as it takes somebody, bit by bit, and as it has to let them go.
+fn Sounds.bog(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+    let is_here = playing && session.world.route.map == .Desert
+    for i in 0..2u64 {
+        let depth = if is_here { session.world.desert.bog.depth[i] } else { 0.0 }
+        let before = sounds.cues.season.depths[i]
+        sounds.cues.season.depths[i] = depth
+        let is_put_back = before - depth > TAKEN_BACK || !is_here
+        if is_put_back || depth == 0.0 && before == 0.0 {
+            sounds.cues.season.gulped[i] = 0.0
+            sounds.cues.season.deepest[i] = 0.0
+            continue
+        }
+        let position = pan(session, session.world.crew.bodies[i].center)
+        sounds.cues.season.deepest[i] = sounds.cues.season.deepest[i].max(depth)
+        sounds.cues.season.gulped[i] = sounds.cues.season.gulped[i].min(depth)
+        let is_due = depth - sounds.cues.season.gulped[i] > GULP
+        if is_due {
+            sounds.cues.season.gulped[i] = depth
+            // The deeper, the lower and the more it matters.
+            let share = (depth / sky_post.quicksand.DEEPEST).min(1.0)
+            sounds.effect(sounds.cues.season.gulp, 0.34 + 0.28 * share, position, voice(i) * (1.12 - 0.30 * share))
+        }
+        let is_out = sounds.cues.season.deepest[i] > HELD_AT && depth < OUT_AT
+        if !is_out { continue }
+        sounds.cues.season.deepest[i] = 0.0
+        sounds.effect(sounds.cues.season.unstuck, 0.62, position, voice(i))
+    }
+}
+
+/// What a moment sounds like at the bottom of the sea and on the moon. False where it sounds as it
+/// does everywhere else.
+fn Sounds.abroad(mut sounds: Sounds, session: sky_post.session.Session, moment: sky_post.crew.Moment) -> bool {
+    match session.world.route.map {
+        .Sea => sounds.undersea(session, moment)
+        .Moon => sounds.moonside(session, moment)
+        _ => false
+    }
+}
+
+priv fn Sounds.undersea(mut sounds: Sounds, session: sky_post.session.Session, moment: sky_post.crew.Moment) -> bool {
+    let world = session.world
+    let bodies = world.crew.bodies
+    let middle = pan(session, bodies[0].center.lerp(bodies[1].center, 0.5))
+    match moment {
+        // Boots and bubble have changed places.
+        .Hooked => {
+            sounds.effect(sounds.cues.season.trade, 0.66, middle, 1.0)
+            sounds.chime(.Mallet, 69, 0.15, middle - 0.1, 0.04)
+            sounds.chime(.Mallet, 74, 0.17, middle + 0.1, 0.35)
+        }
+        .Bumped(i) => sounds.effect(sounds.cues.season.sting, 0.66, pan(session, bodies[i].center), voice(i))
+        // Air out of a shell.
+        .Charged => {
+            sounds.effect(sounds.cues.season.breath, 0.60, middle, 1.0)
+            sounds.chime(.Bell, 78, 0.13, middle, 0.10)
+            sounds.chime(.Bell, 83, 0.12, middle, 0.30)
+        }
+        // Boots hop off a floor. A bubble has only water to push against.
+        .Jumped(i) => {
+            if i == world.sea.gear.lead { return false }
+            sounds.effect(sounds.cues.season.stroke, 0.42, pan(session, bodies[i].center), voice(i))
+        }
+        .Pressed => sounds.effect(sounds.cues.plate, 0.41, pan(session, closest(world, sky_post.sea.reef.HATCHES)), 0.80)
+        .Cracked(place) => sounds.effect(sounds.cues.season.shift, 0.58, pan(session, place), 1.0)
+        .Shattered(place) => sounds.effect(sounds.cues.season.subside, 0.66, pan(session, place), 1.0)
+        _ => return false
+    }
+    true
+}
+
+priv fn Sounds.moonside(mut sounds: Sounds, session: sky_post.session.Session, moment: sky_post.crew.Moment) -> bool {
+    match moment {
+        .Tugged(i) => {
+            // The rope that throws them has gone taut as well.
+            sounds.cues.since_snap = 0.0
+            sounds.effect(sounds.cues.season.tug, 0.66, pan(session, session.world.crew.bodies[i].center), voice(i))
+        }
+        .Cracked(place) => sounds.effect(sounds.cues.season.crust, 0.60, pan(session, place), 1.0)
+        .Shattered(place) => sounds.effect(sounds.cues.season.cave_in, 0.72, pan(session, place), 1.0)
+        _ => return false
+    }
+    true
+}
