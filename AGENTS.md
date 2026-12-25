@@ -18,6 +18,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | `just play --film DIR` | Bot run that saves every frame at 30 per second, for `ffmpeg` |
 | `just play --size 2560x1440` | Draws that many pixels, whatever the window. Works with all the others |
 | `just play --frames 1800 --demo` | Prints frame times and where the slowest frame went |
+| `just play --meter` | Shows the counter of frames per second from the start. Cmd+P does it in the game |
 | `just sandbox --demo` | Engine test: scripted play: red through GameController, blue through key events |
 | `just sandbox --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
 | `just sandbox --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |

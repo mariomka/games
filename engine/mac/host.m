@@ -38,6 +38,7 @@ static id<MTLTexture> colorTarget, shapeTarget, depthTarget, sceneColor, shadeMa
 static id<MTLTexture> glows[GLOWS];
 static NSMutableArray<id<MTLBuffer>> *batches;
 static CGSize fixedSize;
+static BOOL staysBehind;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
 static NSMutableArray<id<MTLTexture>> *paints;
@@ -56,7 +57,7 @@ static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> nextOverlay;
 static NSString *savePath;
 static NSString *lastError = @"";
-static uint64_t keysDown[2];
+static uint64_t keysDown[2], keysCommanded[2];
 static BOOL closeRequested;
 
 static uint32_t failed(NSString *what, NSError *error) {
@@ -157,9 +158,12 @@ static BOOL makePipelines(id<MTLLibrary> library, NSError **error) {
     return finishPipeline != nil;
 }
 
+void engine_host_stay_behind(void) { staysBehind = YES; }
+
 static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp setActivationPolicy:staysBehind ? NSApplicationActivationPolicyAccessory
+                                           : NSApplicationActivationPolicyRegular];
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
     window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height)
                                          styleMask:style
@@ -178,14 +182,17 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     window.contentView.layer = layer;
     window.contentView.wantsLayer = YES;
     [window center];
-    [window makeKeyAndOrderFront:nil];
+    if (staysBehind)
+        [window orderBack:nil];
+    else
+        [window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
     // Asks macOS not to slow this app's timers or put it to sleep between frames.
     static id<NSObject> activity;
     activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
                                                             reason:@"playing"];
     (void)activity;
-    [NSApp activate];
+    if (!staysBehind) [NSApp activate];
 }
 
 uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_t *shader, size_t shaderLength,
@@ -315,6 +322,8 @@ static BOOL handleKey(NSEvent *event) {
         setKey(event.keyCode, YES);
     else if ([event.charactersIgnoringModifiers isEqualToString:@"q"])
         closeRequested = YES;
+    else if (!event.isARepeat && event.keyCode < KEY_COUNT)
+        keysCommanded[event.keyCode / 64] |= 1ull << (event.keyCode % 64);
     return YES;
 }
 
@@ -344,7 +353,10 @@ void engine_host_poll(Snapshot *out) {
                                              dequeue:YES])) {
             if (!handleKey(event)) [NSApp sendEvent:event];
         }
-        *out = (Snapshot){.keys = {keysDown[0], keysDown[1]}, .close_requested = closeRequested};
+        *out = (Snapshot){.keys = {keysDown[0], keysDown[1]},
+                          .close_requested = closeRequested,
+                          .commanded = {keysCommanded[0], keysCommanded[1]}};
+        keysCommanded[0] = keysCommanded[1] = 0;
         for (GCController *controller in [(fakePads ?: @[]) arrayByAddingObjectsFromArray:GCController.controllers]) {
             if (out->pad_count == PAD_CAPACITY) break;
             if (controller.extendedGamepad) out->pads[out->pad_count++] = readPad(controller);
@@ -941,19 +953,19 @@ void engine_host_move_fake_pad(uint32_t slot, float x, float y, uint32_t jump) {
 }
 
 // Queues a genuine key event, handled the same way as a person typing. Needs an open window.
-void engine_host_type_key(uint32_t key, uint32_t down) {
+void engine_host_type_key(uint32_t key, uint32_t down, uint32_t command) {
     NSUInteger shift = key == 56 ? NX_DEVICELSHIFTKEYMASK : key == 60 ? NX_DEVICERSHIFTKEYMASK : 0;
-    NSEvent *event = [NSEvent keyEventWithType:shift  ? NSEventTypeFlagsChanged
-                                               : down ? NSEventTypeKeyDown
-                                                      : NSEventTypeKeyUp
-                                      location:NSZeroPoint
-                                 modifierFlags:down ? shift : 0
-                                     timestamp:0
-                                  windowNumber:0
-                                       context:nil
-                                    characters:@""
-                   charactersIgnoringModifiers:@""
-                                     isARepeat:NO
-                                       keyCode:(unsigned short)key];
+    NSEvent *event =
+        [NSEvent keyEventWithType:shift  ? NSEventTypeFlagsChanged
+                                  : down ? NSEventTypeKeyDown
+                                         : NSEventTypeKeyUp
+                               location:NSZeroPoint
+                          modifierFlags:(down ? shift : 0) | (command ? NSEventModifierFlagCommand : 0)timestamp:0
+                           windowNumber:0
+                                context:nil
+                             characters:@""
+            charactersIgnoringModifiers:@""
+                              isARepeat:NO
+                                keyCode:(unsigned short)key];
     [NSApp postEvent:event atStart:NO];
 }

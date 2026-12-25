@@ -27,8 +27,9 @@ typedef struct Snapshot {
     uint32_t width;
     uint32_t height;
     uint32_t close_requested;
+    uint64_t commanded[2];
 } Snapshot;
-_Static_assert(sizeof(Snapshot) == 128, "Snapshot: size");
+_Static_assert(sizeof(Snapshot) == 144, "Snapshot: size");
 _Static_assert(_Alignof(Snapshot) == 8, "Snapshot: align");
 _Static_assert(offsetof(Snapshot, keys) == 0, "Snapshot.keys: offset");
 _Static_assert(offsetof(Snapshot, pads) == 16, "Snapshot.pads: offset");
@@ -36,6 +37,7 @@ _Static_assert(offsetof(Snapshot, pad_count) == 112, "Snapshot.pad_count: offset
 _Static_assert(offsetof(Snapshot, width) == 116, "Snapshot.width: offset");
 _Static_assert(offsetof(Snapshot, height) == 120, "Snapshot.height: offset");
 _Static_assert(offsetof(Snapshot, close_requested) == 124, "Snapshot.close_requested: offset");
+_Static_assert(offsetof(Snapshot, commanded) == 128, "Snapshot.commanded: offset");
 
 #ifndef blood_f32x4_defined
 #define blood_f32x4_defined
@@ -88,10 +90,12 @@ typedef struct Frame {
     blood_f32x4 grade_light;
     blood_f32x4 curtain;
     blood_f32x4 curtain_color;
+    blood_f32x4 meter[4];
+    blood_f32x4 meter_place;
     blood_f32x4 lamps[8];
     blood_f32x4 lamp_color;
 } Frame;
-_Static_assert(sizeof(Frame) == 704, "Frame: size");
+_Static_assert(sizeof(Frame) == 784, "Frame: size");
 _Static_assert(_Alignof(Frame) == 16, "Frame: align");
 _Static_assert(offsetof(Frame, view_projection) == 0, "Frame.view_projection: offset");
 _Static_assert(offsetof(Frame, sun_projection) == 64, "Frame.sun_projection: offset");
@@ -121,8 +125,10 @@ _Static_assert(offsetof(Frame, grade_dark) == 496, "Frame.grade_dark: offset");
 _Static_assert(offsetof(Frame, grade_light) == 512, "Frame.grade_light: offset");
 _Static_assert(offsetof(Frame, curtain) == 528, "Frame.curtain: offset");
 _Static_assert(offsetof(Frame, curtain_color) == 544, "Frame.curtain_color: offset");
-_Static_assert(offsetof(Frame, lamps) == 560, "Frame.lamps: offset");
-_Static_assert(offsetof(Frame, lamp_color) == 688, "Frame.lamp_color: offset");
+_Static_assert(offsetof(Frame, meter) == 560, "Frame.meter: offset");
+_Static_assert(offsetof(Frame, meter_place) == 624, "Frame.meter_place: offset");
+_Static_assert(offsetof(Frame, lamps) == 640, "Frame.lamps: offset");
+_Static_assert(offsetof(Frame, lamp_color) == 768, "Frame.lamp_color: offset");
 
 typedef struct Instance {
     blood_f32x4 placement;

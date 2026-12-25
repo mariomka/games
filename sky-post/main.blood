@@ -1,6 +1,6 @@
 namespace sky_post
 
-const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--visit X] [--page NAME] [--size WIDTHxHEIGHT] [--frames N] [--mute]"
+const USAGE: str = "usage: sky-post [--demo] [--shots DIR] [--film DIR] [--visit X] [--page NAME] [--size WIDTHxHEIGHT] [--frames N] [--meter] [--mute]"
 const SCRIPT_FRAME: f64 = 1.0 / 60.0
 /// A film keeps every second frame.
 const FILM_EVERY: u64 = 2
@@ -23,6 +23,8 @@ struct Options {
     size: engine.WindowSize = engine.WindowSize { width: 0, height: 0 }
     /// Stop after this many frames and print frame times, or 0 to run until closed.
     frames: u64 = 0
+    /// Start with the counter of frames per second on.
+    meter: bool = false
     mute: bool = false
 }
 
@@ -36,6 +38,7 @@ priv fn parse(args: [str]) -> Options fails { BadUsage } {
         match args[i] {
             "--demo" => options.demo = true
             "--mute" => options.mute = true
+            "--meter" => options.meter = true
             "--shots" => {
                 i += 1
                 options.shots = value(args, i)?
@@ -98,6 +101,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
+    let is_scripted = options.shots.len() > 0 || options.film.len() > 0
+    // Pictures can be taken while somebody plays or works.
+    if is_scripted { engine.Host.stay_behind() }
     engine.Host.open("Correo del cielo", engine.WindowSize { width: 1600, height: 900 })?
     engine.Host.fix_size(options.size)
     let paint = sky_post.picture.load_paint()?
@@ -107,15 +113,16 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
     let session = sky_post.session.Session.new(options.demo)
     let is_visiting = options.visit > -1000.0
     if is_visiting && options.demo { session.join(options.visit) } else if is_visiting { session.visit(options.visit) }
-    let is_scripted = options.shots.len() > 0 || options.film.len() > 0
     // Only people keep their game: no bots, no visits.
     let is_keeping = !options.demo && !is_visiting && !is_scripted
     let home = std.sys.Env.var("HOME") ?? ""
     if is_keeping { session.remember(sky_post.save.load(home)) }
     let kept = session.progress
+    if options.meter { session.menu.settings.meter = true }
     let page_is_due = options.page.len() > 0
     let scene = engine.render.Scene.new()
     let report = engine.report.Report.new()
+    let meter = engine.meter.Meter {}
     let shots_taken: u64 = 0
     let filmed: u64 = 0
     let fullscreen_was_held = false
@@ -126,6 +133,7 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
         let start = std.perf.now_ns()
         let measured = (start - last).to_f64() / 1_000_000_000.0
         last = start
+        meter.add(measured)
         let snapshot = engine.Host.poll()
         let is_escaping_demo = options.demo && snapshot.is_down(engine.input.KEY_ESCAPE)
         let wants_out = snapshot.close_requested != 0 || is_escaping_demo
@@ -183,7 +191,7 @@ priv fn play(options: Options) needs { engine.Host, std.sys.Env, std.sys.Fs, std
             shots_taken += 1
             is_over = shots_taken == sky_post.shots.COUNT
         }
-        let timing = engine.Host.draw(sky_post.picture.frame(session, snapshot), scene)?
+        let timing = engine.Host.draw(sky_post.picture.frame(session, snapshot, meter), scene)?
         report.add(measured, game_ns, std.perf.now_ns() - start, timing)
 
         let is_finished = report.frames() == options.frames || is_over
