@@ -244,9 +244,8 @@ pub fn Menu.update(mut menu: Menu, now: Buttons) -> Option<Order> {
         return .None
     }
     if menu.place == .Letters {
-        let last = menu.letters - 1
-        if right || accept { menu.letter = if menu.letter == last { 0 } else { menu.letter + 1 } }
-        if left { menu.letter = if menu.letter == 0 { last } else { menu.letter - 1 } }
+        if right || accept { menu.turn_letter(true) }
+        if left { menu.turn_letter(false) }
         return .None
     }
     if items.len() == 0 {
@@ -255,7 +254,17 @@ pub fn Menu.update(mut menu: Menu, now: Buttons) -> Option<Order> {
     }
     if now.down && !old.down { menu.row = (menu.row + 1) % items.len() }
     if now.up && !old.up { menu.row = (menu.row + items.len() - 1) % items.len() }
-    let item = items[menu.row]
+    menu.act(items[menu.row], left, right, accept)
+}
+
+/// Goes round from the last letter to the first.
+priv fn Menu.turn_letter(mut menu: Menu, goes_on: bool) {
+    let step = if goes_on { 1u64 } else { menu.letters - 1 }
+    menu.letter = (menu.letter + step) % menu.letters
+}
+
+/// What a row does.
+priv fn Menu.act(mut menu: Menu, item: Item, left: bool, right: bool, accept: bool) -> Option<Order> {
     match item {
         .Music => menu.settings.music = turned(menu.settings.music, left, right || accept)
         .From => {
@@ -281,6 +290,101 @@ pub fn Menu.update(mut menu: Menu, now: Buttons) -> Option<Order> {
         _ => if accept { return menu.choose(item) }
     }
     .None
+}
+
+/// Notes what is held, in a frame that belongs to the mouse.
+pub fn Menu.hold(mut menu: Menu, now: Buttons) { menu.held = now }
+
+/// What the mouse does here. It moves the same selection as the buttons.
+pub fn Menu.point(mut menu: Menu, gesture: sky_post.pointer.Gesture) -> Option<Order> {
+    match gesture {
+        .Nothing => ()
+        .Over(target) => menu.row = row_of(target) ?? menu.row
+        .Press(target) => return menu.press(target)
+        .Slide(row, level) => {
+            menu.row = row
+            if menu.items()[row] == .Music { menu.settings.music = level } else { menu.settings.effects = level }
+        }
+        .Wheel(target, goes_on) => return menu.wheel(target, goes_on)
+    }
+    .None
+}
+
+/// The row a target belongs to. The cards of maps show what the first row chooses.
+priv fn row_of(target: sky_post.pointer.Target) -> Option<u64> {
+    match target {
+        .Row(n) => .Some(n)
+        .Before(n) => .Some(n)
+        .After(n) => .Some(n)
+        .Level(n) => .Some(n)
+        .Map(_) => .Some(0)
+        .MapsBefore => .Some(0)
+        .MapsAfter => .Some(0)
+        _ => .None
+    }
+}
+
+priv fn Menu.press(mut menu: Menu, target: sky_post.pointer.Target) -> Option<Order> {
+    menu.row = row_of(target) ?? menu.row
+    match target {
+        .Row(n) => {
+            let item = menu.items()[n]
+            // Its dots set a volume. A click beside them must not turn it up, or from the top to silence.
+            let is_volume = item == .Music || item == .Effects
+            if is_volume { .None } else { menu.act(item, false, false, true) }
+        }
+        .Before(n) => menu.act(menu.items()[n], true, false, false)
+        .After(n) => menu.act(menu.items()[n], false, true, false)
+        .Map(n) => menu.pick_map(n)
+        .MapsBefore => menu.turn_maps(false)
+        .MapsAfter => menu.turn_maps(true)
+        .LetterBefore => {
+            menu.turn_letter(false)
+            .None
+        }
+        .LetterAfter => {
+            menu.turn_letter(true)
+            .None
+        }
+        .Back => {
+            menu.leave()
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The wheel moves what does not fit on the page, and stops at both ends.
+priv fn Menu.wheel(mut menu: Menu, target: Option<sky_post.pointer.Target>, goes_on: bool) -> Option<Order> {
+    if menu.place == .Maps { return menu.turn_maps(goes_on) }
+    if menu.place == .Letters {
+        let is_at_end = menu.letter == if goes_on { menu.letters - 1 } else { 0 }
+        if !is_at_end { menu.turn_letter(goes_on) }
+        return .None
+    }
+    let .Some(under) = target else { return .None }
+    let .Some(row) = row_of(under) else { return .None }
+    let item = menu.items()[row]
+    let is_list = item == .From || item == .Tale
+    if !is_list { return .None }
+    menu.row = row
+    menu.act(item, !goes_on, goes_on, false)
+}
+
+priv fn Menu.pick_map(mut menu: Menu, map: u64) -> Option<Order> {
+    if map == menu.map { return .None }
+    menu.map = map
+    .Some(.Maps)
+}
+
+/// To the nearest map on the page before or after, if there is one.
+priv fn Menu.turn_maps(mut menu: Menu, goes_on: bool) -> Option<Order> {
+    let first = sky_post.maps.first_beside(menu.map)
+    if goes_on {
+        let next = first + sky_post.maps.PER_PAGE
+        return if next < sky_post.maps.ALL.len() { menu.pick_map(next) } else { .None }
+    }
+    if first == 0 { .None } else { menu.pick_map(first - 1) }
 }
 
 /// Goes back to the menu a page came from, on the row that led there.

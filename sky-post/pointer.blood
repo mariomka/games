@@ -1,0 +1,147 @@
+/// The mouse in the menus: what lies under it and what a hand does with it. Pages note where each
+/// thing they draw can be clicked, so there is no other list of places. Pure.
+namespace sky_post.pointer
+
+/// A quick wheel goes on for this many notches at most.
+const MOST_NOTCHES: f32 = 3.0
+
+/// Something on a page that can be clicked. The number is a row of the menu, unless it says otherwise.
+@derive(Copy, Eq)
+pub enum Target {
+    Row(u64)
+    /// The arrows of a row with a choice.
+    Before(u64)
+    After(u64)
+    /// The volume of a row.
+    Level(u64)
+    /// A card on the page of maps, by its place in `sky_post.maps.ALL`.
+    Map(u64)
+    MapsBefore
+    MapsAfter
+    LetterBefore
+    LetterAfter
+    /// Back from a page without rows.
+    Back
+    /// On to what comes after the end of a map.
+    GoOn
+    /// Out of a scene.
+    Skip
+}
+
+/// Where a page drew something that can be clicked: left, top, width and height in pixels.
+@derive(Copy)
+pub struct Spot {
+    pub target: Target
+    pub rect: [f32; 4]
+}
+
+/// What the mouse did in one frame.
+@derive(Copy, Eq)
+pub enum Gesture {
+    Nothing
+    /// It moved, and this is under it now.
+    Over(Target)
+    Press(Target)
+    /// It holds the volume of this row at this step.
+    Slide(u64, u64)
+    /// The wheel turned one notch over this, and whether it goes on or back.
+    Wheel(Option<Target>, bool)
+}
+
+pub struct Pointer {
+    /// Of the page on show. What is drawn later lies on top.
+    pub spots: Vec<Spot> = []
+    /// What to light up. A key, a button or another page puts it out.
+    pub pointed: Option<Target> = .None
+    pub is_shown: bool = true
+    /// The row whose volume it holds until the button comes up.
+    held: Option<u64> = .None
+    turned: f32 = 0.0
+    keys: [u64; 2] = [0, 0]
+    buttons: u32 = 0
+    is_pad_used: bool = false
+}
+
+priv fn Spot.has(spot: Spot, x: f32, y: f32) -> bool {
+    let rect = spot.rect
+    x >= rect[0] && x < rect[0] + rect[2] && y >= rect[1] && y < rect[1] + rect[3]
+}
+
+pub fn Pointer.at(pointer: Pointer, x: f32, y: f32) -> Option<Target> {
+    let found: Option<Target> = .None
+    for spot in pointer.spots { if spot.has(x, y) { found = .Some(spot.target) } }
+    found
+}
+
+/// Another page is on show. What lies under a mouse at rest means nothing until it moves.
+pub fn Pointer.forget(mut pointer: Pointer) {
+    pointer.pointed = .None
+    pointer.held = .None
+    pointer.turned = 0.0
+}
+
+/// One frame. `is_wanted` says whether the page on show takes the mouse.
+pub fn Pointer.read(mut pointer: Pointer, snapshot: engine.input.Snapshot, is_wanted: bool) -> Gesture {
+    let has_typed = pointer.notice(snapshot)
+    if !is_wanted {
+        pointer.forget()
+        pointer.is_shown = false
+        return .Nothing
+    }
+    let mouse = snapshot.mouse
+    let has_pressed = mouse.has_pressed == 1
+    let has_moved = mouse.has_moved == 1
+    if has_pressed || has_moved { pointer.is_shown = true } else if has_typed {
+        pointer.is_shown = false
+        pointer.pointed = .None
+    }
+    if has_pressed {
+        pointer.pointed = pointer.at(mouse.pressed_x, mouse.pressed_y)
+        let .Some(target) = pointer.pointed else { return .Nothing }
+        let .Level(row) = target else { return .Press(target) }
+        pointer.held = if mouse.is_down == 1 { .Some(row) } else { .None }
+        return .Slide(row, pointer.step_at(row, mouse.pressed_x))
+    }
+    if pointer.held is .Some(row) {
+        if mouse.is_down == 0 { pointer.held = .None }
+        return if has_moved { .Slide(row, pointer.step_at(row, mouse.x)) } else { .Nothing }
+    }
+    if pointer.takes_notch(mouse.wheel) is .Some(goes_on) { return .Wheel(pointer.at(mouse.x, mouse.y), goes_on) }
+    if !has_moved { return .Nothing }
+    pointer.pointed = if mouse.is_inside == 1 { pointer.at(mouse.x, mouse.y) } else { .None }
+    if pointer.pointed is .Some(target) { .Over(target) } else { .Nothing }
+}
+
+/// The step of a volume under `x`, also when the mouse has left the row. One step before the first dot is silence.
+priv fn Pointer.step_at(pointer: Pointer, row: u64, x: f32) -> u64 {
+    for spot in pointer.spots {
+        if spot.target != .Level(row) { continue }
+        let part = ((x - spot.rect[0]) / spot.rect[2]).clamp(0.0, 1.0)
+        return std.num.min((part * (sky_post.menu.LOUDEST + 1).to_f32()).to_u64(), sky_post.menu.LOUDEST)
+    }
+    0
+}
+
+/// One notch each frame, so nothing is skipped on the way.
+priv fn Pointer.takes_notch(mut pointer: Pointer, wheel: f32) -> Option<bool> {
+    let is_turning_round = wheel * pointer.turned < 0.0
+    if is_turning_round { pointer.turned = 0.0 }
+    pointer.turned = (pointer.turned + wheel).clamp(-MOST_NOTCHES, MOST_NOTCHES)
+    if pointer.turned.abs() < 1.0 { return .None }
+    let goes_on = pointer.turned > 0.0
+    pointer.turned -= if goes_on { 1.0 } else { -1.0 }
+    .Some(goes_on)
+}
+
+/// Whether somebody has just used a key or a controller. What was already held does not count.
+priv fn Pointer.notice(mut pointer: Pointer, snapshot: engine.input.Snapshot) -> bool {
+    let buttons: u32 = 0
+    for p in 0..snapshot.pad_count.to_u64() { buttons = buttons | snapshot.pads[p].buttons }
+    let is_pad_used = snapshot.is_pad_used()
+    let has_key = (snapshot.keys[0] & ~pointer.keys[0]) != 0 || (snapshot.keys[1] & ~pointer.keys[1]) != 0
+    let has_button = (buttons & ~pointer.buttons) != 0 || is_pad_used && !pointer.is_pad_used
+    pointer.keys = snapshot.keys
+    pointer.buttons = buttons
+    pointer.is_pad_used = is_pad_used
+    has_key || has_button
+}
