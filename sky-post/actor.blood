@@ -34,8 +34,8 @@ pub struct Actor {
     peak: f32 = 0.0
     impact: f32 = 0.0
     last_center: math.Vec3 = math.Vec3.ZERO
-    /// Visual placement only. The rope and model use the same seated origin.
-    seat_offset: math.Vec3 = math.Vec3.ZERO
+    /// Benches and partner lifts move both the visual origin and its rope socket.
+    placement: math.Vec3 = math.Vec3.ZERO
     yaw: f32 = 1.2
     landed: f32 = 1.0
     was_grounded: bool = true
@@ -139,7 +139,32 @@ priv fn greeting(world: sky_post.world.World, gap: math.Vec3) -> bool {
     world.crew.bodies[0].velocity.y + world.crew.bodies[1].velocity.y > -12.0
 }
 
-priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap: math.Vec3) -> sky_post.models.Action {
+/// Palm contact on the near slat of a moving parcel. Avoid reaching through
+/// a box to touch its centre, or grabbing the upper crate in a stack.
+priv fn pushing(body: engine.physics.Body, cargo: sky_post.cargo.Cargo) -> Option<math.Vec3> {
+    if !body.grounded { return .None }
+    let facing = math.Vec3.new(body.yaw.sin(), 0.0, body.yaw.cos())
+    let feet = body.center.y - HALF_HEIGHT
+    for box in cargo.boxes {
+        if (feet - box.foot.y).abs() > sky_post.tuning.STEP_HEIGHT { continue }
+        let solid = box.solid()
+        let near = body.center.clamp(solid.min, solid.max)
+        let gap = math.Vec3.new(near.x - body.center.x, 0.0, near.z - body.center.z)
+        let normal = gap.normalize_or_zero()
+        let close = gap.length() < sky_post.tuning.CARRIER.radius + sky_post.tuning.BOX_CONTACT
+        let moving = box.velocity.dot(normal) > 0.024 || body.velocity.dot(normal) > 0.38
+        if !close || !moving || facing.dot(normal) < 0.799 { continue }
+        let limit = sky_post.tuning.BOX_HALF - 0.217
+        let across = math.Vec3.new(normal.z, 0.0, -normal.x)
+        let offset = box.foot.sub(near).dot(across)
+        let align = offset - offset.clamp(-limit, limit)
+        let high = solid.max.y - feet - 0.072
+        return .Some(math.Vec3.new(align, high, gap.length() - 0.042).scale(1.0 / SIZE))
+    }
+    .None
+}
+
+priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap: math.Vec3, parcel: bool) -> sky_post.models.Action {
     let body = world.crew.bodies[player]
     let state = world.crew.carriers[player]
     let speed = speed_of(body)
@@ -150,6 +175,9 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     }
     if state.mantling() { return .LedgeGrab }
     if state.hanging { return if state.climbing { .Climb } else { .Hang } }
+    let partner = world.crew.bodies[1 - player]
+    if sky_post.partner.on_shoulders(partner, body) { return .Support }
+    if sky_post.partner.on_shoulders(body, partner) { return .Balance }
     if state.bracing { return .Brace }
     if !body.grounded {
         let rising = body.velocity.y > 0.0 || actor.action == .HighFive
@@ -160,7 +188,7 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     let settle = 0.072 + actor.impact * (LAND_SECONDS - 0.072)
     let length = if speed < 2.0 { settle } else { settle * 0.54 }
     if actor.landed < length && actor.impact > 0.096 { return .Land }
-    if actor.blocked > 0.0 && speed < 1.4 { return .Push }
+    if parcel || (actor.blocked > 0.0 && speed < 1.4) { return .Push }
     if actor.skid > 0.0 { return .Skid }
     if actor.pivot > 0.0 { return .Turn }
     let letter = world.letters_found() > 0 && age >= 0.0 && age < 1.11
@@ -184,7 +212,7 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
     let side = inside_hand(player, gap)
     let goal = match action {
         .HighFive => (-gap.z * side).atan2(gap.x * side)
-        .Sit => 0.0
+        .Sit | .Support | .Balance => 0.0
         .Idle | .Tired | .Cheerful | .Wave => front * 0.52
         .Carry => front * (0.32 + actor.pace * 0.51)
         .Celebrate => front * 0.15
@@ -220,22 +248,27 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let carrier = world.crew.carriers[player]
     if actor.landed < dt { actor.impact = actor.impact.max(carrier.landing) }
     actor.tension = chase(actor.tension, world.crew.tension(), 15.0, dt)
-    let action = actor.choose(world, player, gap)
+    let parcel = pushing(body, world.cargo)
+    let action = actor.choose(world, player, gap, parcel.is_some())
     if action != actor.action {
         actor.from = actor.joints
         actor.action = action
         actor.elapsed = if action == .Land { actor.landed } else { 0.0 }
     }
-    let toward_seat = math.Vec3.ZERO
+    let correction = math.Vec3.ZERO
     if action == .Sit && world.machines.resting() is .Some(n) {
         let side = -inside_hand(player, gap)
         let x = sky_post.models.SEAT_SPACING * 0.5 * side
         let lift = sky_post.models.SEAT_HEIGHT * (1.0 - SIZE)
         let feet = sky_post.level.BENCHES[n].add(math.Vec3.new(x, HALF_HEIGHT + lift, 0.06))
-        toward_seat = feet.sub(center)
+        correction = feet.sub(center)
+    } else if action == .Balance {
+        let base = if player == 0 { sky_post.models.Carrier.Olmo } else { sky_post.models.Carrier.Pia }
+        let high = sky_post.models.support_height(base)
+        correction = partner.add(math.Vec3.Y.scale(high * SIZE)).sub(center)
     }
     let rate: f32 = if action == .Sit { 10.0 } else { 23.0 }
-    actor.seat_offset = actor.seat_offset.lerp(toward_seat, 1.0 - (-rate * dt).exp())
+    actor.placement = actor.placement.lerp(correction, 1.0 - (-rate * dt).exp())
     let steps: f32 = if player == 0 { 2.95 } else { 2.45 }
     if body.grounded { actor.stride += speed * steps * dt }
     actor.look(action, gap, player, dt)
@@ -252,7 +285,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let side = inside_hand(player, gap)
     let pose = sky_post.models.pose(who, sky_post.models.Motion {
         action, seconds: actor.clock + player.to_f32() * 1.7, elapsed, stride: actor.stride,
-        speed: actor.pace, look: actor.glance, pitch: actor.pitch, letter,
+        speed: actor.pace, look: actor.glance, pitch: actor.pitch, letter, parcel,
         impact: actor.impact, tension: actor.tension, cloth: actor.cloth, turn: actor.turn,
         side: if clap { side } else { -side }, span: math.Vec2.new(gap.x, gap.z).length() * 0.5 / SIZE,
         meet_height: 1.315 + gap.y * 0.5 / SIZE,
@@ -260,6 +293,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let duration: f32 = match action {
         .Land => 0.06
         .Jump | .LedgeGrab => 0.051
+        .Support | .Balance | .Push => 0.084
         .Sit | .Tired | .Cheerful => 0.24
         _ => BLEND_SECONDS
     }
@@ -274,7 +308,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
 
 /// Where the drawn rope leaves the belt and where it leaves the carrier: the belt again, or the hands.
 pub fn Actor.ties(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
-    let feet = center.add(actor.seat_offset).sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
+    let feet = center.add(actor.placement).sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
     let turn = math.Quat.from_rotation_y(actor.yaw)
     let belt = sky_post.models.hitch(actor.joints)
     let hands = sky_post.models.grip(actor.joints, 0).lerp(sky_post.models.grip(actor.joints, 1), 0.5)
@@ -282,7 +316,7 @@ pub fn Actor.ties(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
 }
 
 pub fn Actor.draw(actor: Actor, mut scene: engine.render.Scene, kit: Kit, player: u64, center: math.Vec3, group: u64, distance: f32) {
-    let feet = center.add(actor.seat_offset).sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
+    let feet = center.add(actor.placement).sub(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))
     let figure = if distance > 21.0 { player + 2 } else { player }
     kit.figures[figure].draw(mut scene, actor.joints, feet, math.Quat.from_rotation_y(actor.yaw), SIZE, engine.render.CAST, group)
 }

@@ -85,9 +85,11 @@ static float3 standing(Vertex v, Instance inst, constant Frame &frame) {
         float height = max(local.y, 0.0);
         float gust = sin(dot(world.xz, way) * 0.42 - time * 2.1) * 0.5 + 0.5;
         float flutter = sin(world.x * 2.3 + world.z * 1.7 + time * 4.0 + inst.extra.w) * 0.18;
-        float bend = (0.25 + gust * 0.8 + flutter) * frame.wind.z * height * inst.extra.y;
-        world.xz += way * bend;
-        world.y -= bend * bend * 0.35;
+        // It leans over without growing longer, and a storm never lays it flat.
+        float lean = 1.15 * tanh((0.25 + gust * 0.8 + flutter) * frame.wind.z * inst.extra.y / 1.15);
+        float upright = 1.0 / sqrt(1.0 + lean * lean);
+        world.xz += way * lean * upright * height;
+        world.y -= (1.0 - upright) * height;
         for (int p = 0; p < 2; p++) {
             float2 off = inst.placement.xz - frame.players[p].xz;
             float near = 1.0 - smoothstep(0.25, 0.95, length(off));
@@ -144,14 +146,14 @@ vertex Varying ghost_vertex(uint v [[vertex_id]], uint i [[instance_id]],
                             constant Instance *instances [[buffer(1)]],
                             constant Frame &frame [[buffer(2)]]) {
     Varying out = varied(v, i, vertices, instances, frame);
-    float4 nearer = through(frame.view_projection, out.world + normalize(frame.eye.xyz - out.world) * 0.45);
+    float4 nearer = through(frame.view_projection, out.world + normalize(frame.eye.xyz - out.world) * 0.32);
     out.clip.z = nearer.z / nearer.w * out.clip.w;
     return out;
 }
 
 fragment float4 ghost_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]]) {
     float stripe = fract((in.clip.x + in.clip.y) / (frame.viewport.y * 0.011));
-    if (stripe > 0.62) discard_fragment();
+    if (stripe > 0.76) discard_fragment();
     return float4(in.color * 0.95 + frame.rim.rgb * 0.22 + 0.10, 1.0);
 }
 
@@ -256,8 +258,8 @@ static float falls(float3 local, float phase, float time, thread float3 &color, 
     float moved = pow(max(run + 2.0, 0.0), 0.8) * 1.7 - time * 3.4;
     // Folds of deeper and lighter water.
     float fold = noise(float2(u * 11.0 + phase + noise(float2(u * 3.0, moved * 0.3)) * 1.2, moved * 0.09));
-    color *= float3(1.70, 1.26, 1.14);
-    color = mix(color * float3(0.66, 0.86, 0.97), color, smoothstep(0.34, 0.40, fold));
+    color *= float3(1.10, 1.28, 1.30);
+    color = mix(color * float3(0.60, 0.80, 0.93), color, smoothstep(0.34, 0.40, fold));
     color = mix(color, color * float3(1.55, 1.20, 1.08), smoothstep(0.60, 0.66, fold));
     // Torn clumps of foam ride down with it, trail threads and break up.
     float slant = moved * 0.36 - u * 0.5 - noise(float2(u * 7.0 + phase, moved * 0.10)) * 1.7;
@@ -273,7 +275,7 @@ static float falls(float3 local, float phase, float time, thread float3 &color, 
     // And at the sides, wider further down.
     float torn = noise(float2(moved * 0.9, phase + sign(u) * 7.0)) * 0.6 + noise(float2(moved * 2.6, phase - sign(u) * 3.0)) * 0.4;
     float side = 0.5 - abs(u);
-    foam = max(foam, 1.0 - smoothstep(0.0, 0.015, side - 0.03 - torn * (0.04 + down * 0.10)));
+    foam = max(foam, 1.0 - smoothstep(0.0, 0.015, side - 0.02 - torn * (0.03 + down * 0.06)));
     // It breaks into spray before the clouds.
     float ragged = noise(float2(u * 8.0, moved * 0.8)) * 0.6 + noise(float2(u * 19.0, moved * 1.6)) * 0.4;
     foam = max(foam, smoothstep(0.0, 0.05, down - 0.72 + ragged * 0.45));
@@ -386,7 +388,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
     if (is_cliff) ambient *= mix(1.78, 1.42, up) * float3(1.00, 1.00, 0.90);
     if (is_cliff) {
         // Moss creeps over the ledges, and sun has bleached the corners that stick out.
-        float moss = smoothstep(0.35, 0.75, normal.y + (noise(in.world.xz * 2.3 + in.world.y) - 0.5) * 0.9);
+        float moss = smoothstep(0.58, 0.90, normal.y + (noise(in.world.xz * 2.3 + in.world.y) - 0.5) * 0.9);
         albedo = mix(albedo, float3(0.55, 0.62, 0.30), moss * 0.75);
         float dust = smoothstep(0.55, 0.75, layered(in.world.xy * 0.5 + in.world.z * 0.4));
         albedo = mix(albedo, albedo * float3(1.12, 1.06, 0.98), dust);
@@ -485,7 +487,10 @@ fragment Painted sky_fragment(Screen in [[stage_in]], constant Frame &frame [[bu
     float3 color = sky(ray, frame);
     float3 lifted = normalize(float3(ray.x, ray.y + frame.sky_top.w, ray.z));
     float disk = smoothstep(0.9984, 0.9988, dot(lifted, frame.sun_seen.xyz));
-    color += frame.sky_glow.rgb * disk * 1.7 * frame.sky_glow.w;
+    // Pale in the middle, and the colour of the light around it at the rim.
+    float core = smoothstep(0.9986, 0.9998, dot(lifted, frame.sun_seen.xyz));
+    float3 warm = frame.sky_glow.rgb / max(max(frame.sky_glow.r, frame.sky_glow.g), max(frame.sky_glow.b, 0.01));
+    color = mix(color, mix(warm, float3(1.0, 0.95, 0.80), 0.35 + core * 0.55) * (1.22 + core * 0.30), disk * saturate(frame.sky_glow.w * 1.7));
     // High thin clouds: long soft strokes that lie nearly level.
     float2 plane = float2(atan2(lifted.x, -lifted.z) * 2.2 + frame.eye.x * 0.0015 + frame.eye.w * 0.004, lifted.y * 15.0);
     plane.y += sin(plane.x * 1.3) * 0.7 + plane.x * 0.5;

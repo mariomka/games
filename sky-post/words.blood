@@ -78,7 +78,6 @@ pub const LETTERS: [str; 6] = [
     Si te llega sin final,
     el final decía:
     «y te echo de menos».
-
     La gorra me da igual.
 
     Tomás
@@ -148,6 +147,10 @@ Y el café está caliente.
 @derive(Copy, Eq)
 pub struct Shown {
     pub main: Main
+    /// What to do now, also beside an open letter.
+    pub advice: Hint
+    /// Whether advice stands at the top, because something happens low in the picture.
+    pub is_advice_high: bool
     /// The area whose name shows at the top.
     pub banner: Option<u64>
     pub letters: u64
@@ -165,7 +168,7 @@ pub enum Main {
     Title
     Menu
     Nothing
-    Hint(Hint)
+    Playing
     Letter(u64)
     Ending
 }
@@ -209,13 +212,13 @@ pub enum Hint {
 
 pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
-    Shown { main: main(session), banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, can_restart: world.can_restart(), menu: session.menu.at_rest(), found: session.progress }
+    Shown { main: main(session), advice: advice(session), is_advice_high: is_advice_high(session), banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, can_restart: world.can_restart(), menu: session.menu.at_rest(), found: session.progress }
 }
 
 priv fn banner_of(session: sky_post.session.Session) -> Option<u64> {
     let is_new = session.stage == .Playing && !session.menu.is_open() && !session.world.delivered && session.area_seconds < AREA_SECONDS
     // Advice for a swing takes the same place, and matters more.
-    let is_free = main(session) != .Hint(.LetGo)
+    let is_free = session.tip != .LetGo
     if is_new && is_free { .Some(session.area) } else { .None }
 }
 
@@ -238,8 +241,26 @@ priv fn main(session: sky_post.session.Session) -> Main {
     if session.stage == .Landing { return .Nothing }
     if world.delivered { return .Ending }
     if open_letter(world) is .Some(letter) { return .Letter(letter) }
-    .Hint(session.tip)
+    .Playing
 }
+
+priv fn advice(session: sky_post.session.Session) -> Hint {
+    match main(session) {
+        // The name of a new area goes first where both want the same place.
+        .Playing => if is_advice_high(session) && banner_of(session).is_some() { .None } else { session.tip }
+        // Small talk can wait until they have read the letter.
+        .Letter(_) => match session.tip {
+            .Sign(_) => .None
+            .Bench(_) => .None
+            .Home => .None
+            _ => session.tip
+        }
+        _ => .None
+    }
+}
+
+/// Whoever swings passes low, where advice usually stands, and the well's lamp hangs there.
+priv fn is_advice_high(session: sky_post.session.Session) -> bool { session.tip == .LetGo || session.tip == .Well || session.is_someone_low }
 
 pub fn hint(world: sky_post.world.World) -> Hint {
     let a = world.crew.bodies[0].center
@@ -265,7 +286,9 @@ pub fn hint(world: sky_post.world.World) -> Hint {
     if is_someone_across { return .Follow }
     if on_swing && is_split { return .Launch }
     if last < 47.0 { return if last > 32.0 { .HoldPlate } else { .None } }
-    let is_one_up = a.y.max(b.y) > 3.0
+    // One stands safely above the other, so the rope is the way up.
+    let upper: u64 = if a.y > b.y { 0 } else { 1 }
+    let is_one_up = is_split && world.crew.bodies[upper].grounded
     if last < 59.0 { return if is_one_up { .PullUp } else { .Boost } }
     if last < 78.5 { return .Again }
     if last > 97.0 && last < 118.0 { return .Crumble }
@@ -276,8 +299,12 @@ pub fn hint(world: sky_post.world.World) -> Hint {
     let on_baskets = (last > 131.0 && last < 143.8) || (last > 448.5 && last < 455.4)
     if on_baskets { return if a.x.max(b.x) > (if last < 200.0 { 144.0 } else { 455.6 }) { .PullUp } else { .Baskets } }
     let on_wheel = (last > 215.0 && last < 230.0) || (last > 423.0 && last < 438.0)
-    let floor: f32 = if last < 300.0 { 5.2 } else { 14.4 }
-    if on_wheel { return if a.y.min(b.y) > floor + 2.0 { .Aloft } else { .Wheel } }
+    let wheel: u64 = if last < 300.0 { 0 } else { 1 }
+    if on_wheel {
+        if sky_post.bot.is_together(world, wheel) { return .Aloft }
+        let is_past = last > sky_post.level.WHEELS[wheel].hub.x
+        return if is_past { .None } else { .Wheel }
+    }
     if last > 236.0 && last < 243.0 { return .Barge }
     if last > 256.0 && last < 276.0 { return .Lift }
     if last > 289.0 && last < 305.0 { return .Barges }
@@ -289,7 +316,7 @@ pub fn hint(world: sky_post.world.World) -> Hint {
     if last > 384.0 && last < 394.0 && !lit[6] { return .GreatLamp }
     if last > 402.0 && last < 410.0 { return .Summit }
     if last > 479.0 { return .Deliver }
-    .None
+    if is_one_up { .PullUp } else { .None }
 }
 
 /// Where each swing starts, and where its far side does.
@@ -338,7 +365,7 @@ priv fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
         .Baskets => "Cada uno en su cesta. Quien se clava  $brace  pesa más: baja, y el otro sube"
         .Wheel => "Saltad juntos a la misma pala cuando suba"
         .Home => "Toc, toc. No hay nadie: estáis los dos aquí fuera"
-        .Aloft => "Buenas vistas, ¿eh? Se baja al otro lado"
+        .Aloft => "Quedaos en la pala. Se baja al otro lado"
         .Lantern => "Acercaos al farol encendido y llevad la luz al apagado"
         .Well => "Uno se clava  $brace  junto al farol. El otro se descuelga por el borde"
         .Steps => "Uno a la repisa, con el farol. El otro se queda abajo"
@@ -368,18 +395,25 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32) -> eng
         .Title => sky_post.pages.name(mut page, desk)
         .Menu => sky_post.pages.draw(mut page, shown.menu, shown.found, desk)
         .Nothing => ()
-        .Hint(hint) => {
-            let text = hint.text(shown.pads)
-            // Whoever swings passes low, where advice usually stands.
-            let down = if hint == .LetGo { height * 0.10 } else { full - height * 0.125 }
-            if text.len() > 0 { prompt(mut page, text, width, height, down) }
-        }
+        .Playing => ()
         .Letter(n) => card(mut page, Card { letter: art.letter, stamp: art.stamps[sky_post.picture.stamp_of(n)], note: "Carta ${n + 1} de ${LETTERS.len()}  ·  se relee en la pausa" }, LETTERS[n], corner)
         .Ending => {
             let has_all = shown.stamps == sky_post.level.STAMPS.len()
             card(mut page, Card { letter: art.letter, stamp: art.stamps[sky_post.picture.stamp_of(5)], note: "${shown.letters} cartas · ${shown.stamps} de 10 sellos" }, if has_all { COLLECTED } else { DELIVERED }, corner)
-            if shown.can_restart { prompt(mut page, "${keys("Espacio", "Intro", "@a", shown.pads)}  volver a empezar", width, height, full - height * 0.10) }
+            if shown.can_restart { prompt(mut page, "${keys("Espacio", "Intro", "@a", shown.pads)}  volver a empezar", [width * 0.04, width * 0.92], height, full - height * 0.10) }
         }
+    }
+    let advice = shown.advice.text(shown.pads)
+    let has_advice = advice.len() > 0
+    if has_advice {
+        let down = if shown.is_advice_high { height * 0.10 } else { full - height * 0.125 }
+        // An open letter takes the left of the picture.
+        let has_letter = match shown.main {
+            .Letter(_) => shown.is_advice_high
+            _ => false
+        }
+        let left = if has_letter { corner[0] + corner[2] + height * 0.03 } else { width * 0.04 }
+        prompt(mut page, advice, [left, width * 0.96 - left], height, down)
     }
     if shown.banner is .Some(area) { banner(mut page, area, width, height) }
     let is_counting = shown.main != .Title && shown.main != .Menu && shown.main != .Nothing
@@ -391,12 +425,15 @@ pub fn cream(alpha: f32) -> simd<f32, 4> { engine.text.rgba(1.0, 0.97, 0.88, alp
 
 pub fn ink(alpha: f32) -> simd<f32, 4> { engine.text.rgba(0.17, 0.13, 0.27, alpha) }
 
-/// A strip of paper that fits its words, `down` pixels from the top.
-priv fn prompt(mut page: engine.text.Page, text: str, width: f32, height: f32, down: f32) {
-    let rect = engine.text.rgba(width * 0.04, down, width * 0.92, height * 0.072)
+/// A strip of paper that fits its words, `down` pixels from the top, in the middle of `span`: left and width.
+priv fn prompt(mut page: engine.text.Page, text: str, span: [f32; 2], height: f32, down: f32) {
+    strip(mut page, text, engine.text.rgba(span[0], down, span[1], height * 0.072), height * 0.0265)
+}
+
+pub fn strip(mut page: engine.text.Page, text: str, rect: simd<f32, 4>, size: f32) {
     let style = engine.text.Style {
-        size: height * 0.0265, color: ink(1.0), panel: cream(0.95), border: ink(1.0),
-        shape: engine.text.rgba(height * 0.022, height * 0.0032, height * 0.006, 0.0), align: engine.text.HUGGED,
+        size, color: ink(1.0), panel: cream(0.95), border: ink(1.0),
+        shape: engine.text.rgba(size * 0.83, size * 0.12, size * 0.226, 0.0), align: engine.text.HUGGED,
     }
     page.write(text, rect, style)
 }

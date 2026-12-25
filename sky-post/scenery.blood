@@ -83,6 +83,7 @@ pub fn path_height(x: f32) -> f32 {
 
 /// Meshes for everything that grows, and the pictures they carry.
 struct Plants {
+    stock: Planting
     paint: sky_post.picture.Paint
     tuft: u32
     tall_tuft: u32
@@ -109,8 +110,10 @@ priv fn plants(paint: sky_post.picture.Paint) -> Plants needs { engine.Host } fa
         bushes.push(engine.Host.upload(sky_post.flora.bush(5 + n))?)
         boulders.push(engine.Host.upload(sky_post.flora.boulder(ground.stone_light, ground.stone_dark, 7 + n))?)
     }
+    boulders.push(static_prop(.Boulder, false)?)
+    boulders.push(static_prop(.RockCluster, false)?)
     Plants {
-        paint, trees, pines, bushes, boulders,
+        stock: planting()?, paint, trees, pines, bushes, boulders,
         tuft: engine.Host.upload(sky_post.flora.sprig(math.Vec2.new(0.62, 0.40), 2))?,
         tall_tuft: engine.Host.upload(sky_post.flora.sprig(math.Vec2.new(0.80, 0.66), 2))?,
         flower: engine.Host.upload(sky_post.flora.sprig(math.Vec2.new(0.50, 0.50), 2))?,
@@ -128,6 +131,17 @@ priv fn card(at: math.Vec3, yaw: f32, size: f32, color: math.Vec3, image: u32, m
 }
 
 priv fn Pile.plant_tree(mut pile: Pile, plants: Plants, at: math.Vec3, yaw: f32, size: f32, area: u64, kind: u64, group: u64) {
+    if orchard(plants.stock, area, kind) is .Some(crown) {
+        pile.add(crown, standing(at, yaw, size, group).made_of(engine.render.FOLIAGE, 0.012, at.x), true)
+        if group != engine.render.NO_OUTLINE {
+            let willow = crown == plants.stock.willow
+            let tips = if willow { plants.stock.leaves } else { plants.stock.petals }
+            let picture = if willow { plants.paint.leaves } else { plants.paint.flowers[5] }
+            let tint = if willow { v(0.934, 1.22, 1.056) } else { v(1.174, 0.984, 0.873) }
+            pile.add(tips, card(at, yaw, size, tint, picture, engine.render.CARD, 0.012), false)
+        }
+        return
+    }
     let is_pine = area == 2 && kind % 3 != 0
     if is_pine {
         pile.add(plants.pines[kind % 3], standing(at, yaw, size, group).made_of(engine.render.FOLIAGE, 0.012, at.x), true)
@@ -199,6 +213,17 @@ pub fn islands() -> Vec<Island> {
         out.push(Island { seed: n, center: v(x, high, z), half, fall })
     }
     out
+}
+
+/// Openings in the rock, in atlas order. Each has an x, height over the path, size and glow.
+const NICHES: [(f32, f32, f32, f32); 4] = [
+    (334.7, 1.5, 8.7, 0.30), (360.8, -1.8, 17.0, 0.44),
+    (382.3, -0.5, 15.6, 0.29), (395.1, 2.2, 10.0, 0.36),
+]
+
+pub fn niche_center(cell: u64) -> math.Vec3 {
+    let niche = NICHES[cell]
+    v(niche.0, path_height(niche.0) + niche.1, -8.65)
 }
 
 pub fn load(paint: sky_post.picture.Paint) -> Scenery needs { engine.Host } fails { engine.HostError } {
@@ -313,7 +338,8 @@ pub fn load(paint: sky_post.picture.Paint) -> Scenery needs { engine.Host } fail
     }
     for x in sky_post.props.FENCES {
         groups += 4
-        piles[piece_of(piles, x)].add(fence, standing(v(x, sky_post.props.ground_height(x, blocks), sky_post.props.FENCE_Z), 0.0, 1.0, groups), true)
+        let posts = rail(plants.stock, x, fence)
+        piles[piece_of(piles, x)].add(posts, standing(v(x, sky_post.props.ground_height(x, blocks), sky_post.props.FENCE_Z), 0.0, 1.0, groups), true)
     }
     for place in [(12.6f32, 0.6f32, 3.2f32), (13.5, 0.6, 3.5), (56.2, -0.4, -3.2), (84.4, 1.8, 3.4), (258.6, 8.4, -3.3), (259.1, 8.4, -3.5), (268.4, 11.2, 3.3)] {
         groups += 1
@@ -329,12 +355,12 @@ pub fn load(paint: sky_post.picture.Paint) -> Scenery needs { engine.Host } fail
 
     let puffs: Vec<u32> = []
     for n in 0..4u64 { puffs.push(engine.Host.upload(sky_post.flora.cloud(n))?) }
-    // Openings in the rock, painted with what lies beyond: cell, x, height over the path, size, glow.
-    for niche in [(0u64, 334.7f32, 1.5f32, 8.7f32, 0.30f32), (1, 360.8, -1.8, 17.0, 0.44), (2, 382.3, -0.5, 15.6, 0.29), (3, 395.1, 2.2, 10.0, 0.36)] {
-        let at = v(niche.1, path_height(niche.1) + niche.2, -8.65)
-        let tint = if niche.0 == 3 { v(0.83, 0.81, 0.94) } else { math.Vec3.ONE }
-        let view = engine.render.Instance.at(at, math.Quat.IDENTITY, v(niche.3 * 0.5, niche.3, 1.0), tint, engine.render.NO_OUTLINE)
-        piles[piece_of(piles, at.x)].add(puffs[niche.0], view.made_of(engine.render.CARD, 0.0, 0.0).glowing(niche.4).painted(paint.niches), false)
+    for cell in 0..NICHES.len() {
+        let at = niche_center(cell)
+        let size = NICHES[cell].2
+        let tint = if cell == 3 { v(0.83, 0.81, 0.94) } else { math.Vec3.ONE }
+        let view = engine.render.Instance.at(at, math.Quat.IDENTITY, v(size * 0.5, size, 1.0), tint, engine.render.NO_OUTLINE)
+        piles[piece_of(piles, at.x)].add(puffs[cell], view.made_of(engine.render.CARD, 0.0, 0.0).glowing(NICHES[cell].3).painted(paint.niches), false)
     }
 
     for n in 0..34u64 {
@@ -504,6 +530,12 @@ priv fn sow(mut piles: Vec<Pile>, solid: math.Aabb, plants: Plants, area: u64, s
             let tall = (if is_big { 1.25 } else if kind == 3 { 1.5 } else { 0.92 }) * (0.8 + engine.shape.chance(n * 3 + d) * 0.4)
             let at = v(x, solid.max.y - 0.02, z)
             let pile = piece_of(piles, x)
+            if is_front && n == 0 && flower_patch(plants.stock, kind, seed + d * 5) is .Some(bed) {
+                groups += 1
+                let bloom = standing(at, luck * 0.957, tall * 0.668, groups).made_of(engine.render.FOLIAGE, 0.047, x)
+                piles[pile].add(bed, bloom, true)
+                continue
+            }
             piles[pile].add(plants.flower, card(at, (luck - 0.5) * 0.8, tall, if area >= 4 { math.Vec3.splat(0.80) } else { math.Vec3.splat(0.95) }, plants.paint.flowers[kind], engine.render.BLADES, 0.7), true)
         }
     }
@@ -531,7 +563,12 @@ priv fn sow(mut piles: Vec<Pile>, solid: math.Aabb, plants: Plants, area: u64, s
         let pile = piece_of(piles, spot.at.x)
         if spot.is_boulder {
             groups += 1
-            piles[pile].add(plants.boulders[spot.n % 3], standing(spot.at, spot.luck * 6.0, spot.size, groups), true)
+            piles[pile].add(plants.boulders[(spot.n + seed) % plants.boulders.len()], standing(spot.at, spot.luck * 6.0, spot.size, groups), true)
+        } else if !spot.is_front && area != 4 && spot.luck < 0.268 {
+            groups += 1
+            let hedge = if area == 3 || area == 1 { plants.stock.hydrangea } else { plants.stock.rosehip }
+            let at = standing(spot.at, spot.luck, spot.size, groups).made_of(engine.render.FOLIAGE, 0.031, spot.at.x)
+            piles[pile].add(hedge, at, true)
         } else if !spot.is_front {
             piles[pile].add(plants.bushes[spot.n % 3], card(spot.at, spot.luck, spot.size, colors.leaves.scale(LEAF_LIGHT), plants.paint.leaves, engine.render.CARD, 0.02), true)
         }
