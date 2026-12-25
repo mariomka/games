@@ -1,0 +1,106 @@
+namespace sky_post.reactions
+
+priv fn walker(at: math.Vec3) -> engine.physics.Body {
+    engine.physics.Body { center: at, yaw: std.f32.HALF_PI, grounded: true }
+}
+
+priv fn far() -> engine.physics.Body { walker(math.Vec3.new(-70.0, 0.85, 0.0)) }
+
+test "a swinging sign, lamp or struck bell loses energy at every unforced step" {
+    for k in [sky_post.tuning.SIGN_SPRING, sky_post.tuning.LAMP_SPRING, sky_post.tuning.BELL_SPRING] {
+        let swing = Swing { angle: 0.2, speed: 4.5 }
+        for _ in 0..1200u64 {
+            let before = k * swing.angle * swing.angle + swing.speed * swing.speed
+            swing.step(0.0, k, sky_post.tuning.LAMP_DRAG)
+            let energy = k * swing.angle * swing.angle + swing.speed * swing.speed
+            assert energy.is_finite() && energy <= before + 0.00001
+        }
+        assert swing.angle.abs() < 0.001 && swing.speed.abs() < 0.001
+    }
+}
+
+test "passing a lamp or sign kicks it, a touched bell rings once per approach" {
+    let moving = walker(math.Vec3.new(-4.6, 0.85, -3.2))
+    moving.velocity.x = 6.0
+    let state = Reactions.new([moving, far()])
+    for n in 0..18u64 {
+        state.step([moving, far()], n.to_f32() * DT, 0.0)
+    }
+    assert state.lanterns[0].angle > 0.1 && state.lanterns[1].angle.abs() < 0.02
+    moving.center = math.Vec3.new(2.6, 0.85, -2.6)
+    for n in 0..18u64 {
+        state.step([moving, far()], n.to_f32() * DT, 0.0)
+    }
+    assert state.signs[0].angle > 0.1
+    for _ in 0..2u64 {
+        moving.center = POSTS[0].add(math.Vec3.new(-0.7, 0.85, 0.0))
+        for n in 0..80u64 {
+            state.step([moving, far()], n.to_f32() * DT, 0.0)
+            assert state.chimes[0].struck == (n == 0)
+            assert !state.chimes[1].struck
+        }
+        state.step([far(), far()], 1.0, 0.0)
+    }
+}
+
+test "cloth trails the runner with fixed links and drops to rest after a teleport" {
+    for length in [sky_post.tuning.CAPE_LINK, sky_post.tuning.SCARF_LINK] {
+        let moving = walker(math.Vec3.new(0.0, 0.85, 0.0))
+        let cloth = sky_post.cloth.Cloth.new(moving, length)
+        let lift: f32 = 0.0
+        for n in 0..900u64 {
+            moving.velocity.x = if n < 180 { 6.0 } else { 0.0 }
+            moving.center = moving.center.add(moving.velocity.scale(DT))
+            if n == 340 { moving.center.x += 200.0 }
+            cloth.step(moving, math.Vec3.ZERO)
+            for i in 1..4u64 {
+                let link = cloth.points[i].distance(cloth.points[i - 1])
+                assert (link - length).abs() < 0.00005 && cloth.points[i].is_finite()
+            }
+            if n == 340 { assert cloth.bend() < 0.1 && cloth.points[3].x > 200.0 }
+            if n < 180 { lift = lift.max(cloth.bend()) }
+        }
+        assert lift > 0.45 && cloth.bend() < 0.02
+    }
+}
+
+test "the grass remembers a footfall, recovers, and feels wind in the gust corridor" {
+    let moving = walker(math.Vec3.new(0.0, 0.85, 0.0))
+    moving.velocity.x = 6.0
+    let state = Reactions.new([moving, far()])
+    for n in 0..24u64 {
+        state.step([moving, far()], n.to_f32() * DT, 0.0)
+        moving.center = moving.center.add(moving.velocity.scale(DT))
+    }
+    let track = state.grass(math.Vec3.ZERO)
+    assert track.y < -0.5 && track.x > 0.5
+    moving.grounded = false
+    for n in 0..80u64 { state.step([moving, far()], n.to_f32() * DT, 1.0) }
+    assert state.grass(math.Vec3.ZERO).y == 0.0
+    let gust = sky_post.level.GUSTS[0]
+    let inside = math.Vec3.new((gust.from + gust.to) * 0.5, 0.0, 0.0)
+    assert state.wind(inside).sub(state.wind(math.Vec3.ZERO)).distance(gust.push) < 0.001
+}
+
+test "a map bell kicks on its exact strike and only suspended lamps swing" {
+    let world = sky_post.world.World.new()
+    let start = sky_post.level.BELLS[0]
+    world.crew.place(0, start)
+    world.crew.place(1, start.add(math.Vec3.X.scale(1.5)))
+    let idle = engine.input.Intent {}
+    world.step([idle, idle])
+    assert world.machines.rung[0] == 0.0 && world.reactions.bells[0].struck
+    world.step([idle, idle])
+    assert !world.reactions.bells[0].struck && world.reactions.bells[0].angle.abs() > 0.04
+    for n in 0..sky_post.level.LAMPS.len() {
+        let lamp = sky_post.level.LAMPS[n]
+        let body = walker(lamp.flame)
+        body.velocity.x = -6.0
+        for _ in 0..10u64 { world.reactions.fittings([body, far()], world.machines.rung) }
+        if sky_post.props.stands(lamp) {
+            assert world.reactions.lamps[n].angle == 0.0
+        } else {
+            assert world.reactions.lamps[n].angle < -0.05
+        }
+    }
+}

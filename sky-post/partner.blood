@@ -1,0 +1,58 @@
+/// Contacts between the two carriers. Their velocities stay relative to whatever they stand on.
+namespace sky_post.partner
+
+const CONTACT_GAP: f32 = 0.001
+
+pub fn on_shoulders(top: engine.physics.Body, base: engine.physics.Body) -> bool {
+    if !top.grounded || !base.grounded { return false }
+    let gap = top.center.sub(base.center)
+    let diameter = sky_post.tuning.CARRIER.radius * 2.0
+    let above = gap.y - sky_post.tuning.CARRIER.half_segment * 2.0
+    let supported = above > engine.physics.GROUND_NORMAL_Y * diameter
+    let touching = math.Vec3.new(gap.x, above, gap.z).length() < diameter + CONTACT_GAP
+    supported && touching
+}
+
+/// When someone pushes an idle partner, the two share just the closing speed. The
+/// ground absorbs the rest of a running impact. A brace or two opposed runs use the
+/// normal collision solver.
+@derive(Copy)
+pub struct Push {
+    pub receiver: u64
+    direction: math.Vec3
+}
+
+pub fn contact(bodies: [engine.physics.Body; 2], intents: [engine.input.Intent; 2]) -> Option<Push> {
+    for body in bodies { if !body.grounded || body.pinned { return .None } }
+    let a_still = intents[0].run == math.Vec2.ZERO
+    let b_still = intents[1].run == math.Vec2.ZERO
+    if a_still == b_still { return .None }
+    let receiver: u64 = if a_still { 0 } else { 1 }
+    let gap = bodies[receiver].center.sub(bodies[1 - receiver].center)
+    let horizontal = math.Vec3.new(gap.x, 0.0, gap.z)
+    let touching = gap.y.abs() < sky_post.tuning.CARRIER.half_segment * 2.0
+        && horizontal.length() < sky_post.tuning.CARRIER.radius * 2.0 + CONTACT_GAP
+    if !touching { return .None }
+    let direction = horizontal.normalize_or_zero()
+    let run = intents[1 - receiver].run
+    if math.Vec3.new(run.x, 0.0, run.y).dot(direction) <= 0.0 { return .None }
+    .Some(Push { receiver, direction })
+}
+
+pub fn Push.share(push: Push, mut bodies: [engine.physics.Body; 2]) {
+    let driver = 1 - push.receiver
+    let front = bodies[push.receiver]
+    let back = bodies[driver]
+    if front.velocity.y > 0.0 || back.velocity.y > 0.0 { return }
+    let normal = push.direction
+    let incoming = back.velocity.dot(normal)
+    let leaving = front.velocity.dot(normal)
+    if incoming <= leaving { return }
+    let common = ((incoming + leaving) * 0.5).min(sky_post.tuning.PUSH_SPEED)
+    bodies[driver].velocity = back.velocity.add(normal.scale(common - incoming))
+    bodies[push.receiver].velocity = front.velocity.add(normal.scale(common - leaving))
+    // Leave enough clearance that roundoff cannot make the rigid contacts stop them again.
+    let distance = front.center.sub(back.center).dot(normal)
+    let correction = (sky_post.tuning.CARRIER.radius * 2.0 + CONTACT_GAP * 0.5 - distance).max(0.0)
+    bodies[driver].center = back.center.sub(normal.scale(correction))
+}

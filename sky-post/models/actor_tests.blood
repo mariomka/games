@@ -1,0 +1,166 @@
+namespace sky_post.actor
+
+priv const FRAME_TIME: f32 = 1.0 / 60.0
+
+priv fn frame_actor(mut actor: Actor, world: sky_post.world.World, player: u64) {
+    actor.update(player, world, world.crew.bodies[player].center, world.crew.bodies[1 - player].center, FRAME_TIME)
+}
+
+test "initial and respawn frames present complete carriers without a phantom impact" {
+    let actor = Actor {}
+    let world = sky_post.world.World.new()
+    frame_actor(mut actor, world, 0)
+    assert actor.ready && actor.joints != sky_post.models.STILL
+    let ties = actor.ties(world.crew.bodies[0].center)
+    assert ties[0].distance(world.crew.bodies[0].center) < 0.41
+    world.crew.bodies[0].grounded = false
+    world.crew.bodies[0].velocity.y = -10.0
+    frame_actor(mut actor, world, 0)
+    assert actor.action == .Fall
+    world.crew.bodies[0].center.x += 8.44
+    world.crew.bodies[0].grounded = true
+    frame_actor(mut actor, world, 0)
+    assert actor.action == .Idle && actor.impact == 0.0
+}
+
+test "landing tracks the peak across the apex and keeps reacting while moving" {
+    let world = sky_post.world.World.new()
+    let actor = Actor {}
+    let start = world.crew.bodies[0].center
+    frame_actor(mut actor, world, 0)
+    world.crew.bodies[0].grounded = false
+    for i in 1..13u64 {
+        world.crew.bodies[0].center.y = start.y + 0.293 * i.to_f32()
+        world.crew.bodies[0].velocity.y = 5.0
+        frame_actor(mut actor, world, 0)
+    }
+    for i in 1..13u64 {
+        world.crew.bodies[0].center.y = start.y + 0.293 * (12 - i).to_f32()
+        world.crew.bodies[0].velocity.y = -9.0
+        frame_actor(mut actor, world, 0)
+    }
+    world.crew.bodies[0].grounded = true
+    world.crew.bodies[0].velocity = math.Vec3.X.scale(4.0)
+    for _ in 0..5u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Land && actor.impact > 0.81
+    for _ in 0..12u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Run
+    world.crew.bodies[0].grounded = false
+    world.crew.bodies[0].center.y += 0.14
+    frame_actor(mut actor, world, 0)
+    world.crew.bodies[0].grounded = true
+    world.crew.bodies[0].center.y = start.y
+    frame_actor(mut actor, world, 0)
+    assert actor.impact < 0.19
+}
+
+test "a long run brakes, catches breath, looks over and settles before waving" {
+    let actor = Actor {}
+    let world = sky_post.world.World.new()
+    world.crew.bodies[0].grounded = true
+    world.crew.bodies[1].center = world.crew.bodies[0].center.add(math.Vec3.X.scale(1.7))
+    world.crew.bodies[0].velocity = math.Vec3.X.scale(6.0)
+    world.crew.bodies[0].yaw = std.f32.HALF_PI
+    for _ in 0..240u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Run && actor.fatigue > 0.99
+    world.crew.bodies[0].velocity = math.Vec3.ZERO
+    frame_actor(mut actor, world, 0)
+    assert actor.action == .Skid
+    for _ in 0..22u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Tired
+    let reached = false
+    let cheered = false
+    let waved = false
+    for _ in 0..592u64 {
+        frame_actor(mut actor, world, 0)
+        if actor.glance > 0.169 { reached = true }
+        if actor.action == .Cheerful { cheered = true }
+        if actor.action == .Wave { waved = true }
+    }
+    assert reached && cheered && waved
+}
+
+test "changing direction turns on the planted foot and takes the short way past pi" {
+    let world = sky_post.world.World.new()
+    let actor = Actor {}
+    world.crew.bodies[0].grounded = true
+    world.crew.bodies[0].yaw = 0.0
+    frame_actor(mut actor, world, 0)
+    world.crew.bodies[0].yaw = 1.517
+    world.crew.bodies[0].velocity.x = 2.0
+    frame_actor(mut actor, world, 0)
+    assert actor.action == .Turn && actor.turn > 0.0
+    for _ in 0..30u64 { frame_actor(mut actor, world, 0) }
+    world.crew.bodies[0].yaw = -1.533
+    world.crew.bodies[0].velocity.x = -6.0
+    for _ in 0..30u64 { frame_actor(mut actor, world, 0) }
+    world.crew.bodies[0].yaw = 1.533
+    frame_actor(mut actor, world, 0)
+    assert actor.action == .Skid
+    assert (wrap(std.f32.PI * 2.0 - 0.2) + 0.2).abs() < 0.00001
+}
+
+test "a pair jumping together meet at the apex across depth and height" {
+    let world = sky_post.world.World.new()
+    let actors = [Actor {}, Actor {}]
+    world.crew.bodies[0].center = math.Vec3.new(0.0, 1.0, 0.0)
+    world.crew.bodies[1].center = math.Vec3.new(1.02, 1.19, 0.36)
+    for i in 0..2u64 {
+        world.crew.bodies[i].grounded = false
+        world.crew.bodies[i].velocity.y = 9.5
+    }
+    for step in 0..21u64 {
+        for i in 0..2u64 { world.crew.bodies[i].velocity.y = 9.5 - step.to_f32() * 0.466 }
+        for i in 0..2u64 { frame_actor(mut actors[i], world, i) }
+    }
+    let palms = [math.Vec3.ZERO, math.Vec3.ZERO]
+    for i in 0..2u64 {
+        assert actors[i].action == .HighFive
+        let hand = sky_post.models.grip(actors[i].joints, 1 - i)
+        let turn = math.Quat.from_rotation_y(actors[i].yaw)
+        palms[i] = world.crew.bodies[i].center.add(turn.mul_vec3(hand.scale(SIZE)))
+    }
+    assert (palms[0].distance(palms[1]) - 0.085 * SIZE).abs() < 0.001
+    world.crew.bodies[1].velocity.x = 3.0
+    frame_actor(mut actors[0], world, 0)
+    assert actors[0].action == .Jump
+}
+
+test "carrying a new letter and waving it at the mailbox leave game state alone" {
+    let world = sky_post.world.World.new()
+    let actor = Actor {}
+    world.crew.bodies[0].grounded = true
+    world.seconds = 2.3
+    world.letter_seconds = 2.0
+    world.letters[0] = true
+    frame_actor(mut actor, world, 0)
+    assert actor.action == .Carry && actor.joints[sky_post.models.LETTER].visible
+    world.delivered = true
+    for _ in 0..29u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Wave && actor.joints[sky_post.models.LETTER].visible
+    world.seconds += 1.23
+    for _ in 0..19u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Celebrate && !actor.joints[sky_post.models.LETTER].visible
+    assert world.letters_found() == 1
+}
+
+test "a stop at contact puts both hands forward and a clear stop only skids" {
+    let world = sky_post.world.World.new()
+    let actor = Actor {}
+    let body = world.crew.bodies[0]
+    world.crew.bodies[0].grounded = true
+    world.crew.bodies[0].velocity.x = 6.0
+    world.crew.bodies[0].yaw = std.f32.HALF_PI
+    for _ in 0..30u64 { frame_actor(mut actor, world, 0) }
+    world.crew.props.push(math.Aabb {
+        min: body.center.add(math.Vec3.new(0.407, -0.81, -0.41)),
+        max: body.center.add(math.Vec3.new(1.41, 0.24, 0.41)),
+    })
+    world.crew.bodies[0].velocity.x = 0.0
+    for _ in 0..9u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action == .Push
+    for i in 0..2u64 { assert sky_post.models.grip(actor.joints, i).z > 0.405 }
+    for _ in 0..23u64 { frame_actor(mut actor, world, 0) }
+    assert actor.action != .Push
+    assert inside_hand(0, math.Vec3.Z) == -inside_hand(1, math.Vec3.NEG_Z)
+}
