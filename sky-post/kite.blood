@@ -1,0 +1,140 @@
+/// The parcel cloth. Whoever holds the jump button on the way down opens it over their head and
+/// flies. What pulls them along lifts them: the partner at the other end of the rope. Pure.
+///
+/// Nothing here opens, folds or steers the cloth for anybody.
+namespace sky_post.kite
+
+/// Rope that the cloth pulls out while it flies and how fast. It only runs out upwards, so that whoever
+/// runs away below always pulls. And how fast slack is taken in.
+pub const ROPE: f32 = 11.0
+const PAY_OUT: f32 = 3.0
+const TAKE_IN: f32 = 6.0
+const SHORTEST: f32 = 2.2
+/// The cloth fills once they rise no faster than this.
+const FILLS_BELOW: f32 = 1.5
+/// Someone just off the ground is still jumping.
+const TAKE_OFF_SECONDS: f32 = 0.14
+/// How fast they glide by themselves, and how hard the air brings them back to it, per second.
+pub const GLIDE: f32 = 4.0
+const AIR_GRIP: f32 = 1.7
+/// Falling with the cloth open and nobody pulling.
+const SINK: f32 = 2.8
+/// Speed over ground that starts to lift, and metres per second of climb for each one beyond.
+const LIFTS_FROM: f32 = 2.0
+const LIFT: f32 = 1.3
+const BEST_LIFT: f32 = 8.0
+/// Climb in the middle of hot air.
+const UPDRAFT: f32 = 8.2
+/// How firmly the air holds the cloth up and down, per second, and at most.
+const HOLD: f32 = 3.4
+const HARDEST: f32 = 46.0
+/// The cloth fills with a clap that lifts them, once for every time they leave the ground.
+const POP: f32 = 4.6
+/// With the partner hanging below as well.
+const LOAD: f32 = 1.5
+/// Two under one cloth get this share of the lift, and whoever hangs can only swing this much: they
+/// must not tow the kite they hang from.
+const SHARED: f32 = 0.7
+const SWINGS: f32 = 0.35
+/// How much of the weight of someone who hangs below the cloth it bears.
+const BEARS: f32 = 0.90
+/// Hot air under somebody without the cloth.
+const WARM: f32 = 0.42
+/// The partner feels light when the cloth is at least this far above them and the rope hangs no more
+/// than this.
+const ABOVE: f32 = 1.0
+const LOOSE: f32 = 1.2
+
+@derive(Copy)
+pub struct Kite {
+    /// Who flies.
+    pub who: Option<u64> = .None
+    /// How long they have, and how far the cloth has opened, from 0 to 1.
+    pub seconds: f32 = 0.0
+    pub spread: f32 = 0.0
+    /// The last one who had it, for the eye.
+    pub last: u64 = 0
+    aloft: [f32; 2] = [0.0; 2]
+    has_popped: [bool; 2] = [false; 2]
+}
+
+pub fn Kite.is_flying(kite: Kite, i: u64) -> bool { kite.who == .Some(i) }
+
+/// Whether the cloth of the partner takes weight off carrier `i`.
+pub fn Kite.lightens(kite: Kite, crew: sky_post.crew.Crew, i: u64) -> bool {
+    let is_above = crew.bodies[1 - i].center.y - crew.bodies[i].center.y > ABOVE
+    kite.is_flying(1 - i) && is_above && crew.rope.stretch(crew.bodies[0].center, crew.bodies[1].center) > -LOOSE
+}
+
+priv fn hangs_below(crew: sky_post.crew.Crew, i: u64) -> bool {
+    let is_held = crew.carriers[1 - i].bracing && crew.bodies[i].center.y < crew.bodies[1 - i].center.y - 0.6
+    crew.carriers[i].hanging || is_held && crew.tension() > 0.0
+}
+
+priv fn Kite.may_open(kite: Kite, crew: sky_post.crew.Crew, i: u64, intent: engine.input.Intent) -> bool {
+    let body = crew.bodies[i]
+    let is_falling = !body.grounded && body.velocity.y < FILLS_BELOW && kite.aloft[i] > TAKE_OFF_SECONDS
+    intent.jump_held && is_falling && !hangs_below(crew, i) && !crew.carriers[i].mantling()
+}
+
+/// Runs before `Crew.step`. `drafts` says how strongly hot air rises around each of them.
+pub fn Kite.before(mut kite: Kite, mut crew: sky_post.crew.Crew, mut intents: [engine.input.Intent; 2], drafts: [f32; 2], dt: f32) {
+    for i in 0..2u64 {
+        kite.aloft[i] = if crew.bodies[i].grounded { 0.0 } else { kite.aloft[i] + dt }
+        kite.has_popped[i] = kite.has_popped[i] && !crew.bodies[i].grounded
+    }
+    let had = kite.who
+    if kite.who is .Some(i) {
+        let holds_on = intents[i].jump_held && !crew.bodies[i].grounded && !hangs_below(crew, i)
+        if !holds_on { kite.who = .None }
+    }
+    for i in 0..2u64 { if kite.who.is_none() && kite.may_open(crew, i, intents[i]) { kite.who = .Some(i) } }
+    let has_opened = kite.who.is_some() && kite.who != had
+    kite.seconds = if kite.who.is_none() || has_opened { 0.0 } else { kite.seconds + dt }
+    kite.spread = if kite.who.is_some() { (kite.spread + dt * 7.0).min(1.0) } else { (kite.spread - dt * 6.0).max(0.0) }
+    for i in 0..2u64 {
+        let is_warm = drafts[i] > 0.0 && !crew.bodies[i].grounded && kite.who.is_none()
+        if is_warm { crew.bodies[i].velocity.y += sky_post.crew.TUNING.gravity * WARM * drafts[i] * dt }
+    }
+    if kite.who is .Some(i) {
+        kite.last = i
+        if has_opened && !kite.has_popped[i] {
+            kite.has_popped[i] = true
+            crew.bodies[i].velocity.y = crew.bodies[i].velocity.y.max(POP)
+        }
+        kite.fly(mut crew, i, mut intents, drafts[i], dt)
+    }
+}
+
+priv fn Kite.fly(kite: Kite, mut crew: sky_post.crew.Crew, i: u64, mut intents: [engine.input.Intent; 2], draft: f32, dt: f32) {
+    let other = 1 - i
+    let taut = crew.tension() > 0.0
+    let has_load = taut && !crew.bodies[other].grounded && crew.bodies[other].center.y < crew.bodies[i].center.y
+    let velocity = crew.bodies[i].velocity
+    let along = math.Vec2.new(velocity.x, velocity.z)
+    let wanted = if intents[i].run.length() > 0.2 { intents[i].run.normalize_or_zero().scale(GLIDE) } else { math.Vec2.ZERO }
+    let change = wanted.sub(along).scale(1.0 - (-AIR_GRIP * dt).exp())
+    let next = along.add(change)
+    let lift = ((along.length() - LIFTS_FROM) * LIFT).clamp(0.0, BEST_LIFT) * (if has_load { SHARED } else { 1.0 })
+    let climb = lift - SINK + draft * UPDRAFT - (if has_load { LOAD } else { 0.0 })
+    let push = ((climb - velocity.y) * HOLD).clamp(-sky_post.crew.TUNING.gravity, HARDEST)
+    crew.grips[i] = .Carried
+    crew.bodies[i].velocity = math.Vec3.new(next.x, velocity.y + push * dt, next.y)
+    if has_load {
+        crew.bodies[other].velocity.y += sky_post.crew.TUNING.gravity * BEARS * dt
+        intents[other].run = intents[other].run.scale(SWINGS)
+    }
+
+    let span = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center)
+    let overhead = ((crew.bodies[i].center.y - crew.bodies[other].center.y) / span.max(1.0)).clamp(0.0, 1.0)
+    let is_anchored = crew.carriers[other].bracing
+    crew.rope.length = if is_anchored && intents[other].reels() {
+        (crew.rope.length.min(span) - sky_post.tuning.REEL_SPEED * dt).max(SHORTEST)
+    } else if is_anchored || !crew.bodies[other].grounded {
+        crew.rope.length
+    } else if taut {
+        (crew.rope.length + PAY_OUT * overhead * overhead * dt).min(ROPE.max(crew.rope.length))
+    } else {
+        (crew.rope.length - TAKE_IN * dt).max(span.max(SHORTEST)).min(crew.rope.length)
+    }
+}

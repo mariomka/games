@@ -63,11 +63,17 @@ sweep-winter:
     blood build sky_post.winter_sweep.main --release -o build/sweep-winter
     for party in 0 1 2; do for half in 0 1; do ./build/sweep-winter $party $half 2>&1 & done; done; wait
 
+# Scripted people of every kind through the desert, two or alone, from the start and from every checkpoint
+sweep-desert:
+    mkdir -p build
+    blood build sky_post.desert_sweep.main --release -o build/sweep-desert
+    for party in 0 1 2; do for half in 0 1; do ./build/sweep-desert $party $half 2>&1 & done; done; wait
+
 # Every sound on its own and the bot's way through every map, as files in DIR
 audition dir:
     mkdir -p build
     blood build sky_post.audition.main --release -o build/audition
-    for part in sounds airs islands roofs winter storm; do ./build/audition {{ dir }} $part & done; wait
+    for part in sounds airs islands roofs winter storm desert; do ./build/audition {{ dir }} $part & done; wait
 
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
 sandbox *args: build

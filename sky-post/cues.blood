@@ -53,7 +53,9 @@ struct Cues {
     timber: u64
     ship: ShipClips
     winter: WinterClips
+    peaks: PeakCues
     roofs: RoofClips
+    night: NightCues
     bent: Vec<bool> = []
     since_bend: f32 = 1.0
     paddles: Vec<u64>
@@ -84,7 +86,7 @@ pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
         axle: mixer.add(sky_post.foley.make(.Axle)),
         scrape: mixer.add(sky_post.foley.scrape()), knock: mixer.add(sky_post.foley.make(.Knock)),
         timber: mixer.add(sky_post.foley.make(.Timber)),
-        ship: ShipClips.new(mut mixer), winter: WinterClips.new(mut mixer), roofs: RoofClips.new(mut mixer),
+        ship: ShipClips.new(mut mixer), winter: WinterClips.new(mut mixer), peaks: PeakCues.new(mut mixer), roofs: RoofClips.new(mut mixer), night: NightCues.new(mut mixer),
         paddles: Vec.filled<u64>(sky_post.level.WHEELS.len(), 0),
         tilts: Vec.filled<f32>(sky_post.level.PULLEYS.len(), 0.0),
     }
@@ -128,7 +130,7 @@ pub fn Sounds.effect(mut sounds: Sounds, clip: u64, gain: f32, position: f32, sp
     sounds.after(clip, gain, position, speed, 0.0)
 }
 
-priv fn Sounds.after(mut sounds: Sounds, clip: u64, gain: f32, position: f32, speed: f32, delay: f32) {
+fn Sounds.after(mut sounds: Sounds, clip: u64, gain: f32, position: f32, speed: f32, delay: f32) {
     if sounds.levels.effects == 0.0 { return }
     sounds.cues.hits += 1
     let volume = gain * (0.90 + engine.shape.chance(sounds.cues.hits * 11) * 0.18)
@@ -429,7 +431,9 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
     sounds.parcels(session, moving, dt)
     sounds.ship(session, playing)
     sounds.snow(session, moving)
+    sounds.peaks(session, playing)
     sounds.tiles(session, moving)
+    sounds.night(session, moving, dt)
     for i in 0..2u64 { sounds.glide(session, i, moving, dt) }
     if !playing { return }
     if !world.delivered {
@@ -473,18 +477,34 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
                 sounds.effect(sounds.cues.brace, 0.43, pan(session, bodies[i].center), 1.0)
             }
             .Hooked => {
+                if sounds.set_off(session) { continue }
                 let position = pan(session, bodies[0].center.lerp(bodies[1].center, 0.5))
                 sounds.effect(sounds.cues.stretch, 0.46, position, 1.16)
                 sounds.effect(sounds.cues.axle, 0.22, position, 1.5)
             }
             .Bumped(i) => {
                 let position = pan(session, bodies[i].center)
+                if world.route.map == .Winter {
+                    sounds.bowled(position, if i == 0 { 1.06 } else { 0.94 })
+                    continue
+                }
+                if is_in_gallery(session, i) {
+                    sounds.effect(sounds.cues.night.clout, 0.62, position, if i == 0 { 1.06 } else { 0.94 })
+                    continue
+                }
                 sounds.effect(sounds.cues.roofs.bump, 0.52, position, if i == 0 { 1.06 } else { 0.94 })
                 sounds.chime(.Mallet, if i == 0 { 69 } else { 62 }, 0.07, position, 0.02)
             }
-            .Unhooked => sounds.effect(sounds.cues.cloth, 0.36, pan(session, bodies[0].center), 0.86)
+            .Unhooked => {
+                if sounds.uncoupled(session) { continue }
+                sounds.effect(sounds.cues.cloth, 0.36, pan(session, bodies[0].center), 0.86)
+            }
             .Bounced(i) => {
                 let position = pan(session, bodies[i].center)
+                if is_on_stalls(session, i) {
+                    sounds.effect(sounds.cues.night.spring, 0.58, position, if i == 0 { 1.10 } else { 0.92 })
+                    continue
+                }
                 sounds.effect(sounds.cues.cloth, 0.55, position, 0.7)
                 sounds.chime(.Mallet, if i == 0 { 74 } else { 69 }, 0.26, position, 0.0)
                 sounds.chime(.Mallet, if i == 0 { 81 } else { 76 }, 0.2, position, 0.07)
@@ -523,6 +543,10 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
                 sounds.chime(.Guitar, 78, 0.16, -position * 0.5, 0.28)
             }
             .Delivered => {
+                if world.route.map == .Winter {
+                    sounds.beacon(session)
+                    continue
+                }
                 let position = pan(session, world.route.finish.place)
                 sounds.effect(sounds.cues.paper, 0.54, position, 0.82)
                 sounds.effect(sounds.cues.stamp, 0.46, position, 0.71)
@@ -530,6 +554,7 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
                 sounds.chime(.Bell, 81, 0.25, position, 0.36)
             }
             .Crumbled => {
+                if sounds.gave_in(session) { continue }
                 let at = bodies[0].center.lerp(bodies[1].center, 0.5)
                 for n in 0..world.crumbled.len() {
                     let fresh = world.crumbled[n] > 0.0 && world.crumbled[n] < 0.11
@@ -546,6 +571,7 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
                 if stamp == world.route.stamps.len() { sounds.chime(.Bell, 86, 0.31, 0.0, 0.31) }
             }
             .Charged => {
+                if is_winding(session) { continue }
                 let position = pan(session, bodies[0].center.lerp(bodies[1].center, 0.5))
                 sounds.effect(sounds.cues.light, 0.46, position, 1.0)
                 sounds.chime(.Bell, 81, 0.144, position, 0.19)
@@ -553,6 +579,7 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
             .Kindled(n) => sounds.light(session, n)
             .Rang(n) => sounds.bell(session, n)
             .Stormed(news) => sounds.stormed(session, news)
+            .Blown(news) => sounds.blown(session, news)
             .Startled(n) => sounds.flock(session, n)
             .Posted(n) => sounds.effect(sounds.cues.pipe, 0.61, pan(session, sky_post.level.PIPES[n]), 1.0)
             .Rested(n) => {
@@ -569,7 +596,7 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
                 sounds.chime(.Bell, 81, 0.24, position, 0.04)
                 sounds.chime(.Bell, 86, 0.18, position, 0.16)
             }
-            .Cracked(place) => sounds.effect(sounds.cues.winter.crack, 0.62, pan(session, place), 1.0)
+            .Cracked(place) => sounds.warned(session, place)
             .Shattered(place) => sounds.shatter(session, place)
             .Heard(i) => {
                 let position = pan(session, bodies[i].center)
@@ -582,5 +609,6 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
             }
         }
     }
+    sounds.cues.peaks.caught = world.winter.peaks.caught
     for i in 0..2u64 { sounds.walk(session, i, dt) }
 }
