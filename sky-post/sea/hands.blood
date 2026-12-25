@@ -1,6 +1,6 @@
 /// Who plays the bottom of the sea when nobody holds a device: the bot, the companion and the people
-/// of the sweep. The way is the same everywhere. The boots wait at the end of a perch, the bubble goes
-/// over the next one, and they change.
+/// of the sweep. The way is much the same everywhere. The boots wait at the end of a perch, the bubble
+/// goes over the next one, and they change.
 namespace sky_post.sea.hands
 
 const HALF: f32 = 0.85
@@ -13,9 +13,18 @@ const AIM: f32 = 0.7
 /// The person has to hold on this long before the companion agrees, so that someone who only wants to
 /// take the rope in is not left without boots.
 const AGREES_AFTER: f32 = 0.24
-
-/// Where the boots stand to pull the bubble down to the way out of the well.
-const UNDER_WELL: f32 = 128.9
+/// How far above its place boots have to fall from to strike a blow.
+const BLOW_HEIGHT: f32 = 1.7
+/// Where the boots wait while the bubble rises over the stuck hatch.
+const BESIDE_PRESS: f32 = 194.2
+/// Rope for a gap, and the most that is safe while the tide blows them back.
+const ROPE_ENOUGH: f32 = 6.4
+const ROPE_IN_A_TIDE: f32 = 4.4
+/// How far the companion drifts to and fro over a landing place, so that the person picks the moment.
+/// Above this a bubble is clear of the rack behind the high column.
+const RACK_TOP: f32 = 10.9
+const DRIFT: f32 = 1.15
+const DRIFT_PERIOD: f32 = 4.6
 
 /// What one of them wants: a place to steer for, and what to do with the hands.
 @derive(Copy)
@@ -35,16 +44,57 @@ fn Wish.pressed(wish: Wish, center: math.Vec3) -> engine.input.Intent {
 
 /// The perch the boots stand on, or the one they are about to come down on.
 priv fn perch_of(world: sky_post.world.World) -> Option<u64> {
-    for n in 0..sky_post.sea.reef.PERCHES.len() { if sky_post.sea.stands_on(world, n) { return .Some(n) } }
+    if world.sea.on is .Some(n) { return .Some(n) }
     let boots = world.crew.bodies[world.sea.gear.lead].center
-    sky_post.sea.reef.under(boots.x, boots.y - HALF + 0.2)
+    // Trams and baskets are asked where they are now, not where they started.
+    let best: Option<u64> = .None
+    let highest: f32 = -1000.0
+    for n in 0..sky_post.sea.reef.PERCHES.len() {
+        let perch = sky_post.sea.perch(world, n)
+        let is_below = boots.x > perch.from - 0.2 && boots.x < perch.to + 0.2 && perch.top < boots.y - HALF + 0.3
+        if is_below && perch.top > highest {
+            highest = perch.top
+            best = .Some(n)
+        }
+    }
+    best
 }
 
 /// In the sorting room the ceiling is full of spines.
-priv fn is_under_spines(x: f32) -> bool { x > 81.6 && x < 89.6 }
+priv fn is_under_spines(x: f32) -> bool { x > 172.6 && x < 180.6 }
 
-/// Where the well wants someone to be at this depth.
-priv fn well_way(y: f32) -> f32 { if y > -2.8 { 127.0 } else if y > -5.0 { 127.2 } else if y > -7.0 { 126.8 } else if y > -9.6 { 126.0 } else { 128.0 } }
+/// The drop below a ledge, by its number.
+priv fn drop_from(n: u64) -> Option<u64> { if n >= sky_post.sea.reef.SHELF && n < sky_post.sea.reef.SHELF + 3 { .Some(n - sky_post.sea.reef.SHELF) } else { .None } }
+
+/// The cliff over the way out of a ledge.
+priv fn cliff_over(n: u64) -> Option<math.Aabb> { if n > sky_post.sea.reef.SHELF && n <= sky_post.sea.reef.SHELF + 3 { .Some(sky_post.sea.reef.CLIFFS[n - sky_post.sea.reef.SHELF - 1]) } else { .None } }
+
+/// Where a drop wants someone to be at this height, clear of the spines, and of the jellyfish.
+priv fn drop_way(world: sky_post.world.World, drop: u64, y: f32) -> f32 {
+    let way: f32 = match drop {
+        0 => if y > -17.4 { 350.0 } else if y > -21.6 { 348.4 } else { 350.0 }
+        1 => if y > -30.4 { 359.0 } else if y > -34.8 { 361.4 } else { 360.4 }
+        _ => if y > -44.0 { 371.0 } else if y > -48.6 { 370.2 } else { 371.4 }
+    }
+    let floor = sky_post.sea.reef.PERCHES[sky_post.sea.reef.SHELF + drop + 1]
+    let wall = sky_post.sea.reef.CLIFFS[drop].min.x
+    for jelly in sky_post.sea.reef.JELLIES {
+        let is_here = jelly.home.x > floor.from && jelly.home.x < floor.to && y > jelly.home.y - 1.2 && y < jelly.home.y + 6.0
+        if !is_here { continue }
+        let at = jelly.at(world.seconds + ((y - jelly.home.y) / 3.2).max(0.0))
+        way = if at.x > jelly.home.x { floor.from + 1.7 } else { wall - 1.5 }
+    }
+    way
+}
+
+/// Whether a jellyfish is about to be where the bubble crosses.
+priv fn is_jelly_coming(world: sky_post.world.World, from: f32, to: f32, y: f32) -> bool {
+    for jelly in sky_post.sea.reef.JELLIES {
+        if jelly.home.x < from || jelly.home.x > to { continue }
+        for ahead in [0.0f32, 0.5, 1.0, 1.5] { if (jelly.at(world.seconds + ahead).y - y).abs() < 1.9 { return true } }
+    }
+    false
+}
 
 /// What each of them should do now, by carrier. Pure judgement: nobody here presses anything.
 pub fn wishes(world: sky_post.world.World) -> [Wish; 2] {
@@ -55,66 +105,195 @@ pub fn wishes(world: sky_post.world.World) -> [Wish; 2] {
     let bubble = world.crew.bodies[high].center
     let out: [Wish; 2] = [Wish { goal: math.Vec2.new(boots.x, 0.0) }; 2]
     out[high] = Wish { goal: math.Vec2.new(bubble.x, 0.0) }
-    let is_in_well = boots.x > 122.4 && boots.x < 129.8 && !world.crew.bodies[low].grounded
-    if is_in_well {
-        out[low].goal.x = well_way(boots.y)
-        out[high].goal.x = well_way(bubble.y)
-        return out
+    let has_footing = world.crew.bodies[low].grounded
+    for drop in 0..3u64 {
+        let floor = sky_post.sea.reef.PERCHES[sky_post.sea.reef.SHELF + drop + 1]
+        let is_falling = !has_footing && boots.x > floor.from - 0.5 && boots.x < sky_post.sea.reef.CLIFFS[drop].max.x && boots.y > floor.top + HALF && boots.y < floor.top + 15.6
+        if is_falling {
+            out[low].goal.x = drop_way(world, drop, boots.y)
+            out[high].goal.x = drop_way(world, drop, bubble.y)
+            return out
+        }
     }
     let .Some(on) = perch_of(world) else { return over_water(world, out) }
-    let here = sky_post.sea.reef.PERCHES[on]
     if on == sky_post.sea.reef.COUNTER {
         out[low].goal.x = sky_post.sea.reef.FINISH.x - 0.6
         out[high].goal.x = sky_post.sea.reef.FINISH.x + 0.6
         return out
     }
-    if on == sky_post.sea.reef.SHELF {
-        // Over the edge together, the bubble first.
-        out[high].goal.x = 126.6
-        out[low].goal.x = if bubble.x > 124.6 || boots.x < here.stand - NEAR { 127.0 } else { here.stand }
-        return out
-    }
-    if on == sky_post.sea.reef.FLOOR && bubble.x < sky_post.sea.reef.CLIFF.max.x + 0.2 {
+    let here = sky_post.sea.perch(world, on)
+    if here.make == .Basket { return riding(world, out, on) }
+    if cliff_over(on) is .Some(cliff) && bubble.x < cliff.max.x + 0.2 {
         // The way out is low. The bubble comes down on a short rope, then under the rock.
-        let is_below = bubble.y < sky_post.sea.reef.CLIFF.min.y - HALF - 0.1
-        let is_under = bubble.x > sky_post.sea.reef.CLIFF.min.x - 0.2
-        let is_placed = (boots.x - UNDER_WELL).abs() < NEAR
-        out[high].goal.x = if is_below { 135.0 } else { 127.9 }
-        out[low].goal.x = if is_under { here.stand } else if is_placed { boots.x } else { UNDER_WELL }
+        let is_below = bubble.y < cliff.min.y - HALF - 0.1
+        let is_under = bubble.x > cliff.min.x - 0.2
+        let place = cliff.min.x - 0.9
+        let is_placed = (boots.x - place).abs() < NEAR
+        out[high].goal.x = if is_below { cliff.max.x + 2.6 } else { cliff.min.x - 1.9 }
+        out[low].goal.x = if is_under { here.stand } else if is_placed { boots.x } else { place }
         out[low].reels = is_placed && !is_below && !is_under
         out[high].reels = out[low].reels
         return out
     }
-    let next = sky_post.sea.reef.PERCHES[on + 1]
+    if drop_from(on) is .Some(drop) {
+        // Over the edge together, the bubble first.
+        out[high].goal.x = drop_way(world, drop, here.top)
+        out[low].goal.x = if bubble.x > here.to - 0.2 || boots.x < here.stand - NEAR { here.to + 2.0 } else { here.stand }
+        return out
+    }
+    let next = sky_post.sea.perch(world, sky_post.sea.reef.after(on))
     out[low].goal.x = here.stand
-    let is_over_a_sill = (on == sky_post.sea.reef.SORTING || on == sky_post.sea.reef.BALCONY) && bubble.x < here.from + 0.3
+    let is_over_a_sill = on >= sky_post.sea.reef.SORTING && on <= sky_post.sea.reef.HALT && bubble.x < here.from + 0.3
     if is_over_a_sill {
         // The rope goes back over a wall. Boots that walk on would hold the bubble down behind it.
         out[low].goal.x = here.land
-        out[high].goal.x = here.land
+        out[high].goal.x = here.land + 1.0
         return out
     }
-    let is_ready = (boots.x - here.stand).abs() < NEAR
+    let is_left_behind = here.make == .Ledge && bubble.x < here.from + 0.2 && bubble.y < here.top + HALF && boots.x > here.from + 2.0
+    if is_left_behind {
+        // The rope goes back over the edge. Boots that walk on would hold the bubble down under it.
+        out[low].goal.x = here.from + 1.0
+        out[high].goal.x = here.from - 1.2
+        return out
+    }
+    let has_lift = next.make == .Basket
+    if has_lift {
+        out[low].goal.x = next.stand
+        out[high].goal.x = sky_post.sea.perch(world, on + 2).stand
+        return out
+    }
     let is_near = here.stand - boots.x < 5.0
+    let is_ready = (boots.x - here.stand).abs() < NEAR
     out[high].goal.x = if is_near { next.land } else { boots.x + 2.0 }
-    let is_down = next.top < here.top - 2.0
-    if is_down && on != sky_post.sea.reef.LOOSE[1] { out[low].goal.x = next.land }
+    let is_down = next.top < here.top - 2.0 && next.from - here.to < 0.5
+    if is_down { out[low].goal.x = next.land }
+    if on == sky_post.sea.reef.PRESS && world.sea.gates.left[2] < 2.4 && bubble.x < sky_post.sea.gates.GATES[2].x + 1.4 { return hammering(world, out) }
     if on == sky_post.sea.reef.SORTING {
         // The bubble has to come down before it gets between the spines and the sill.
-        let is_high = bubble.y > (if bubble.x < 88.0 { 10.2 } else { 9.35 }) && is_under_spines(bubble.x)
-        out[low].reels = is_high && world.crew.bodies[low].grounded
+        let is_high = bubble.y > (if bubble.x < 179.0 { 10.2 } else { 9.35 }) && is_under_spines(bubble.x)
+        out[low].reels = is_high && has_footing
         out[high].reels = is_high
         let is_anchor = is_under_spines(bubble.x) && (is_ready || is_high)
         if is_anchor { out[low].goal.x = boots.x }
         // Too low for the sill.
-        out[high].kicks = bubble.x > 86.6 && bubble.x < 88.4 && bubble.y < sky_post.sea.reef.SILL + HALF
+        out[high].kicks = bubble.x > 177.6 && bubble.x < 179.4 && bubble.y < sky_post.sea.reef.SILL + HALF
     }
-    let is_over = (bubble.x - next.land).abs() < AIM && bubble.y > next.top + HALF
-    // Straight up on the way out of the hatch, or the shutter is still shut.
-    let is_free = on != sky_post.sea.reef.HALL || bubble.x > sky_post.sea.reef.SHUTTER_AT + 1.4
+    let is_across = bubble.x > (here.to + next.from) * 0.5
+    if !is_across && is_jelly_coming(world, here.to - 1.0, next.from + 1.0, bubble.y - 0.6) { out[high].goal.x = boots.x }
+    minded(world, mut out, here, next, is_across)
+    // The stream carries whoever rises beside the high column into the spines behind it.
+    let is_rising = on == sky_post.sea.reef.HIGH_COLUMN && bubble.y < RACK_TOP && bubble.x < 149.0
+    if is_rising { out[high].goal.x = here.from - 4.0 }
+    let is_arm = world.sea.squid.guards(on + 1)
+    let is_over = (bubble.x - next.land).abs() < AIM && bubble.y > next.top + HALF + if is_arm { BLOW_HEIGHT } else { 0.0 }
+    // Straight up on the way out of the hatch, or the gate is still shut.
+    let is_free = match on {
+        sky_post.sea.reef.HALL => bubble.x > sky_post.sea.gates.GATES[0].x + 1.4
+        sky_post.sea.reef.BALCONY => bubble.x > sky_post.sea.gates.GATES[1].x + 1.4
+        sky_post.sea.reef.PRESS => bubble.x > sky_post.sea.gates.GATES[2].x + 1.4
+        _ => true
+    }
     let trades = is_ready && is_over && is_free && gear.since_swap > 0.5
     out[low].trades = trades
     out[high].trades = trades
+    out
+}
+
+/// Where the water moves, the rope is the rudder: short while it blows them back, long enough to get
+/// across while it rests, and short again where it would carry them too far.
+priv fn minded(world: sky_post.world.World, mut out: [Wish; 2], here: sky_post.sea.reef.Perch, next: sky_post.sea.reef.Perch, is_across: bool) {
+    let low = world.sea.gear.lead
+    let high = 1 - low
+    let bubble = world.crew.bodies[high].center
+    let boots = world.crew.bodies[low].center
+    let gap = math.Vec3.new((here.to + next.from) * 0.5, here.top + 4.0, 0.0)
+    let worst: f32 = 0.0
+    for ahead in [0.0f32, 0.6, 1.2, 1.8] { worst = worst.min(sky_post.sea.tide.flow(gap, world.seconds + ahead, here.stand)) }
+    let is_waiting = worst < 0.0 && !is_across && boots.x > here.stand - 2.4
+    if is_waiting {
+        out[high].goal.x = boots.x
+        let is_long = world.crew.rope.length > ROPE_IN_A_TIDE && sky_post.sea.tide.flow(bubble, world.seconds, boots.x) < 0.0
+        out[low].reels = is_long && world.crew.bodies[low].grounded
+        out[high].reels = is_long
+        return
+    }
+    let is_swept = sky_post.sea.tide.flow(bubble, world.seconds, boots.x) > 0.0 && bubble.x > next.land + 0.3 && world.crew.rope.length > 4.6
+    if is_swept {
+        out[low].reels = world.crew.bodies[low].grounded
+        out[high].reels = true
+        return
+    }
+    // Legs give back some of the rope that was taken in.
+    let is_short = world.crew.rope.length < ROPE_ENOUGH && bubble.x < next.land && (next.land - bubble.x > AIM || bubble.y < next.top + HALF + 0.3) && here.make != .Tram
+    if is_short && (boots.x - here.stand).abs() < NEAR { out[high].kicks = !is_under_spines(bubble.x) }
+}
+
+/// The stuck hatch: the bubble goes high above it, and they change.
+priv fn hammering(world: sky_post.world.World, given: [Wish; 2]) -> [Wish; 2] {
+    let out = given
+    let low = world.sea.gear.lead
+    let high = 1 - low
+    let hatch = sky_post.sea.gates.HATCHES[4].at
+    let bubble = world.crew.bodies[high].center
+    let boots = world.crew.bodies[low].center
+    out[low].goal.x = BESIDE_PRESS
+    out[high].goal.x = hatch.x
+    let is_over = (bubble.x - hatch.x).abs() < AIM && bubble.y > hatch.y + HALF + BLOW_HEIGHT + 0.6
+    let trades = is_over && (boots.x - BESIDE_PRESS).abs() < NEAR && world.sea.gear.since_swap > 0.5
+    out[low].trades = trades
+    out[high].trades = trades
+    out
+}
+
+/// On the lift the boots belong behind while a reef comes up ahead, and in front once it is between them.
+priv fn riding(world: sky_post.world.World, given: [Wish; 2], on: u64) -> [Wish; 2] {
+    let out = given
+    let low = world.sea.gear.lead
+    let high = 1 - low
+    let (leg, side) = sky_post.sea.seat_of(on)
+    let ride = world.sea.rides[leg]
+    let mine = sky_post.sea.perch(world, on)
+    let other = sky_post.sea.perch(world, sky_post.sea.lift.LEGS[leg].rear + 1 - side)
+    let bubble = world.crew.bodies[high].center
+    let is_there = ride.gone >= sky_post.sea.lift.LEGS[leg].way
+    out[low].goal.x = mine.stand
+    out[high].goal.x = other.stand
+    let is_over = (bubble.x - other.stand).abs() < AIM && bubble.y > other.top + HALF
+    // Up between the baskets, not from under one.
+    let is_under = bubble.y < other.top + HALF && (bubble.x - other.stand).abs() < 2.4
+    if is_under { out[high].goal.x = (mine.stand + other.stand) * 0.5 }
+    if is_there {
+        if side == 1 {
+            let next = sky_post.sea.reef.PERCHES[on + 1]
+            out[low].goal.x = next.land
+            out[high].goal.x = next.land + 1.0
+            return out
+        }
+        out[low].trades = is_over
+        out[high].trades = is_over
+        return out
+    }
+    let front = if side == 1 { mine.stand } else { other.stand }
+    let wanted: u64 = match ride.next_reef(leg) {
+        .Some(reef) => if reef < front - 1.7 { 1 } else { 0 }
+        // Nothing ahead: in front is where the platform comes.
+        .None => 1
+    }
+    let trades = side != wanted && is_over && ride.is_going && world.sea.gear.since_swap > 0.5
+    out[low].trades = trades
+    out[high].trades = trades
+    for n in 0..sky_post.sea.lift.LEGS[leg].hung {
+        let spine = sky_post.sea.chained(leg, n)
+        let is_near = spine.x > bubble.x - 1.2 && spine.x < bubble.x + 4.4
+        if is_near && bubble.y > spine.y - 1.7 && !trades {
+            out[low].reels = true
+            out[high].reels = true
+            return out
+        }
+    }
+    // Rope taken in for a chain has to go out again to reach the other basket.
+    out[high].kicks = !is_over && world.crew.rope.length < ROPE_ENOUGH
     out
 }
 
@@ -128,16 +307,16 @@ priv fn over_water(world: sky_post.world.World, given: [Wish; 2]) -> [Wish; 2] {
     let best: Option<u64> = .None
     let least: f32 = 100.0
     for n in 0..sky_post.sea.reef.PERCHES.len() {
-        let perch = sky_post.sea.reef.PERCHES[n]
+        let perch = sky_post.sea.perch(world, n)
         let away = (bubble.x - bubble.x.clamp(perch.from + 0.4, perch.to - 0.4)).abs()
-        let is_below = perch.top < bubble.y - HALF
+        let is_below = perch.top < bubble.y - HALF + 0.2
         if is_below && away < least {
             least = away
             best = .Some(n)
         }
     }
     let .Some(n) = best else { return out }
-    let perch = sky_post.sea.reef.PERCHES[n]
+    let perch = sky_post.sea.perch(world, n)
     let goal = bubble.x.clamp(perch.from + 0.5, perch.to - 0.5)
     out[high].goal.x = goal
     out[high].kicks = bubble.y < perch.top + 2.0
@@ -161,7 +340,8 @@ pub struct Mate {
 }
 
 /// What the companion in `seat` presses. It goes where it is useful and never changes, reels or jumps
-/// unless the person asks: a change needs the person to hold on, and then it agrees.
+/// unless the person asks: a change needs the person to hold on, and then it agrees. In the bubble it
+/// drifts to and fro over the place, so the moment is the person's to choose.
 pub fn accompany(mut mate: Mate, world: sky_post.world.World, seat: u64, human: engine.input.Intent, is_called: bool) -> engine.input.Intent {
     mate.held = if sky_post.sea.swim.offers(human) { mate.held + sky_post.world.DT } else { 0.0 }
     let me = world.crew.bodies[seat].center
@@ -169,13 +349,23 @@ pub fn accompany(mut mate: Mate, world: sky_post.world.World, seat: u64, human: 
     let has_boots = world.sea.gear.lead == seat
     let wish = wishes(world)[seat]
     let agrees = mate.held > (if has_boots { 0.0 } else { AGREES_AFTER })
-    if agrees { return Wish { goal: wish.goal, trades: true }.pressed(me) }
+    if agrees { return Wish { goal: if has_boots { wish.goal } else { math.Vec2.new(me.x, 0.0) }, trades: true }.pressed(me) }
     if is_called { return Wish { goal: math.Vec2.new(you.x, you.z) }.pressed(me) }
     // Someone who pulls the rope in wants an anchor.
     let is_helping = has_boots && world.crew.bodies[seat].grounded && sky_post.sea.swim.pulls(human)
-    // The person decides when to step off the shelf.
-    let is_at_well = has_boots && me.x > 121.0 && me.x < 123.4 && me.y > -2.0 && you.x < 124.4
-    let goal = if is_at_well { math.Vec2.new(122.4, 0.0) } else { wish.goal }
-    let steady = Wish { goal }.pressed(me)
+    let goal = wish.goal
+    let on = world.sea.on ?? 0
+    let is_over_a_drop = drop_from(on).is_some() && me.x > sky_post.sea.reef.PERCHES[on].stand - 1.6
+    if has_boots && is_over_a_drop {
+        // The person decides when to step off the shelf.
+        let edge = sky_post.sea.reef.PERCHES[on].to
+        if you.x < edge - 0.2 { goal = math.Vec2.new(edge - 0.6, 0.0) }
+    }
+    let next = if on == sky_post.sea.reef.COUNTER { on } else { sky_post.sea.reef.after(on) }
+    let place = sky_post.sea.perch(world, next)
+    let is_offering = !has_boots && world.sea.on.is_some() && drop_from(on).is_none() && place.make != .Basket && (wish.goal.x - place.land).abs() < 0.1 && (me.x - place.land).abs() < DRIFT + 0.8
+    if is_offering { goal.x += DRIFT * (world.seconds / DRIFT_PERIOD * std.f32.TAU).sin() }
+    // Only a kick gives back rope that was taken in while the boots stand still.
+    let steady = Wish { goal, kicks: !has_boots && wish.kicks }.pressed(me)
     engine.input.Intent { reel_held: is_helping, brace_held: is_helping, ..steady }
 }
