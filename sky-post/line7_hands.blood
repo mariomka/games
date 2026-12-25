@@ -1,0 +1,85 @@
+/// Who plays the trams of line 7 when nobody holds a device.
+namespace sky_post.roofs
+
+/// The roofs each train goes from and to.
+const STOPS: [(u64, u64); 2] = [(18, 19), (20, 21)]
+/// They step aside for an arm this long before it comes, and jump over the bunting this long before.
+const ASIDE_SECONDS: f32 = 2.2
+const HOP_SECONDS: f32 = 0.34
+const HOP_LATEST: f32 = 0.10
+const STEADY_SECONDS: f32 = 0.9
+
+/// In the air between a train that has arrived and the roof beside it.
+priv fn is_getting_off(body: engine.physics.Body) -> bool {
+    for stop in STOPS {
+        let edge = ROOFS[stop.1].from
+        if !body.grounded && body.center.x > edge - 1.3 && body.center.x < edge + 2.0 { return true }
+    }
+    false
+}
+
+/// What someone presses on a train or before it, or nothing where there is none.
+priv fn on_line(world: sky_post.world.World, i: u64, half: Half, leads: bool) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[i]
+    let mine = car_under(world, i)
+    let theirs = car_under(world, 1 - i)
+    for t in 0..TRAINS.len() {
+        let train = TRAINS[t]
+        let from = ROOFS[STOPS[t].0]
+        let to = ROOFS[STOPS[t].1]
+        let is_here = me.center.x > from.to - 8.0 && me.center.x < to.from + 2.0 && feet(me) > from.top.min(to.top) - 3.0
+        if !is_here { continue }
+        let service = world.roofs.trams.services[t]
+        let ahead: f32 = if half == .First { 0.9 } else { -0.9 }
+        let z: f32 = if half == .First { 0.7 } else { -0.7 }
+        let are_both = mine.is_some() && theirs.is_some()
+        let you = world.crew.bodies[1 - i]
+        let is_other_below = !you.grounded && feet(you) < feet(me) - 1.0
+        if me.grounded && is_other_below && world.crew.carriers[1 - i].hanging { return .Some(engine.input.Intent { brace_held: true, jump_held: true }) }
+        let .Some(car) = mine else {
+            if is_getting_off(me) && !world.crew.carriers[i].hanging { return .Some(run(world, i, to.from + 3.0 + ahead, z)) }
+            // Dangling beside a carriage, up the rope and back over its edge.
+            if !me.grounded && world.crew.carriers[i].hanging { return .Some(engine.input.Intent { run: sky_post.bot.steer(me, you.center.x, you.center.z), jump_held: true }) }
+            let has_partner_gone = theirs.is_some() && service.stage != .Waiting
+            let may_board = service.stage == .Waiting && !has_partner_gone
+            return .Some(if may_board { run(world, i, train.home + ahead, z) } else { run(world, i, from.to - 2.0 + ahead, z) })
+        }
+        if service.stage == .Waiting {
+            let spot = train.home + ahead
+            let is_ready = leads && are_both && half == .First && (me.center.x - spot).abs() < 0.6
+            return .Some(if is_ready { engine.input.Intent { brace_held: true } } else { run(world, i, spot, z) })
+        }
+        if service.stage == .Back { return .Some(run(world, i, train.car_x(car.1, service.cars[car.1].out), z)) }
+        let last = train.cars - 1
+        let has_arrived = train.travel - service.cars[last].out < 0.4
+        if has_arrived && car.1 == last { return .Some(run(world, i, to.from + 3.0 + ahead, z)) }
+        // The companion keeps to the carriage of the person.
+        let goal = if leads { last } else if theirs is .Some(other) { other.1 } else { car.1 }
+        let place = train.car_x(goal, service.cars[goal].out) + ahead
+        return .Some(dodge(world, i, place, z, service.cars[car.1].speed))
+    }
+    .None
+}
+
+/// Goes where it wants to on a train that rolls, out of the way of whatever hangs over the street.
+priv fn dodge(world: sky_post.world.World, i: u64, x: f32, z: f32, speed: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let pace = (speed + me.velocity.x.max(0.0)).max(0.5)
+    let side = z
+    for snag in SNAGS {
+        let left = snag.1 + SNAG_HALF - me.center.x
+        let is_coming = left > 0.0 && left < ASIDE_SECONDS * pace
+        if is_coming && snag.0 is .Arm(lane) { side = if lane == FRONT { -1.0 } else { 1.0 } }
+    }
+    for snag in SNAGS {
+        let seconds = (snag.1 - SNAG_HALF - me.center.x) / pace
+        let is_coming = snag.0 == .Bunting && seconds > 0.0 && seconds < STEADY_SECONDS
+        if !is_coming { continue }
+        if !me.grounded { return engine.input.Intent { run: sky_post.bot.steer(me, x, side), jump_held: me.velocity.y > 0.0 } }
+        let is_due = seconds < HOP_SECONDS && seconds > HOP_LATEST
+        if is_due { return engine.input.Intent { run: sky_post.bot.steer(me, x, side), jump_held: true } }
+        // Rather wait for it than run into it off balance.
+        return engine.input.Intent { run: math.Vec2.new(0.0, (side - me.center.z).clamp(-1.0, 1.0)) }
+    }
+    run(world, i, x, side)
+}
