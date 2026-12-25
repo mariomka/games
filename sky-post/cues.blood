@@ -47,8 +47,13 @@ pub fn Cues.new(mut mixer: engine.mixer.Mixer) -> Cues {
     }
 }
 
-priv fn pan(shot: engine.camera.Shot, x: f32) -> f32 {
-    ((x - shot.target.x) / (shot.distance * 0.49).max(5.5)).clamp(-0.88, 0.88)
+/// Hear a sound on the same side as its source as the camera turns and pulls back.
+pub fn pan(session: sky_post.session.Session, at: math.Vec3) -> f32 {
+    let offset = at.sub(session.shot.target)
+    let yaw = session.rig.yaw
+    let side = offset.x * yaw.cos() - offset.z * yaw.sin()
+    let depth = session.shot.distance - (offset.z * yaw.cos() + offset.x * yaw.sin()) * session.rig.pitch.cos()
+    (side / (depth * 0.49).max(5.5)).clamp(-0.88, 0.88)
 }
 
 /// Use the actual top face, including moving decks and temporary tiles.
@@ -91,7 +96,7 @@ priv fn Sounds.contact(mut sounds: Sounds, session: sky_post.session.Session, pl
     let clip = sounds.cues.shoes.step(ground, n + player * 2)
     let speed: f32 = if player == 0 { 1.06 } else { 0.91 }
     let foot: f32 = if n % 2 == 0 { -0.035 } else { 0.035 }
-    sounds.effect(clip, gain, pan(session.shot, center.x) + foot, speed)
+    sounds.effect(clip, gain, pan(session, center) + foot, speed)
     sounds.cues.walkers[player].contacts += 1
     sounds.cues.walkers[player].quiet = 0.096
 }
@@ -110,7 +115,7 @@ priv fn Sounds.walk(mut sounds: Sounds, session: sky_post.session.Session, playe
     }
     let flying = carrier.flying && !body.grounded
     if flying && !walker.flying {
-        let position = pan(session.shot, body.center.x)
+        let position = pan(session, body.center)
         sounds.effect(sounds.cues.fling, 0.54, position, 1.0)
         sounds.effect(sounds.cues.cloth, 0.35, position, 0.89)
     }
@@ -129,7 +134,7 @@ priv fn Sounds.rope(mut sounds: Sounds, session: sky_post.session.Session, playi
     let b = crew.bodies[1].center
     let tension = if playing { crew.tension() } else { 0.0 }
     sounds.mixer.loop_sound(sounds.cues.creak, engine.mixer.Play {
-        gain: 0.43 * tension.sqrt(), rate: 0.73 + tension * 0.91, pan: pan(session.shot, (a.x + b.x) * 0.5),
+        gain: 0.43 * tension.sqrt(), rate: 0.73 + tension * 0.91, pan: pan(session, a.lerp(b, 0.5)),
     })
     let pulled = sounds.cues.length - crew.rope.length
     sounds.cues.length = crew.rope.length
@@ -145,22 +150,22 @@ priv fn Sounds.rope(mut sounds: Sounds, session: sky_post.session.Session, playi
     sounds.cues.since_reel = 0.0
     sounds.cues.wound = 0.0
     let hand = if crew.carriers[0].bracing || crew.carriers[0].climbing { a } else { b }
-    sounds.effect(sounds.cues.reel, 0.27 + tension * 0.17, pan(session.shot, hand.x), 0.90 + tension * 0.40)
+    sounds.effect(sounds.cues.reel, 0.27 + tension * 0.17, pan(session, hand), 0.90 + tension * 0.40)
 }
 
-priv fn closest(world: sky_post.world.World, places: [math.Vec3]) -> f32 {
+priv fn closest(world: sky_post.world.World, places: [math.Vec3]) -> math.Vec3 {
     let gap: f32 = std.f32.INFINITY
-    let x = world.crew.bodies[0].center.x
+    let at = world.crew.bodies[0].center
     for place in places {
         for body in world.crew.bodies {
             let distance = body.center.distance(place)
             if distance < gap {
                 gap = distance
-                x = place.x
+                at = place
             }
         }
     }
-    x
+    at
 }
 
 pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, moments: [sky_post.crew.Moment], dt: f32) {
@@ -174,12 +179,12 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
         if prominent && sounds.levels.effects > 0.0 { sounds.mixer.duck_for(0.44) }
         match moment {
             .Jumped(i) => {
-                let position = pan(session.shot, bodies[i].center.x)
+                let position = pan(session, bodies[i].center)
                 sounds.effect(sounds.cues.cloth, 0.42, position, if i == 0 { 1.18 } else { 0.93 })
                 sounds.contact(session, i, 0.24)
             }
             .Landed(i) => {
-                let position = pan(session.shot, bodies[i].center.x)
+                let position = pan(session, bodies[i].center)
                 let fall = (sounds.cues.walkers[i].high - bodies[i].center.y).max(0.0)
                 let weight = (fall / 5.0).min(1.0).sqrt()
                 sounds.contact(session, i, 0.22 + weight * 0.20)
@@ -188,52 +193,52 @@ pub fn Sounds.actions(mut sounds: Sounds, session: sky_post.session.Session, mom
             }
             .Braced(i) => {
                 sounds.contact(session, i, 0.28)
-                sounds.effect(sounds.cues.brace, 0.43, pan(session.shot, bodies[i].center.x), 1.0)
+                sounds.effect(sounds.cues.brace, 0.43, pan(session, bodies[i].center), 1.0)
             }
             .Snapped => {
                 if sounds.cues.since_snap < 0.24 { continue }
                 sounds.cues.since_snap = 0.0
-                let position = pan(session.shot, (bodies[0].center.x + bodies[1].center.x) * 0.5)
+                let position = pan(session, bodies[0].center.lerp(bodies[1].center, 0.5))
                 sounds.effect(sounds.cues.stretch, 0.42, position, 0.92 + world.crew.tension() * 0.30)
             }
             .Respawned(i) => {
                 sounds.cues.walkers[i] = Walker {}
-                let position = pan(session.shot, bodies[i].center.x)
+                let position = pan(session, bodies[i].center)
                 sounds.effect(sounds.cues.cloth, 0.47, position, 0.67)
                 sounds.chime(.Mallet, 62, 0.26, position, 0.0)
                 sounds.chime(.Mallet, 69, 0.23, position, 0.105)
             }
-            .Pressed => sounds.effect(sounds.cues.plate, 0.41, pan(session.shot, closest(world, sky_post.level.PLATES)), 1.0)
+            .Pressed => sounds.effect(sounds.cues.plate, 0.41, pan(session, closest(world, sky_post.level.PLATES)), 1.0)
             .Opened => {
-                let position = pan(session.shot, sky_post.level.GATE.rest.center().x)
+                let position = pan(session, sky_post.level.GATE.rest.center())
                 sounds.effect(sounds.cues.gate, 0.52, position, 1.0)
                 sounds.chime(.Bell, 69, 0.24, position, 0.07)
                 sounds.chime(.Bell, 76, 0.18, position, 0.22)
             }
             .PickedUp => {
-                let position = pan(session.shot, closest(world, sky_post.level.LETTERS))
+                let position = pan(session, closest(world, sky_post.level.LETTERS))
                 sounds.effect(sounds.cues.paper, 0.58, position, 1.0)
                 sounds.chime(.Mallet, 69, 0.32, position, 0.043)
                 sounds.chime(.Bell, 74, 0.33, position, 0.162)
                 sounds.chime(.Guitar, 78, 0.16, -position * 0.5, 0.28)
             }
             .Delivered => {
-                let position = pan(session.shot, sky_post.level.MAILBOX.x)
+                let position = pan(session, sky_post.level.MAILBOX)
                 sounds.effect(sounds.cues.paper, 0.54, position, 0.82)
                 sounds.effect(sounds.cues.stamp, 0.46, position, 0.71)
                 sounds.chime(.Bell, 74, 0.37, position, 0.10)
                 sounds.chime(.Bell, 81, 0.25, position, 0.36)
             }
             .Crumbled => {
-                let x = (bodies[0].center.x + bodies[1].center.x) * 0.5
+                let at = bodies[0].center.lerp(bodies[1].center, 0.5)
                 for n in 0..world.crumbled.len() {
                     let fresh = world.crumbled[n] > 0.0 && world.crumbled[n] < 0.11
-                    if fresh { x = world.solids[world.first_slab + n].center().x }
+                    if fresh { at = world.solids[world.first_slab + n].center() }
                 }
-                sounds.effect(sounds.cues.crumble, 0.34, pan(session.shot, x), 1.0)
+                sounds.effect(sounds.cues.crumble, 0.34, pan(session, at), 1.0)
             }
             .Stamped => {
-                let position = pan(session.shot, closest(world, sky_post.level.STAMPS))
+                let position = pan(session, closest(world, sky_post.level.STAMPS))
                 let stamp = world.stamps_found()
                 let keys: [u32; 5] = [74, 76, 78, 81, 83]
                 sounds.effect(sounds.cues.stamp, 0.48, position, 1.0)

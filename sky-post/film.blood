@@ -1,0 +1,147 @@
+/// The camera's judgement: where to stand, how far, and when to look around.
+namespace sky_post.film
+
+pub const RIG: engine.camera.Rig = engine.camera.Rig {
+    pitch: 0.29, fov_y: 0.58, min_distance: 13.0, clearance: 1.7, follow_rate: 6.0, near: 0.5, far: 420.0,
+}
+/// Beyond this the camera cuts instead of travelling.
+const CUT: f32 = 20.0
+/// Where the camera may stand, sideways from the carriers, best first. The route runs to the
+/// right, so it shows a little more of that side unless a wall would hide someone.
+const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
+/// It tries a better place only after this long in the last one, so it never dithers.
+const SETTLE_SECONDS: f32 = 1.0
+/// How far ahead it looks, as seconds of their motion, and at most how many metres.
+const LEAD_SECONDS: f32 = 0.42
+const LEAD_MOST: f32 = 3.4
+/// Up and down it follows this much slower during a jump, so hops do not rock the picture.
+const AIR_RATE: f32 = 1.7
+/// A look over each new area, without taking the controls away.
+const VISTA_SECONDS: f32 = 4.2
+/// The ending pulls back this long.
+const FAREWELL_SECONDS: f32 = 13.0
+
+pub struct Film {
+    /// Where the shot wants to be. The shot follows this, so it starts and stops softly.
+    aim: engine.camera.Shot
+    /// Their speed together, smoothed.
+    drift: math.Vec3 = math.Vec3.ZERO
+    sidestep: u64 = 0
+    settled: f32 = 0.0
+    /// Which way it leans to look past someone.
+    lean: f32 = 1.0
+}
+
+/// What one frame shows.
+@derive(Copy)
+pub struct Take {
+    pub centers: [math.Vec3; 2]
+    pub aspect: f32
+    pub dt: f32
+    /// Time in this area, or a negative number for no look around.
+    pub vista: f32
+}
+
+pub fn Film.new(shot: engine.camera.Shot) -> Film { Film { aim: shot } }
+
+/// Starts over at the best shot, without travelling there.
+pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
+    film.drift = math.Vec3.ZERO
+    film.settled = SETTLE_SECONDS
+    rig = RIG
+    film.aim = film.goal(rig, world, take)
+    film.aim
+}
+
+/// The next shot. Leans and tilts the rig too.
+pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.camera.Shot, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
+    let bodies = world.crew.bodies
+    let speed = bodies[0].velocity.add(bodies[1].velocity).scale(0.5)
+    film.drift = film.drift.lerp(speed, 1.0 - (-2.6 * take.dt).exp())
+    film.settled += take.dt
+    film.turn(mut rig, world, take)
+
+    let goal = film.goal(rig, world, take)
+    let is_far = shot.target.distance(goal.target) > CUT
+    if is_far { return film.cut(mut rig, world, take) }
+    let is_airborne = !bodies[0].grounded || !bodies[1].grounded
+    let height = film.aim.target.y
+    film.aim = rig.follow(film.aim, goal, take.dt)
+    // With someone out of sight there is no time for grace.
+    let is_hiding = !sees_both(rig, shot, take.centers, world.solids)
+    if is_hiding { film.aim = goal } else if is_airborne { film.aim.target.y = height.lerp(goal.target.y, 1.0 - (-AIR_RATE * take.dt).exp()) }
+    rig.holding(rig.follow(shot, film.aim, take.dt), take.centers[0], take.centers[1], take.aspect)
+}
+
+/// The first shot that sees both carriers in full, or the usual one when none does.
+pub fn Film.goal(mut film: Film, rig: engine.camera.Rig, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
+    let current = film.shot_from(rig, world, take, SIDESTEPS[film.sidestep])
+    let is_good = sees_both(rig, current, take.centers, world.solids)
+    let may_stay = is_good && (film.sidestep == 0 || film.settled < SETTLE_SECONDS)
+    if may_stay { return current }
+    film.settled = 0.0
+    for n in 0..SIDESTEPS.len() {
+        let shot = film.shot_from(rig, world, take, SIDESTEPS[n])
+        if sees_both(rig, shot, take.centers, world.solids) {
+            film.sidestep = n
+            return shot
+        }
+    }
+    film.sidestep = 0
+    film.shot_from(rig, world, take, SIDESTEPS[0])
+}
+
+pub fn sees_both(rig: engine.camera.Rig, shot: engine.camera.Shot, shown: [math.Vec3; 2], solids: [math.Aabb]) -> bool {
+    let eye = rig.eye(shot)
+    engine.camera.sees(eye, shown[0], sky_post.crew.TUNING, solids) && engine.camera.sees(eye, shown[1], sky_post.crew.TUNING, solids)
+}
+
+priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world.World, take: Take, sidestep: f32) -> engine.camera.Shot {
+    let close = rig.frame_pair(take.centers[0], take.centers[1], take.aspect)
+    let lead = (film.drift.x * LEAD_SECONDS).clamp(-LEAD_MOST, LEAD_MOST)
+    // A long fall is worth looking down for, a hop is not.
+    let plunge = (film.drift.y + 5.0).min(0.0).max(-8.0) * 0.25
+    let vista = vista(take.vista)
+    let farewell = farewell(world)
+    let pace = (film.drift.x.abs() * 0.16).min(1.4)
+    let target = close.target.add(math.Vec3.new(sidestep + lead + vista * 6.0 - farewell * 1.2, 0.55 + plunge + vista * 0.8 + farewell * 3.4, 0.0))
+    let distance = close.distance + pace + vista * 10.0 + farewell * 15.0
+    rig.holding(engine.camera.Shot { target, distance }, take.centers[0], take.centers[1], take.aspect)
+}
+
+/// Turns a little when one carrier stands right behind the other, and slowly in the ending.
+priv fn Film.turn(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.world.World, take: Take) {
+    let apart = take.centers[0].sub(take.centers[1])
+    let is_first_in_front = apart.z > 0.0
+    // How far right the one in front stands.
+    let ahead = if is_first_in_front { apart.x } else { -apart.x }
+    if ahead > 0.25 { film.lean = -1.0 } else if ahead < -0.25 { film.lean = 1.0 }
+    let is_level = apart.y.abs() < 1.5
+    let hidden = if is_level { (1.0 - smooth(0.5, 1.5, apart.x.abs())) * smooth(0.4, 1.2, apart.z.abs()) } else { 0.0 }
+    let farewell = farewell(world)
+    let yaw = film.lean * hidden * 0.36 - (film.drift.x / 7.0).clamp(-1.0, 1.0) * 0.05 + vista(take.vista) * 0.10 + farewell * 0.16
+    let pitch = RIG.pitch + hidden * 0.10 - vista(take.vista) * 0.03 - farewell * 0.13
+    let blend = 1.0 - (-2.2 * take.dt).exp()
+    rig.yaw = rig.yaw.lerp(yaw, blend)
+    rig.pitch = rig.pitch.lerp(pitch, blend)
+}
+
+/// How much of the look around an area is due, from 0 up to 1 and back.
+priv fn vista(seconds: f32) -> f32 {
+    let is_over = seconds <= 0.0 || seconds >= VISTA_SECONDS
+    if is_over { return 0.0 }
+    let wave = (seconds / VISTA_SECONDS * 3.14159265).sin()
+    wave * wave
+}
+
+/// How far the ending has pulled back, from 0 to 1.
+priv fn farewell(world: sky_post.world.World) -> f32 {
+    if !world.delivered { return 0.0 }
+    let since = world.seconds - world.letter_seconds
+    0.25 * smooth(0.0, 1.5, since) + 0.75 * smooth(2.0, FAREWELL_SECONDS, since)
+}
+
+priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}

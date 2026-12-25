@@ -175,6 +175,11 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     [window center];
     [window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
+    // Asks macOS not to slow this app's timers or put it to sleep between frames.
+    static id<NSObject> activity;
+    activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                            reason:@"playing"];
+    (void)activity;
     [NSApp activate];
 }
 
@@ -661,19 +666,41 @@ static void takePage(void) {
     os_unfair_lock_unlock(&pageLock);
 }
 
+// Pages are kept and drawn over, because asking for this much memory can stall the frame. There are
+// enough of them that none is still on its way to the screen when its turn comes again.
+enum { PAGES = 6 };
+static id<MTLTexture> pages[PAGES];
+static CGContextRef canvas;
+
+static CGContextRef clearCanvas(size_t width, size_t height) {
+    BOOL fits = canvas && CGBitmapContextGetWidth(canvas) == width && CGBitmapContextGetHeight(canvas) == height;
+    if (fits) {
+        memset(CGBitmapContextGetData(canvas), 0, CGBitmapContextGetBytesPerRow(canvas) * height);
+        return canvas;
+    }
+    if (canvas) CGContextRelease(canvas);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
+    CGColorSpaceRelease(space);
+    CGContextTranslateCTM(canvas, 0, height);
+    CGContextScaleCTM(canvas, 1, -1);
+    for (int p = 0; p < PAGES; p++)
+        pages[p] = makeTarget(MTLPixelFormatBGRA8Unorm, CGSizeMake(width, height), 1, MTLStorageModeShared);
+    return canvas;
+}
+
 static void drawPage(const Label *labels, size_t labelCount, const uint8_t *words, CGSize size) {
     @autoreleasepool {
         size_t width = (size_t)size.width, height = (size_t)size.height;
-        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
-        CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
-        CGContextTranslateCTM(context, 0, height);
-        CGContextScaleCTM(context, 1, -1);
+        static int turn;
+        CGContextRef context = clearCanvas(width, height);
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
         for (size_t i = 0; i < labelCount; i++)
             drawLabel(&labels[i], text(words + labels[i].start, labels[i].length));
         NSGraphicsContext.currentContext = nil;
-        id<MTLTexture> drawn = makeTarget(MTLPixelFormatBGRA8Unorm, CGSizeMake(width, height), 1, MTLStorageModeShared);
+        id<MTLTexture> drawn = pages[turn];
+        turn = (turn + 1) % PAGES;
         [drawn replaceRegion:MTLRegionMake2D(0, 0, width, height)
                  mipmapLevel:0
                    withBytes:CGBitmapContextGetData(context)
@@ -681,8 +708,6 @@ static void drawPage(const Label *labels, size_t labelCount, const uint8_t *word
         os_unfair_lock_lock(&pageLock);
         nextOverlay = drawn;
         os_unfair_lock_unlock(&pageLock);
-        CGContextRelease(context);
-        CGColorSpaceRelease(space);
     }
 }
 
@@ -698,7 +723,9 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
     if (overlay) {
         dispatch_async(pageQueue, draw);
     } else {
-        pageQueue = dispatch_queue_create("page", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t behind =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        pageQueue = dispatch_queue_create("page", behind);
         dispatch_sync(pageQueue, draw);
         takePage();
     }
