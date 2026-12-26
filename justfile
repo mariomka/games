@@ -31,6 +31,22 @@ build:
     blood build sky_post.main -o build/sky-post
     blood build sandbox.main -o build/sandbox
 
+# The islands with browser imports. Xcode 21 has wasm32, and Rust ships a matching wasm-ld.
+wasm:
+    #!/bin/sh
+    set -eu
+    if [ -z "${BLOOD_WASM_LD:-}" ] && ! command -v wasm-ld >/dev/null; then
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        export BLOOD_WASM_LD="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld/wasm-ld"
+        test -x "$BLOOD_WASM_LD" || { echo "Set BLOOD_WASM_LD to wasm-ld" >&2; exit 1; }
+    fi
+    mkdir -p build/web
+    blood build web.start --target wasm32-unknown --emit cdylib -o build/web/game.wasm
+
+# Run the real Wasm simulation through delivery without a GPU.
+test-web: wasm
+    node web/test.mjs
+
 # Play the game. Options: --demo, --shots DIR, --frames N, --mute
 play *args: build
     ./build/sky-post {{ args }}

@@ -1,0 +1,120 @@
+/// One call per display frame. The browser supplies the engine_host_* imports behind Host.Mac.
+namespace web
+
+pub extern service Browser {
+    fn save(progress: [u8], story: [u8]) = "sky_save"
+    fn error(message: [u8]) = "sky_error"
+    fn shot(name: [u8]) = "sky_shot"
+}
+
+struct Game {
+    session: sky_post.session.Session
+    kit: sky_post.picture.Kit
+    art: sky_post.pages.Art
+    overlay: sky_post.pages.Overlay = sky_post.pages.Overlay {}
+    scene: engine.render.Scene
+    meter: engine.meter.Meter = engine.meter.Meter {}
+    sounds: sky_post.sounds.Sounds
+    kept: sky_post.save.Progress
+    story: sky_post.save.Story
+    demo: bool
+    shot: u64 = 0
+    fullscreen: bool = false
+}
+
+priv fn open(mode: u32, progress: str, story: str) -> Game needs { engine.Host } fails { engine.HostError } {
+    let demo = mode != 0
+    let session = sky_post.session.Session.new(demo)
+    session.menu.islands_only = true
+    session.menu.asks = !demo
+    if !demo {
+        session.shelf[0] = sky_post.save.parsed(progress)
+        let saved = sky_post.save.parsed_story(story)
+        // The preview can only replay the opening scene.
+        session.story.has_begun = saved.has_begun
+        session.story.seen[0] = saved.seen[0]
+        session.remember(session.shelf[0])
+    } else if mode == 2 || mode == 3 {
+        let hero = mode.to_u64() - 2
+        session.play_as(.Some(hero))
+        session.show_solo(hero)
+    }
+    let paint = sky_post.picture.load_paint()?
+    let kit = sky_post.picture.load(paint, true)?
+    let art = sky_post.pages.load_art(paint.stamps)?
+    let kept = session.progress
+    let remembered = session.story
+    Game { session, kit, art, scene: engine.render.Scene.new(), sounds: sky_post.sounds.load(), kept, story: remembered, demo }
+}
+
+/// 0 for people, 1 for the pair of bots, 2 and 3 for each scripted person with a companion.
+@export("sky_start")
+pub fn start(mode: u32, progress: [u8], story: [u8]) -> u64 {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        try {
+            let game = open(mode, std.text.from_utf8_lossy(progress), std.text.from_utf8_lossy(story))?
+            std.hot.box_new(move game)
+        } catch {
+            engine.HostError { message } => {
+                Browser.error(message)
+                0
+            }
+        }
+    }
+}
+
+priv fn Game.keep(mut game: Game) needs { Browser } {
+    let changed = game.session.progress != game.kept || game.session.story != game.story
+    if !changed { return }
+    game.kept = game.session.progress
+    game.story = game.session.story
+    Browser.save(game.kept.text(), game.story.text())
+}
+
+priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Browser } fails { engine.HostError } {
+    let snapshot = engine.Host.poll()
+    game.meter.add(seconds)
+    game.session.advance(snapshot, seconds)
+    let wish = game.session.take_wish()
+    let fullscreen = snapshot.is_down(engine.input.KEY_F)
+    let wants_fullscreen = fullscreen && !game.fullscreen || wish == .Some(.FullScreen)
+    if wants_fullscreen { engine.Host.toggle_fullscreen() }
+    game.fullscreen = fullscreen
+    if !game.demo { game.keep() }
+    engine.Host.show_pointer(game.session.pointer.is_shown)
+    let moments = game.session.take_moments()
+    game.sounds.update(game.session, moments, seconds.to_f32().min(0.1))
+    if wish == .Some(.FullScreen) { game.sounds.menu(.Confirm) }
+    game.sounds.flush()
+    sky_post.picture.draw(mut game.scene, game.session, game.kit)
+    game.overlay.refresh(mut game.session, game.art, snapshot)
+    let is_due = game.demo && game.shot < sky_post.shots.COUNT && sky_post.shots.is_due(game.shot, game.session)
+    if is_due {
+        Browser.shot(sky_post.shots.name(game.shot))
+        game.shot += 1
+    }
+    let _ = engine.Host.draw(sky_post.picture.frame(game.session, snapshot, game.meter), game.scene)?
+    if game.session.world.delivered { return 2 }
+    let playing = game.session.stage == .Playing && !game.session.menu.is_open()
+    if playing { 1 } else { 0 }
+}
+
+/// The host owns the handle between frames. 0 is a menu or scene, 1 is play, 2 is delivery.
+@export("sky_tick")
+pub fn tick(handle: u64, seconds: f64) -> u32 {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        std.hot.with_box_mut<Game, u32>(handle) { game =>
+            game.frame(seconds) catch {
+                engine.HostError { message } => {
+                    Browser.error(message)
+                    0
+                }
+            }
+        }
+    }
+}
+
+@export("sky_close")
+pub fn close(handle: u64) {
+    std.hot.box_drop<Game>(handle)
+}
