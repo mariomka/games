@@ -38,6 +38,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | `just sandbox --demo` | Engine test: scripted play: red through GameController, blue through key events |
 | `just sandbox --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
 | `just sandbox --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |
+| `just sandbox --pads` | Prints what each controller sends whenever it changes: the stick in tenths and what each button does |
 | `just types` | Regenerates `engine/mac/types.h` |
 
 ## Rules
@@ -46,6 +47,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 - `engine/mac/host.m` is the only non-Blood code. It opens the window, draws buffers and reads devices. Decisions belong in Blood.
 - C and Metal struct layouts come from the Blood structs. After changing one that crosses over, run `just types`; a test fails if you forget.
 - `physics`, `camera`, `input`, `clock`, `mesh` and a game's world are pure, so test them without a window.
+- `engine/joy_con.blood` turns each Joy-Con, held sideways, into one more `Pad`, learns where its stick rests and names its real buttons. macOS joins a pair into one controller without SL and SR, so `host.m` reads each as a HID device and leaves out the joined one. The main loop calls `Rests.join` right after `Host.poll`. Hints ask `joy_con.button` for a name, so write them with `@a` and the rest, never with a symbol. In a `--drive` script, `joy left 524288` pretends one.
 - Physics runs at a fixed 120 Hz. Never pass it the frame time.
 - Check visual changes with `just play --shots DIR` and look at the images.
 - In `sky-post`, every number that shapes the rope's feel is in `tuning.blood`. `bends.blood` decides where the rope bends over edges, `rope.blood` how it pulls and is drawn.

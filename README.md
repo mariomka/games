@@ -24,6 +24,18 @@ You need [just](https://just.systems) and the Xcode Command Line Tools (Clang).
 | Brace (hold) | Left Shift | Right Shift | B or right shoulder |
 | Reel or climb (hold) | Space | Return | Y or left shoulder |
 
+Hold each Nintendo Switch Joy-Con sideways, with SL and SR on top. Each one is a player's controller:
+
+| | Left Joy-Con | Right Joy-Con |
+|---|---|---|
+| Jump | Bottom button (◀, which points down in this grip) | Bottom button (A) |
+| Brace (hold) | Right button (▼) or SR | Right button (X) or SR |
+| Reel or climb (hold) | Left button (▲) or SL | Left button (B) or SL |
+| Pause | − | + |
+| Alone: call, change carriers | Press the stick, top button (▶) | Press the stick, top button (Y) |
+
+macOS shows a pair as one controller. The game reads each one by itself, so you don't need to split them or grant a permission. If you start with both connected and no other controller, the left one is Pía. A Joy-Con that disconnects gets its carrier back when it returns.
+
 - Brace to become an anchor. Hold brace and reel together to pull your partner up.
 - While hanging from a braced partner, hold reel to climb. Hold a direction to swing further.
 - Letting go while your partner swings upwards flings them.
