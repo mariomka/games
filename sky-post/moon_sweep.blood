@@ -13,9 +13,11 @@ pub enum Manner {
     Clumsy
     /// Hits any key at any time, for seven seconds out of every fifteen.
     Mashing
+    /// Knows what to do, and pulls up to half a second late.
+    Human
 }
 
-pub const MANNERS: [Manner; 4] = [.Normal, .Slow, .Clumsy, .Mashing]
+pub const MANNERS: [Manner; 5] = [.Normal, .Slow, .Clumsy, .Mashing, .Human]
 /// How many steps late the slow ones are.
 const DELAY: u64 = 30
 /// How many steps a fit of mashing lasts, and the calm after it.
@@ -46,6 +48,9 @@ pub struct Outcome {
     pub stall: f32 = 0.0
     pub stalled_at: f32 = 0.0
     pub has_finished: bool = false
+    /// Falls from each stop, and how long they were on it or beyond it before the next one.
+    pub fallen: [u64; 45] = [0; 45]
+    pub spent: [f32; 45] = [0.0; 45]
     /// The largest step of a carrier that nobody was put back for, in metres.
     pub jolt: f32 = 0.0
     pub jolt_at: f32 = 0.0
@@ -54,6 +59,14 @@ pub struct Outcome {
 priv fn Hands.luck(mut hands: Hands) -> f32 {
     hands.ticks += 1
     engine.shape.chance(hands.seed * 7919 + hands.ticks * 31)
+}
+
+priv fn Hands.pull_late(mut hands: Hands, able: engine.input.Intent, most: f32) -> engine.input.Intent {
+    let wants = able.reel_held
+    if wants && hands.late < 0.0 { hands.late = hands.luck() * most }
+    if !wants { hands.late = -1.0 }
+    if hands.late > 0.0 { hands.late = (hands.late - DT).max(0.0) }
+    engine.input.Intent { reel_held: wants && hands.late == 0.0, ..able }
 }
 
 priv fn Hands.play(mut hands: Hands, able: engine.input.Intent) -> engine.input.Intent {
@@ -76,12 +89,9 @@ priv fn Hands.play(mut hands: Hands, able: engine.input.Intent) -> engine.input.
                 hands.chosen = if luck < 0.05 { engine.input.Intent { brace_held: true } } else if luck < 0.10 { engine.input.Intent { jump_held: true, run: able.run } } else if luck < 0.13 { engine.input.Intent { reel_held: true } } else { engine.input.Intent {} }
             }
             if hands.is_lost { return hands.chosen }
-            let wants = able.reel_held
-            if wants && hands.late < 0.0 { hands.late = hands.luck() * 0.7 }
-            if !wants { hands.late = -1.0 }
-            if hands.late > 0.0 { hands.late = (hands.late - DT).max(0.0) }
-            engine.input.Intent { reel_held: wants && hands.late == 0.0, ..able }
+            hands.pull_late(able, 0.7)
         }
+        .Human => hands.pull_late(able, 0.5)
         .Mashing => {
             if is_due {
                 hands.left = 0.06 + hands.luck() * 0.3
@@ -115,7 +125,11 @@ pub fn played_to(manners: [Manner; 2], hero: Option<u64>, seed: u64, from: u64, 
         for i in 0..2u64 { intents[i] = hands[i].play(able[i]) }
         if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
         let before = [world.crew.bodies[0].center, world.crew.bodies[1].center]
+        let behind = std.num.min(world.moon.stood[0], world.moon.stood[1])
+        let falls = world.falls
         world.step(intents)
+        out.spent[behind] += DT
+        if world.falls > falls { out.fallen[behind] += world.falls - falls }
         let was_put = for moment in world.take_moments() { if moment is .Respawned(_) { break true } } else { false }
         for i in 0..2u64 {
             let moved = world.crew.bodies[i].center.distance(before[i])
@@ -139,7 +153,7 @@ pub fn played_to(manners: [Manner; 2], hero: Option<u64>, seed: u64, from: u64, 
 }
 
 priv fn called(manner: Manner) -> str {
-    match manner { .Normal => "normal ", .Slow => "slow   ", .Clumsy => "clumsy ", .Mashing => "mashing" }
+    match manner { .Normal => "normal ", .Slow => "slow   ", .Clumsy => "clumsy ", .Mashing => "mashing", .Human => "human  " }
 }
 
 priv fn rounded(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
@@ -164,6 +178,9 @@ priv fn line(who: str, manners: [Manner; 2], hero: Option<u64>, seeds: u64) need
 }
 
 /// What one party does, four times a second, and at the end how close they came to every stamp.
+/// A step this long is worth a line in the trace.
+const JOLT: f32 = 0.3
+
 priv fn trace(hero: Option<u64>, from: u64, manner: Manner, seed: u64) needs { std.sys.Stdio } {
     let world = sky_post.world.World.on(.Moon)
     world.checkpoint = from
@@ -177,7 +194,13 @@ priv fn trace(hero: Option<u64>, from: u64, manner: Manner, seed: u64) needs { s
         let intents = able
         for i in 0..2u64 { intents[i] = hands[i].play(able[i]) }
         if hero is .Some(seat) { intents[1 - seat] = companion.play(mut world, intents[seat]) }
+        let before = [world.crew.bodies[0].center, world.crew.bodies[1].center]
         world.step(intents)
+        for i in 0..2u64 {
+            let moved = world.crew.bodies[i].center.sub(before[i])
+            let is_jolt = moved.length() > JOLT && moved.length() < JOLT * 5.0
+            if is_jolt { std.sys.Stdio.eprintln("    ${rounded(world.seconds)} jolt of $i by ${rounded(moved.x)} ${rounded(moved.y)} ${rounded(moved.z)} at ${rounded(before[i].x)} ${rounded(before[i].y - 0.85)}") }
+        }
         for k in 0..closest.len() {
             let stamp = world.route.stamps[k]
             for body in world.crew.bodies { if body.center.distance(stamp) < closest[k].distance(stamp) { closest[k] = body.center } }
@@ -205,6 +228,25 @@ priv fn trace(hero: Option<u64>, from: u64, manner: Manner, seed: u64) needs { s
     }
 }
 
+/// Where on the way they fall and how long each stop takes them, over some seeds.
+priv fn places(manners: [Manner; 2], hero: Option<u64>, seeds: u64) needs { std.sys.Stdio } {
+    let fallen: [u64; 45] = [0; 45]
+    let spent: [f32; 45] = [0.0; 45]
+    let worst: [f32; 45] = [0.0; 45]
+    for seed in 0..seeds {
+        let one = played(manners, hero, seed + 1, 0, LIMIT)
+        for n in 0..45u64 {
+            fallen[n] += one.fallen[n]
+            spent[n] += one.spent[n]
+            worst[n] = worst[n].max(one.spent[n])
+        }
+    }
+    let n_seeds = seeds.to_f32()
+    for n in 0..45u64 {
+        std.sys.Stdio.eprintln("$n x ${sky_post.moon.STOPS[n].ground.from}  falls ${rounded(fallen[n].to_f32() / n_seeds)}  mean ${rounded(spent[n] / n_seeds)} s  worst ${worst[n].round()} s")
+    }
+}
+
 priv fn number(args: [str], at: u64) -> u64 { for n in 0..40u64 { if args.len() > at && args[at] == "${n}" { break n } } else { 0 } }
 
 /// Which party to play: 0 is two people, 1 the two of them the other way round, 2 and 3 someone alone
@@ -213,6 +255,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     let party = number(args, 0)
     let hero: Option<u64> = if party >= 2 { .Some(party - 2) } else { .None }
+    // `sweep-moon PARTY places MANNER`
+    if args.len() > 2 && args[1] == "places" {
+        let manner = MANNERS[number(args, 2)]
+        places([manner, manner], hero, 12)
+        return 0
+    }
     if args.len() > 1 {
         trace(hero, number(args, 1), MANNERS[number(args, 2)], number(args, 3) + 1)
         return 0
