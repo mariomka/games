@@ -174,7 +174,9 @@ pub enum Hint {
     Bulkhead
     /// The long crane, the net in its way, and the last one along the gallery.
     Gallery
-    Net
+    /// The one on the pallet jumps. The one at the rail keeps up.
+    Along(u64)
+    Net(u64)
     GallerySwap
     /// Two nets that swing, the spar and the basket behind it, and the wall that takes shoulders.
     Nets
@@ -215,14 +217,13 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     for i in 0..2u64 { if sky_post.storm.machines.is_below(world.crew, i) { return .PullUp } }
     for body in bodies { if sign_at(body.center, world.seconds) is .Some(sign) { return .Storm(.Sign(sign)) } }
     let ship = world.storm.ship
-    let first = bodies[0].center.x.max(bodies[1].center.x)
     let last = bodies[0].center.x.min(bodies[1].center.x)
     if last < 0.5 { return .Move }
     if last < sky_post.storm.ship.DECKS[sky_post.storm.ship.BOW].from { return .Jump }
     let on = sky_post.storm.ship.number_at(last)
     let is_moving_wall = on == sky_post.storm.ship.BAGGAGE && ship.cart_gone < 1.0
     for body in bodies { if is_moving_wall && is_before_hole(body.center.x) { return .Storm(.Holes) } }
-    if sky_post.storm.hands.circuit_at(ship, last) is .Some(circuit) { return .Storm(for_circuit(world, circuit, first)) }
+    if sky_post.storm.hands.circuit_at(ship, last) is .Some(circuit) { return .Storm(for_circuit(world, circuit)) }
     let deck = sky_post.storm.ship.DECKS[on]
     let is_at_end = last > deck.to - 6.0
     match on {
@@ -257,7 +258,7 @@ priv fn is_before_hole(x: f32) -> bool {
     false
 }
 
-priv fn for_circuit(world: sky_post.world.World, circuit: u64, first: f32) -> Hint {
+priv fn for_circuit(world: sky_post.world.World, circuit: u64) -> Hint {
     let ship = world.storm.ship
     match circuit {
         sky_post.storm.machines.GATE => .Gate
@@ -273,18 +274,36 @@ priv fn for_circuit(world: sky_post.world.World, circuit: u64, first: f32) -> Hi
         13 => .Lamps
         14 => .Rafts
         15 => .Rafts
-        _ => {
-            if circuit < sky_post.storm.machines.CRANE { return .Behind }
-            let n = circuit - sky_post.storm.machines.CRANE
-            let is_one_across = first > sky_post.storm.ship.DECKS[sky_post.storm.ship.CRANES[n].far].from
-            let is_one_riding = ship.rides(world.crew, world.solids, n, 0) || ship.rides(world.crew, world.solids, n, 1)
-            let pallet = ship.pallet(n, world.seconds)
-            if is_one_across { return if n == 0 { .Swap } else { .GallerySwap } }
-            if n == 0 { return if is_one_riding { .Feed } else { .Crane } }
-            let is_at_net = is_one_riding && pallet.to > sky_post.storm.ship.NET - 0.8 && pallet.from < sky_post.storm.ship.NET + 0.2
-            if is_at_net { .Net } else { .Gallery }
+        _ => if circuit < sky_post.storm.machines.CRANE { .Behind } else { at_crane(world, circuit - sky_post.storm.machines.CRANE) }
+    }
+}
+
+priv fn at_crane(world: sky_post.world.World, n: u64) -> Hint {
+    let ship = world.storm.ship
+    let crane = sky_post.storm.ship.CRANES[n]
+    let pallet = ship.pallet(n, world.seconds)
+    let across: u64 = 0
+    let rider: Option<u64> = .None
+    let board: Hint = if n == 0 { .Crane } else { .Gallery }
+    for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        if body.center.x > crane.lip() { across += 1; continue }
+        // A hop can briefly leave the pallet behind without giving up the ride.
+        let in_lane = body.center.x > crane.waits_at() && (body.center.z - pallet.z).abs() < pallet.wide
+        let hopping = in_lane && !body.grounded && body.center.y > pallet.top && (body.center.x - pallet.middle()).abs() < sky_post.storm.ship.PALLET_LONG
+        if hopping || ship.rides(world.crew, world.solids, n, i) {
+            if rider.is_some() { return board }
+            rider = .Some(i)
         }
     }
+    if across == 2 { return .Feed }
+    let .Some(seat) = rider else {
+        if across == 0 { return board }
+        return if n == 0 { .Swap } else { .GallerySwap }
+    }
+    if n == 0 || across > 0 { return .Feed }
+    let is_at_net = ship.net_gone == 0.0 && pallet.to > sky_post.storm.ship.NET - 0.8 && pallet.from < sky_post.storm.ship.NET + 0.2
+    if is_at_net { .Net(seat) } else { .Along(seat) }
 }
 
 priv fn sign_at(center: math.Vec3, seconds: f32) -> Option<u64> {
@@ -296,7 +315,7 @@ priv fn sign_at(center: math.Vec3, seconds: f32) -> Option<u64> {
 }
 
 /// `brace` is the key that plants the feet, and `climb` the one that takes rope in.
-pub fn Hint.text(hint: Hint, climb: str, brace: str) -> str {
+pub fn Hint.text(hint: Hint, jump: str, climb: str, brace: str) -> str {
     match hint {
         .Tilt => "Cuando el barco cabecea, resbaláis cuesta abajo. Plantaos  $brace  y ni os movéis"
         .Climb => "Está altísimo. Esperad al borde: cuando el barco suba la proa, saltad"
@@ -307,13 +326,14 @@ pub fn Hint.text(hint: Hint, climb: str, brace: str) -> str {
         .Belt => "Con corriente, la cinta se mueve. El que pise la cinta, que ande para no irse"
         .Step => "La caja ya está en su sitio. ¡Arriba!"
         .Mill => "Dos cintas, y cada una tira para un lado. No dejéis de andar"
-        .Crane => "La grúa solo puede con uno. Que suba al palé, y el otro se quede en el disco"
+        .Crane => "La grúa solo puede con uno. Uno al palé y otro al disco"
         .Feed => "Desde el disco se le da corriente al palé. Si se corta, vuelve solo"
         .Swap => "Ahora al revés: el que ha cruzado, a su disco, y el otro al palé"
         .Bulkhead => "Con corriente, el mamparo rueda. Id a la par: uno al raíl y otro a la bola"
         .Gallery => "Uno al palé. El otro, por la pasarela y sin separarse del raíl"
-        .Net => "La red no deja pasar el palé. ¡Sáltala!"
-        .GallerySwap => "El palé vuelve a por el otro. Esperadlo al final de la pasarela"
+        .Along(_) => "Id a la par para que la cuerda siga tocando el raíl"
+        .Net(rider) => if rider == 0 { "¡Pía, salta  $jump  por encima de la red!" } else { "¡Olmo, salta  $jump  por encima de la red!" }
+        .GallerySwap => "El de arriba, al disco. El palé vuelve al final de la pasarela"
         .Nets => "Las redes van y vienen. Saltad cuando se acerquen, y de uno en uno"
         .Spar => "Ese palo está altísimo. Esperad a que el barco suba la proa y saltad"
         .Basket => "La cesta sube y baja. Saltad a ella cuando la tengáis a la altura de los pies"
@@ -342,7 +362,7 @@ pub fn Hint.text(hint: Hint, climb: str, brace: str) -> str {
 }
 
 /// The same for one person, whose companion is called `other`.
-pub fn Hint.solo_text(hint: Hint, climb: str, brace: str, other: str) -> str {
+pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str, hero: u64) -> str {
     match hint {
         .Tilt => "Cuando el barco cabecea, resbalas cuesta abajo. Plántate  $brace  y ni te mueves"
         .Climb => "Está altísimo. Espera al borde: cuando el barco suba la proa, salta"
@@ -358,8 +378,9 @@ pub fn Hint.solo_text(hint: Hint, climb: str, brace: str, other: str) -> str {
         .Swap => "Ahora al revés: el que ha cruzado, a su disco, y el otro al palé"
         .Bulkhead => "Con corriente, el mamparo rueda. Elige raíl o bola, que $other va a la par"
         .Gallery => "Sube al palé, o ve por la pasarela junto al raíl y subirá $other"
-        .Net => "La red no deja pasar el palé. Hay que saltarla"
-        .GallerySwap => "El palé vuelve a por el otro, al final de la pasarela"
+        .Along(rider) => if rider == hero { "Mientras $other siga junto al raíl, el palé avanza" } else { "Sigue al palé sin separarte del raíl" }
+        .Net(rider) => if rider == hero { "¡Salta  $jump  por encima de la red!" } else { "$other va a saltar la red. Sigue junto al raíl" }
+        .GallerySwap => "El de arriba, al disco. El palé vuelve al final de la pasarela"
         .Nets => "Las redes van y vienen. Salta cuando se acerquen y $other irá detrás"
         .Spar => "Ese palo está altísimo. Espera a que el barco suba la proa y salta"
         .Basket => "La cesta sube y baja. Salta a ella cuando la tengas a la altura de los pies"
