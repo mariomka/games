@@ -233,11 +233,14 @@ const LITTLE_AIR: f32 = 0.28
 /// Read the signal and take a step before the last safe departure.
 const STEP_OFF: f32 = 0.7
 
+priv fn Hint.asks_for_trade(tip: Hint) -> bool { tip is .Trade | .Tram | .Aboard | .Columns | .Hatch | .Press | .Pillar }
+
 pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     if world.sea.foothold.is_some() { return .Sea(.Rescue) }
     if world.sea.gear.air < LITTLE_AIR { return .Sea(.Air) }
     if world.sea.resting() is .Some(bench) { return .Sea(.Bench(bench)) }
     let own = lesson(world)
+    if own is .Some(tip) && tip.asks_for_trade() && !world.sea.gear.is_free() { own = .None }
     // A sign can stand exactly where the boots should wait. Give it time to be read once.
     if world.sea.puzzled > READ_SIGN && own is .Some(action) { return .Sea(action) }
     let boots = world.crew.bodies[world.sea.gear.lead]
@@ -248,6 +251,32 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     if own is .Some(action) { return .Sea(action) }
     if world.checkpoint == 0 && world.seconds < 4.0 && world.sea.gear.swaps == 0 { return .Move }
     .None
+}
+
+/// A kick or a quick exchange of boots can touch a deck for a few frames.
+/// Wait for one instruction to settle, but never keep showing one that no longer applies.
+pub struct Advice {
+    pending: Option<Hint> = .None
+    seconds: f32 = 0.0
+}
+
+pub fn Advice.settle(mut advice: Advice, wanted: sky_post.words.Hint, gear: sky_post.sea.swim.Gear, dt: f32) -> sky_post.words.Hint {
+    let next: Option<Hint> = match wanted {
+        .Sea(tip) if tip.asks_for_trade() || tip is .Lift | .Drop(_) | .Exit => .Some(tip)
+        _ => .None
+    }
+    if next != advice.pending {
+        advice.pending = next
+        advice.seconds = 0.0
+    }
+    if next.is_none() { return wanted }
+    // A trade in progress can finish before a new instruction reaches the screen.
+    let is_dropping = next is .Some(.Drop(_) | .Exit)
+    let is_asking = !is_dropping && gear.is_changing()
+    let wait: f32 = 0.18
+    if advice.seconds < wait && is_asking { return .None }
+    advice.seconds += dt
+    if advice.seconds < wait { .None } else { wanted }
 }
 
 /// Never keep asking them to change once they have changed or to jump into a fading current.
@@ -263,7 +292,7 @@ priv fn lesson(world: sky_post.world.World) -> Option<Hint> {
     let x = world.crew.bodies[sea.gear.lead].center.x
     let is_puzzled = sea.puzzled > PUZZLED
     let has_fallen = world.falls > 0
-    let on = sea.on ?? sea.furthest
+    let on = sea.on ?? (sea.landed ?? sea.furthest)
     let squid_is_after_them = sea.squid.is_awake && on < sky_post.sea.reef.COUNTER
     if squid_is_after_them {
         if sea.squid.guards(on + 1) { return .Some(.Arm) }
@@ -272,14 +301,16 @@ priv fn lesson(world: sky_post.world.World) -> Option<Hint> {
     let bubble = world.crew.bodies[sea.gear.floater()].center
     if on >= sky_post.sea.reef.SHELF && on < sky_post.sea.reef.DEN {
         if sky_post.sea.reef.passage(on, bubble) is .Some(exit) {
-            return if sea.on.is_some() && exit.needs_rope() { .Some(.Exit) } else { .None }
+            let is_here = sea.on.is_some() || sea.landed.is_some() && sky_post.sea.above(world, on, sky_post.sea.swim.HOP_HEIGHT)
+            return if is_here && exit.needs_rope() { .Some(.Exit) } else { .None }
         }
         return if on + 1 < sky_post.sea.reef.DEN { .Some(.Drop(sea.gear.floater())) } else { .None }
     }
     if sea.on.is_none() {
         // A light tug can leave the boots near the floor. A hard drop is still a change in progress.
         let is_striking = -world.crew.bodies[sea.gear.lead].velocity.y > sky_post.sea.BLOW
-        let is_still_here = !is_striking && on != sky_post.sea.reef.FIRST_COLUMN && sea.gear.is_free() && sky_post.sea.at_feet(world, on)
+        let is_close = if sea.landed.is_some() { sky_post.sea.above(world, on, sky_post.sea.swim.HOP_HEIGHT) } else { sky_post.sea.at_feet(world, on) }
+        let is_still_here = !is_striking && on != sky_post.sea.reef.FIRST_COLUMN && sea.gear.is_free() && is_close
         if !is_still_here { return .None }
     }
     let here = sky_post.sea.reef.PERCHES[on]
