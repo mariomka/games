@@ -22,18 +22,32 @@ const THREAD_WIDE: f32 = 0.42
 const POST_OFF: f32 = 1.1
 const POST_NEAR: f32 = 1.35
 const TIGHTENS: f32 = 0.8
-const SLACKENS: f32 = 0.12
-const LET_GO: f32 = 0.55
+/// Silk that has been pulled tight takes a while to slacken, less long when nobody holds it.
+const SLACKENS: f32 = 0.08
+const LET_GO: f32 = 0.17
+/// Planted feet lock the rope, so whoever holds a thread pays it out to the one who walks: this much
+/// more than they need, and enough to reach the ground beyond.
+const PAID_OUT: f32 = 0.9
+const REACHES: f32 = 14.4
+
 /// Below this it no longer bears, and from here on it does.
 pub const BEARS: f32 = 0.24
 const BEARS_AGAIN: f32 = 0.42
 /// Nobody runs on a thread.
 const ON_THREAD: f32 = 3.4
 
-/// How often the woodpecker knocks, how long it takes aim, and what it costs.
-const KNOCKS: f32 = 3.1
-pub const AIMS: f32 = 0.95
+/// When the woodpecker knocks, one time after another, how long it takes aim, and what it costs. It
+/// never keeps time, so they have to watch it.
+const KNOCKS: [f32; 5] = [2.2, 1.4, 2.6, 1.2, 1.8]
+const ROUND: f32 = 9.2
+pub const AIMS: f32 = 0.5
 const SHAKES: f32 = 0.24
+/// Under somebody a slack thread sags before it gives way: this long, this far, and it slows them this
+/// much. Whoever holds it can still tighten it again.
+const GIVES: f32 = 3.4
+const SAGS_DEEP: f32 = 1.3
+const SAGS_SLOW: f32 = 0.68
+const RISES: f32 = 0.7
 
 @derive(Copy)
 pub struct Tight {
@@ -46,6 +60,8 @@ pub struct Tight {
     /// Since it broke. Negative while it is whole.
     pub cut: f32 = -1.0
     crossed: f32 = 0.0
+    /// How far it has sagged under somebody. At 1 it lets them through.
+    pub sagged: f32 = 0.0
     pub knocked: f32 = 10.0
 }
 
@@ -58,6 +74,12 @@ pub fn Thread.tread(thread: Thread, n: u64) -> math.Aabb {
     math.Aabb.new(v(from, top - 0.16, -THREAD_WIDE), v(from + long, top, THREAD_WIDE))
 }
 
+/// How far below its line it hangs at `x`.
+pub fn Thread.sag(thread: Thread, sagged: f32, x: f32) -> f32 {
+    let along = ((x - thread.from) / (thread.to - thread.from)).clamp(0.0, 1.0)
+    SAGS_DEEP * sagged * (std.f32.PI * along).sin()
+}
+
 /// The post at one end of a thread where somebody stands planted, if they do.
 pub fn Thread.held_by(thread: Thread, world: sky_post.world.World, i: u64) -> bool {
     let place = feet(world.crew.bodies[i])
@@ -67,7 +89,7 @@ pub fn Thread.held_by(thread: Thread, world: sky_post.world.World, i: u64) -> bo
 
 pub fn Thread.bears(thread: Thread, body: engine.physics.Body) -> bool {
     let place = feet(body)
-    place.x > thread.from + 0.1 && place.x < thread.to - 0.1 && place.z.abs() < THREAD_WIDE + 0.45 && place.y > thread.height(place.x) - 0.4 && place.y < thread.height(place.x) + 2.4
+    place.x > thread.from + 0.1 && place.x < thread.to - 0.1 && place.z.abs() < THREAD_WIDE + 0.45 && place.y > thread.height(place.x) - SAGS_DEEP - 0.3 && place.y < thread.height(place.x) + 2.4
 }
 
 pub fn is_on_thread(world: sky_post.world.World, i: u64) -> bool {
@@ -76,9 +98,35 @@ pub fn is_on_thread(world: sky_post.world.World, i: u64) -> bool {
 }
 
 /// Seconds until the woodpecker knocks, while somebody is out there.
-pub fn Tight.until_knock(tight: Tight) -> f32 { KNOCKS - tight.walked % KNOCKS }
+pub fn Tight.until_knock(tight: Tight) -> f32 {
+    let left = tight.walked % ROUND
+    for gap in KNOCKS {
+        if left < gap { return gap - left }
+        left -= gap
+    }
+    ROUND - tight.walked % ROUND
+}
+
+/// Who stands beyond a thread that the other one still has before them. A fall in between does not
+/// change it, only standing somewhere does.
+priv fn who_is_across(world: sky_post.world.World, before: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let a = world.crew.bodies[0]
+    let b = world.crew.bodies[1]
+    if !a.grounded || !b.grounded { return before }
+    for n in 0..THREADS.len() {
+        let thread = THREADS[n]
+        for i in 0..2u64 {
+            let is_over = feet(world.crew.bodies[i]).x > thread.to + 0.3 && feet(world.crew.bodies[1 - i]).x < thread.from + 0.1
+            if is_over && feet(world.crew.bodies[i]).y > thread.end - 0.3 { return .Some((n, i)) }
+        }
+    }
+    // Out on it they are still between the two.
+    if is_on_thread(world, 0) || is_on_thread(world, 1) { before } else { .None }
+}
 
 priv fn tighten(mut world: sky_post.world.World, mut state: State, mut intents: [engine.input.Intent; 2]) {
+    state.across = who_is_across(world, state.across)
+    let mercy = state.mercy()
     for i in 0..2u64 { world.crew.legs[i] = sky_post.crew.TUNING }
     for n in 0..THREADS.len() {
         let thread = THREADS[n]
@@ -104,9 +152,13 @@ priv fn tighten(mut world: sky_post.world.World, mut state: State, mut intents: 
         } else { tight.pull -= LET_GO * DT }
         tight.pull = tight.pull.clamp(0.0, 1.0)
         if tight.walker is .Some(i) {
-            world.crew.legs[i].run_speed = ON_THREAD
+            world.crew.legs[i].run_speed = ON_THREAD * (1.0 - SAGS_SLOW * tight.sagged.min(0.3) / 0.3)
+            if tight.holder.is_some() && tight.holder != .Some(i) {
+                let needed = world.crew.bodies[0].center.distance(world.crew.bodies[1].center) + PAID_OUT
+                world.crew.rope.length = world.crew.rope.length.max(needed.min(REACHES))
+            }
             let before = tight.until_knock()
-            tight.walked += DT
+            tight.walked += DT * (1.0 - 0.5 * mercy)
             if before <= DT {
                 tight.knocked = 0.0
                 tight.pull = (tight.pull - SHAKES).max(0.0)
@@ -117,11 +169,26 @@ priv fn tighten(mut world: sky_post.world.World, mut state: State, mut intents: 
         } else if !is_near { tight.walked = 0.0 }
         wear(mut world, mut state, thread, mut tight)
         let was_up = tight.is_up
-        tight.is_up = tight.cut < 0.0 && tight.pull > (if was_up { BEARS } else { BEARS_AGAIN })
+        let before = tight.sagged
+        let many = (if thread.bears(world.crew.bodies[0]) { 1.0 } else { 0.0 }) + (if thread.bears(world.crew.bodies[1]) { 1.0f32 } else { 0.0 })
+        // It bears one, however tight it is.
+        let is_slack = many > 1.0 || tight.pull < (if before > 0.0 { BEARS_AGAIN } else { BEARS })
+        tight.sagged = (if is_slack { before + many * DT / (GIVES * (1.0 + 1.5 * mercy)) } else { before - DT / RISES }).clamp(0.0, 1.0)
+        let is_tight_enough = tight.pull > (if was_up { BEARS } else { BEARS_AGAIN })
+        tight.is_up = tight.cut < 0.0 && (is_tight_enough || was_up && many > 0.0) && tight.sagged < 1.0
+        if !tight.is_up { tight.sagged = 0.0 }
         state.threads[n] = tight
-        if was_up == tight.is_up { continue }
+        if was_up == tight.is_up && before == tight.sagged { continue }
         let slot = world.route.props.len() + WEBS.len() + n * TREADS
-        for t in 0..TREADS { world.crew.props[slot + t] = if tight.is_up { thread.tread(t) } else { NOWHERE } }
+        for t in 0..TREADS {
+            let tread = thread.tread(t)
+            world.crew.props[slot + t] = if tight.is_up { sky_post.level.moved(tread, v(0.0, -thread.sag(tight.sagged, tread.center().x), 0.0)) } else { NOWHERE }
+        }
+        // It takes along whoever stands on it.
+        for i in 0..2u64 {
+            let body = world.crew.bodies[i]
+            if tight.is_up && body.grounded && thread.bears(body) { world.crew.bodies[i].center.y += thread.sag(before, body.center.x) - thread.sag(tight.sagged, body.center.x) }
+        }
     }
 }
 

@@ -247,6 +247,8 @@ pub struct State {
     pub bridge: f32 = -1.0
     pub rides: [Riding; 3] = [Riding { at: 213.2 }, Riding { at: 391.5 }, Riding { at: 484.0 }]
     pub threads: [Tight; 2] = [Tight {}; 2]
+    /// Who has crossed which thread while the other one is still before it.
+    pub across: Option<(u64, u64)> = .None
     pub owl: Owl = Owl {}
     pub puff: Puff = Puff {}
     /// Seconds left of being knocked over, for each.
@@ -256,6 +258,9 @@ pub struct State {
     /// How long nothing has got any further here.
     pub lingered: f32 = 0.0
     pub knocks: u64 = 0
+    /// Falls since the last checkpoint.
+    pub slips: u64 = 0
+    falls: u64 = 0
     /// Both stood on the same place a step ago.
     are_together: bool = true
     launches: u64 = 0
@@ -289,7 +294,7 @@ pub fn route() -> sky_post.maps.Route {
         map: .Forest,
         blocks,
         props,
-        checkpoints: [stop(-20.0, 1.0, 0.0, MEADOW.top), stop(24.0, 25.4, 0.0, BANK.top), stop(CAPS[0].from, 42.4, 0.0, CAPS[0].top), stop(EDGE.from, 66.6, 0.0, EDGE.top), stop(YARD.from + 1.0, 97.0, 2.6, YARD.top), stop(PORCH.from, 124.6, 0.0, PORCH.top), stop(LEDGE.from, 145.0, LEDGE.z, LEDGE.top), stop(GROVE.from, 165.2, 2.4, GROVE.top), stop(STUMP.from, 196.0, 2.8, STUMP.top), stop(NEST.from + 0.4, 273.0, 0.0, NEST.top), stop(POST.from, 302.0, 0.0, POST.top), stop(VIEW.from, 319.0, 2.4, VIEW.top), stop(GLADE.from, 365.6, 0.0, GLADE.top), stop(FAR.from + 0.4, 413.0, 0.0, FAR.top), stop(LEDGES[0].from, 440.4, 0.0, LEDGES[0].top), stop(ROOST.from - 1.0, 476.6, 0.0, ROOST.top), stop(HOMELAND.from, 549.6, 2.6, HOMELAND.top)],
+        checkpoints: [stop(-20.0, 1.0, 0.0, MEADOW.top), stop(24.0, 25.4, 0.0, BANK.top), stop(CAPS[0].from, 42.4, 0.0, CAPS[0].top), stop(EDGE.from, 66.6, 0.0, EDGE.top), stop(YARD.from + 1.0, 97.0, 2.6, YARD.top), stop(PORCH.from, 124.6, 0.0, PORCH.top), stop(LEDGE.from, 145.0, LEDGE.z, LEDGE.top), stop(GROVE.from, 165.2, 2.4, GROVE.top), stop(STUMP.from, 196.0, 2.8, STUMP.top), stop(NEST.from + 0.4, 273.0, 0.0, NEST.top), stop(281.0, 284.4, 0.4, NEST.top), stop(POST.from, 302.0, 0.0, POST.top), stop(VIEW.from, 319.0, 2.4, VIEW.top), stop(GLADE.from, 365.6, 0.0, GLADE.top), stop(FAR.from + 0.4, 413.0, 0.0, FAR.top), stop(LEDGES[0].from, 440.4, 0.0, LEDGES[0].top), stop(ROOST.from - 1.0, 476.6, 0.0, ROOST.top), stop(HOMELAND.from, 549.6, 2.6, HOMELAND.top)],
         borders: [-100.0, 63.0, 161.0, 270.2, 343.0, 433.0],
         letters: [note for note in NOTES],
         stamps: [stamp for stamp in STAMPS],
@@ -403,6 +408,8 @@ priv fn settle(mut world: sky_post.world.World, mut state: State) {
     }
     let gets_on = state.launches != state.sling.launches || state.checkpoint != world.checkpoint
     state.lingered = if gets_on { 0.0 } else { state.lingered + DT }
+    state.slips = if state.checkpoint != world.checkpoint { 0 } else { state.slips + world.falls - state.falls }
+    state.falls = world.falls
     state.launches = state.sling.launches
     state.checkpoint = world.checkpoint
 }
@@ -424,6 +431,9 @@ pub fn after(mut world: sky_post.world.World, _: [engine.input.Intent; 2]) {
 const SITS_DOWN: f32 = 1.6
 const AT_HOME: f32 = 9.0
 
+/// Whoever falls again and again at one place finds it kinder, from 0 to 1. A normal pair never gets here.
+pub fn State.mercy(state: State) -> f32 { if state.slips < 2 { 0.0 } else { ((state.slips - 1).to_f32() / 2.0).min(1.0) } }
+
 /// Falling that far with nobody holding on is lost.
 const LOST: f32 = 4.5
 
@@ -443,7 +453,15 @@ priv fn send_back(mut world: sky_post.world.World) {
         world.falls += 1
         world.tell(.Respawned(i))
         let places = world.route.checkpoints[world.checkpoint].places
+        // A crossing counts. Whoever has it behind them waits over there, and the other one tries again.
+        if world.forest.across is .Some(crossed) {
+            let thread = THREADS[crossed.0]
+            places[crossed.1] = v(thread.to + POST_OFF, thread.end + HALF + 0.02, 0.95)
+            places[1 - crossed.1] = v(thread.from - POST_OFF, thread.start + HALF + 0.02, 0.0)
+        }
         for p in 0..2u64 { world.crew.place(p, places[p]) }
+        // Whoever is put down gets a short rope, which would drag the other one back over the drop.
+        world.crew.rope.length = world.crew.rope.length.max(places[0].distance(places[1]) + 0.4)
         world.forest.sling.drop()
         world.forest.dazed = [0.0; 2]
         return
@@ -600,6 +618,9 @@ pub fn path_height(x: f32) -> f32 {
     }
     stops[stops.len() - 1].1
 }
+
+/// What the last picture shows beside the two of them: the table, from its near chairs to its far ones.
+pub fn parting(world: sky_post.world.World) -> [math.Vec3; 2] { [v(TABLE.x - 2.4, TABLE.y, TABLE.z), v(TABLE.x + 2.6, TABLE.y + 0.8, TABLE.z)] }
 
 /// Where the camera should look as well: where a loaded rope would throw things.
 pub fn sights(world: sky_post.world.World) -> Vec<math.Vec3> {

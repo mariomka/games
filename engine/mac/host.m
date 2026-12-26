@@ -278,7 +278,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString 
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
         color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
-    if (purpose == INTO_CONTACT) color.pixelFormat = MTLPixelFormatRG8Unorm;
+    if (purpose == INTO_CONTACT) color.pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (purpose == INTO_WINDOW) color.pixelFormat = MTLPixelFormatBGRA8Unorm;
     return [device newRenderPipelineStateWithDescriptor:wanted error:error];
 }
@@ -674,7 +674,7 @@ static BOOL fitTargets(CGSize size) {
     sceneColor = makeTarget(MTLPixelFormatRGBA16Float, size, 1, MTLStorageModePrivate);
     if (staysBehind) stage = makeTarget(MTLPixelFormatBGRA8Unorm, size, 1, MTLStorageModePrivate);
     CGSize half = CGSizeMake(MAX(1, floor(size.width / 2)), MAX(1, floor(size.height / 2)));
-    contactTarget = makeTarget(MTLPixelFormatRG8Unorm, half, 1, MTLStorageModePrivate);
+    contactTarget = makeTarget(MTLPixelFormatRGBA8Unorm, half, 1, MTLStorageModePrivate);
     for (int g = 0; g < GLOWS; g++) {
         glows[g] = makeTarget(MTLPixelFormatRG11B10Float, half, 1, MTLStorageModePrivate);
         if (!glows[g]) return NO;
@@ -1074,10 +1074,14 @@ enum { PAGES = FRAME_COPIES + 3 };
 static id<MTLTexture> pages[PAGES];
 static CGContextRef canvas;
 
-static void releasePages(void) {
+static void waitForPage(void) {
     if (pageQueue)
         dispatch_sync(pageQueue, ^{
                       });
+}
+
+static void releasePages(void) {
+    waitForPage();
     overlay = nextOverlay = nil;
     for (int p = 0; p < PAGES; p++)
         pages[p] = nil;
@@ -1187,11 +1191,10 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
         drawingPage = YES;
         os_unfair_lock_unlock(&pageLock);
         if (!start) return;
-        // A saved picture must show its own words.
         dispatch_block_t render = ^{
           drawLatestPage();
         };
-        if (!overlay || staysBehind)
+        if (!overlay)
             dispatch_sync(pageQueue, render);
         else
             dispatch_async(pageQueue, render);
@@ -1517,6 +1520,8 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         timing->gpu_ns = 0;
         return 1;
     }
+    // Let the page draw alongside the game until a picture needs its exact words.
+    if (savePath) waitForPage();
     // Drop a bad live frame. A film or still needs these exact pixels, so retry
     // before advancing.
     int attempts = savePath ? 3 : 1;

@@ -29,13 +29,21 @@ struct Hands {
     seed: u64
     ticks: u64 = 0
     chosen: engine.input.Intent = engine.input.Intent {}
-    is_able: bool = true
+    is_able: bool = false
     left: f32 = 0.0
+    /// Steps from the wish to the key.
+    delay: u64 = 14
     late: Vec<engine.input.Intent>
 }
 
 @derive(Copy)
 pub struct Outcome { pub is_done: bool, pub seconds: f32, pub falls: u64, pub knocks: u64, pub returns: u64, pub launches: u64, pub rejoins: u64, pub stall: f32, pub stalled_at: f32 }
+
+/// The steps that the quickest answer takes, and how many more it may take. They know their own hands,
+/// so what they see coming they get right on average and miss by some 65 ms either way.
+priv fn Manner.quickest(manner: Manner) -> u64 { match manner { .Normal => 6, .Slow => 25, .Clumsy => 12, .Mashing => 7 } }
+
+priv fn Manner.wavers(manner: Manner) -> u64 { match manner { .Normal => 17, .Slow => 15, .Clumsy => 17, .Mashing => 15 } }
 
 priv fn Hands.new(manner: Manner, seed: u64) -> Hands { Hands { manner, seed, late: Vec.filled<engine.input.Intent>(KEPT, engine.input.Intent {}) } }
 
@@ -46,14 +54,26 @@ priv fn Hands.luck(mut hands: Hands) -> f32 {
 
 /// `n` is the number of the step.
 priv fn Hands.play(mut hands: Hands, able: engine.input.Intent, n: u64) -> engine.input.Intent {
-    let delay: u64 = match hands.manner { .Normal => 14, .Slow => 32, .Clumsy => 20, .Mashing => 14 }
+    // Nobody is equally quick twice: every change of mind takes its own time to reach the fingers.
+    let last = hands.late[(n + KEPT - 1) % KEPT]
+    let changes = able.brace_held != last.brace_held || able.jump_held != last.jump_held || able.reel_held != last.reel_held
+    if changes { hands.delay = hands.manner.quickest() + (hands.luck() * hands.manner.wavers().to_f32()).to_u64() }
+    let delay = hands.delay
     hands.late[n % KEPT] = able
     // Feet go where the eyes look. Fingers come late.
     let wanted = engine.input.Intent { run: able.run, ..hands.late[(n + KEPT - delay) % KEPT] }
     hands.left -= DT
     let is_due = hands.left <= 0.0
     match hands.manner {
-        .Normal | .Slow => wanted
+        .Normal | .Slow => {
+            // Now and then they look elsewhere, and the fingers go on with what they were doing.
+            if is_due {
+                hands.is_able = !hands.is_able
+                hands.left = if hands.is_able { 5.0 + hands.luck() * 13.0 } else { 0.35 + hands.luck() * 0.45 }
+            }
+            if hands.is_able { hands.chosen = wanted }
+            engine.input.Intent { run: wanted.run, ..hands.chosen }
+        }
         .Clumsy => {
             if is_due {
                 let luck = hands.luck()

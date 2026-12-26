@@ -8,8 +8,6 @@ const CORD: math.Vec3 = math.Vec3 { x: 0.98, y: 0.93, z: 0.80 }
 const PLAIN: u64 = engine.render.NO_OUTLINE
 /// Where the rock ends far below, out of sight in the haze.
 const ROOT: f32 = -34.0
-/// Stretches of sand without rock between them.
-const RUNS: [(f32, f32); 7] = [(-14.0, 22.0), (34.0, 74.0), (84.0, 146.0), (272.0, 294.0), (404.0, 420.0), (515.0, 549.0), (669.0, sky_post.dunes.LIP)]
 const BED: f32 = 20.0
 const CACTI: [(f32, f32); 12] = [(-10.5, -4.3), (4.0, -4.4), (29.6, -4.2), (43.0, -4.45), (83.0, -4.2), (91.0, -4.4), (133.0, -4.4), (285.0, -4.4), (317.0, -4.3), (363.0, -4.3), (520.0, -4.4), (671.0, -4.4)]
 const TOWERS: [(f32, f32, f32); 2] = [(-3.0, -11.5, -2.6), (101.0, -13.0, -2.2)]
@@ -19,7 +17,7 @@ const GRAINS: u64 = 26
 struct Piece {
     mesh: u32
     at: math.Vec3
-    material: u64
+    is_cliff: bool = false
     /// Pieces of one body share it, or an outline would run along every seam.
     body: u64
 }
@@ -58,21 +56,34 @@ priv fn thing(at: math.Vec3, size: math.Vec3, color: math.Vec3, group: u64) -> e
 pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
     let pieces: Vec<Piece> = []
     for reach in sky_post.dunes.SAND {
-        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.sand(reach))?, at: v((reach.from + reach.to) * 0.5, 0.0, 0.0), material: engine.render.MATTE, body: if reach.kind == .Quick { 1 } else { 0 } })
+        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.sand(reach))?, at: v((reach.from + reach.to) * 0.5, 0.0, 0.0), body: if reach.kind == .Quick { 1 } else { 0 } })
     }
     let seed: u64 = 3
-    for run in RUNS {
+    for run in sky_post.dunes.beds() {
         let count = ((run.1 - run.0) / BED).ceil().to_u64()
         for n in 0..count {
             let from = run.0 + (run.1 - run.0) * n.to_f32() / count.to_f32()
             let to = run.0 + (run.1 - run.0) * (n + 1).to_f32() / count.to_f32()
-            pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.bed(from, to, ROOT, seed))?, at: v((from + to) * 0.5, 0.0, 0.0), material: engine.render.MATTE, body: 2 })
+            pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.bed(from, to, ROOT, seed))?, at: v((from + to) * 0.5, 0.0, 0.0), body: 2 })
             seed += 1
         }
     }
+    for sink in sky_post.desert.SINKS {
+        let top = sky_post.desert.FINE_SAND
+        let sand = sky_post.dunes.Reach { from: sink.0, to: sink.1, low: top, high: top, kind: .Quick }
+        let size = v(sand.to - sand.from, top - ROOT, sky_post.dunes.WIDE * 2.0)
+        let mid = (sand.from + sand.to) * 0.5
+        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.sand(sand))?, at: v(mid, 0.0, 0.0), body: 1 })
+        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.cliff(size, seed))?, at: v(mid, top, 0.0), body: 2 })
+        seed += 1
+    }
+    // Keep the paving of each terrace independent of the number of beds below the sand.
+    seed = 20
     for solid in sky_post.desert.ROCKS {
         let size = v(solid.max.x - solid.min.x, solid.max.y - ROOT, solid.max.z - solid.min.z)
-        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.butte(size, 60 + seed))?, at: v(solid.center().x, solid.max.y, solid.center().z), material: engine.render.MATTE, body: seed })
+        let at = v(solid.center().x, solid.max.y, solid.center().z)
+        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.cliff(size, 60 + seed))?, at, body: seed, is_cliff: true })
+        pieces.push(Piece { mesh: engine.Host.upload(sky_post.desert_models.paving(size, 60 + seed))?, at, body: seed })
         seed += 1
     }
     let grain = engine.shape.Pen.new()
@@ -136,9 +147,14 @@ pub fn lights(x: f32) -> [simd<f32, 4>; 8] { [std.simd.f32x4.splat(0.0); 8] }
 
 pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, first: u64) -> u64 {
     let time = session.blend_seconds()
+    let centers = session.shown_centers()
+    let half = sky_post.crew.TUNING.half_height()
+    let lower_foot = centers[0].y.min(centers[1].y) - half
     let group = first
     for piece in kit.pieces {
-        scene.add(piece.mesh, thing(piece.at, WHITE, WHITE, first + piece.body).made_of(piece.material, 0.0, 0.0))
+        let shown = thing(piece.at, WHITE, WHITE, first + piece.body)
+        let can_hide = piece.is_cliff && lower_foot < piece.at.y
+        scene.add(piece.mesh, if can_hide { shown.clearing_players(half) } else { shown })
         let next = first + piece.body + 1
         group = if next > group { next } else { group }
     }
@@ -161,7 +177,6 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     let box = sky_post.models.prop_pose(.Mailbox, 0.0, 0.0)
     kit.mailbox.draw(mut scene, box.parts, v(-12.4, 0.0, -2.6), math.Quat.from_rotation_y(0.30), 1.1, engine.render.MATTE, group)
     group += sky_post.cast.GROUPS
-    let centers = session.shown_centers()
     group = kit.flight(mut scene, session, centers, time, group)
     kit.parcel(mut scene, session, centers, time, group)
 }
