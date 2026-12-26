@@ -32,18 +32,27 @@ export async function openGame(canvas, options) {
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
     const sound = audio(memory, events.signal);
-    const keys = input(canvas, memory, sound.unlock, events.signal, touch);
+    // The GPU fills the screen. Only the paper and its hit targets scroll between the system bars.
+    const paper = touch ? document.querySelector("#paper") : null;
+    const view = paper?.parentElement;
+    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
     const art = pictures(progress, phone);
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl").then(response => response.text());
+
+    function measurePaper(wide, high) {
+        const x = wide / Math.max(1, canvas.clientWidth), y = high / Math.max(1, canvas.clientHeight);
+        wasm.sky_pixels(game, wide, high, view.offsetLeft * x, view.offsetTop * y,
+            view.clientWidth * x, view.clientHeight * y);
+    }
 
     function resize(force = false) {
         sizeChanged = false;
         const {width, height} = phone ? {width: canvas.clientWidth, height: canvas.clientHeight} : canvas.getBoundingClientRect();
         const [wide, high] = drawingSize(width, height, devicePixelRatio, device.limits.maxTextureDimension2D, phone);
+        if (game && touch) measurePaper(wide, high);
         if (!force && canvas.width === wide && canvas.height === high) return;
         canvas.width = wide;
         canvas.height = high;
-        if (game && touch) wasm.sky_pixels(game, wide, high);
         gpu.resize();
     }
     async function connect() {
@@ -76,7 +85,7 @@ export async function openGame(canvas, options) {
         engine_host_keep: (...args) => gpu.keep(...args),
         engine_host_poll: keys.poll, engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
-        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, touch),
+        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view),
         engine_host_draw: (...args) => art.pending || (onlyShots && !shot) ? 1 : gpu.draw(...args),
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
@@ -86,12 +95,19 @@ export async function openGame(canvas, options) {
     wasm = new WebAssembly.Instance(module, {env}).exports;
     wasm.__wasm_call_ctors?.();
     game = start(wasm, mode, chapter, visit);
-    if (touch) wasm.sky_pixels(game, canvas.width, canvas.height);
+    if (touch) measurePaper(canvas.width, canvas.height);
     await art.load(gpu);
     const listen = {signal: events.signal};
     const changed = () => { sizeChanged = true; };
     window.addEventListener("resize", changed, listen);
     window.visualViewport?.addEventListener("resize", changed, listen);
+    if (view) {
+        view.addEventListener("scroll", changed, listen);
+        screen.orientation?.addEventListener("change", changed, listen);
+        const observer = new ResizeObserver(changed);
+        observer.observe(view);
+        events.signal.addEventListener("abort", () => observer.disconnect(), {once: true});
+    }
     let blocked = false;
     function visibility() {
         blocked = document.hidden;
@@ -128,8 +144,8 @@ export async function openGame(canvas, options) {
         const state = wasm.sky_tick(game, seconds);
         if (touch) {
             keys.panel.show(wasm.sky_touch(game));
-            const paper = wasm.sky_paper(game);
-            if (keys.page(Math.abs(paper), paper >= 0)) changed();
+            const height = wasm.sky_paper(game);
+            if (keys.page(Math.abs(height), height >= 0)) changed();
         }
         return art.pending ? present(state) : state;
     }

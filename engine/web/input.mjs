@@ -8,9 +8,9 @@ const codes = {
     ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
 };
 
-export function input(canvas, memory, sound, signal, touch) {
+export function input(surface, memory, sound, signal, touch) {
     const portrait = matchMedia("(orientation: portrait)");
-    const view = canvas.parentElement;
+    const view = surface.parentElement;
     const pads = controllers(Pad, Snapshot);
     const panel = touch ? controls(sound, signal) : null;
     let keys = 0n, pressed = 0n, commanded = 0n;
@@ -20,9 +20,9 @@ export function input(canvas, memory, sound, signal, touch) {
     let active = false;
     function page(height, canGoBack) {
         const value = height + "px";
-        const changed = canvas.style.minHeight !== value;
+        const changed = surface.style.minHeight !== value;
         if (changed) {
-            canvas.style.minHeight = value;
+            surface.style.minHeight = value;
             view.scrollTop = 0;
         }
         // Keep one same-document entry while playing. Back at the title leaves the site.
@@ -80,16 +80,16 @@ export function input(canvas, memory, sound, signal, touch) {
     }
 
     function point(event) {
-        const rect = canvas.getBoundingClientRect();
+        const rect = surface.getBoundingClientRect();
         if (touch) {
             [x, y] = localPoint(rect, event.clientX, event.clientY, portrait.matches);
         } else {
-            x = (event.clientX - rect.left) * canvas.width / rect.width;
-            y = (event.clientY - rect.top) * canvas.height / rect.height;
+            x = (event.clientX - rect.left) * surface.width / rect.width;
+            y = (event.clientY - rect.top) * surface.height / rect.height;
         }
         inside = true;
     }
-    canvas.addEventListener("pointermove", e => {
+    surface.addEventListener("pointermove", e => {
         if (!e.isPrimary) return;
         if (drag && pointerId === e.pointerId) {
             const dy = (portrait.matches ? -e.clientX : e.clientY) - drag.y;
@@ -100,14 +100,14 @@ export function input(canvas, memory, sound, signal, touch) {
         point(e);
         moved = moved || e.pointerType === "touch" || !!(e.movementX || e.movementY);
     }, {signal});
-    canvas.addEventListener("pointerleave", () => { inside = false; }, {signal});
-    canvas.addEventListener("pointerdown", e => {
+    surface.addEventListener("pointerleave", () => { inside = false; }, {signal});
+    surface.addEventListener("pointerdown", e => {
         if (e.button !== 0 || !e.isPrimary) return;
         point(e);
         if (e.pointerType !== "touch") sound();
         pointerId = e.pointerId;
-        if (e.pointerType === "touch") canvas.setPointerCapture(pointerId);
-        if (touch && e.pointerType === "touch" && canvas.clientHeight > view.clientHeight) {
+        if (e.pointerType === "touch") surface.setPointerCapture(pointerId);
+        if (touch && e.pointerType === "touch" && surface.clientHeight > view.clientHeight) {
             drag = {y: portrait.matches ? -e.clientX : e.clientY, top: view.scrollTop, scrolling: false};
             return;
         }
@@ -136,7 +136,7 @@ export function input(canvas, memory, sound, signal, touch) {
     }
     window.addEventListener("pointerup", release, {signal});
     window.addEventListener("pointercancel", release, {signal});
-    canvas.addEventListener("wheel", e => {
+    surface.addEventListener("wheel", e => {
         e.preventDefault();
         wheel += e.deltaY / (e.deltaMode === 0 ? 80 : 1);
     }, {signal, passive: false});
@@ -148,8 +148,8 @@ export function input(canvas, memory, sound, signal, touch) {
         data.setBigUint64(Snapshot.keys, BigInt.asUintN(64, held), true);
         data.setBigUint64(Snapshot.keys + 8, held >> 64n, true);
         data.setBigUint64(Snapshot.commanded, commanded, true);
-        data.setUint32(Snapshot.width, touch ? canvas.clientWidth : canvas.width, true);
-        data.setUint32(Snapshot.height, touch ? canvas.clientHeight : canvas.height, true);
+        data.setUint32(Snapshot.width, touch ? surface.clientWidth : surface.width, true);
+        data.setUint32(Snapshot.height, touch ? surface.clientHeight : surface.height, true);
         const mouse = Snapshot.mouse;
         data.setFloat32(mouse + Mouse.x, x, true);
         data.setFloat32(mouse + Mouse.y, y, true);
@@ -167,7 +167,7 @@ export function input(canvas, memory, sound, signal, touch) {
 
     function toggleFullscreen() {
         pendingFullscreen = false;
-        const target = touch ? document.documentElement : canvas;
+        const target = touch ? document.documentElement : surface;
         const action = document.fullscreenElement ? document.exitFullscreen()
             : target.requestFullscreen?.(touch ? {navigationUI: "hide"} : undefined);
         if (!action || !touch) {
@@ -190,7 +190,7 @@ export function input(canvas, memory, sound, signal, touch) {
     }
     function pointer(visible) {
         const cursor = visible ? "default" : "none";
-        if (canvas.style.cursor !== cursor) canvas.style.cursor = cursor;
+        if (surface.style.cursor !== cursor) surface.style.cursor = cursor;
     }
     return {poll, pointer, fullscreen, clear, page, panel, symbol: pads.symbol};
 }

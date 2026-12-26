@@ -238,7 +238,7 @@ function label(ctx, data, words, pictures, button, phone) {
     }
 }
 
-export function page(canvas, memory, pictures, upload, button, phone = false) {
+export function page(canvas, memory, pictures, upload, button, view) {
     const sheet = new OffscreenCanvas(1, 1);
     const ctx = sheet.getContext("2d");
     return (at, count, text, length) => {
@@ -256,13 +256,22 @@ export function page(canvas, memory, pictures, upload, button, phone = false) {
         if (!pictures.prepare(visible)) return;
         ctx.resetTransform();
         ctx.clearRect(0, 0, sheet.width, sheet.height);
-        if (phone) ctx.scale(sheet.width / canvas.clientWidth, sheet.height / canvas.clientHeight);
+        if (view) {
+            ctx.save();
+            ctx.scale(sheet.width / canvas.clientWidth, sheet.height / canvas.clientHeight);
+            ctx.translate(view.offsetLeft, view.offsetTop);
+            ctx.beginPath();
+            ctx.rect(0, 0, view.clientWidth, view.clientHeight);
+            ctx.clip();
+            ctx.translate(0, -view.scrollTop);
+        }
         const words = new Uint8Array(bytes, text, length);
         for (let n = 0; n < count; n++) {
             ctx.save();
-            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures, button, phone);
+            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures, button, !!view);
             ctx.restore();
         }
+        if (view) ctx.restore();
         upload(sheet);
     };
 }

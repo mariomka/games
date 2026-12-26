@@ -40,6 +40,25 @@ assert.ok(memory.has("correo-del-cielo.islas.v1"));
 
 const {Snapshot, Pad, Mouse, Label, Frame} = structs;
 
+// Moving the cutout from left to right reveals more sky on that side. The original safe
+// rectangle must keep the same world coordinates, even with the gesture bar below it.
+function checkExtents(safe, full, left, top, width, height) {
+    const near = (a, b) => assert.ok(Math.abs(a - b) < 0.00005, a + " != " + b);
+    const x = (2 * left + 1278) / width - 1, y = 1 - (2 * top + 590) / height;
+    for (let i = Frame.view_projection / 4; i < Frame.view_projection / 4 + 16; i += 4) {
+        near(full[i] - x * full[i + 3], safe[i] * 1278 / width);
+        near(full[i + 1] - y * full[i + 3], safe[i + 1] * 590 / height);
+        near(full[i + 2], safe[i + 2]);
+        near(full[i + 3], safe[i + 3]);
+    }
+    for (let i = 0; i < 3; i++) {
+        const right = full[Frame.right / 4 + i], up = full[Frame.above / 4 + i];
+        near(right * 1278 / width, safe[Frame.right / 4 + i]);
+        near(up * 590 / height, safe[Frame.above / 4 + i]);
+        near(full[Frame.forward / 4 + i] + x * right + y * up, safe[Frame.forward / 4 + i]);
+    }
+}
+
 function checkPhoneView(data) {
     const matrix = data.subarray(Frame.view_projection / 4);
     for (const index of [0, 1]) {
@@ -131,7 +150,7 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const at = book ? game.blood_alloc(book.length, 16) : 0;
     if (book) new Uint8Array(game.memory.buffer, at, book.length).set(book);
     const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, 0, -1);
-    if (fingers) game.sky_pixels(handle, 1278, 590);
+    if (fingers) game.sky_pixels(handle, 1278, 590, 0, 0, 1278, 590);
     if (book) game.blood_free(at, book.length);
     const step = () => game.sky_tick(handle, 1 / 60);
     assert.ok(handle);
@@ -161,6 +180,12 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
             assert.equal(game.sky_paper(handle), 0);
             for (let n = 0; n < 90; n++) step();
             checkPhoneView(picture);
+            const safe = picture;
+            for (const [left, top] of [[63, 0], [0, 36]]) {
+                game.sky_pixels(handle, 1341, 626, left, top, 1278, 590);
+                game.sky_present(handle, 0);
+                checkExtents(safe, picture, left, top, 1341, 626);
+            }
             drift = 0.3;
             step();
             assert.equal(game.sky_touch(handle), 2, "stick drift stole the seat");
