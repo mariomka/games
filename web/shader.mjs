@@ -47,7 +47,7 @@ function translate(metal, name) {
     return ["fn " + name + "(" + args.join(", ") + ") -> " + result + " {", ...locals, body, "}\n"].join("\n");
 }
 
-export function shader(metal = native) {
+export function shader(metal = native, phone = false) {
     const revision = createHash("sha256").update(metal).digest("hex");
     if (!scene.startsWith("// engine/shader.blood " + revision + "\n")) {
         throw Error("Metal changed. Compare the WebGPU passes, then update the digest in scene.wgsl to " + revision);
@@ -60,5 +60,7 @@ export function shader(metal = native) {
         }
     }
     const shared = helpers.map(name => translate(metal, name));
-    return ["diagnostic(off, derivative_uniformity);", uniforms, "const PANORAMA = " + panoramaId + "u;", ...shared, scene, effects].join("\n");
+    const ink = phone ? effects.replace("texture_multisampled_2d", "texture_2d") : effects;
+    return ["diagnostic(off, derivative_uniformity);", uniforms, "const PANORAMA = " + panoramaId + "u;",
+        "const MULTISAMPLED = " + !phone + ";", ...shared, scene, ink].join("\n");
 }

@@ -1,14 +1,19 @@
 // Exercise the compiled program, including the ABI, in V8 without a display or audio device.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { catalogue, panoramaId } from "./pictures.mjs";
+import { catalogue, panoramaId, phoneLayer } from "./pictures.mjs";
 import { load, save } from "./storage.mjs";
 import "./controllers.test.mjs";
+import "./display.test.mjs";
 import { shader } from "./shader.mjs";
 
 const metal = readFileSync("engine/shader.blood", "utf8");
 assert.throws(() => shader(metal.replace("ICE = 17", "ICE = 23")), /Metal changed/);
 const wgsl = shader();
+const phone = shader(metal, true);
+assert.match(wgsl, /var shapes: texture_multisampled_2d<f32>/);
+assert.match(phone, /var shapes: texture_2d<f32>/);
+assert.match(phone, /const MULTISAMPLED = false/);
 for (const name of ["gathered", "snowy", "icy", "woven", "barren", "northern_lights"]) {
     assert.equal(wgsl.split("fn " + name + "(").length, 2, name + " must have one definition");
     assert.ok(wgsl.split(name + "(").length >= 3, name + " must be called");
@@ -126,6 +131,9 @@ for (const run of ["tour", "tales", 0, 1, 2, 3]) {
                 assert.equal(art.panorama, name === "storm" ? "harbour-storm" : null);
                 if (art.panorama) assert.equal(art.register("sky-post/art/harbour-storm.png", 1), panoramaId);
                 const counts = [meshes, batches, art.large.length, art.small.length];
+                for (const large of art.large) assert.deepEqual(phoneLayer(large), [512, 512], large);
+                for (const small of art.small) assert.deepEqual(phoneLayer(small), [256, 256], small);
+                if (art.panorama) assert.deepEqual(phoneLayer(art.panorama), [1536, 0]);
                 const stamps = art.small.filter(file => file.startsWith("stamp-"));
                 assert.equal(stamps.length, 10);
                 const prefix = name === "islands" ? /^stamp-\d/ : new RegExp("^stamp-" + name + "-");

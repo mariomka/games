@@ -1,34 +1,10 @@
 import { Draw, Frame, Instance, Vertex } from "./layout.mjs";
+import { Packed } from "./packed.mjs";
 
-// A single vertex/index pair lets the host issue an entire pass without rebinding per mesh.
-// Copy each slice before the game can reuse it or grow Wasm memory.
-class Packed {
-    pieces = [];
-    size = 0;
-
-    add(bytes, start, length, stride) {
-        const first = this.size / stride;
-        this.pieces.push(new Uint8Array(bytes, start, length * stride).slice());
-        this.size += length * stride;
-        return first;
-    }
-
-    upload(device, usage, extra = 0) {
-        const buffer = device.createBuffer({size: this.size + extra, usage, mappedAtCreation: true});
-        const data = new Uint8Array(buffer.getMappedRange());
-        let offset = 0;
-        for (const piece of this.pieces) {
-            data.set(piece, offset);
-            offset += piece.length;
-        }
-        buffer.unmap();
-        this.pieces.length = 0;
-        return buffer;
-    }
-}
-
-export function geometry(device, memory) {
+export function geometry(device, memory, phone) {
+    const compact = phone && typeof Float16Array === "function";
     let vertices, indices, kept;
+    let narrow;
     const meshes = [null], batches = [0];
     const uniform = device.createBuffer({size: Frame.bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     const usage = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
@@ -40,12 +16,15 @@ export function geometry(device, memory) {
         instances?.destroy();
         vertices = new Packed();
         indices = new Packed();
+        narrow = phone;
         kept = new Packed();
         meshes.length = batches.length = 1;
     }
 
     function upload(v, count, i, length) {
-        const base = vertices.add(memory(), v, count, Vertex.bytes);
+        const base = compact ? vertices.compact(memory(), v, count) : vertices.add(memory(), v, count, Vertex.bytes);
+        // Indices are local to a mesh. A few maps contain a mesh too big for 16 bits.
+        if (count > 65536) narrow = false;
         const first = indices.add(memory(), i, length, 4);
         return meshes.push({base, first, length}) - 1;
     }
@@ -56,7 +35,7 @@ export function geometry(device, memory) {
 
     function ready() {
         vertex = vertices.upload(device, GPUBufferUsage.VERTEX);
-        index = indices.upload(device, GPUBufferUsage.INDEX);
+        index = indices.upload(device, GPUBufferUsage.INDEX, 0, narrow);
         instances = kept.upload(device, usage, 1024 * Instance.bytes);
         batches[0] = kept.size / Instance.bytes;
     }
@@ -92,7 +71,7 @@ export function geometry(device, memory) {
     function bind(pass) {
         pass.setVertexBuffer(0, vertex);
         pass.setVertexBuffer(1, instances);
-        pass.setIndexBuffer(index, "uint32");
+        pass.setIndexBuffer(index, narrow ? "uint16" : "uint32");
     }
 
     function draw(pass, list, offsets) {
@@ -104,7 +83,8 @@ export function geometry(device, memory) {
         }
     }
 
-    return {reset, upload, keep, ready, uniform, update, bind, draw, solid, ghost, holes, shade, cut};
+    return {buffers: compact ? compactBuffers : buffers, reset, upload, keep, ready, uniform, update, bind, draw,
+        solid, ghost, holes, shade, cut};
 }
 
 function attributes(layout, fields, first, stepMode) {
@@ -114,7 +94,14 @@ function attributes(layout, fields, first, stepMode) {
     };
 }
 
-export const buffers = [
+const buffers = [
     attributes(Vertex, ["position", "normal"], 0, "vertex"),
     attributes(Instance, ["placement", "scale", "rotation", "color", "extra"], 2, "instance"),
+];
+const compactBuffers = [
+    {arrayStride: 24, stepMode: "vertex", attributes: [
+        {shaderLocation: 0, offset: 0, format: "float32x4"},
+        {shaderLocation: 1, offset: 16, format: "float16x4"},
+    ]},
+    buffers[1],
 ];

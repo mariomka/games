@@ -500,7 +500,16 @@ fn shade(v: Varying, holes: bool) -> Painted {
     return Solid(pixel.color, pixel.shape);
 }
 
-@fragment fn holes_fragment(v: Varying) -> Painted { return shade(v, true); }
+@fragment fn holes_fragment(v: Varying) -> Painted {
+    var paint = shade(v, true);
+    // Keep partial coverage on a single-sample surface, including cutaways in front of a carrier.
+    if !MULTISAMPLED {
+        let pixel = vec2u(v.clip.xy) & vec2u(1);
+        let sample = ((pixel.x ^ pixel.y) << 1u) | pixel.y;
+        paint.kept = (paint.kept >> sample) & 1u;
+    }
+    return paint;
+}
 
 struct Screen {
     @builtin(position) clip: vec4f,

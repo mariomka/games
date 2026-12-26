@@ -1,4 +1,4 @@
-import { catalogue, panoramaId } from "./pictures.mjs";
+import { catalogue, isWorld, panoramaId } from "./pictures.mjs";
 
 export async function fetchFile(name) {
     const response = await fetch(name);
@@ -6,16 +6,17 @@ export async function fetchFile(name) {
     return response;
 }
 
-async function painting(name, size) {
-    const file = await fetchFile("art/" + name + ".webp");
+async function painting(name, size, phone) {
+    const small = phone && isWorld(name);
+    const file = await fetchFile((small ? "art/phone/" : "art/") + name + ".webp");
     const options = {premultiplyAlpha: "premultiply"};
-    if (size) Object.assign(options, {resizeWidth: size, resizeHeight: size, resizeQuality: "high"});
+    if (size && !small) Object.assign(options, {resizeWidth: size, resizeHeight: size, resizeQuality: "high"});
     return createImageBitmap(await file.blob(), options);
 }
 
 // Blood registers its whole catalogue synchronously. Only the current landscape and the actual
 // labels on the page request pixels. A stamp can be both a scene layer and a page illustration.
-export function pictures(progress) {
+export function pictures(progress, phone) {
     const cards = new Map(), missing = new Set();
     let chapter, building = false;
     function close() {
@@ -46,7 +47,7 @@ export function pictures(progress) {
         const sceneCount = large.length + small.length + (panorama ? 1 : 0);
         const total = missing.size + (building ? sceneCount : 0);
         async function read(name, size, id) {
-            const image = await painting(name, size);
+            const image = await painting(name, size, phone);
             if (id >= 512 || name.startsWith("stamp-")) cards.set(id, image);
             progress(++done / total);
             return image;

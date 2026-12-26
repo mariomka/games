@@ -4,6 +4,7 @@ import { renderer } from "./renderer.mjs";
 import { page } from "./page.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
+import { drawingSize, isPhone } from "./display.mjs";
 
 function start(wasm, mode, chapter, visit) {
     if (mode) return wasm.sky_start(mode, 0, 0, 0, 0, chapter, visit);
@@ -23,22 +24,20 @@ export async function openGame(canvas, options) {
     const {mode = 0, progress = () => {}, failed, onlyShots = false, chapter = 0, visit = -1} = options;
     if (!navigator.gpu) throw Error("Este navegador necesita WebGPU y aceleración por hardware.");
     const events = new AbortController();
+    const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
     let wasm, shot, device, gpu, lost = false, sizeChanged = false;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
     const sound = audio(memory, events.signal);
     const keys = input(canvas, memory, sound.unlock, events.signal);
-    const art = pictures(progress);
-    const code = fetchFile("game.wgsl").then(response => response.text());
+    const art = pictures(progress, phone);
+    const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl").then(response => response.text());
 
     function resize(force = false) {
         sizeChanged = false;
         const {width, height} = canvas.getBoundingClientRect();
-        const scale = Math.min(devicePixelRatio, Math.sqrt(5000000 / Math.max(1, width * height)),
-            device.limits.maxTextureDimension2D / Math.max(width, height, 1));
-        const wide = Math.max(1, Math.round(width * scale));
-        const high = Math.max(1, Math.round(height * scale));
+        const [wide, high] = drawingSize(width, height, devicePixelRatio, device.limits.maxTextureDimension2D, phone);
         if (!force && canvas.width === wide && canvas.height === high) return;
         canvas.width = wide;
         canvas.height = high;
@@ -56,7 +55,7 @@ export async function openGame(canvas, options) {
         next.addEventListener("uncapturederror", event => {
             if (device === next && !lost) failed(Error(event.error.message));
         }, {signal: events.signal});
-        gpu = await renderer(canvas, next, memory, code);
+        gpu = await renderer(canvas, next, memory, code, phone);
         resize(true);
     }
 

@@ -1,13 +1,14 @@
 // Keep compression out of the server and never change the master paintings.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { isWorld } from "./pictures.mjs";
+import { isWorld, phoneLayer } from "./pictures.mjs";
 
 const version = execFileSync("cwebp", ["-version"], {encoding: "utf8"}).split("\n")[0];
 if (version !== "1.6.0") throw new Error("Use cwebp 1.6.0 to reproduce these copies");
 const folder = (process.env.WEB_ROOT ?? "build/web") + "/art";
-mkdirSync(folder, {recursive: true});
-let original = 0, packed = 0;
+mkdirSync(folder + "/phone", {recursive: true});
+let original = 0, packed = 0, mobile = 0;
+const recipe = Math.max(statSync(import.meta.filename).mtimeMs, statSync("web/pictures.mjs").mtimeMs);
 const names = readdirSync("sky-post/art").filter(file => file.endsWith(".png") && file !== "icon-quit.png")
     .map(file => file.slice(0, -4));
 for (const name of names) {
@@ -16,8 +17,8 @@ for (const name of names) {
     const source = statSync(input);
     original += source.size;
     const target = statSync(output, {throwIfNoEntry: false});
-    const recipe = statSync(import.meta.filename);
-    if (!target || target.mtimeMs < Math.max(source.mtimeMs, recipe.mtimeMs)) {
+    const stale = file => !file || file.mtimeMs < Math.max(source.mtimeMs, recipe);
+    if (stale(target)) {
         const bytes = readFileSync(input);
         const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
         const isPage = !isWorld(name);
@@ -28,5 +29,13 @@ for (const name of names) {
         execFileSync("cwebp", ["-quiet", "-m", 5, ...format, ...resize, input, "-o", output].map(String));
     }
     packed += statSync(output).size;
+    const size = phoneLayer(name);
+    if (!size) continue;
+    const phone = folder + "/phone/" + name + ".webp";
+    if (stale(statSync(phone, {throwIfNoEntry: false}))) {
+        execFileSync("cwebp", ["-quiet", "-m", 5, "-q", 88, "-alpha_q", 100, "-sharp_yuv",
+            "-resize", ...size, input, "-o", phone].map(String));
+    }
+    mobile += statSync(phone).size;
 }
-console.log(names.length, "paintings,", original, "PNG bytes →", packed, "WebP bytes");
+console.log(names.length, "paintings,", original, "PNG bytes →", packed, "WebP bytes +", mobile, "phone bytes");

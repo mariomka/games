@@ -13,6 +13,15 @@ export function isWorld(name) {
     return world.has(name) || name.startsWith("stamp-");
 }
 
+// Make the phone layers at build time so decoders never expand the large originals.
+export function phoneLayer(name) {
+    if (!isWorld(name)) return;
+    if (name === "harbour-storm") return [1536, 0];
+    const small = leaves.includes(name) || flecks.includes(name) || name.startsWith("stamp-");
+    const side = small ? 256 : 512;
+    return [side, side];
+}
+
 // The last id before page pictures keeps the harbour at its original 3:1 aspect in memory.
 export const panoramaId = 511;
 

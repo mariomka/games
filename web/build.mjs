@@ -6,9 +6,10 @@ import { shader } from "./shader.mjs";
 const out = (process.env.WEB_ROOT ?? "build/web") + "/";
 copyFileSync("build/game.wasm", out + "game.wasm");
 writeFileSync(out + "game.wgsl", shader());
+writeFileSync(out + "phone.wgsl", shader(undefined, true));
 writeFileSync(out + "layout.mjs", layout);
 cpSync("web/fonts", out + "fonts", {recursive: true});
-const files = ["index.html", "main.mjs", "game.mjs", "pictures.mjs", "assets.mjs", "storage.mjs", "joy-con.html", "joy-con.mjs"];
+const files = ["index.html", "main.mjs", "game.mjs", "display.mjs", "pictures.mjs", "assets.mjs", "storage.mjs", "joy-con.html", "joy-con.mjs"];
 for (const name of files) copyFileSync("web/" + name, out + name);
 for (const name of readdirSync("engine/web")) {
     if (name.endsWith(".mjs")) copyFileSync("engine/web/" + name, out + name);

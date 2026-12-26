@@ -12,6 +12,7 @@ fn normal_of(shape: vec4f) -> vec3f {
 }
 
 fn split_pixel(at: vec2i, first: vec4f) -> bool {
+    if !MULTISAMPLED { return false; }
     let b = textureLoad(shapes, at, 1);
     let c = textureLoad(shapes, at, 2);
     let d = textureLoad(shapes, at, 3);
@@ -127,7 +128,7 @@ const around = array(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
     color *= mix(vec3f(1), frame.shade.rgb * 0.75, covered);
 
     // Check a smooth neighbourhood once. At silhouettes keep all four samples distinct.
-    let samples = select(4, 1, light.g == 0.0);
+    let samples = select(4, 1, !MULTISAMPLED || light.g == 0.0);
     var line = 0.0;
     var closest = FAR_AWAY;
     var source = at;

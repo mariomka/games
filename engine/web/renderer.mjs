@@ -1,4 +1,4 @@
-import { buffers, geometry } from "./geometry.mjs";
+import { geometry } from "./geometry.mjs";
 
 const hdr = "rgba16float", rgba = "rgba8unorm", depth = "depth32float";
 const render = GPUTextureUsage.RENDER_ATTACHMENT;
@@ -8,14 +8,14 @@ const linear = {minFilter: "linear", magFilter: "linear"};
 const mip = {...linear, mipmapFilter: "linear"};
 const plus = {srcFactor: "one", dstFactor: "one"};
 
-async function pipelines(device, module, format) {
+async function pipelines(device, module, format, buffers, samples) {
     const shadow = {
         format: depth, depthWriteEnabled: true, depthCompare: "less",
         depthBias: 1, depthBiasSlopeScale: 2, depthBiasClamp: 0.01,
     };
     const solid = {format: depth, depthWriteEnabled: true, depthCompare: "less"};
     const surface = [{format: hdr}, {format: hdr}];
-    const scene = {depthStencil: solid, multisample: {count: 4}, primitive: {cullMode: "back"}};
+    const scene = {depthStencil: solid, multisample: {count: samples}, primitive: {cullMode: "back"}};
     const over = compare => ({
         ...scene, depthStencil: {...solid, depthWriteEnabled: false, depthCompare: compare},
     });
@@ -86,7 +86,7 @@ function paintingArray(device, pipe, filter, bitmaps, first = 1) {
     return texture;
 }
 
-function targets(device, pipe, width, height, uniform, filter) {
+function targets(device, pipe, width, height, uniform, filter, samples) {
     const textures = [];
     function make(format, usage = render | sampled, sampleCount = 1) {
         const texture = device.createTexture({size: [width, height], format, usage, sampleCount});
@@ -97,13 +97,15 @@ function targets(device, pipe, width, height, uniform, filter) {
         width = Math.max(1, width >> 1);
         height = Math.max(1, height >> 1);
     }
-    const color = make(hdr, render, 4), shapes = make(hdr, render | sampled, 4);
-    const z = make(depth, render, 4), scene = make(hdr);
+    const scene = make(hdr), shapes = make(hdr, render | sampled, samples);
+    const z = make(depth, render, samples);
+    const color = samples === 1 ? {view: scene, storeOp: "store"}
+        : {view: make(hdr, render, samples), resolveTarget: scene, storeOp: "discard"};
     const overlay = device.createTexture({size: [width, height], format: rgba, usage: painted});
     textures.push(overlay);
     const pass = {
         colorAttachments: [
-            {view: color, resolveTarget: scene, storeOp: "discard", loadOp: "clear"},
+            {...color, loadOp: "clear"},
             {view: shapes, storeOp: "store", loadOp: "clear"},
         ],
         depthStencilAttachment: {view: z, depthStoreOp: "discard", depthLoadOp: "clear", depthClearValue: 1},
@@ -132,16 +134,18 @@ function targets(device, pipe, width, height, uniform, filter) {
     return {pass, composite, overlay, destroy: () => textures.forEach(texture => texture.destroy())};
 }
 
-export async function renderer(canvas, device, memory, source) {
+export async function renderer(canvas, device, memory, source, phone) {
     const context = canvas.getContext("webgpu");
     const format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({device, format, alphaMode: "opaque"});
     const module = device.createShaderModule({code: await source});
-    const pipe = await pipelines(device, module, format);
-    const mesh = geometry(device, memory);
+    const samples = phone ? 1 : 4;
+    const mesh = geometry(device, memory, phone);
+    const pipe = await pipelines(device, module, format, mesh.buffers, samples);
     const uniform = {buffer: mesh.uniform};
     const filter = device.createSampler(linear);
-    const shadow = device.createTexture({size: [4096, 4096], format: depth, usage: sampled | render}).createView();
+    const side = phone ? 1024 : 4096;
+    const shadow = device.createTexture({size: [side, side], format: depth, usage: sampled | render}).createView();
     const shadows = {
         colorAttachments: [],
         depthStencilAttachment: {view: shadow, depthStoreOp: "store", depthLoadOp: "clear", depthClearValue: 1},
@@ -177,7 +181,7 @@ export async function renderer(canvas, device, memory, source) {
 
     function resize() {
         target?.destroy();
-        target = targets(device, pipe, canvas.width, canvas.height, uniform, filter);
+        target = targets(device, pipe, canvas.width, canvas.height, uniform, filter, samples);
     }
 
     function write(page) {
