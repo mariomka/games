@@ -4,6 +4,11 @@ import { icons } from "./touch-icons.mjs";
 const bits = {jump: 1, brace: 2, reel: 8, pause: 32, call: 64, swap: 128};
 const names = {move: "Moverse", jump: "Saltar", brace: "Plantarse", reel: "Recoger cuerda", pause: "Pausa", call: "Llamar", swap: "Cambiar de cartero"};
 
+// Invert the quarter turn applied when the browser stays in portrait.
+export function localPoint(rect, x, y, turned) {
+    return turned ? [y - rect.top, rect.right - x] : [x - rect.left, y - rect.top];
+}
+
 export class Fingers {
     id = 4n << 56n;
     contacts = new Map();
@@ -108,7 +113,8 @@ export function controls(sound, signal) {
         const action = fingers.contacts.get(id)?.action;
         if (!action) return;
         if (action === "move") {
-            fingers.move(id, (event.clientX - stick.x) / stick.r, (stick.y - event.clientY) / stick.r);
+            const [x, y] = localPoint(stick.rect, event.clientX, event.clientY, stick.turned);
+            fingers.move(id, (x - stick.mid) / stick.r, (stick.mid - y) / stick.r);
         } else if (action === "brace") {
             const over = document.elementFromPoint(event.clientX, event.clientY)?.dataset.action;
             fingers.move(id, 0, 0, over);
@@ -130,7 +136,8 @@ export function controls(sound, signal) {
         button.setPointerCapture(event.pointerId);
         if (action === "move") {
             const rect = button.getBoundingClientRect();
-            stick = {x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, r: Math.round(rect.width * 0.32)};
+            stick = {rect, turned: matchMedia("(orientation: portrait)").matches,
+                mid: rect.width / 2, r: Math.round(rect.width * 0.32)};
         }
         move(event);
     }, {signal});

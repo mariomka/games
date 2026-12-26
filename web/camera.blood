@@ -1,0 +1,72 @@
+/// A presentation-only lens. The shared film still follows the route and owns its springs.
+namespace web
+
+struct Lens {
+    width: u32 = 0
+    height: u32 = 0
+    last: f32 = 0.0
+    distance: f32 = 0.0
+}
+
+/// Fit projected offsets against the clear rectangle between the thumbs and the two lines of type.
+/// There is extra room above for a hat, ahead for a landing, and in the direction of a launch.
+priv fn closer(mut lens: Lens, session: sky_post.session.Session, screen: engine.input.Snapshot) -> engine.camera.Shot {
+    let source = session.shot
+    if session.stage != .Playing || session.menu.is_open() {
+        lens.distance = 0.0
+        return source
+    }
+    let width = screen.width.to_f32().max(1.0)
+    let height = screen.height.to_f32().max(1.0)
+    let rig = session.rig
+    let centers = session.shown_centers()
+    let middle = centers[0].lerp(centers[1], 0.5)
+    let reading = sky_post.words.open_letter(session.world).is_some() || session.world.delivered
+    let edge = (width * 0.17).min(height * 0.37).clamp(120.0, 152.0)
+    let top = if reading { 132.0 } else { 64.0 }
+    let bottom = if session.world.delivered { 70.0 } else { 60.0 }
+    let tan = (rig.fov_y * 0.5).tan()
+    let back = rig.eye(source).sub(source.target).normalize_or_zero()
+    let right = math.Vec3.Y.cross(back).normalize_or_zero()
+    let up = back.cross(right)
+    let across = tan * (width - 2.0 * edge).max(width * 0.44) / height
+    let above = tan * (1.0 - 2.0 * top / height).max(0.14)
+    let below = tan * (1.0 - 2.0 * bottom / height).max(0.31)
+    let preferred = (source.distance * 0.67).clamp(8.7, 14.0)
+    let aim = source.target.sub(middle)
+    let lead = (aim.dot(right) * 0.49).clamp(-1.3, 2.2)
+    let lift = (aim.dot(up) * 0.33).clamp(-0.4, 0.53) + (top - bottom) / height * preferred * tan
+    let target = middle.add(right.scale(lead)).add(up.scale(lift))
+    let shake = sky_post.storm.kick(session.world)
+    let needed: f32 = 0.0
+    for i in 0..2u64 {
+        let at = centers[i].sub(target).sub(shake)
+        let x = at.dot(right)
+        let y = at.dot(up)
+        let z = at.dot(back)
+        let vertical = ((y + 1.40) / above).max((1.12 - y) / below)
+        let horizontal = (x.abs() + 0.90) / across
+        needed = needed.max(z + vertical.max(horizontal))
+        let soon = at.add(session.world.crew.bodies[i].velocity.scale(0.24))
+        let land = (soon.dot(right).abs() + 1.35) / across
+        let lift = (soon.dot(up).abs() + 1.24) / tan
+        needed = needed.max(soon.dot(back) + land.max(lift))
+    }
+    // A long loose strand can hang below both carriers, especially between the forest shelves.
+    let rope = session.world.crew.rope
+    if rope.length > sky_post.tuning.FULL_LENGTH || rope.bends.len() > 0 {
+        let low = tan * (1.0 - 36.0 / height).max(0.31)
+        for point in sky_post.picture.led(session, centers) {
+            let at = point.sub(target).sub(shake)
+            let vertical = ((at.dot(up) + 0.16) / above).max((0.16 - at.dot(up)) / low)
+            needed = needed.max(at.dot(back) + vertical.max((at.dot(right).abs() + 0.16) / across))
+        }
+    }
+    // Ease back in after a stretch. Back off immediately if the rope outruns the lens.
+    let dt = (session.clock_seconds - lens.last).clamp(0.0, 0.1)
+    let goal = preferred.max(needed)
+    let previous = if lens.distance > 0.0 { lens.distance } else { source.distance }
+    lens.distance = previous.lerp(goal, 1.0 - (-6.5 * dt).exp()).max(needed)
+    lens.last = session.clock_seconds
+    engine.camera.Shot { target, distance: lens.distance }
+}

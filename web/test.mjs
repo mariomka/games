@@ -38,7 +38,22 @@ save(shelves, tale);
 assert.deepEqual(load(), [shelves, tale]);
 assert.ok(memory.has("correo-del-cielo.islas.v1"));
 
-const {Snapshot, Pad, Mouse, Label} = structs;
+const {Snapshot, Pad, Mouse, Label, Frame} = structs;
+
+function checkPhoneView(data) {
+    const matrix = data.subarray(Frame.view_projection / 4);
+    for (const index of [0, 1]) {
+        const [x, y, z] = data.subarray(Frame.players / 4 + 4 * index);
+        const clip = (i, h) => x * matrix[i] + (y + h) * matrix[i + 4] + z * matrix[i + 8] + matrix[i + 12];
+        const screenY = h => (1 - clip(1, h) / clip(3, h)) * 393 / 2;
+        const head = screenY(2.1), feet = screenY(0);
+        const middle = (1 + clip(0, 1) / clip(3, 1)) * 852 / 2;
+        assert.ok(head > 58 && feet < 393 - 48, "a carrier is under the title or hint");
+        assert.ok(middle > 150 && middle < 852 - 150, "a carrier is under a thumb");
+        assert.ok(feet - head > 120, "the opening view is too distant on a phone");
+    }
+}
+
 for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const mode = typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
@@ -46,7 +61,7 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const fingers = run === "touch" ? new Fingers() : null;
     const pads = controllers(Pad, Snapshot);
     const targets = new Map();
-    let tap;
+    let tap, drift = 0, picture;
     let art;
     const read = (at, length) => decoder.decode(new Uint8Array(game.memory.buffer, at, length));
     const env = {
@@ -66,6 +81,11 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
             view.setUint32(Snapshot.height, fingers ? 393 : 1080, true);
             if (!fingers) return;
             pads.poll(view, true, fingers);
+            if (drift) {
+                view.setUint32(Snapshot.pad_count, 2, true);
+                view.setBigUint64(Snapshot.pads + Pad.bytes + Pad.id, 12n, true);
+                view.setFloat32(Snapshot.pads + Pad.bytes + Pad.stick_x, drift, true);
+            }
             view.setUint32(Snapshot.mouse + Mouse.has_pressed, tap ? 1 : 0, true);
             if (tap) {
                 view.setFloat32(Snapshot.mouse + Mouse.pressed_x, tap[0], true);
@@ -75,6 +95,7 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
         },
         engine_host_draw(frame, instances, count, draws, length) {
             assert.ok(count && length);
+            if (fingers) picture = new Float32Array(game.memory.buffer, frame, Frame.bytes / 4).slice();
             frames++;
             return 1;
         },
@@ -110,6 +131,7 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const at = book ? game.blood_alloc(book.length, 16) : 0;
     if (book) new Uint8Array(game.memory.buffer, at, book.length).set(book);
     const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, 0, -1);
+    if (fingers) game.sky_pixels(handle, 1278, 590);
     if (book) game.blood_free(at, book.length);
     const step = () => game.sky_tick(handle, 1 / 60);
     assert.ok(handle);
@@ -125,15 +147,24 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
         assert.match(page, /Mapas/);
         assert.doesNotMatch(page, /Salir/);
         if (fingers) {
+            assert.ok(game.sky_paper(handle) < 0);
             for (const text of ["Mapas", "Con Pía", "Pía"]) {
                 tap = targets.get(text);
                 assert.ok(tap, "Missing touch target " + text);
                 step();
                 step();
+                if (text === "Mapas") assert.ok(game.sky_paper(handle) > 393);
             }
             assert.match(page, /Todo listo/);
             for (let n = 0; n < 180 && step() !== 1; n++) {}
             assert.equal(game.sky_touch(handle), 2);
+            assert.equal(game.sky_paper(handle), 0);
+            for (let n = 0; n < 90; n++) step();
+            checkPhoneView(picture);
+            drift = 0.3;
+            step();
+            assert.equal(game.sky_touch(handle), 2, "stick drift stole the seat");
+            drift = 0;
             fingers.start(1, "pause");
             fingers.end(1);
             step();

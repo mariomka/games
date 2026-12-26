@@ -28,6 +28,7 @@ struct Game {
     visiting: bool
     shot: u64 = 0
     fullscreen: bool = false
+    lens: Lens = Lens {}
 }
 
 /// Release the old map before building the next. A replacement GPU can ask for the same map again.
@@ -101,9 +102,25 @@ priv fn Game.keep(mut game: Game) needs { Browser } {
 
 priv fn Game.present(mut game: Game) needs { engine.Host } fails { engine.HostError } {
     if game.chapter is .Some(chapter) {
+        let original = game.session.shot
+        let pixels = game.snapshot
+        if game.lens.width > 0 {
+            pixels.width = game.lens.width
+            pixels.height = game.lens.height
+            game.session.shot = closer(mut game.lens, game.session, game.snapshot)
+        }
         sky_post.picture.draw(mut game.scene, game.session, chapter.kit)
         game.overlay.refresh(mut game.session, chapter.art, game.snapshot)
-        let _ = engine.Host.draw(sky_post.picture.frame(game.session, game.snapshot, game.meter), game.scene)?
+        let frame = sky_post.picture.frame(game.session, pixels, game.meter)
+        game.session.shot = original
+        if game.lens.width > 0 && game.session.menu.settings.meter {
+            // The stick occupies the desktop counter's corner. Put it below the stamps during play.
+            let scale = pixels.height.to_f32() / game.snapshot.height.to_f32().max(1.0)
+            let playing = game.session.stage == .Playing && !game.session.menu.is_open() && !game.session.world.delivered
+            let top = if playing { 121.0 } else { game.snapshot.height.to_f32() - 24.0 }
+            frame.meter_place = std.simd.f32x4.from_array([10.0 * scale, top * scale, (scale * 2.0).round().max(1.0), 1.0])
+        }
+        let _ = engine.Host.draw(frame, game.scene)?
     }
 }
 
@@ -114,8 +131,12 @@ priv fn Game.handoff(mut game: Game, mut snapshot: engine.input.Snapshot) {
     if game.session.stage != .Playing || game.session.menu.is_open() { return }
     for source in engine.input.sources(snapshot) {
         if source == .Pad(engine.input.SCREEN) { continue }
-        let used = engine.input.intent_from(snapshot, source) != engine.input.Intent {}
-        if !used { continue }
+        // A connected stick resting off-centre or a held button must not steal the seat.
+        let intent = engine.input.intent_from(snapshot, source)
+        let last = engine.input.intent_from(game.snapshot, source)
+        let pressed = intent.jump_held && !last.jump_held || intent.brace_held && !last.brace_held || intent.reel_held && !last.reel_held
+        let pushed = intent.run.length() > 0.5 && last.run.length() <= 0.5
+        if !pressed && !pushed { continue }
         game.session.choose_device(source)
         // A finger still on the glass must not become a second player.
         for n in 0..snapshot.pad_count.to_u64() {
@@ -158,6 +179,26 @@ priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Bro
     if game.session.world.delivered { return 2 }
     let playing = game.session.stage == .Playing && !game.session.menu.is_open()
     if playing { 1 } else { 0 }
+}
+
+/// Phone input and type use CSS pixels. The GPU still gets the real render dimensions.
+@export("sky_pixels")
+pub fn pixels(handle: u64, width: u32, height: u32) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.lens.width = width
+        game.lens.height = height
+        0
+    }
+}
+
+/// Minimum page height. At the title Back belongs to the browser.
+@export("sky_paper")
+pub fn paper(handle: u64) -> i32 {
+    std.hot.with_box_mut<Game, i32>(handle) { game =>
+        let place = game.session.menu.place
+        let height = sky_post.pages.phone_height(place)
+        if place == .Title { -height } else { height }
+    }
 }
 
 /// Menus, story cards and the end of a map take taps directly on the picture.

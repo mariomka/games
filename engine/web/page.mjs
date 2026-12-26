@@ -123,11 +123,11 @@ function keycap(ctx, part, x, middle, size) {
     ctx.restore();
 }
 
-function linesOf(ctx, words, size, face, width, button) {
+function linesOf(ctx, words, size, face, width, button, phone) {
     const lines = [];
     let line;
     function next() {
-        line = {width: 0, height: size * (face === 2 ? 1.60 : 1.2), parts: []};
+        line = {width: 0, height: size * (face === 2 ? (phone ? 1.28 : 1.60) : 1.2), parts: []};
         lines.push(line);
     }
     next();
@@ -163,7 +163,7 @@ function linesOf(ctx, words, size, face, width, button) {
     return lines;
 }
 
-function label(ctx, data, words, pictures, button) {
+function label(ctx, data, words, pictures, button, phone) {
     const f = at => data.getFloat32(at, true);
     const u = at => data.getUint32(at, true);
     const color = at => "rgba(" + [f(at) * 255, f(at + 4) * 255, f(at + 8) * 255, f(at + 12)].join(",") + ")";
@@ -178,11 +178,16 @@ function label(ctx, data, words, pictures, button) {
         ctx.drawImage(image, -w / 2, -h / 2, w, h);
         return;
     }
-    const size = f(Label.size), face = u(Label.face), align = u(Label.align);
+    const size = phone ? Math.max(16, f(Label.size)) : f(Label.size), face = u(Label.face), align = u(Label.align);
     const start = u(Label.start), text = decoder.decode(words.subarray(start, start + u(Label.length)));
     // The local fonts have different advances and baselines from the two native faces.
     const advance = face === 2 ? 0.96 : 0.95;
-    const lines = linesOf(ctx, text, size, face, w / advance, button);
+    const lines = linesOf(ctx, text, size, face, w / advance, button, phone);
+    if (phone && face === 2) {
+        // A fifth line can fit in a narrow letter with tighter leading at the same type size.
+        const leading = Math.max(size * 1.08, h / lines.length);
+        for (const line of lines) line.height = Math.min(line.height, leading);
+    }
     const height = lines.reduce((sum, line) => sum + line.height, 0);
     const width = Math.max(...lines.map(line => line.width)) * advance;
     const panel = f(Label.panel + 12) > 0;
@@ -195,7 +200,7 @@ function label(ctx, data, words, pictures, button) {
         box(ctx, color(Label.panel), -wide / 2, -h / 2, wide, h, radius);
     }
     if (!text) return;
-    const fit = Math.min(1, w / width, h / height);
+    const fit = phone ? 1 : Math.min(1, w / width, h / height);
     ctx.scale(fit * advance, fit);
     ctx.textBaseline = "middle";
     ctx.lineJoin = "round";
@@ -233,7 +238,7 @@ function label(ctx, data, words, pictures, button) {
     }
 }
 
-export function page(canvas, memory, pictures, upload, button) {
+export function page(canvas, memory, pictures, upload, button, phone = false) {
     const sheet = new OffscreenCanvas(1, 1);
     const ctx = sheet.getContext("2d");
     return (at, count, text, length) => {
@@ -249,11 +254,13 @@ export function page(canvas, memory, pictures, upload, button) {
             if (id) visible.add(id);
         }
         if (!pictures.prepare(visible)) return;
+        ctx.resetTransform();
         ctx.clearRect(0, 0, sheet.width, sheet.height);
+        if (phone) ctx.scale(sheet.width / canvas.clientWidth, sheet.height / canvas.clientHeight);
         const words = new Uint8Array(bytes, text, length);
         for (let n = 0; n < count; n++) {
             ctx.save();
-            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures, button);
+            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures, button, phone);
             ctx.restore();
         }
         upload(sheet);

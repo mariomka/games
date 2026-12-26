@@ -1,3 +1,6 @@
+import { isPhone } from "./display.mjs";
+
+document.body.classList.toggle("phone", isPhone(navigator.maxTouchPoints, screen.width, screen.height));
 const canvas = document.querySelector("canvas");
 const cover = document.querySelector("main");
 const status = document.querySelector("p");
@@ -10,7 +13,7 @@ function failed(error) {
     if (!running) return;
     console.error(error);
     running = false;
-    document.body.classList.remove("portrait", "playing-touch");
+    document.body.classList.remove("playing-touch");
     cover.hidden = false;
     status.textContent = "No se pudo abrir el correo. " + error.message;
     bar.hidden = true;

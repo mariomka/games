@@ -33,18 +33,21 @@ Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) to 
 
 ## Phones
 
-Open the game over HTTPS in landscape. Tap **Jugar solo**, then **Con Pía** or **Con Olmo**. At **¿Quién juega?**, tap the carrier or **Pantalla** to join. For two players, choose **Partida nueva** and claim the other seat with a controller. You can also use two controllers. Only one seat can own the screen.
+Open the game over HTTPS and hold the phone sideways. Tap **Jugar solo**, then **Con Pía** or **Con Olmo**. At **¿Quién juega?**, tap the carrier or **Pantalla** to join. For two players, choose **Partida nueva** and claim the other seat with a controller. You can also use two controllers. Only one seat can own the screen.
 
 - Drag the left stick to move. The arrow jumps, the anchor braces and the coil reels. Keep one thumb on the stick. With the other, slide from the anchor to jump or reel without letting go. Separate fingers work too.
 - The loudspeaker calls the companion and the two arrows swap carriers. Tap pause to open the menu. Tap menu items and page arrows directly, including **Saltar la escena**. The first tap unlocks audio.
 - Moving or using an action on a physical controller or keyboard during solo play takes over the seat. A partner’s controller leaves the touch controls in place. To choose another device, use **¿Quién juega?** from the pause menu.
-- Turning upright or switching tabs suspends sound and pauses play. Return to landscape and tap **Seguir jugando**. If the browser evicts the tab, reload from the last saved checkpoint.
+- Touch targets are at least 48 CSS pixels. Body text starts at 16 CSS pixels. Swipe up or down on taller pages. The phone camera follows both carriers more closely and pulls back when the rope stretches or a launch sends one ahead.
+- Android Back opens pause during play and goes back one menu level. At the title it leaves the game. Switching tabs suspends sound and pauses play. Tap **Seguir jugando** on return. If the browser evicts the tab, reload from the last saved checkpoint.
 
 [Safari 26](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) added WebGPU. [Chrome 121](https://developer.chrome.com/blog/new-in-webgpu-121) enabled it on Android 12 and later with supported Qualcomm and Arm GPUs. The browser still has to return an adapter. Phones with a touch screen and a short side of at most 600 CSS pixels use up to 1.5× density and 900,000 pixels, one sample, a 1024² shadow map, 512² and 256² WebP layers and a 1536-pixel harbour. Geometry keeps all triangles. With `Float16Array`, each vertex takes 24 bytes. Indices use 16 bits when every mesh fits.
 
 The [WebGPU limits](https://www.w3.org/TR/webgpu/#limits) describe individual resources. They give no total memory allowance. Both [iOS](https://developer.apple.com/documentation/xcode/reducing-your-app-s-memory-use) and [Android](https://developer.android.com/topic/performance/issues/lmk) can end processes under memory pressure. Check long sessions on the target device.
 
-The [Gamepad API](https://www.w3.org/TR/gamepad/) depends on what [WebKit](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/platform/gamepad/cocoa/GameControllerGamepad.mm) and [Chrome on Android](https://chromium.googlesource.com/chromium/src/+/main/device/gamepad/android/java/src/org/chromium/device/gamepad/GamepadMappings.java) expose. A joined pair needs separate stick and rail reports to take two seats. [Full screen on iPhone](https://bugs.webkit.org/show_bug.cgi?id=328773) is limited to video. The game fits the visible browser area and safe insets. It does not depend on [orientation lock](https://www.w3.org/TR/screen-orientation/) or request a [wake lock](https://developer.chrome.com/docs/capabilities/web-apis/wake-lock). Keep the phone unlocked and allow rotation.
+The [Gamepad API](https://www.w3.org/TR/gamepad/) depends on what [WebKit](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/platform/gamepad/cocoa/GameControllerGamepad.mm) and [Chrome on Android](https://chromium.googlesource.com/chromium/src/+/main/device/gamepad/android/java/src/org/chromium/device/gamepad/GamepadMappings.java) expose. A joined pair needs separate stick and rail reports to take two seats.
+
+On Android, choose **Opciones → Pantalla completa** to request full screen and [landscape lock](https://www.w3.org/TR/screen-orientation/). [Full screen on iPhone](https://bugs.webkit.org/show_bug.cgi?id=328773) is limited to video. Whenever the browser stays in portrait the whole game turns sideways, including swipes and safe areas. Turn the phone with the top edge on your left. Browser bars resize the view without restarting play. The game leaves the system’s [screen timeout](https://developer.chrome.com/docs/capabilities/web-apis/wake-lock) alone. System gestures near the edges can still interrupt touches.
 
 ### Private test before release
 

@@ -1,6 +1,6 @@
 import { controllers } from "./controllers.mjs";
 import { Mouse, Pad, Snapshot } from "./layout.mjs";
-import { controls } from "./touch.mjs";
+import { controls, localPoint } from "./touch.mjs";
 
 const codes = {
     KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyQ: 12, KeyW: 13, KeyE: 14, KeyP: 35,
@@ -9,12 +9,30 @@ const codes = {
 };
 
 export function input(canvas, memory, sound, signal, touch) {
+    const portrait = matchMedia("(orientation: portrait)");
+    const view = canvas.parentElement;
     const pads = controllers(Pad, Snapshot);
     const panel = touch ? controls(sound, signal) : null;
     let keys = 0n, pressed = 0n, commanded = 0n;
     let x = 0, y = 0, downX = 0, downY = 0, wheel = 0;
     let inside = false, moved = false, clicked = false, down = false;
-    let pointerId, pendingFullscreen = false;
+    let pointerId, pendingFullscreen = false, drag;
+    let active = false;
+    function page(height, canGoBack) {
+        const value = height + "px";
+        const changed = canvas.style.minHeight !== value;
+        if (changed) {
+            canvas.style.minHeight = value;
+            view.scrollTop = 0;
+        }
+        // Keep one same-document entry while playing. Back at the title leaves the site.
+        if (active !== canGoBack) {
+            active = canGoBack;
+            if (active && !history.state?.playing) history.pushState({playing: true}, "");
+            if (!active && history.state?.playing) history.back();
+        }
+        return changed;
+    }
 
     window.addEventListener("keydown", event => {
         if (!event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) sound();
@@ -35,13 +53,27 @@ export function input(canvas, memory, sound, signal, touch) {
     function clear() {
         keys = pressed = commanded = 0n;
         down = clicked = inside = moved = false;
-        pointerId = undefined;
+        pointerId = drag = undefined;
         pendingFullscreen = false;
         wheel = 0;
         panel?.clear();
     }
     window.addEventListener("blur", clear, {signal});
     if (touch) {
+        window.addEventListener("popstate", () => {
+            if (!active) return;
+            pressed |= 1n << BigInt(codes.Escape);
+            active = false;
+        }, {signal});
+        document.addEventListener("fullscreenchange", () => {
+            const orientation = screen.orientation;
+            if (document.fullscreenElement) {
+                orientation?.lock?.("landscape").catch(() => {});
+            } else {
+                if (document.body.classList.contains("playing-touch")) pressed |= 1n << BigInt(codes.Escape);
+                orientation?.unlock?.();
+            }
+        }, {signal});
         for (const name of ["contextmenu", "gesturestart", "gesturechange", "touchmove"]) {
             document.addEventListener(name, event => event.preventDefault(), {signal, passive: false});
         }
@@ -49,12 +81,22 @@ export function input(canvas, memory, sound, signal, touch) {
 
     function point(event) {
         const rect = canvas.getBoundingClientRect();
-        x = (event.clientX - rect.left) * canvas.width / rect.width;
-        y = (event.clientY - rect.top) * canvas.height / rect.height;
+        if (touch) {
+            [x, y] = localPoint(rect, event.clientX, event.clientY, portrait.matches);
+        } else {
+            x = (event.clientX - rect.left) * canvas.width / rect.width;
+            y = (event.clientY - rect.top) * canvas.height / rect.height;
+        }
         inside = true;
     }
     canvas.addEventListener("pointermove", e => {
         if (!e.isPrimary) return;
+        if (drag && pointerId === e.pointerId) {
+            const dy = (portrait.matches ? -e.clientX : e.clientY) - drag.y;
+            drag.scrolling ||= Math.abs(dy) > 6;
+            if (drag.scrolling) view.scrollTop = drag.top - dy;
+            return;
+        }
         point(e);
         moved = moved || e.pointerType === "touch" || !!(e.movementX || e.movementY);
     }, {signal});
@@ -65,6 +107,10 @@ export function input(canvas, memory, sound, signal, touch) {
         if (e.pointerType !== "touch") sound();
         pointerId = e.pointerId;
         if (e.pointerType === "touch") canvas.setPointerCapture(pointerId);
+        if (touch && e.pointerType === "touch" && canvas.clientHeight > view.clientHeight) {
+            drag = {y: portrait.matches ? -e.clientX : e.clientY, top: view.scrollTop, scrolling: false};
+            return;
+        }
         downX = x;
         downY = y;
         down = clicked = true;
@@ -75,6 +121,13 @@ export function input(canvas, memory, sound, signal, touch) {
             if (pendingFullscreen) toggleFullscreen();
         }
         if (event.pointerId === pointerId) {
+            if (drag && !drag.scrolling && event.type === "pointerup") {
+                point(event);
+                downX = x;
+                downY = y;
+                clicked = true;
+            }
+            drag = undefined;
             if (event.type === "pointercancel") clicked = false;
             down = false;
             pointerId = undefined;
@@ -95,8 +148,8 @@ export function input(canvas, memory, sound, signal, touch) {
         data.setBigUint64(Snapshot.keys, BigInt.asUintN(64, held), true);
         data.setBigUint64(Snapshot.keys + 8, held >> 64n, true);
         data.setBigUint64(Snapshot.commanded, commanded, true);
-        data.setUint32(Snapshot.width, canvas.width, true);
-        data.setUint32(Snapshot.height, canvas.height, true);
+        data.setUint32(Snapshot.width, touch ? canvas.clientWidth : canvas.width, true);
+        data.setUint32(Snapshot.height, touch ? canvas.clientHeight : canvas.height, true);
         const mouse = Snapshot.mouse;
         data.setFloat32(mouse + Mouse.x, x, true);
         data.setFloat32(mouse + Mouse.y, y, true);
@@ -115,7 +168,8 @@ export function input(canvas, memory, sound, signal, touch) {
     function toggleFullscreen() {
         pendingFullscreen = false;
         const target = touch ? document.documentElement : canvas;
-        const action = document.fullscreenElement ? document.exitFullscreen() : target.requestFullscreen?.();
+        const action = document.fullscreenElement ? document.exitFullscreen()
+            : target.requestFullscreen?.(touch ? {navigationUI: "hide"} : undefined);
         if (!action || !touch) {
             action?.catch(error => console.warn(error.message));
             if (!action && touch) explainFullscreen();
@@ -138,5 +192,5 @@ export function input(canvas, memory, sound, signal, touch) {
         const cursor = visible ? "default" : "none";
         if (canvas.style.cursor !== cursor) canvas.style.cursor = cursor;
     }
-    return {poll, pointer, fullscreen, clear, panel, symbol: pads.symbol};
+    return {poll, pointer, fullscreen, clear, page, panel, symbol: pads.symbol};
 }

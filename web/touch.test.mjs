@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { controllers } from "../engine/web/controllers.mjs";
-import { Fingers } from "../engine/web/touch.mjs";
+import { Fingers, localPoint } from "../engine/web/touch.mjs";
 import { icons } from "../engine/web/touch-icons.mjs";
 import { structs } from "./layout.mjs";
 
@@ -9,6 +9,12 @@ const {Pad, Snapshot} = structs;
 const data = new DataView(new ArrayBuffer(Snapshot.bytes));
 const pads = controllers(Pad, Snapshot);
 const at = Snapshot.pads;
+
+const landscape = {left: 42, top: 16, right: 952};
+const portrait = {left: 16, top: 42, right: 427};
+assert.deepEqual(localPoint(landscape, 96, 95, false), [54, 79]);
+assert.deepEqual(localPoint(portrait, 348, 96, true), [54, 79]);
+assert.deepEqual(localPoint(portrait, 450, 8, true), [-34, -23]);
 
 assert.equal(fingers.start(7, "move"), true);
 assert.equal(fingers.start(8, "move"), false);

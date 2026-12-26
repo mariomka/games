@@ -25,9 +25,9 @@ export async function openGame(canvas, options) {
     if (!navigator.gpu) throw Error("Este navegador necesita WebGPU y aceleración por hardware.");
     const events = new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
-    const touch = mode === 0 && (phone || navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches);
+    const touch = mode === 0 && phone;
     const portrait = matchMedia("(orientation: portrait)");
-    let wasm, shot, device, gpu, lost = false, sizeChanged = false;
+    let game, wasm, shot, device, gpu, lost = false, sizeChanged = false;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
@@ -38,11 +38,12 @@ export async function openGame(canvas, options) {
 
     function resize(force = false) {
         sizeChanged = false;
-        const {width, height} = canvas.getBoundingClientRect();
+        const {width, height} = phone ? {width: canvas.clientWidth, height: canvas.clientHeight} : canvas.getBoundingClientRect();
         const [wide, high] = drawingSize(width, height, devicePixelRatio, device.limits.maxTextureDimension2D, phone);
         if (!force && canvas.width === wide && canvas.height === high) return;
         canvas.width = wide;
         canvas.height = high;
+        if (game && touch) wasm.sky_pixels(game, wide, high);
         gpu.resize();
     }
     async function connect() {
@@ -75,7 +76,7 @@ export async function openGame(canvas, options) {
         engine_host_keep: (...args) => gpu.keep(...args),
         engine_host_poll: keys.poll, engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
-        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol),
+        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, touch),
         engine_host_draw: (...args) => art.pending || (onlyShots && !shot) ? 1 : gpu.draw(...args),
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
@@ -84,7 +85,8 @@ export async function openGame(canvas, options) {
     };
     wasm = new WebAssembly.Instance(module, {env}).exports;
     wasm.__wasm_call_ctors?.();
-    const game = start(wasm, mode, chapter, visit);
+    game = start(wasm, mode, chapter, visit);
+    if (touch) wasm.sky_pixels(game, canvas.width, canvas.height);
     await art.load(gpu);
     const listen = {signal: events.signal};
     const changed = () => { sizeChanged = true; };
@@ -92,9 +94,7 @@ export async function openGame(canvas, options) {
     window.visualViewport?.addEventListener("resize", changed, listen);
     let blocked = false;
     function visibility() {
-        const turn = phone && portrait.matches;
-        blocked = document.hidden || turn;
-        document.body.classList.toggle("portrait", turn);
+        blocked = document.hidden;
         if (blocked) {
             keys.clear();
             if (touch) {
@@ -107,7 +107,7 @@ export async function openGame(canvas, options) {
     }
     document.addEventListener("visibilitychange", visibility, listen);
     window.addEventListener("pageshow", visibility, listen);
-    portrait.addEventListener("change", visibility, listen);
+    portrait.addEventListener("change", () => { keys.clear(); changed(); }, listen);
     visibility();
 
     async function present(state) {
@@ -126,7 +126,11 @@ export async function openGame(canvas, options) {
         if (sizeChanged) resize();
         shot = undefined;
         const state = wasm.sky_tick(game, seconds);
-        if (keys.panel?.show(wasm.sky_touch(game))) changed();
+        if (touch) {
+            keys.panel.show(wasm.sky_touch(game));
+            const paper = wasm.sky_paper(game);
+            if (keys.page(Math.abs(paper), paper >= 0)) changed();
+        }
         return art.pending ? present(state) : state;
     }
     function close() {
