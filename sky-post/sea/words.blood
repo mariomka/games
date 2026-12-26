@@ -139,9 +139,11 @@ pub fn ending(has_all_stamps: bool) -> str {
 pub enum Hint {
     Trade
     Tram
+    Aboard
     Columns
     /// The delivery stream takes both of them.
     Stream
+    Enter
     /// The water blows whoever has the bubble back.
     Tide
     Hatch
@@ -167,8 +169,10 @@ pub fn Hint.text(hint: Hint, jump: str, reel: str, brace: str) -> str {
     match hint {
         .Trade => "Para cambiar, mantened pulsados  $brace"
         .Tram => "Burbuja al techo del tranvía y ¡cambio!  $brace"
+        .Aboard => "Burbuja sobre el andén y ¡cambio!  $brace"
         .Columns => "Burbuja sobre la columna y ¡cambio!  $brace"
-        .Stream => "Corriente de reparto. Cuando pasen las cartas, ¡saltad los dos!"
+        .Stream => "Esperad al próximo envío de cartas"
+        .Enter => "¡Ahora! Seguid las cartas juntos"
         .Tide => "¿Corriente en contra? Recoged cuerda  $reel"
         .Hatch => "Botas en la placa. Al otro lado, ¡cambio!  $brace"
         .Reel => "¡Pinchos! Recoged cuerda  $reel"
@@ -189,7 +193,8 @@ pub fn Hint.text(hint: Hint, jump: str, reel: str, brace: str) -> str {
 pub fn Hint.solo_text(hint: Hint, jump: str, reel: str, brace: str, other: str, hero: u64) -> str {
     match hint {
         .Trade => "Para cambiar con $other, mantén  $brace"
-        .Stream => "Corriente de reparto. Cuando pasen las cartas, ¡salta, que $other va detrás!"
+        .Stream => "Espera al próximo envío de cartas"
+        .Enter => "¡Ahora! Sigue las cartas con $other"
         .Tide => "¿Corriente en contra? Recoge cuerda  $reel"
         .Reel => "¡Pinchos! Recoge cuerda  $reel"
         .Drop(i) if i != hero => "Esquiva los erizos. $other va arriba"
@@ -219,6 +224,8 @@ pub fn beside(people: [sky_post.title.Box; 2], aspect: f32, top: f32, previous: 
 /// How long they may puzzle before there is a word about it, and how little air is little.
 const PUZZLED: f32 = 9.0
 const LITTLE_AIR: f32 = 0.28
+/// Read the signal and take a step before the last safe departure.
+const STEP_OFF: f32 = 0.7
 
 pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     if world.sea.gear.air < LITTLE_AIR { return .Sea(.Air) }
@@ -228,9 +235,16 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
         let sign = sky_post.sea.reef.SIGNS[n]
         if boots.grounded && (boots.center.x - sign.x).abs() < 1.2 && (boots.center.y - sign.y).abs() < 1.5 { return .Sea(.Sign(n)) }
     }
-    if world.seconds < 4.0 { return .Move }
+    if world.checkpoint == 0 && world.seconds < 4.0 { return .Move }
     if lesson(world) is .Some(own) { return .Sea(own) }
     .None
+}
+
+/// Never keep asking them to change once they have changed or to jump into a fading current.
+pub fn is_urgent(previous: sky_post.words.Hint, wanted: sky_post.words.Hint) -> bool {
+    if wanted is .Sea(.Air | .Enter | .Stream | .Drop(_)) { return true }
+    let .Sea(tip) = previous else { return false }
+    !(tip is .Bench(_) | .Sign(_))
 }
 
 /// What helps where the boots are. Most of it waits until they have tried for a while.
@@ -245,6 +259,19 @@ priv fn lesson(world: sky_post.world.World) -> Option<Hint> {
         if sea.squid.guards(on + 1) { return .Some(.Arm) }
         return if on < sky_post.sea.reef.DEN + 3 { .Some(.Squid) } else { .None }
     }
+    let bubble = world.crew.bodies[sea.gear.floater()].center
+    if on >= sky_post.sea.reef.SHELF && on < sky_post.sea.reef.DEN {
+        if sky_post.sea.reef.passage(on, bubble) is .Some(exit) {
+            return if sea.on.is_some() && exit.needs_rope() { .Some(.Exit) } else { .None }
+        }
+        return if on + 1 < sky_post.sea.reef.DEN { .Some(.Drop(sea.gear.floater())) } else { .None }
+    }
+    if sea.on.is_none() { return .None }
+    if on == sky_post.sea.reef.SQUARE && sea.gear.swaps == 0 {
+        let wall = sky_post.sea.reef.PERCHES[on + 1]
+        let is_over = bubble.x > wall.from && bubble.y > wall.top + sky_post.sea.reef.HALF
+        if world.seconds > 5.0 && is_over { return .Some(.Trade) }
+    }
     if sky_post.sea.reef.PERCHES[on].make == .Basket {
         let (leg, _) = sky_post.sea.seat_of(on)
         let ride = sea.rides[leg]
@@ -252,22 +279,21 @@ priv fn lesson(world: sky_post.world.World) -> Option<Hint> {
         return if is_puzzled && !ride.is_going { .Some(.Lift) } else { .None }
     }
     let own: Hint = match on {
-        n if n <= 3 => .Trade
-        n if n <= 5 => .Tram
+        0 | 2 => .Trade
+        3 | 4 => .Tram
+        5 => .Aboard
         // Nobody guesses that this one is to be ridden. In it there is no time to read.
-        8 => return if sea.on.is_some() { .Some(.Stream) } else { .None }
+        8 => return if sky_post.sea.tide.can_board(world.seconds, STEP_OFF) { .Some(.Enter) } else { .Some(.Stream) }
         10 => .Tide
-        n if n <= 12 => .Columns
+        7 | 9 | 11 | 12 => .Columns
         13 | 15 => .Hatch
         // The ceiling cannot wait for anybody to be puzzled.
         14 => return if x > 171.0 { .Some(.Reel) } else { .None }
         16 => .Press
         17 | 20 => .Lift
         n if n >= 23 && n <= 25 => return .Some(.Loose)
-        26 => .Drop(sea.gear.floater())
-        n if n >= 27 && n <= 29 => .Exit
         _ => return .None
     }
-    let is_time = is_puzzled || own is .Drop(_) || has_fallen && own == .Columns
+    let is_time = is_puzzled || own == .Aboard && sea.puzzled > 2.5 || has_fallen && own == .Columns
     if is_time { .Some(own) } else { .None }
 }
