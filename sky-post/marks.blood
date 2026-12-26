@@ -10,8 +10,9 @@ priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 pub enum Feet {
     /// A pair at each end, one behind the other.
     Two
-    /// One pair, that looks along x or towards the camera or away from it.
+    /// One pair, that looks along x or back, or towards the camera or away from it.
     Ahead
+    Back
     Near
     Away
 }
@@ -25,6 +26,8 @@ pub struct Mark {
     pub z: f32 = 0.0
     pub wide: f32 = 1.6
     pub feet: Feet = .Two
+    /// Snow is as pale as the paper, so there it lies on snow trodden dark.
+    pub on_snow: bool = false
 }
 
 /// Standing this far outside still counts.
@@ -39,14 +42,70 @@ pub fn Mark.holds(mark: Mark, feet: math.Vec3) -> bool {
 /// Whether something that grows at a place would come up through it.
 pub fn Mark.covers(mark: Mark, x: f32, z: f32) -> bool { x > mark.from - 0.5 && x < mark.to + 0.5 && (z - mark.z).abs() < mark.wide + 0.5 }
 
-/// How awake a mark is. It goes from one to the next without a jump.
+/// What a map says of a mark.
+@derive(Copy, Eq)
+pub enum Stage {
+    /// There is nothing to do here, now or any more.
+    Gone
+    Asleep
+    /// Somebody is on it.
+    Awake
+    /// Both are here and too near to each other, or both on the other one of a pair: the feet show where
+    /// to go.
+    Apart
+    Ready
+}
+
+/// How bright each stage is. It goes from one to the next without a jump.
 pub const GONE: f32 = -1.0
 pub const ASLEEP: f32 = 0.0
 pub const AWAKE: f32 = 1.0
 pub const READY: f32 = 2.0
 const WAKES: f32 = 6.0
+/// A hop, or a deck that rocks, does not put a mark to sleep, nor does a slip of the rope take the gold away.
+const DOZES: f32 = 0.7
+const DIMS: f32 = 0.25
+/// Whoever only walks through is not told to move apart, and after this long words help.
+const CROWDS: f32 = 0.35
+pub const TELLS: f32 = 3.0
+/// The most that a map has.
+pub const MOST: u64 = 30
 
-pub fn waken(lit: f32, goal: f32, dt: f32) -> f32 { lit + (goal - lit).clamp(-WAKES * dt, WAKES * dt) }
+/// One mark as it is now.
+@derive(Copy)
+pub struct Glow {
+    pub lit: f32 = ASLEEP
+    /// Seconds that they have been too near.
+    pub crowded: f32 = 0.0
+    /// How often it has woken up and got ready, for the sounds.
+    pub wakes: u64 = 0
+    pub readies: u64 = 0
+    /// Seconds since somebody was on it, and since it was ready.
+    left: f32 = 100.0
+    unready: f32 = 100.0
+}
+
+pub fn Glow.step(mut glow: Glow, stage: Stage, dt: f32) {
+    let is_awake = stage == .Awake || stage == .Apart || stage == .Ready
+    if stage == .Ready && glow.unready > DOZES { glow.readies += 1 } else if is_awake && glow.left > DOZES { glow.wakes += 1 }
+    glow.left = if is_awake { 0.0 } else { glow.left + dt }
+    glow.unready = if stage == .Ready { 0.0 } else { glow.unready + dt }
+    glow.crowded = if stage == .Apart { glow.crowded + dt } else { 0.0 }
+    let goal = if stage == .Gone { GONE } else if glow.unready < DIMS { READY } else if glow.left < DOZES { AWAKE } else { ASLEEP }
+    glow.lit += (goal - glow.lit).clamp(-WAKES * dt, WAKES * dt)
+}
+
+/// The stages of two marks that take one each. `on` says who is on which.
+pub fn pair(on: [Option<u64>; 2]) -> [Stage; 2] {
+    let .Some(a) = on[0] else { return alone(on[1]) }
+    let .Some(b) = on[1] else { return alone(on[0]) }
+    if a != b { return [.Ready, .Ready] }
+    if a == 0 { [.Awake, .Apart] } else { [.Apart, .Awake] }
+}
+
+priv fn alone(on: Option<u64>) -> [Stage; 2] {
+    match on { .Some(0) => [.Awake, .Asleep], .Some(_) => [.Asleep, .Awake], .None => [.Asleep, .Asleep] }
+}
 
 // How it looks.
 
@@ -59,33 +118,65 @@ const LINE: f32 = 0.09
 const PAPER: math.Vec3 = math.Vec3 { x: 0.98, y: 0.92, z: 0.78 }
 const GOLD: math.Vec3 = math.Vec3 { x: 1.0, y: 0.80, z: 0.22 }
 
-/// The meshes of one mark, around its middle: the border, and what turns gold.
+/// The meshes of one mark, around its middle: the border, the line inside it, and one pair of feet.
 @derive(Copy)
 pub struct Print {
     border: u32
-    light: u32
+    line: u32
+    soles: u32
 }
 
 pub fn load(mark: Mark) -> Print needs { engine.Host } fails { engine.HostError } {
-    let half = math.Vec2.new((mark.to - mark.from) * 0.5, mark.wide)
-    Print { border: engine.Host.upload(border(half))?, light: engine.Host.upload(light(half, mark.feet))? }
+    let half = mark.half()
+    Print { border: engine.Host.upload(border(half, mark.on_snow))?, line: engine.Host.upload(line(half))?, soles: engine.Host.upload(feet(mark.feet))? }
 }
 
-/// Paint has no outline and no shadow. `lit` runs from `GONE` to `READY`, and `turn` follows ground that
-/// tilts about the middle of the mark. `centers` are the carriers, who show through it from below.
-pub fn Print.draw(print: Print, mut scene: engine.render.Scene, mark: Mark, lit: f32, turn: math.Quat, centers: [math.Vec3; 2]) {
+priv fn Mark.half(mark: Mark) -> math.Vec2 { math.Vec2.new((mark.to - mark.from) * 0.5, mark.wide) }
+
+/// One beat of the feet that show where to go: they set out from the middle, arrive and wait there.
+const BEAT: f32 = 0.95
+const ON_THEIR_WAY: f32 = 0.55
+
+/// How far the feet are on their way out, from 0 to 1. They stand still unless somebody is too near.
+pub fn Glow.stride(glow: Glow) -> f32 {
+    if glow.crowded < CROWDS { return 1.0 }
+    let t = (((glow.crowded - CROWDS) / BEAT).fract() / ON_THEIR_WAY).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Paint has no outline and no shadow. `turn` follows ground that tilts about the middle of the mark.
+/// `centers` are the carriers, who show through it from below.
+pub fn Print.draw(print: Print, mut scene: engine.render.Scene, mark: Mark, glow: Glow, turn: math.Quat, centers: [math.Vec3; 2]) {
+    let lit = glow.lit
     if lit <= GONE + 0.02 { return }
     let size = (lit + 1.0).clamp(0.0, 1.0)
     let awake = lit.clamp(0.0, 1.0)
     let ready = (lit - 1.0).clamp(0.0, 1.0)
-    let at = engine.render.Instance.at(v((mark.from + mark.to) * 0.5, mark.top, mark.z), turn, v(size, 1.0, size), math.Vec3.splat(0.88 + 0.12 * awake), engine.render.NO_OUTLINE)
+    let middle = v((mark.from + mark.to) * 0.5, mark.top, mark.z)
+    let at = engine.render.Instance.at(middle, turn, v(size, 1.0, size), math.Vec3.splat(0.88 + 0.12 * awake), engine.render.NO_OUTLINE)
     let half_height = sky_post.tuning.CARRIER.half_height()
     let clears = centers.any(|p| p.y - half_height < mark.top - 0.05)
     let shown = if clears { at.clearing_players(half_height) } else { at }
-    let tint = PAPER.scale(0.92 + 0.08 * awake).lerp(GOLD, ready)
-    let color = std.simd.f32x4.from_array([tint.x, tint.y, tint.z, 0.0])
     scene.add_unshaded(print.border, shown.glowing(0.10 * awake + 0.12 * ready))
-    scene.add_unshaded(print.light, engine.render.Instance { color, ..shown }.glowing(0.10 * awake + 0.45 * ready))
+    scene.add_unshaded(print.line, engine.render.Instance { color: tinted(awake, ready), ..shown }.glowing(0.10 * awake + 0.45 * ready))
+    let is_calling = glow.crowded >= CROWDS
+    let bright = if is_calling { 1.0 } else { ready }
+    let out = glow.stride()
+    // A pair at each end walks there. A single one grows where it is.
+    let grown = if mark.feet == .Two || !is_calling { size } else { size * (0.55 + 0.6 * out) }
+    let half = mark.half()
+    let ends: [f32; 2] = if mark.feet == .Two { [-half.x + 1.15, half.x - 1.05] } else { [0.0, 0.0] }
+    for n in 0..(if mark.feet == .Two { 2u64 } else { 1u64 }) {
+        let place = middle.add(turn.mul_vec3(v(ends[n] * size * (0.25 + 0.75 * out), 0.0, 0.0)))
+        let one = engine.render.Instance.at(place, turn, v(grown, 1.0, grown), math.Vec3.ONE, engine.render.NO_OUTLINE)
+        let seen = if clears { one.clearing_players(half_height) } else { one }
+        scene.add_unshaded(print.soles, engine.render.Instance { color: tinted(awake, bright), ..seen }.glowing(0.10 * awake + 0.45 * bright))
+    }
+}
+
+priv fn tinted(awake: f32, gold: f32) -> simd<f32, 4> {
+    let tint = PAPER.scale(0.92 + 0.08 * awake).lerp(GOLD, gold)
+    std.simd.f32x4.from_array([tint.x, tint.y, tint.z, 0.0])
 }
 
 /// A point so far round a rectangle with round corners, this far inside it and just above the ground.
@@ -129,10 +220,22 @@ priv fn strip(mut pen: engine.shape.Pen, half: math.Vec2, from: f32, to: f32, ou
     }
 }
 
+const TRODDEN: math.Vec3 = math.Vec3 { x: 0.33, y: 0.31, z: 0.62 }
+const BED_SIDES: u64 = 64
+
 /// Red, paper, teal, paper, all the way round, as on the letters.
-fn border(half: math.Vec2) -> engine.mesh.Mesh {
+fn border(half: math.Vec2, on_snow: bool) -> engine.mesh.Mesh {
     let pen = engine.shape.Pen.new()
     let whole = length_of(half)
+    if on_snow {
+        pen.paint(TRODDEN)
+        let below = v(0.0, -LIFT * 0.5, 0.0)
+        for n in 0..BED_SIDES {
+            let a = round(half, n.to_f32() / BED_SIDES.to_f32() * whole, -0.09)
+            let b = round(half, ((n + 1) % BED_SIDES).to_f32() / BED_SIDES.to_f32() * whole, -0.09)
+            pen.flat(v(0.0, LIFT * 0.5, 0.0), a.add(below), b.add(below), math.Vec3.Y)
+        }
+    }
     let count = (whole / STRIPE / 4.0).round().max(1.0).to_u64() * 4
     let long = whole / count.to_f32()
     for n in 0..count {
@@ -142,17 +245,16 @@ fn border(half: math.Vec2) -> engine.mesh.Mesh {
     pen.mesh
 }
 
-/// A line inside the border, and the feet.
-fn light(half: math.Vec2, feet: Feet) -> engine.mesh.Mesh {
+fn line(half: math.Vec2) -> engine.mesh.Mesh {
     let pen = engine.shape.Pen.new()
     strip(mut pen, half, 0.0, length_of(half), BAND + 0.07, BAND + 0.07 + LINE, 0.0)
+    pen.mesh
+}
+
+fn feet(way: Feet) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
     let quarter = std.f32.PI * 0.5
-    match feet {
-        .Two => for x in [-half.x + 1.15, half.x - 1.05] { soles(mut pen, v(x, 0.0, 0.0), 0.0) }
-        .Ahead => soles(mut pen, math.Vec3.ZERO, 0.0)
-        .Near => soles(mut pen, math.Vec3.ZERO, -quarter)
-        .Away => soles(mut pen, math.Vec3.ZERO, quarter)
-    }
+    soles(mut pen, math.Vec3.ZERO, match way { .Two | .Ahead => 0.0, .Back => quarter * 2.0, .Near => -quarter, .Away => quarter })
     pen.mesh
 }
 
@@ -174,3 +276,6 @@ priv fn on_rim(at: math.Vec3, turn: math.Quat, half: math.Vec2, n: u64, sides: u
     let angle = n.to_f32() / sides.to_f32() * std.f32.PI * 2.0
     at.add(turn.mul_vec3(v(angle.cos() * half.x, LIFT, angle.sin() * half.y)))
 }
+
+/// Whether they have stood too near on one of these for so long that words help.
+pub fn is_crowded(glows: [Glow; 30]) -> bool { glows.any(|glow| glow.crowded > TELLS) }

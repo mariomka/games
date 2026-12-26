@@ -1,0 +1,114 @@
+/// The marks of the maps outside the forest: they show where, and change nothing of what may be done.
+namespace sky_post.map_marks_tests
+
+const STILL: engine.input.Intent = engine.input.Intent {}
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+const PULL: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Two people whose feet are at these places, with the last checkpoint before them.
+priv fn at(map: sky_post.maps.Map, first: math.Vec3, second: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(map)
+    for n in 0..world.route.checkpoints.len() { if world.route.checkpoints[n].from < first.x.min(second.x) { world.checkpoint = n } }
+    world.crew.place(0, first.add(v(0.0, 0.89, 0.0)))
+    world.crew.place(1, second.add(v(0.0, 0.89, 0.0)))
+    world
+}
+
+priv fn go(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) { for _ in 0..(seconds * 120.0).to_u64() { world.step(intents) } }
+
+priv fn lit(world: sky_post.world.World, n: u64) -> f32 { world.glows[n].lit }
+
+priv fn beside_lane(n: u64) -> math.Vec3 { v(sky_post.peaks.CATCHERS[n].x, sky_post.winter.FAR, sky_post.peaks.CATCHERS[n].y) }
+
+test "the marks at the snowball lane turn gold under two and go once a ball lies there" {
+    let world = at(.Winter, beside_lane(0), beside_lane(1))
+    go(mut world, [STILL, STILL], 0.8)
+    assert lit(world, 0) == sky_post.marks.READY && lit(world, 1) == sky_post.marks.READY
+    go(mut world, [PLANT, PLANT], 10.0)
+    assert world.winter.peaks.caught[sky_post.peaks.STEP_LANE].is_some()
+    assert lit(world, 0) == sky_post.marks.GONE && lit(world, 1) == sky_post.marks.GONE
+}
+
+test "both on the same side of the lane: the empty mark calls, and words come later" {
+    let world = at(.Winter, beside_lane(0).add(v(-0.6, 0.0, 0.0)), beside_lane(0).add(v(0.3, 0.0, 0.3)))
+    go(mut world, [STILL, STILL], 1.0)
+    assert lit(world, 0) == sky_post.marks.AWAKE && lit(world, 1) == sky_post.marks.AWAKE
+    assert world.glows[1].crowded > 0.5 && world.glows[0].crowded == 0.0
+    assert sky_post.maps.hint(world) != .Apart
+    go(mut world, [STILL, STILL], 2.5)
+    assert sky_post.maps.hint(world) == .Apart
+}
+
+test "the marks at the cleats are within reach, turn gold under two and go once the ship is moored" {
+    let cleats = sky_post.storm.ship.CLEATS
+    let places: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    for side in 0..2u64 {
+        let mark = sky_post.storm.mark_at(side, 0.0)
+        for x in [mark.from, mark.to] {
+            for z in [mark.z - mark.wide, mark.z + mark.wide] {
+                assert math.Vec2.new(x - cleats[side].x, z - cleats[side].y).length() < sky_post.storm.machines.CLEAT_REACH
+            }
+        }
+        places[side] = v(cleats[side].x, mark.top, cleats[side].y)
+    }
+    let world = at(.Storm, places[0], places[1])
+    go(mut world, [STILL, STILL], 0.8)
+    assert lit(world, 0) == sky_post.marks.READY && lit(world, 1) == sky_post.marks.READY
+    go(mut world, [PULL, PULL], 20.0)
+    assert world.storm.ship.moored >= 1.0
+    assert lit(world, 0) == sky_post.marks.GONE && lit(world, 1) == sky_post.marks.GONE
+}
+
+test "the mark on the second awning wakes under one and is gold while the other one is planted" {
+    let awning = sky_post.roofs.AWNINGS[sky_post.roofs.DOUBLE]
+    let world = at(.Roofs, v(205.4, awning.top, 1.1), v(awning.from - 2.5, sky_post.roofs.ROOFS[6].top, 0.0))
+    go(mut world, [PLANT, STILL], 0.5)
+    assert lit(world, 0) == sky_post.marks.AWAKE
+    world = at(.Roofs, v(205.4, awning.top, 1.1), v(206.8, awning.top, -1.1))
+    go(mut world, [PLANT, PLANT], 0.5)
+    assert lit(world, 0) == sky_post.marks.READY
+}
+
+test "the mark at the tray moves to the far post once somebody has crossed" {
+    let tray = sky_post.roofs.TRAY
+    for n in 1..sky_post.roofs.MARKS {
+        let mark = sky_post.roofs.mark(n)
+        for x in [mark.from, mark.to] {
+            for z in [mark.z - mark.wide, mark.z + mark.wide] { assert math.Vec2.new(x - tray.posts[n - 1], z - sky_post.roofs.POST_Z).length() < sky_post.roofs.POST_REACH }
+        }
+    }
+    let post = v(tray.posts[0], tray.top, sky_post.roofs.POST_Z + 0.5)
+    let world = at(.Roofs, post, post.add(v(-3.0, 0.0, 1.0)))
+    go(mut world, [STILL, STILL], 0.6)
+    assert lit(world, 1) == sky_post.marks.AWAKE && lit(world, 2) == sky_post.marks.GONE
+    world = at(.Roofs, post, v(tray.home, tray.top, 0.0))
+    go(mut world, [PLANT, STILL], 0.6)
+    assert lit(world, 1) == sky_post.marks.READY
+    world = at(.Roofs, v(tray.from - 0.6, tray.top, 0.0), v(tray.to + 0.6, tray.top, sky_post.roofs.POST_Z + 0.8))
+    // The tray pays the rope out on its way.
+    world.crew.rope.length = 12.0
+    go(mut world, [STILL, STILL], 0.6)
+    assert lit(world, 1) == sky_post.marks.GONE && lit(world, 2) == sky_post.marks.AWAKE
+}
+
+test "the other maps have no marks" {
+    for map in [sky_post.maps.Map.Islands, .Desert, .Sea, .Moon] { assert sky_post.maps.mark_stages(sky_post.world.World.on(map)).is_none() }
+}
+
+test "alone, planting is enough: the companion goes to the other footprints" {
+    let mark = sky_post.forest.spot(0).mark
+    let world = at(.Forest, v(12.5, mark.top, 0.0), v(11.7, mark.top, 0.0))
+    let mate = sky_post.companion.Companion { seat: 1 }
+    let hands = [STILL, STILL]
+    for n in 0..720u64 {
+        if n == 480 {
+            assert sky_post.maps.hint(world) == .Apart
+            hands[0] = PLANT
+        }
+        hands[1] = mate.play(mut world, hands[0])
+        world.step(hands)
+    }
+    assert lit(world, 0) == sky_post.marks.READY
+}
