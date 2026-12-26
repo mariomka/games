@@ -59,6 +59,8 @@ enum { REFRESH_LAYER = 1, RESET_QUEUE = 2, RESET_DEVICE = 4 };
 static _Atomic unsigned repairs;
 static _Atomic unsigned failures;
 static uint32_t forcedError, forcedFrames;
+enum { SYSTEM_ASLEEP = 1, SCREENS_ASLEEP = 2, SESSION_AWAY = 4 };
+static _Atomic unsigned suspended;
 static NSMutableArray<GCController *> *fakePads;
 static AVAudioEngine *audio;
 static float stereo[AUDIO_FRAMES][2];
@@ -126,7 +128,50 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 @interface WindowEvents : NSObject <NSWindowDelegate>
 @end
 
+static NSArray<NSNotificationName> *powerEvents(void) {
+    return @[
+        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+        NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidResignActiveNotification,
+        NSWorkspaceSessionDidBecomeActiveNotification
+    ];
+}
+
+static void logDisplay(NSNotification *note) {
+    os_log(OS_LOG_DEFAULT, "Metal display: %{public}@", note.name);
+    fprintf(stderr, "Metal display: %s\n", note.name.UTF8String);
+}
+
+// A visible Mac window keeps drawing when another app has focus. A film needs no display at all.
+static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !atomic_load(&suspended)); }
+
 @implementation WindowEvents
+- (void)powerChanged:(NSNotification *)note {
+    logDisplay(note);
+    NSNotificationName name = note.name;
+    if ([name isEqual:NSWorkspaceWillSleepNotification]) atomic_fetch_or(&suspended, SYSTEM_ASLEEP);
+    if ([name isEqual:NSWorkspaceScreensDidSleepNotification]) atomic_fetch_or(&suspended, SCREENS_ASLEEP);
+    if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) atomic_fetch_or(&suspended, SESSION_AWAY);
+    if ([name isEqual:NSWorkspaceDidWakeNotification]) {
+        atomic_fetch_and(&suspended, ~SYSTEM_ASLEEP);
+        atomic_fetch_or(&repairs, RESET_QUEUE);
+    }
+    if ([name isEqual:NSWorkspaceScreensDidWakeNotification]) atomic_fetch_and(&suspended, ~SCREENS_ASLEEP);
+    if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) atomic_fetch_and(&suspended, ~SESSION_AWAY);
+}
+- (void)displayChanged:(NSNotification *)note {
+    logDisplay(note);
+    if ([note.name isEqual:NSApplicationDidChangeScreenParametersNotification])
+        atomic_fetch_or(&repairs, REFRESH_LAYER);
+}
+- (void)windowDidChangeScreen:(NSNotification *)note {
+    if (!staysBehind) logDisplay(note);
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)note {
+    if (!staysBehind) logDisplay(note);
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)note {
+    if (!staysBehind) logDisplay(note);
+}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     closeRequested = YES;
@@ -199,6 +244,14 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 @end
 
 static WindowEvents *windowEvents;
+
+// Exercise the notification handler without asking macOS to go to sleep.
+uint32_t engine_host_display_event(uint32_t event, uint32_t visible) {
+    if (!staysBehind) return 0;
+    NSArray *names = powerEvents();
+    if (event < names.count) [windowEvents powerChanged:[NSNotification notificationWithName:names[event] object:nil]];
+    return mayDraw(NO, visible != 0);
+}
 
 typedef enum { INTO_SCENE, OVER_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
 
@@ -301,6 +354,22 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
     windowEvents = [WindowEvents new];
+    atomic_store(&suspended, 0);
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    for (NSNotificationName name in powerEvents())
+        [workspace addObserver:windowEvents selector:@selector(powerChanged:) name:name object:nil];
+    if (!staysBehind) {
+        NSArray *events = @[
+            NSApplicationDidChangeScreenParametersNotification, NSApplicationDidBecomeActiveNotification,
+            NSApplicationDidResignActiveNotification, NSApplicationDidHideNotification,
+            NSApplicationDidUnhideNotification
+        ];
+        for (NSNotificationName name in events)
+            [NSNotificationCenter.defaultCenter addObserver:windowEvents
+                                                   selector:@selector(displayChanged:)
+                                                       name:name
+                                                     object:nil];
+    }
     window.releasedWhenClosed = NO;
     window.delegate = windowEvents;
     window.title = title;
@@ -358,6 +427,10 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         if (!drainFrames()) return failed(@"Metal still drawing", nil);
         releasePages();
         releaseTargets();
+        if (windowEvents) {
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:windowEvents];
+            [NSNotificationCenter.defaultCenter removeObserver:windowEvents];
+        }
         window.delegate = nil;
         [window close];
         closeRequested = NO;
@@ -1431,6 +1504,15 @@ static DrawResult drawOnce(const Frame *frame, const Instance *instances, size_t
 
 uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t instanceCount, const Draw *draws,
                           size_t drawCount, Timing *timing) {
+    BOOL visible = !staysBehind && !NSApp.hidden && !window.miniaturized &&
+                   (window.occlusionState & NSWindowOcclusionStateVisible);
+    if (!mayDraw(staysBehind, visible)) {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [NSThread sleepForTimeInterval:1.0 / 30.0];
+        timing->wait_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        timing->gpu_ns = 0;
+        return 1;
+    }
     // Drop a bad live frame. A film or still needs these exact pixels, so retry
     // before advancing.
     int attempts = savePath ? 3 : 1;
