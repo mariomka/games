@@ -45,6 +45,21 @@ _Static_assert(offsetof(Mouse, has_pressed) == 28, "Mouse.has_pressed: offset");
 _Static_assert(offsetof(Mouse, is_down) == 32, "Mouse.is_down: offset");
 _Static_assert(offsetof(Mouse, reserved) == 36, "Mouse.reserved: offset");
 
+typedef struct JoyCon {
+    uint64_t serial;
+    uint32_t product;
+    uint32_t buttons;
+    uint32_t stick;
+    float silence;
+} JoyCon;
+_Static_assert(sizeof(JoyCon) == 24, "JoyCon: size");
+_Static_assert(_Alignof(JoyCon) == 8, "JoyCon: align");
+_Static_assert(offsetof(JoyCon, serial) == 0, "JoyCon.serial: offset");
+_Static_assert(offsetof(JoyCon, product) == 8, "JoyCon.product: offset");
+_Static_assert(offsetof(JoyCon, buttons) == 12, "JoyCon.buttons: offset");
+_Static_assert(offsetof(JoyCon, stick) == 16, "JoyCon.stick: offset");
+_Static_assert(offsetof(JoyCon, silence) == 20, "JoyCon.silence: offset");
+
 typedef struct Snapshot {
     uint64_t keys[2];
     Pad pads[4];
@@ -54,8 +69,11 @@ typedef struct Snapshot {
     uint32_t close_requested;
     uint64_t commanded[2];
     Mouse mouse;
+    JoyCon joy_cons[4];
+    uint32_t joy_con_count;
+    uint32_t reserved;
 } Snapshot;
-_Static_assert(sizeof(Snapshot) == 184, "Snapshot: size");
+_Static_assert(sizeof(Snapshot) == 288, "Snapshot: size");
 _Static_assert(_Alignof(Snapshot) == 8, "Snapshot: align");
 _Static_assert(offsetof(Snapshot, keys) == 0, "Snapshot.keys: offset");
 _Static_assert(offsetof(Snapshot, pads) == 16, "Snapshot.pads: offset");
@@ -65,6 +83,9 @@ _Static_assert(offsetof(Snapshot, height) == 120, "Snapshot.height: offset");
 _Static_assert(offsetof(Snapshot, close_requested) == 124, "Snapshot.close_requested: offset");
 _Static_assert(offsetof(Snapshot, commanded) == 128, "Snapshot.commanded: offset");
 _Static_assert(offsetof(Snapshot, mouse) == 144, "Snapshot.mouse: offset");
+_Static_assert(offsetof(Snapshot, joy_cons) == 184, "Snapshot.joy_cons: offset");
+_Static_assert(offsetof(Snapshot, joy_con_count) == 280, "Snapshot.joy_con_count: offset");
+_Static_assert(offsetof(Snapshot, reserved) == 284, "Snapshot.reserved: offset");
 
 #ifndef blood_f32x4_defined
 #define blood_f32x4_defined

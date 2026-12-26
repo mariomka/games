@@ -1,0 +1,175 @@
+/// One Nintendo Switch Joy-Con held sideways, with the rail and its SL and SR on top. Turns what it
+/// sends into a `Pad`, so the rest of the game knows it as one more controller. Pure.
+///
+/// macOS joins a left and a right one into a single controller without SL and SR, so the host reads
+/// each by itself as a HID device, which asks for no permission.
+namespace engine.joy_con
+
+pub const LEFT_PRODUCT: u32 = 0x2006
+pub const RIGHT_PRODUCT: u32 = 0x2007
+/// A stick at rest reads somewhere around this on both axes, off by up to `REST_ERROR`.
+pub const MIDDLE: f32 = 2048.0
+const REST_ERROR: f32 = 350.0
+/// How far from its rest a stick counts as pushed all the way. Real ones go from 1030 to 1380.
+const REACH: f32 = 1000.0
+/// A stick that moves less than this is not being moved.
+const TREMOR: f32 = 24.0
+const FIRST_REST_SECONDS: f32 = 0.4
+/// Only a stick nobody touches stays this long so close to the middle, so a wrong rest gets put right.
+const NEXT_REST_SECONDS: f32 = 3.0
+/// It speaks 60 times a second. After this long without a word it is out of reach, and lets go of everything.
+const LONGEST_SILENCE: f32 = 0.5
+
+/// Bits of `Pad.id`. No other controller has them, because theirs are addresses in memory.
+const LEFT: u64 = 0x0100_0000_0000_0000
+const RIGHT: u64 = 0x0200_0000_0000_0000
+
+/// What one Joy-Con said last, untouched.
+@repr(C, nopad)
+@derive(abi.C, Copy, Eq)
+pub struct JoyCon {
+    /// Its own number, the same after it goes and comes back.
+    pub serial: u64 = 0
+    pub product: u32 = 0
+    /// The three bytes of buttons of its report, the first one lowest.
+    pub buttons: u32 = 0
+    /// Its stick as sent: 12 bits across and then 12 bits up, with the Joy-Con upright.
+    pub stick: u32 = 0
+    /// Seconds since it last said anything.
+    pub silence: f32 = 0.0
+}
+
+/// Which button of a Joy-Con does what a `Pad` button does.
+@derive(Copy)
+struct Key {
+    raw: u32
+    pad: u32
+}
+
+/// The bottom one jumps, the right one braces and the left one reels in. The top one changes carriers,
+/// for there is no second stick to press.
+const LEFT_KEYS: [Key; 8] = [
+    Key { raw: 0x08_0000, pad: engine.input.PAD_A },
+    Key { raw: 0x01_0000, pad: engine.input.PAD_B },
+    Key { raw: 0x02_0000, pad: engine.input.PAD_Y },
+    Key { raw: 0x04_0000, pad: engine.input.PAD_RIGHT_CLICK },
+    Key { raw: 0x10_0000, pad: engine.input.PAD_RIGHT_SHOULDER },
+    Key { raw: 0x20_0000, pad: engine.input.PAD_LEFT_SHOULDER },
+    Key { raw: 0x00_0100, pad: engine.input.PAD_MENU },
+    Key { raw: 0x00_0800, pad: engine.input.PAD_LEFT_CLICK },
+]
+const RIGHT_KEYS: [Key; 8] = [
+    Key { raw: 0x08, pad: engine.input.PAD_A },
+    Key { raw: 0x02, pad: engine.input.PAD_B },
+    Key { raw: 0x04, pad: engine.input.PAD_Y },
+    Key { raw: 0x01, pad: engine.input.PAD_RIGHT_CLICK },
+    Key { raw: 0x10, pad: engine.input.PAD_RIGHT_SHOULDER },
+    Key { raw: 0x20, pad: engine.input.PAD_LEFT_SHOULDER },
+    Key { raw: 0x0200, pad: engine.input.PAD_MENU },
+    Key { raw: 0x0400, pad: engine.input.PAD_LEFT_CLICK },
+]
+
+/// Where the stick of one Joy-Con rests, learnt by watching it.
+@derive(Copy, Eq)
+struct Rest {
+    serial: u64 = 0
+    x: f32 = 2048.0
+    y: f32 = 2048.0
+    is_known: bool = false
+    /// Where the stick has been for `seconds`.
+    still_x: f32 = 0.0
+    still_y: f32 = 0.0
+    seconds: f32 = 0.0
+}
+
+/// Every Joy-Con seen since the start.
+@derive(Copy)
+pub struct Rests {
+    all: [Rest; 4] = [Rest {}; 4]
+}
+
+/// Adds the Joy-Con of a snapshot to its controllers. The left one goes first when both are new.
+pub fn Rests.join(mut rests: Rests, mut snapshot: engine.input.Snapshot, elapsed: f64) {
+    for product in [LEFT_PRODUCT, RIGHT_PRODUCT] {
+        for j in 0..snapshot.joy_con_count.to_u64() {
+            let is_full = snapshot.pad_count.to_u64() == engine.input.MAX_PADS
+            let joy_con = snapshot.joy_cons[j]
+            if is_full || joy_con.product != product { continue }
+            snapshot.pads[snapshot.pad_count.to_u64()] = rests.read(joy_con, elapsed.to_f32())
+            snapshot.pad_count += 1
+        }
+    }
+}
+
+priv fn Rests.read(mut rests: Rests, joy_con: JoyCon, dt: f32) -> engine.input.Pad {
+    let is_left = joy_con.product == LEFT_PRODUCT
+    let pad = engine.input.Pad { id: joy_con.serial | (if is_left { LEFT } else { RIGHT }) }
+    if joy_con.silence > LONGEST_SILENCE { return pad }
+    for key in if is_left { LEFT_KEYS } else { RIGHT_KEYS } { if (joy_con.buttons & key.raw) != 0 { pad.buttons |= key.pad } }
+    let x = (joy_con.stick & 0xfff).to_f32()
+    let y = (joy_con.stick >> 12 & 0xfff).to_f32()
+    let slot = rests.slot(joy_con.serial)
+    rests.all[slot].watch(x, y, dt)
+    let rest = rests.all[slot]
+    if !rest.is_known && is_near_middle(x, y) { return pad }
+    let across = ((x - rest.x) / REACH).clamp(-1.0, 1.0)
+    let up = ((y - rest.y) / REACH).clamp(-1.0, 1.0)
+    // The left one lies on its left side and the right one on its right side.
+    pad.stick_x = if is_left { -up } else { up }
+    pad.stick_y = if is_left { across } else { -across }
+    pad
+}
+
+priv fn Rests.slot(mut rests: Rests, serial: u64) -> u64 {
+    let free: u64 = 0
+    for i in 0..4u64 {
+        if rests.all[i].serial == serial { return i }
+        if rests.all[i].serial == 0 && rests.all[free].serial != 0 { free = i }
+    }
+    rests.all[free] = Rest { serial }
+    free
+}
+
+priv fn Rest.watch(mut rest: Rest, x: f32, y: f32, dt: f32) {
+    let has_moved = (x - rest.still_x).abs() > TREMOR || (y - rest.still_y).abs() > TREMOR
+    if has_moved {
+        rest.still_x = x
+        rest.still_y = y
+        rest.seconds = 0.0
+        return
+    }
+    rest.seconds += dt
+    let is_resting = rest.seconds > (if rest.is_known { NEXT_REST_SECONDS } else { FIRST_REST_SECONDS })
+    if is_resting && is_near_middle(x, y) {
+        rest.x = rest.still_x
+        rest.y = rest.still_y
+        rest.is_known = true
+    }
+}
+
+priv fn is_near_middle(x: f32, y: f32) -> bool { (x - MIDDLE).abs() < REST_ERROR && (y - MIDDLE).abs() < REST_ERROR }
+
+/// Whether a controller is a Joy-Con, which keeps its player when it goes and comes back.
+pub fn is_joy_con(id: u64) -> bool { kind(id) != 0 }
+
+/// The same number for all controllers whose buttons have the same names.
+pub fn kind(id: u64) -> u64 { id & (LEFT | RIGHT) }
+
+/// What to show for a button such as "@a" on this controller, inside a key of `engine.text`. The
+/// arrows of the left one point where they do in the hand, lying on its side.
+pub fn button(id: u64, name: str) -> str {
+    let is_left = kind(id) == LEFT
+    if !is_joy_con(id) { return name.clone() }
+    match name {
+        "@a" => if is_left { "@:arrowtriangle.down.fill" } else { "@:a.circle.fill" }
+        "@b" => if is_left { "@:arrowtriangle.right.fill" } else { "@:x.circle.fill" }
+        "@y" => if is_left { "@:arrowtriangle.left.fill" } else { "@:b.circle.fill" }
+        "@right" => if is_left { "@:arrowtriangle.up.fill" } else { "@:y.circle.fill" }
+        "@lb" => "SL"
+        "@rb" => "SR"
+        "@menu" => if is_left { "@:minus.circle.fill" } else { "@:plus.circle.fill" }
+        "@left" => if is_left { "@:l.joystick.press.down.fill" } else { "@:r.joystick.press.down.fill" }
+        "@stick" => if is_left { "@:l.joystick.fill" } else { "@:r.joystick.fill" }
+        _ => name.clone()
+    }
+}

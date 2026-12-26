@@ -1,0 +1,104 @@
+namespace engine.joy_con
+
+const CENTRE: u32 = 0x80_0800
+const FRAME: f64 = 1.0 / 60.0
+
+priv fn stick(x: u32, y: u32) -> u32 { x | y << 12 }
+
+priv fn heard(joy_cons: [JoyCon]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { joy_con_count: joy_cons.len().to_u32() }
+    for i in 0..joy_cons.len() { snapshot.joy_cons[i] = joy_cons[i] }
+    let rests = Rests {}
+    rests.join(mut snapshot, FRAME)
+    snapshot
+}
+
+priv fn left(buttons: u32, at: u32) -> JoyCon { JoyCon { serial: 0xaa, product: LEFT_PRODUCT, buttons, stick: at } }
+
+priv fn right(buttons: u32, at: u32) -> JoyCon { JoyCon { serial: 0xbb, product: RIGHT_PRODUCT, buttons, stick: at } }
+
+priv fn wanted(joy_con: JoyCon) -> engine.input.Intent {
+    let snapshot = heard([joy_con])
+    engine.input.intent(snapshot, engine.input.Seats {}.update(snapshot), 0)
+}
+
+test "sideways, only the bottom button jumps, the right one and SR brace, the left one and SL reel in" {
+    // Left, Down, SR, Up and SL of the left one. A, X, SR, B and SL of the right one.
+    for pair in [(0x08_0000u32, 0x08u32)] { for joy_con in [left(pair.0, CENTRE), right(pair.1, CENTRE)] { assert wanted(joy_con) == engine.input.Intent { jump_held: true, only_jumps: true } } }
+    for pair in [(0x01_0000u32, 0x02u32), (0x10_0000, 0x10)] { for joy_con in [left(pair.0, CENTRE), right(pair.1, CENTRE)] { assert wanted(joy_con) == engine.input.Intent { brace_held: true } } }
+    for pair in [(0x02_0000u32, 0x04u32), (0x20_0000, 0x20)] { for joy_con in [left(pair.0, CENTRE), right(pair.1, CENTRE)] { assert wanted(joy_con) == engine.input.Intent { reel_held: true } } }
+}
+
+test "the top button, both triggers, minus, plus, the stick, home and capture move nobody" {
+    for raw in [0x04_0000u32, 0x40_0000, 0x80_0000, 0x0100, 0x0800, 0x2000] { assert wanted(left(raw, CENTRE)) == engine.input.Intent {} }
+    for raw in [0x01u32, 0x40, 0x80, 0x0200, 0x0400, 0x1000] { assert wanted(right(raw, CENTRE)) == engine.input.Intent {} }
+    assert heard([left(0x0100, CENTRE)]).pads[0].buttons == engine.input.PAD_MENU
+    assert heard([right(0x0200, CENTRE)]).pads[0].buttons == engine.input.PAD_MENU
+}
+
+test "the stick follows the hand with each one on its side" {
+    // Upright, what the hand calls up is right on the left Joy-Con and left on the right one.
+    let up = [left(0, stick(3500, 2048)), right(0, stick(600, 2048))]
+    let ahead = [left(0, stick(2048, 600)), right(0, stick(2048, 3500))]
+    for joy_con in up { assert wanted(joy_con).run.sub(math.Vec2.new(0.0, -1.0)).length() < 0.01 }
+    for joy_con in ahead { assert wanted(joy_con).run.sub(math.Vec2.new(1.0, 0.0)).length() < 0.01 }
+}
+
+test "a stick that rests off the middle is still, and still goes all the way" {
+    let rests = Rests {}
+    let resting = stick(1927, 2302)
+    for frame in 0..60u64 {
+        let snapshot = engine.input.Snapshot { joy_con_count: 1 }
+        snapshot.joy_cons[0] = left(0, resting + frame.to_u32() % 3)
+        rests.join(mut snapshot, FRAME)
+        let pad = snapshot.pads[0]
+        assert pad.stick_x.abs() < 0.01 && pad.stick_y.abs() < 0.01
+    }
+    let snapshot = engine.input.Snapshot { joy_con_count: 1 }
+    snapshot.joy_cons[0] = left(0, stick(1927, 2302 - 1040))
+    rests.join(mut snapshot, FRAME)
+    assert (snapshot.pads[0].stick_x - 1.0).abs() < 0.01 && snapshot.pads[0].stick_y.abs() < 0.01
+}
+
+test "holding the stick all the way for long is not taken for its rest" {
+    let rests = Rests {}
+    for _ in 0..600u64 {
+        let snapshot = engine.input.Snapshot { joy_con_count: 1 }
+        snapshot.joy_cons[0] = right(0, stick(2048, 3400))
+        rests.join(mut snapshot, FRAME)
+        assert snapshot.pads[0].stick_x == 1.0
+    }
+}
+
+test "one out of reach lets go of everything and keeps its player" {
+    let far = JoyCon { silence: 2.0, ..left(0x08_0000, stick(2048, 600)) }
+    let snapshot = heard([far, right(0x08, CENTRE)])
+    let seats = engine.input.Seats {}.update(snapshot)
+    assert engine.input.intent(snapshot, seats, 0) == engine.input.Intent {}
+    assert engine.input.intent(snapshot, seats, 1).jump_held
+}
+
+test "a left and a right one are two players, however they come back" {
+    let a = left(0, CENTRE)
+    let b = right(0, CENTRE)
+    let both = heard([b, a])
+    let seats = engine.input.Seats {}.update(both)
+    assert seats.pad_ids == [both.pads[0].id, both.pads[1].id] && both.pads[0].id != both.pads[1].id
+    assert button(seats.pad_ids[0], "@menu") == "@:minus.circle.fill"
+    let gone = seats.update(heard([]))
+    assert gone.pad_ids == [0, 0]
+    assert gone.update(heard([b])).pad_ids == [0, seats.pad_ids[1]]
+    assert gone.update(heard([b])).update(both) == seats
+    assert seats.update(heard([b])).update(both) == seats
+}
+
+test "one Joy-Con and another controller are two players" {
+    let snapshot = engine.input.Snapshot { pad_count: 1, joy_con_count: 1 }
+    snapshot.pads[0] = engine.input.Pad { id: 0x7799_5210_40 }
+    snapshot.joy_cons[0] = right(0x08, CENTRE)
+    let rests = Rests {}
+    rests.join(mut snapshot, FRAME)
+    let seats = engine.input.Seats {}.update(snapshot)
+    assert seats.pad_ids[0] == snapshot.pads[0].id && engine.input.intent(snapshot, seats, 1).jump_held
+    assert button(seats.pad_ids[0], "@a") == "@a" && button(seats.pad_ids[1], "@a") == "@:a.circle.fill"
+}

@@ -3,6 +3,7 @@
 #import <AVFAudio/AVFAudio.h>
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
+#include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
@@ -21,6 +22,8 @@ enum {
     SAMPLES = 4,
     KEY_COUNT = 128,
     PAD_CAPACITY = 4,
+    JOY_CON_CAPACITY = 4,
+    JOY_CON_REPORT = 0x30,
     AUDIO_FRAMES = 3072,
     SHADE_TEXELS = 4096,
     GLOWS = 6,
@@ -63,6 +66,16 @@ static uint32_t forcedError, forcedFrames;
 enum { SYSTEM_ASLEEP = 1, SCREENS_ASLEEP = 2, SESSION_AWAY = 4 };
 static _Atomic unsigned suspended;
 static NSMutableArray<GCController *> *fakePads;
+// Joy-Con by the device that speaks. The one the drive script moves has none.
+typedef struct {
+    IOHIDDeviceRef device;
+    JoyCon last;
+    CFTimeInterval heard;
+} JoyConSlot;
+static JoyConSlot joyCons[JOY_CON_CAPACITY];
+static os_unfair_lock joyConLock = OS_UNFAIR_LOCK_INIT;
+static BOOL readsJoyCons;
+static void listenToJoyCons(void);
 static AVAudioEngine *audio;
 static float stereo[AUDIO_FRAMES][2];
 static _Atomic uint64_t audioWritten, audioRead;
@@ -447,6 +460,7 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         indexBuffers = [NSMutableArray new];
         batches = [NSMutableArray new];
         openWindow(text(title, titleLength), width, height);
+        if (!staysBehind && !readsJoyCons) listenToJoyCons();
         engine_host_write(NULL, 0, NULL, 0);
         return 1;
     }
@@ -565,6 +579,88 @@ static BOOL handleKey(NSEvent *event) {
     return YES;
 }
 
+static uint32_t joyConNumber(IOHIDDeviceRef joyCon, CFStringRef key) {
+    return ((__bridge NSNumber *)IOHIDDeviceGetProperty(joyCon, key)).unsignedIntValue;
+}
+
+static void joyConCame(void *context, IOReturn result, void *sender, IOHIDDeviceRef joyCon) {
+    (void)context, (void)result, (void)sender;
+    NSString *address = (__bridge NSString *)IOHIDDeviceGetProperty(joyCon, CFSTR(kIOHIDSerialNumberKey));
+    unsigned long long serial = 0;
+    [[NSScanner scannerWithString:[address stringByReplacingOccurrencesOfString:@":" withString:@""] ?: @""]
+        scanHexLongLong:&serial];
+    if (!serial) serial = joyConNumber(joyCon, CFSTR(kIOHIDLocationIDKey));
+    os_unfair_lock_lock(&joyConLock);
+    for (int j = 0; j < JOY_CON_CAPACITY; j++) {
+        if (joyCons[j].last.serial) continue;
+        joyCons[j] = (JoyConSlot){
+            .device = joyCon,
+            .last = {.serial = serial, .product = joyConNumber(joyCon, CFSTR(kIOHIDProductIDKey))},
+        };
+        break;
+    }
+    os_unfair_lock_unlock(&joyConLock);
+}
+
+static void joyConWent(void *context, IOReturn result, void *sender, IOHIDDeviceRef joyCon) {
+    (void)context, (void)result, (void)sender;
+    os_unfair_lock_lock(&joyConLock);
+    for (int j = 0; j < JOY_CON_CAPACITY; j++)
+        if (joyCons[j].device == joyCon) joyCons[j] = (JoyConSlot){0};
+    os_unfair_lock_unlock(&joyConLock);
+}
+
+static void joyConSpoke(void *context, IOReturn result, void *sender, IOHIDReportType type, uint32_t number,
+                        uint8_t *report, CFIndex length) {
+    (void)context, (void)result, (void)type;
+    if (number != JOY_CON_REPORT || length < 12) return;
+    os_unfair_lock_lock(&joyConLock);
+    for (int j = 0; j < JOY_CON_CAPACITY; j++) {
+        if (joyCons[j].device != sender) continue;
+        const uint8_t *stick = report + (joyCons[j].last.product == 0x2006 ? 6 : 9);
+        joyCons[j].last.buttons = report[3] | report[4] << 8 | report[5] << 16;
+        joyCons[j].last.stick = stick[0] | stick[1] << 8 | stick[2] << 16;
+        joyCons[j].heard = CACurrentMediaTime();
+    }
+    os_unfair_lock_unlock(&joyConLock);
+}
+
+// GameController joins a pair into one controller without SL and SR. HID tells them apart, joined or not, and needs no
+// permission for a gamepad.
+static void listenToJoyCons(void) {
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    IOHIDManagerSetDeviceMatchingMultiple(manager, (__bridge CFArrayRef) @[
+        @{@kIOHIDVendorIDKey : @0x057E,
+          @kIOHIDProductIDKey : @0x2006},
+        @{@kIOHIDVendorIDKey : @0x057E,
+          @kIOHIDProductIDKey : @0x2007},
+    ]);
+    IOHIDManagerRegisterDeviceMatchingCallback(manager, joyConCame, NULL);
+    IOHIDManagerRegisterDeviceRemovalCallback(manager, joyConWent, NULL);
+    IOHIDManagerRegisterInputReportCallback(manager, joyConSpoke, NULL);
+    IOHIDManagerSetDispatchQueue(manager, dispatch_queue_create("engine.joy-con", DISPATCH_QUEUE_SERIAL));
+    readsJoyCons = IOHIDManagerOpen(manager, kIOHIDOptionsTypeNone) == kIOReturnSuccess;
+    if (readsJoyCons) IOHIDManagerActivate(manager);
+}
+
+// Reports reach a window behind others too, but only the one in front is being played.
+static void readJoyCons(Snapshot *out) {
+    CFTimeInterval now = CACurrentMediaTime();
+    os_unfair_lock_lock(&joyConLock);
+    for (int j = 0; j < JOY_CON_CAPACITY; j++) {
+        if (!joyCons[j].last.serial) continue;
+        BOOL isHeard = !joyCons[j].device || NSApp.isActive;
+        JoyCon *joyCon = &out->joy_cons[out->joy_con_count++];
+        *joyCon = joyCons[j].last;
+        joyCon->silence = isHeard ? (float)(now - joyCons[j].heard) : INFINITY;
+    }
+    os_unfair_lock_unlock(&joyConLock);
+}
+
+static BOOL isReadAsJoyCon(GCController *controller) {
+    return (readsJoyCons || staysBehind) && [controller.productCategory hasPrefix:@"Nintendo Switch Joy-Con"];
+}
+
 static Pad readPad(GCController *controller) {
     GCExtendedGamepad *gamepad = controller.extendedGamepad;
     float x = gamepad.leftThumbstick.xAxis.value + gamepad.dpad.xAxis.value;
@@ -631,8 +727,10 @@ void engine_host_poll(Snapshot *out) {
         keysCommanded[0] = keysCommanded[1] = 0;
         for (GCController *controller in [(fakePads ?: @[]) arrayByAddingObjectsFromArray:GCController.controllers]) {
             if (out->pad_count == PAD_CAPACITY) break;
-            if (controller.extendedGamepad) out->pads[out->pad_count++] = readPad(controller);
+            if (controller.extendedGamepad && !isReadAsJoyCon(controller))
+                out->pads[out->pad_count++] = readPad(controller);
         }
+        readJoyCons(out);
         CGSize size = drawnSize();
         out->width = (uint32_t)size.width;
         out->height = (uint32_t)size.height;
@@ -899,10 +997,13 @@ static NSFont *fontFor(uint32_t face, CGFloat size) {
 }
 
 // The symbol of "@a", "@b", "@y", "@lb", "@rb", "@stick", "@menu", "@left" or "@right" on the controller in use, so a
-// cross shows as a cross and a shoulder as L1.
+// cross shows as a cross and a shoulder as L1. "@:" comes before a symbol that is already chosen.
 static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
-    GCExtendedGamepad *pad =
-        GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
+    GCController *controller = GCController.current;
+    if (!controller.extendedGamepad || isReadAsJoyCon(controller)) controller = nil;
+    for (GCController *other in GCController.controllers)
+        if (!controller && other.extendedGamepad && !isReadAsJoyCon(other)) controller = other;
+    GCExtendedGamepad *pad = controller.extendedGamepad;
     NSDictionary<NSString *, NSString *> *plain = @{
         @"@a" : @"a.circle.fill",
         @"@b" : @"b.circle.fill",
@@ -923,7 +1024,7 @@ static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
                                    : [name isEqualToString:@"@left"]  ? pad.leftThumbstickButton
                                    : [name isEqualToString:@"@right"] ? pad.rightThumbstickButton
                                                                       : pad.buttonMenu;
-    NSString *symbol = element.sfSymbolsName ?: plain[name];
+    NSString *symbol = [name hasPrefix:@"@:"] ? [name substringFromIndex:2] : element.sfSymbolsName ?: plain[name];
     NSImageSymbolConfiguration *look = [NSImageSymbolConfiguration configurationWithPointSize:size
                                                                                        weight:NSFontWeightBold];
     look =
@@ -1558,6 +1659,16 @@ void engine_host_move_fake_pad(uint32_t slot, float x, float y, uint32_t buttons
     ];
     for (NSUInteger bit = 0; bit < order.count; bit++)
         [order[bit] setValue:(buttons >> bit & 1) ? 1.0f : 0.0f];
+}
+
+void engine_host_move_fake_joy_con(uint32_t product, uint32_t buttons, uint32_t stick) {
+    JoyCon said = {.serial = product, .product = product, .buttons = buttons, .stick = stick};
+    os_unfair_lock_lock(&joyConLock);
+    int j = 0;
+    while (j < JOY_CON_CAPACITY - 1 && joyCons[j].last.serial && joyCons[j].last.serial != product)
+        j++;
+    joyCons[j] = (JoyConSlot){.last = said, .heard = INFINITY};
+    os_unfair_lock_unlock(&joyConLock);
 }
 
 // Queues a genuine key event, handled the same way as a person typing. Needs an open window.
