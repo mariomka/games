@@ -72,9 +72,11 @@ serve-report:
 play *args: build
     ./build/sky-post {{ args }}
 
-# Film the short reel into DIR: reel.mp4 at 1920x1080 and a light copy, 60 frames per second. Needs ffmpeg
-reel dir: build
-    sh tools/reel.sh {{ dir }}
+# Film a short reel into DIR: reel.mp4 at 1920x1080, 60 frames per second. The cuts are in sky-post/cuts. Needs ffmpeg
+reel dir cut="sky-post/cuts/maps.cut":
+    mkdir -p build
+    blood build sky_post.main --release -o build/sky-post
+    sh tools/reel.sh {{ dir }} {{ cut }}
 
 # A scripted person next to the solo companion, as text: just rehearse pia upper slow 200 260
 rehearse *args:

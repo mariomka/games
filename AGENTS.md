@@ -31,7 +31,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | `just sweep-moon` | Scripted people of every kind across the moon, two or alone, as a table. About a minute |
 | `just sweep-forest` | Scripted people of every kind through the giant forest, two or alone, as a table. Under a minute |
 | `just play --film DIR` | Bot run that saves every frame at 30 per second and the sound as `film.wav`, for `ffmpeg` |
-| `just reel DIR` | The short film for posting: `reel.mp4` at 1080p60 and a light copy, drawn off screen with sound. The takes are in `reel.blood` |
+| `just reel DIR` | The short film for posting, drawn off screen with sound: `reel.mp4` at 1080p60. `just reel DIR sky-post/cuts/islands.cut` films another cut. A cut is a text file with a take on each line, any map, and `reel.blood` explains it |
 | `just play --size 2560x1440` | Draws that many pixels, whatever the window. Works with all the others |
 | `just play --frames 1800 --demo` | Prints frame times and where the slowest frame went |
 | `just play --meter` | Shows the counter of frames per second from the start. Cmd+P does it in the game |
