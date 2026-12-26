@@ -168,11 +168,11 @@ pub enum Hint {
 
 pub fn Hint.text(hint: Hint, jump: str, climb: str, brace: str) -> str {
     match hint {
-        .Tug => "Saltad los dos y, en lo más alto, un tirón  $climb"
+        .Tug => if jump == climb { "Saltad juntos. En lo más alto, pulsad otra vez  $climb" } else { "Saltad juntos  $jump. En lo más alto, tirad  $climb" }
         .TugHigh => "Primero separaos. Con la cuerda floja, el tirón no vale nada"
-        .Haul => "Uno se planta  $brace  y, si el otro salta, tirón  $climb"
-        .Sling => "Volad juntos y tirad  $climb  antes de pasar el gancho, no después"
-        .Seesaw => "Quien no lleva el paquete, al lado bajo. El yunque, de un salto al alto"
+        .Haul => "Arriba, plántate  $brace. Cuando salte el otro, tira  $climb"
+        .Sling => "En el aire, tirad  $climb  antes de pasar el gancho"
+        .Seesaw => "Uno pisa el lado bajo. Quien lleva el yunque salta al alto  $jump"
         .Lantern => "Uno a cada lado de la farola, salto y, arriba del todo, tirón  $climb"
         .Flower => "Las flores se cierran en cuanto se apaga la farola. ¡Aprisa!"
         .Parcel => "En el suelo pesa como un yunque. En el aire, ni un gramo"
@@ -186,13 +186,17 @@ pub fn Hint.text(hint: Hint, jump: str, climb: str, brace: str) -> str {
     }
 }
 
-pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str) -> str {
+pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str, has_hold: bool) -> str {
     match hint {
-        .Tug => "$other salta contigo. En lo más alto, un tirón  $climb"
+        .Tug => if jump == climb { "Salta con $other. En lo más alto, pulsa otra vez  $climb" } else { "Salta con $other  $jump. En lo más alto, tira  $climb" }
         .TugHigh => "Sepárate de $other. Con la cuerda floja, el tirón no vale nada"
-        .Haul => "Plántate  $brace  y, si $other salta, tirón  $climb"
-        .Sling => "Volad juntos y tira  $climb  antes de pasar el gancho, no después"
-        .Seesaw => "Quien no lleva el paquete, al lado bajo. El yunque, de un salto al alto"
+        .Haul => {
+            if has_hold { "Plántate  $brace  y tira  $climb  cuando salte $other" }
+            else if jump == climb { "$other se planta. Salta  $jump  y pulsa otra vez en el aire" }
+            else { "$other se planta. Salta  $jump  y tira en el aire  $climb" }
+        }
+        .Sling => "En el aire, tira  $climb  antes de pasar el gancho"
+        .Seesaw => if has_hold { "Cuando $other pise el lado bajo, salta al alto  $jump" } else { "Pisa el lado bajo y espera a que $other salte al alto" }
         .Lantern => "Con la farola entre $other y tú, salta y, arriba del todo, tirón  $climb"
         .Flower => "Las flores se cierran en cuanto se apaga la farola. ¡Aprisa!"
         .Parcel => "En el suelo pesa como un yunque. En el aire, ni un gramo"
@@ -210,6 +214,10 @@ pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str)
 const LINGERS: f32 = 14.0
 const PUZZLED: f32 = 32.0
 const REMARK: f32 = 6.0
+/// Long enough to land and see the next piece of machinery.
+const APPROACH: f32 = 1.5
+/// On the shorter blocks of the quarry there is hardly a step before the next jump.
+const AT_CRANE: f32 = 0.6
 const SIGN_SEEN: f32 = 2.6
 
 pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
@@ -222,9 +230,28 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     let behind = state.waited_at
     let is_first_dark = behind == stop_at(X5 + 22.0) && state.waited < REMARK
     if is_first_dark { return .Moon(.Dark) }
-    let is_first_hail = behind == stop_at(X6 + 40.0) && state.waited < REMARK
-    if is_first_hail { return .Moon(.Hail) }
     let way = STOPS[behind].way
+    let is_apart = state.stood[0] != state.stood[1]
+    let has_wall = way == .Relay && STOPS[behind + 1].ground.from - STOPS[behind].ground.to < 1.0
+    if is_apart && (way is .Relay | .Seesaw(_)) {
+        let below: u64 = if state.stood[0] == behind { 0 } else { 1 }
+        let was_hauled = !bodies[below].grounded && state.since_pull < state.aloft[below]
+        let needs_help = has_wall || way is .Seesaw(_) || state.waited > LINGERS
+        return if needs_help && !was_hauled { .Moon(.Haul) } else { .None }
+    }
+    if way == .Sling {
+        if is_near_edge(last, behind) {
+            let ahead = sky_post.moon_hands.next_hook(world, 0, behind)
+            return if !is_apart && state.waited > AT_CRANE && ahead.is_some() { .Moon(.Sling) } else { .None }
+        }
+        let is_first_hail = behind == stop_at(X6 + 40.0) && state.waited < REMARK
+        return if is_first_hail { .Moon(.Hail) } else { .None }
+    }
+    if way is .Seesaw(n) {
+        let .Some(laden) = state.holder else { return .None }
+        let is_ready = state.held_down[n] == 0.0 && bodies[1 - laden].grounded
+        return if is_ready && state.waited > APPROACH { .Moon(.Seesaw) } else { .None }
+    }
     if way == .Step {
         let .Flower(flower) = STOPS[behind + 1].kind else { return .None }
         let is_dark = state.opens_for(flower) == 0.0
@@ -233,20 +260,19 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     }
     if way == .Together {
         let is_puzzled = state.waited > PUZZLED
-        if state.waited > LINGERS && is_near_edge(last, behind) { return .Moon(if is_puzzled && (state.waited / 8.0).fract() > 0.5 { .TugHigh } else { .Tug }) }
+        let needs_pull = !is_apart && !state.is_spent[0] && !state.is_spent[1]
+        let is_due = behind == 0 || state.waited > LINGERS
+        if is_due && needs_pull && is_near_edge(last, behind) { return .Moon(if is_puzzled && (state.waited / 8.0).fract() > 0.5 { .TugHigh } else { .Tug }) }
         return .None
     }
-    if way == .Sling { return if state.waited > REMARK && is_near_edge(last, behind) { .Moon(.Sling) } else { .None } }
-    let has_wall = way == .Relay && STOPS[behind + 1].ground.from - STOPS[behind].ground.to < 1.0
-    if has_wall { return if state.holder.is_none() { .None } else if state.waited < LINGERS { .Moon(.Parcel) } else { .Moon(.Haul) } }
-    if way is .Seesaw(_) { return if state.waited > REMARK { .Moon(if state.waited > LINGERS && state.stood[0] != state.stood[1] { .Haul } else { .Seesaw }) } else { .None } }
+    if has_wall { return if state.holder.is_none() { .None } else if state.waited < LINGERS { .Moon(.Parcel) } else { .Moon(.Pass) } }
     if way == .Whip {
         let has_crust = is_new_crust(behind) || is_new_crust(behind + 1)
         return if state.waited > LINGERS && !is_hollow(behind) { .Moon(.Tug) } else if has_crust && state.waited < REMARK { .Moon(.Crust) } else { .None }
     }
     if way == .Home { return .Moon(.House) }
     if behind > 0 && STOPS[behind - 1].ground.to == STOPS[behind].ground.from && state.waited < REMARK { return .Moon(.Pass) }
-    if state.waited > LINGERS { .Moon(.Haul) } else { .None }
+    if state.waited > LINGERS { .Moon(.Pass) } else { .None }
 }
 
 /// The first two get a word of warning. After those they know.
