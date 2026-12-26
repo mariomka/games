@@ -29,6 +29,8 @@ The canvas follows the window and display scale up to five million pixels to bou
 4. Esc pauses. F requests full screen if the browser allows it. The **Opciones** page includes the frame counter. The browser may reserve Esc or keyboard shortcuts in full screen.
 5. The first key press or click unlocks sound. The eight progress files and story share one local storage key, `correo-del-cielo.v1`. The first run reads the earlier `correo-del-cielo.islas.v1` save if needed, leaving the old key intact. Reopen the same origin and profile to continue after reaching a checkpoint. Clearing site data removes that save. The Mac save is separate.
 
+Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) to the page after a button press with the tab focused. Connect a pad, press its bottom button to claim a seat, then take the other with another pad, Space or Return. The left stick and D-pad move. Bottom jumps, right or RB braces, top or LB reels, Menu pauses and the stick clicks call or swap. Face symbols follow the active pad family. Chrome still needs a click or key for sound. Disconnecting a seated pad stops play at **¿Quién juega?**. Reconnecting the same model in the same browser slot restores that seat. If the browser changes the slot, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
+
 [Watch two carriers](http://localhost:18996/?demo), [Pía with the companion](http://localhost:18996/?demo=pia) or [Olmo with the companion](http://localhost:18996/?demo=olmo). These runs leave storage alone.
 
 ## Check a change
@@ -69,4 +71,4 @@ The two WOFF2 files are self-hosted Latin subsets, unchanged from the listed arc
 | `fonts/nunito.woff2` | [@fontsource-variable/nunito 6.0.0](https://www.npmjs.com/package/@fontsource-variable/nunito/v/6.0.0), `nunito-latin-wght-normal.woff2` for the rounded interface | [Nunito OFL](fonts/nunito-OFL.txt) |
 | `fonts/kalam.woff2` | [@fontsource/kalam 6.0.0](https://www.npmjs.com/package/@fontsource/kalam/v/6.0.0), `kalam-latin-700-normal.woff2` for handwriting | [Kalam OFL](fonts/kalam-OFL.txt) |
 
-The host draws arrows, Shift, keycaps and volume dots with Canvas paths. It writes “Cmd” for the Command key. The logo, illustrations, menu icons and keyboard diagrams are the game's original artwork.
+The host draws arrows, Shift, keycaps, controller symbols and volume dots with Canvas paths. It writes “Cmd” for the Command key. The logo, illustrations, menu icons and keyboard diagrams are the game's original artwork.

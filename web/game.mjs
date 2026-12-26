@@ -74,7 +74,7 @@ export async function openGame(canvas, options) {
         engine_host_keep: (...args) => gpu.keep(...args),
         engine_host_poll: keys.poll, engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
-        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet)),
+        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol),
         engine_host_draw: (...args) => art.pending || (onlyShots && !shot) ? 1 : gpu.draw(...args),
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },

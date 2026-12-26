@@ -1,4 +1,5 @@
-import { Mouse, Snapshot } from "./layout.mjs";
+import { controllers } from "./controllers.mjs";
+import { Mouse, Pad, Snapshot } from "./layout.mjs";
 
 const codes = {
     KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyQ: 12, KeyW: 13, KeyE: 14, KeyP: 35,
@@ -7,6 +8,7 @@ const codes = {
 };
 
 export function input(canvas, memory, sound, signal) {
+    const pads = controllers(Pad, Snapshot);
     let keys = 0n, pressed = 0n, commanded = 0n;
     let x = 0, y = 0, downX = 0, downY = 0, wheel = 0;
     let inside = false, moved = false, clicked = false, down = false;
@@ -61,6 +63,7 @@ export function input(canvas, memory, sound, signal) {
 
     function poll(at) {
         const data = new DataView(memory(), at, Snapshot.bytes);
+        pads.poll(data, document.hasFocus());
         const held = keys | pressed;
         data.setBigUint64(Snapshot.keys, BigInt.asUintN(64, held), true);
         data.setBigUint64(Snapshot.keys + 8, held >> 64n, true);
@@ -90,5 +93,5 @@ export function input(canvas, memory, sound, signal) {
         const cursor = visible ? "default" : "none";
         if (canvas.style.cursor !== cursor) canvas.style.cursor = cursor;
     }
-    return {poll, pointer, fullscreen};
+    return {poll, pointer, fullscreen, symbol: pads.symbol};
 }

@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 
 const header = readFileSync("engine/mac/types.h", "utf8");
-const structs = {};
+export const structs = {};
 for (const [, name, size] of header.matchAll(/sizeof\((\w+)\) == (\d+)/g)) {
     structs[name] = {bytes: Number(size)};
 }

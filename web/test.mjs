@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { catalogue } from "./pictures.mjs";
 import { load, save } from "./storage.mjs";
+import "./controllers.test.mjs";
 
 const module = new WebAssembly.Module(readFileSync("build/game.wasm"));
 const decoder = new TextDecoder();

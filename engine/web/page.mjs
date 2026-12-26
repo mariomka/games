@@ -14,6 +14,42 @@ function box(ctx, color, x, y, w, h, radius) {
     ctx.fill();
 }
 
+const icons = new Set(["stick", "menu", "circle", "cross", "triangle"]);
+
+function symbol(ctx, icon, size) {
+    ctx.scale(size, size);
+    ctx.strokeStyle = capInk;
+    ctx.lineWidth = 0.1;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    if (icon === "circle") {
+        ctx.arc(0, 0, 0.33, 0, Math.PI * 2);
+    } else if (icon === "cross") {
+        for (const sign of [-1, 1]) {
+            ctx.moveTo(-0.27, sign * 0.27);
+            ctx.lineTo(0.27, -sign * 0.27);
+        }
+    } else if (icon === "triangle") {
+        ctx.moveTo(0, -0.37);
+        ctx.lineTo(0.35, 0.27);
+        ctx.lineTo(-0.35, 0.27);
+        ctx.closePath();
+    } else if (icon === "menu") {
+        for (const y of [-0.24, 0, 0.24]) {
+            ctx.moveTo(-0.32, y);
+            ctx.lineTo(0.32, y);
+        }
+    } else {
+        ctx.arc(-0.14, -0.18, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.moveTo(-0.14, -0.18);
+        ctx.lineTo(0.04, 0.28);
+        ctx.moveTo(-0.35, 0.32);
+        ctx.lineTo(0.35, 0.32);
+    }
+    ctx.stroke();
+}
+
 function keycap(ctx, part, x, middle, size) {
     const {width, height, owner, text} = part;
     const line = Math.max(1, size * 0.09), y = middle - height / 2;
@@ -22,7 +58,9 @@ function keycap(ctx, part, x, middle, size) {
     ctx.save();
     ctx.translate(x + width / 2, middle - size * 0.06);
     ctx.fillStyle = capInk;
-    if (part.arrows) {
+    if (part.icon) {
+        symbol(ctx, text, size);
+    } else if (part.arrows) {
         ctx.strokeStyle = capInk;
         ctx.lineWidth = size * 0.1;
         ctx.lineCap = "round";
@@ -62,7 +100,7 @@ function keycap(ctx, part, x, middle, size) {
     ctx.restore();
 }
 
-function linesOf(ctx, words, size, face, width) {
+function linesOf(ctx, words, size, face, width, button) {
     const lines = [];
     let line;
     function next() {
@@ -77,14 +115,15 @@ function linesOf(ctx, words, size, face, width) {
         if (!token.trim()) { gap += ctx.measureText(token).width; continue; }
         let part;
         if (owner) {
-            const text = name.replace("⌘", "Cmd");
+            const text = name.startsWith("@") ? button(name) : name.replace("⌘", "Cmd");
+            const icon = icons.has(text);
             ctx.font = font(1, size * 0.82);
             const title = text.startsWith("⇧ ") ? text.slice(2) : text;
             const arrows = /^[↑↓←→ ]+$/.test(text) ? text.split(" ") : null;
-            const wide = arrows ? arrows.length * size * 0.95 - size * 0.25
+            const wide = icon ? 0 : arrows ? arrows.length * size * 0.95 - size * 0.25
                 : ctx.measureText(title).width + (title === text ? 0 : size * 0.96);
             const height = Math.ceil(size * 1.5);
-            part = {text, owner, arrows, width: Math.max(height, Math.ceil(wide + size * 0.8)), height};
+            part = {text, owner, arrows, icon, width: Math.max(height, Math.ceil(wide + size * 0.8)), height};
             ctx.font = font(face, size);
         } else if (token === "●" || token === "○") {
             part = {dot: true, filled: token === "●", width: size * 0.8, height: 0};
@@ -101,7 +140,7 @@ function linesOf(ctx, words, size, face, width) {
     return lines;
 }
 
-function label(ctx, data, words, pictures) {
+function label(ctx, data, words, pictures, button) {
     const f = at => data.getFloat32(at, true);
     const u = at => data.getUint32(at, true);
     const color = at => "rgba(" + [f(at) * 255, f(at + 4) * 255, f(at + 8) * 255, f(at + 12)].join(",") + ")";
@@ -120,7 +159,7 @@ function label(ctx, data, words, pictures) {
     const start = u(Label.start), text = decoder.decode(words.subarray(start, start + u(Label.length)));
     // The local fonts have different advances and baselines from the two native faces.
     const advance = face === 2 ? 0.96 : 0.95;
-    const lines = linesOf(ctx, text, size, face, w / advance);
+    const lines = linesOf(ctx, text, size, face, w / advance, button);
     const height = lines.reduce((sum, line) => sum + line.height, 0);
     const width = Math.max(...lines.map(line => line.width)) * advance;
     const panel = f(Label.panel + 12) > 0;
@@ -171,7 +210,7 @@ function label(ctx, data, words, pictures) {
     }
 }
 
-export function page(canvas, memory, pictures, upload) {
+export function page(canvas, memory, pictures, upload, button) {
     const sheet = new OffscreenCanvas(1, 1);
     const ctx = sheet.getContext("2d");
     return (at, count, text, length) => {
@@ -191,7 +230,7 @@ export function page(canvas, memory, pictures, upload) {
         const words = new Uint8Array(bytes, text, length);
         for (let n = 0; n < count; n++) {
             ctx.save();
-            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures);
+            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures, button);
             ctx.restore();
         }
         upload(sheet);
