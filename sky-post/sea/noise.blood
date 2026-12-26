@@ -1,8 +1,16 @@
-/// When the hatches, the gates, the lift and the squid of the sea sound.
+/// When the tram, the delivery stream, the hatches, the gates, the lift and the squid of the sea sound.
 namespace sky_post.sounds
 
 /// Teeth that a gate runs over as it comes down.
 const TEETH: f32 = 6.0
+/// Metres of rail between two joints under the tram.
+const JOINTS: f32 = 2.2
+/// Whoever is carried hears the stream again after this long.
+const SURGES: f32 = 1.15
+/// Where somebody who waits for the stream listens for it.
+const STREAM_MOUTH: math.Vec3 = math.Vec3 { x: 96.0, y: 5.0, z: 0.0 }
+/// How near to an arm of the squid a blow is one of its own.
+const ARM_REACH: f32 = 4.0
 
 struct DeepCues {
     hatch: u64
@@ -13,20 +21,93 @@ struct DeepCues {
     aground: u64
     stirs: u64
     squelch: u64
+    joint: u64
+    buffers: u64
+    swipe: u64
+    seized: u64
+    stream: u64
     open: [f32; 3] = [0.0; 3]
+    /// The joint the tram is on, and whether it was on its way out.
+    joints: u64 = 0
+    is_outward: bool = true
+    /// Whether the stream was running, and how long until it is heard again.
+    was_running: bool = true
+    until_surge: f32 = 0.0
+    /// How often the squid had caught them.
+    caught: u64 = 0
 }
 
 pub fn DeepCues.new(mut mixer: engine.mixer.Mixer) -> DeepCues {
     DeepCues {
         hatch: mixer.add(sky_post.foley.hatch()), gives: mixer.add(sky_post.foley.hatch_gives()), pawl: mixer.add(sky_post.foley.pawl()), shuts: mixer.add(sky_post.foley.gate_shuts()),
         lift: mixer.add(sky_post.foley.cast_off()), aground: mixer.add(sky_post.foley.aground()), stirs: mixer.add(sky_post.foley.stirs()), squelch: mixer.add(sky_post.foley.squelch()),
+        joint: mixer.add(sky_post.foley.rail_joint()), buffers: mixer.add(sky_post.foley.buffers()), swipe: mixer.add(sky_post.foley.swipe()), seized: mixer.add(sky_post.foley.seized()),
+        stream: mixer.add(sky_post.foley.swept_away()),
     }
 }
 
-/// A gate says tooth by tooth how much time is left, lower and lower, and shuts.
-fn Sounds.gates(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+/// What the sea does by itself.
+fn Sounds.depths(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {
     let is_here = playing && session.world.route.map == .Sea
     if !is_here { return }
+    sounds.gates(session)
+    sounds.tram(session)
+    sounds.delivery_stream(session, dt)
+    let caught = session.world.sea.squid.caught
+    if caught > sounds.cues.deep.caught { sounds.effect(sounds.cues.deep.seized, 0.58, 0.0, 1.0) }
+    sounds.cues.deep.caught = caught
+}
+
+/// The tram never stops, so only its joints are heard: the faster it goes the closer they come. At each
+/// end it leans on the buffers.
+priv fn Sounds.tram(mut sounds: Sounds, session: sky_post.session.Session) {
+    let seconds = session.world.seconds
+    let shift = sky_post.sea.reef.tram_shift(seconds)
+    let at = sky_post.sea.perch(session.world, sky_post.sea.reef.TRAM).middle()
+    let is_outward = sky_post.sea.reef.tram_shift(seconds + 0.01) > shift
+    let has_turned = is_outward != sounds.cues.deep.is_outward
+    sounds.cues.deep.is_outward = is_outward
+    let has_crossed = moved_on(mut sounds.cues.deep.joints, (shift / JOINTS).to_u64())
+    if has_turned { sounds.near_by(session, sounds.cues.deep.buffers, 0.56, at, 1.0) } else if has_crossed { sounds.near_by(session, sounds.cues.deep.joint, 0.62, at, if is_outward { 1.0 } else { 0.93 }) }
+}
+
+/// It says from near when it begins to run, and pushes again and again at whoever it carries.
+priv fn Sounds.delivery_stream(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    let clip = sounds.cues.deep.stream
+    let is_running = sky_post.sea.tide.stream_strength(session.world.seconds) > 0.0
+    let has_begun = is_running && !sounds.cues.deep.was_running
+    sounds.cues.deep.was_running = is_running
+    if has_begun { sounds.near_by(session, clip, 0.32, STREAM_MOUTH, 0.76) }
+    if !session.world.sea.is_carried { return }
+    sounds.cues.deep.until_surge -= dt
+    if sounds.cues.deep.until_surge > 0.0 { return }
+    sounds.cues.deep.until_surge = SURGES
+    sounds.effect(clip, 0.32, pan(session, session.world.crew.bodies[session.world.sea.gear.lead].center), 1.12)
+}
+
+/// The delivery stream takes them both, or the lift leaves.
+fn Sounds.carried_off(mut sounds: Sounds, session: sky_post.session.Session, position: f32) {
+    if !session.world.sea.is_carried {
+        sounds.effect(sounds.cues.deep.lift, 0.60, position, 1.0)
+        return
+    }
+    sounds.cues.deep.until_surge = SURGES
+    sounds.effect(sounds.cues.deep.stream, 0.58, position, 1.0)
+}
+
+/// An arm of the squid that was not struck hard, a basket on a reef, which breaks by itself, or a sting.
+fn Sounds.stung(mut sounds: Sounds, session: sky_post.session.Session, i: u64) {
+    let sea = session.world.sea
+    let place = session.world.crew.bodies[i].center
+    let is_low = i == sea.gear.lead
+    let is_arm = is_low && sky_post.sea.squid.ARMS.any(|ledge| sea.squid.guards(ledge) && sky_post.sea.reef.PERCHES[ledge].middle().distance(place) < ARM_REACH)
+    let is_basket = is_low && sea.rides.any(|ride| ride.back > 1.2)
+    if is_basket { return }
+    sounds.effect(if is_arm { sounds.cues.deep.swipe } else { sounds.cues.season.sting }, if is_arm { 0.72 } else { 0.66 }, pan(session, place), voice(i))
+}
+
+/// A gate says tooth by tooth how much time is left, lower and lower, and shuts.
+priv fn Sounds.gates(mut sounds: Sounds, session: sky_post.session.Session) {
     for n in 0..3u64 {
         let before = sounds.cues.deep.open[n]
         let open = session.world.sea.gates.open[n]
