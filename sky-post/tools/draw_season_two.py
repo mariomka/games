@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Draw the four postmarks of the second season with rsvg-convert.
 
-    python3 tools/draw_season_two.py                 # all four
-    python3 tools/draw_season_two.py mark-sea        # one or more by name
+    python3 sky-post/tools/draw_season_two.py                 # all four
+    python3 sky-post/tools/draw_season_two.py mark-sea        # one or more by name
 """
 import pathlib
 import subprocess
 import sys
 
-ART = pathlib.Path(__file__).resolve().parent.parent / "sky-post" / "art"
+ART = pathlib.Path(__file__).resolve().parent.parent / "art"
 
 ROUGH = """<filter id="rough" x="-5%" y="-5%" width="110%" height="110%">
 <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="n"/>

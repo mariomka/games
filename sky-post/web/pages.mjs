@@ -13,11 +13,11 @@ const staging = mkdtempSync("build/pages-");
 const content = join(staging, "content");
 try {
     const env = {...process.env, WEB_ROOT: content};
-    for (const script of ["web/art.mjs", "web/build.mjs"]) {
+    for (const script of ["sky-post/web/art.mjs", "sky-post/web/build.mjs"]) {
         execFileSync(process.execPath, [script, "--pages"], {env, stdio: "inherit"});
     }
     const hash = createHash("sha256");
-    const retry = readFileSync("web/retry.js", "utf8");
+    const retry = readFileSync("engine/web/tools/retry.js", "utf8");
     hash.update(retry);
     const index = join(content, "index.html");
     let bytes = 0;

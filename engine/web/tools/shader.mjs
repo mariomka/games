@@ -3,7 +3,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { uniforms } from "./layout.mjs";
-import { panoramaId } from "./pictures.mjs";
 
 const source = path => readFileSync(path, "utf8");
 const native = source("engine/shader.blood");
@@ -47,7 +46,7 @@ function translate(metal, name) {
     return ["fn " + name + "(" + args.join(", ") + ") -> " + result + " {", ...locals, body, "}\n"].join("\n");
 }
 
-export function shader(metal = native, phone = false) {
+export function shader(panoramaId, metal = native, phone = false) {
     const revision = createHash("sha256").update(metal).digest("hex");
     if (!scene.startsWith("// engine/shader.blood " + revision + "\n")) {
         throw Error("Metal changed. Compare the WebGPU passes, then update the digest in scene.wgsl to " + revision);

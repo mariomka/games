@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Draw what people can play with, for the page that asks who plays, and its icon, with rsvg-convert.
 
-    python3 tools/draw_devices.py
+    python3 sky-post/tools/draw_devices.py
 
 The button that jumps is amber on all of them. Joy-Con lie on their side, as they are held.
 """
 import pathlib
 import subprocess
 
-ART = pathlib.Path(__file__).resolve().parent.parent / "sky-post" / "art"
+ART = pathlib.Path(__file__).resolve().parent.parent / "art"
 WIDTH, HEIGHT = 480, 288
 INK, BODY, SHADE, SHINE, DARK, JUMP, JUMP_SHADE = "#2b2145", "#fbf3df", "#dccdb0", "#ffffff", "#544a78", "#ffd15c", "#e3a634"
 

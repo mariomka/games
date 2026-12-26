@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { controllers, left, right } from "../engine/web/controllers.mjs";
-import { structs } from "./layout.mjs";
+import { controllers, left, right } from "../controllers.mjs";
+import { structs } from "../tools/layout.mjs";
 
 const {Pad, Snapshot} = structs;
 const data = new DataView(new ArrayBuffer(Snapshot.bytes));

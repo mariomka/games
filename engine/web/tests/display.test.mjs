@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { Packed } from "../engine/web/packed.mjs";
-import { drawingSize, isPhone } from "./display.mjs";
+import { Packed } from "../packed.mjs";
+import { drawingSize, isPhone } from "../display.mjs";
 
 assert.ok(isPhone(5, 852, 393));
 assert.ok(isPhone(5, 412, 915));

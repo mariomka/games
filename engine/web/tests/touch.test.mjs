@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { controllers } from "../engine/web/controllers.mjs";
-import { Fingers, localPoint } from "../engine/web/touch.mjs";
-import { icons } from "../engine/web/touch-icons.mjs";
-import { structs } from "./layout.mjs";
+import { controllers } from "../controllers.mjs";
+import { Fingers, localPoint } from "../touch.mjs";
+import { icons } from "../touch-icons.mjs";
+import { structs } from "../tools/layout.mjs";
 
 const fingers = new Fingers();
 const {Pad, Snapshot} = structs;
