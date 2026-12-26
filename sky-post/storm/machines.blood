@@ -17,7 +17,7 @@ pub const LANTERN: u64 = 12
 pub const CIRCUITS: u64 = 16
 
 /// How long the rope has to feed what only takes time. What it got stays.
-const GATE_SECONDS: f32 = 1.4
+const FIRST_TURN_SECONDS: f32 = 1.4
 const WINCH_SECONDS: f32 = 2.4
 const MILL_SECONDS: f32 = 4.2
 /// With this many corners the rope goes all the way round, and that will do without the posts. It
@@ -349,8 +349,13 @@ pub fn Storm.is_tamed(storm: Storm, plate: u64) -> bool {
     false
 }
 
-/// Seconds until a plate is struck next.
-pub fn Storm.until_plate(storm: Storm, n: u64, seconds: f32) -> f32 { if storm.is_tamed(n) { 100.0 } else { sky_post.storm.weather.until_plate(n, seconds) } }
+/// Joined rods start a warning immediately. Only the rope can take that earlier strike.
+pub fn Storm.until_plate(storm: Storm, n: u64, seconds: f32) -> f32 {
+    if storm.is_tamed(n) { return 100.0 }
+    let natural = sky_post.storm.weather.until_plate(n, seconds)
+    if storm.catches(n) is .Some(rods) { return natural.min((1.0 - storm.wound[ROD + rods]) * sky_post.storm.weather.WARNS) }
+    natural
+}
 
 /// One fixed step, before the carriers take theirs. `seconds` is the world's time after it.
 pub fn Storm.step(mut storm: Storm, mut crew: sky_post.crew.Crew, mut solids: Vec<math.Aabb>, mut intents: [engine.input.Intent; 2], seconds: f32, dt: f32) {
@@ -383,7 +388,11 @@ priv fn Storm.wire(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aab
             for end in storm.ends(n, rope, seconds) { closes = closes && sky_post.storm.current.touches(rope, end, reach(n), was_closed) }
         }
         if closes && !was_closed { storm.news.push(.Closed(n)) }
-        if !closes && was_closed && storm.wants(n) { storm.news.push(.Broke(n)) }
+        if !closes && was_closed && storm.wants(n) {
+            let is_rod = n >= ROD && n < LANTERN
+            if is_rod { storm.wound[n] = 0.0 }
+            storm.news.push(.Broke(n))
+        }
         storm.closed[n] = closes
         storm.flow[n] = nearer(storm.flow[n], if closes { 1.0 } else { 0.0 }, dt * (if closes { 6.0 } else { 3.0 }))
     }
@@ -403,6 +412,7 @@ pub fn Storm.rides(storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], 
     let at = crew.bodies[i].center
     let from = solids[first].min
     let to = solids[first + PALLET_TREADS - 1].max
+    if standing_off(crew.bodies[i], math.Aabb.new(from, to)) <= sky_post.tuning.RIDE_REACH { return true }
     at.x > from.x - 0.2 && at.x < to.x + 0.2 && at.z > from.z - 0.2 && at.z < to.z + 0.2 && at.y > to.y - 0.3 && at.y < to.y + 4.0
 }
 
@@ -460,7 +470,7 @@ priv fn is_down(crew: sky_post.crew.Crew, i: u64) -> bool {
 priv fn Storm.run(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], dt: f32) {
     for n in [GATE, WINCH, WINCH + 1, MILL] {
         if storm.wound[n] == 1.0 || !storm.closed[n] { continue }
-        let takes = if n == GATE { GATE_SECONDS } else if n == MILL { MILL_SECONDS } else { WINCH_SECONDS }
+        let takes = if n == GATE || n == WINCH { FIRST_TURN_SECONDS } else if n == MILL { MILL_SECONDS } else { WINCH_SECONDS }
         storm.wound[n] = (storm.wound[n] + dt / takes).min(1.0)
         if storm.wound[n] == 1.0 { storm.news.push(.Opened) }
     }
@@ -844,14 +854,18 @@ priv fn Storm.strike(mut storm: Storm, mut crew: sky_post.crew.Crew, seconds: f3
     for n in 0..sky_post.storm.ship.PLATES.len() {
         storm.struck[n] += dt
         let is_due = sky_post.storm.weather.until_plate(n, seconds) > sky_post.storm.weather.until_plate(n, seconds - dt)
-        if !is_due || storm.is_tamed(n) { continue }
-        storm.struck[n] = 0.0
+        if storm.is_tamed(n) { continue }
         if storm.catches(n) is .Some(rods) {
-            storm.wound[ROD + rods] = 1.0
+            let charge = storm.wound[ROD + rods] + dt / sky_post.storm.weather.WARNS
+            storm.wound[ROD + rods] = if is_due { 1.0 } else { charge.min(1.0) }
+            if storm.wound[ROD + rods] < 1.0 { continue }
+            storm.struck[n] = 0.0
             storm.caught[rods] = 0.0
             storm.news.push(.Caught)
             continue
         }
+        if !is_due { continue }
+        storm.struck[n] = 0.0
         storm.news.push(.Struck(n))
         let plate = sky_post.storm.ship.PLATES[n]
         let floor = sky_post.storm.ship.deck_at(plate.x).height(plate.x, seconds)
