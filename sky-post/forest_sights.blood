@@ -64,8 +64,8 @@ priv fn lay_pond(mut piles: Vec<sky_post.scenery.Pile>, mut shelves: Vec<Shelf>,
         let z = if is_behind { -4.6 - luck * 11.0 } else { 4.4 + luck * 5.0 }
         let size = 0.8 + 1.5 * engine.shape.chance(n * 31)
         // Each a little higher than its neighbour, so that two that touch do not fight for the picture.
-        piles[segment(x)].add(pad, put(v(x, water + 0.01 + 0.004 * n.to_f32(), z), luck * 6.0, size, math.Vec3.ONE, group), false)
-        if n % 5 == 1 { piles[segment(x)].add(flower, put(v(x + 0.2, water + 0.08 + 0.004 * n.to_f32(), z), luck * 3.0, 0.9 + luck * 0.5, math.Vec3.ONE, group + 1), false) }
+        piles[segment(x)].add(pad, put(v(x, water + 0.01 + 0.004 * n.to_f32(), z), luck * 6.0, size, math.Vec3.ONE, group).clearing_players(HALF), false)
+        if n % 5 == 1 { piles[segment(x)].add(flower, put(v(x + 0.2, water + 0.08 + 0.004 * n.to_f32(), z), luck * 3.0, 0.9 + luck * 0.5, math.Vec3.ONE, group + 1).clearing_players(HALF), false) }
     }
     group += 2
     let ferry = RIDES[FERRY]
@@ -79,9 +79,9 @@ priv fn lay_pond(mut piles: Vec<sky_post.scenery.Pile>, mut shelves: Vec<Shelf>,
     for n in 0..ferry.count {
         let hazard = ferry.hazards[n]
         match hazard.1 {
-            .Low => piles[segment(hazard.0)].add(reed, put(v(hazard.0, ferry.start + ferry.twig - 0.05, 0.0), 0.0, 1.0, math.Vec3.ONE, group), true)
+            .Low => piles[segment(hazard.0)].add(reed, put(v(hazard.0, ferry.start + ferry.twig - 0.05, 0.0), 0.0, 1.0, math.Vec3.ONE, group).clearing_players(HALF), true)
             // Its belly meets the stone when its middle is at the place.
-            .Jolt => piles[segment(hazard.0)].add(rock, put(v(hazard.0 + ferry.half.x, water + 0.12, 0.0), 0.0, 1.0, math.Vec3.ONE, group), true)
+            .Jolt => piles[segment(hazard.0)].add(rock, put(v(hazard.0 + ferry.half.x, water + 0.12, 0.0), 0.0, 1.0, math.Vec3.ONE, group).clearing_players(HALF), true)
         }
         group += 1
     }
@@ -182,7 +182,7 @@ priv fn set_glade(mut piles: Vec<sky_post.scenery.Pile>, mut shelves: Vec<Shelf>
             }
         }
     }
-    piles[segment(395.0)].add(engine.Host.upload(pen.mesh)?, put(math.Vec3.ZERO, 0.0, 1.0, math.Vec3.ONE, first + 2), true)
+    piles[segment(395.0)].add(engine.Host.upload(pen.mesh)?, put(math.Vec3.ZERO, 0.0, 1.0, math.Vec3.ONE, first + 2).clearing_players(HALF), true)
     first + 3
 }
 
@@ -337,18 +337,21 @@ fn fir_top() -> engine.mesh.Mesh {
     pen.mesh
 }
 
-priv fn draw_beyond(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, x: f32, time: f32, group: u64) {
+priv fn draw_beyond(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, time: f32, group: u64) {
+    let world = session.world
     let state = world.forest
+    let eye = session.rig.eye(session.shot)
+    let centers = session.shown_centers()
     if x > 120.0 && x < 260.0 { kit.draw_bridge(mut scene, state, group) }
     if x > 150.0 && x < 290.0 { kit.draw_bell(mut scene, state, group + 1) }
-    if x > 150.0 && x < 330.0 { kit.draw_ferry(mut scene, state, time, group + 2) }
+    if x > 150.0 && x < 330.0 { kit.draw_ferry(mut scene, state, eye, centers, time, group + 2) }
     if x > 230.0 && x < 380.0 {
         for n in 0..THREADS.len() {
             kit.draw_thread(mut scene, state.threads[n], n, time)
             kit.draw_woodpecker(mut scene, state.threads[n], n, time, group + 4)
         }
     }
-    if x > 320.0 && x < 470.0 { kit.draw_snail(mut scene, state, time, group + 5) }
+    if x > 320.0 && x < 470.0 { kit.draw_snail(mut scene, state, eye, centers, time, group + 5) }
     if x > 320.0 && x < 500.0 { kit.draw_fireflies(mut scene, x, time) }
     if x > 390.0 { kit.draw_owl(mut scene, world, time, group + 7) }
     if x > 480.0 { kit.draw_guests(mut scene, state, time, group + 9) }
@@ -368,7 +371,16 @@ priv fn Kit.draw_bell(kit: Kit, mut scene: engine.render.Scene, state: State, gr
     scene.add(kit.beyond.bluebell, engine.render.Instance.at(BELL.add(v(0.0, 1.0, 0.0)), math.Quat.from_rotation_z(swing), math.Vec3.splat(1.15), math.Vec3.ONE, group))
 }
 
-priv fn Kit.draw_ferry(kit: Kit, mut scene: engine.render.Scene, state: State, time: f32, group: u64) {
+/// Clear a deck only while it crosses the sight line. A dangling carrier may
+/// already be in full view under the oars or beside the shell.
+fn Ride.in_front(ride: Ride, base: math.Vec3, eye: math.Vec3, centers: [math.Vec3; 2]) -> bool {
+    let box = ride.box(base.x)
+    let rise = v(0.0, base.y - box.max.y, 0.0)
+    let deck = math.Aabb.new(box.min.add(rise), box.max.add(rise))
+    centers.any(|p| !engine.camera.sees(eye, p, sky_post.crew.TUNING, [deck]))
+}
+
+priv fn Kit.draw_ferry(kit: Kit, mut scene: engine.render.Scene, state: State, eye: math.Vec3, centers: [math.Vec3; 2], time: f32, group: u64) {
     let ride = RIDES[FERRY]
     let riding = state.rides[FERRY]
     let up = match riding.stage { .Away => 0.0, .Coming(seconds) => (seconds / FERRY_SURFACES).clamp(0.0, 1.0), _ => 1.0 }
@@ -376,7 +388,8 @@ priv fn Kit.draw_ferry(kit: Kit, mut scene: engine.render.Scene, state: State, t
     let shake = jolt_of(riding)
     let base = v(riding.at, ride.top(riding.at) - 2.6 * (1.0 - up) * (1.0 - up), 0.0)
     let turn = math.Quat.from_rotation_z(shake)
-    scene.add(kit.beyond.ferry, engine.render.Instance.at(base, turn, math.Vec3.ONE, math.Vec3.ONE, group).made_of(engine.render.GLOSS, 0.0, 0.0))
+    let deck = engine.render.Instance.at(base, turn, math.Vec3.ONE, math.Vec3.ONE, group).made_of(engine.render.GLOSS, 0.0, 0.0)
+    scene.add(kit.beyond.ferry, if ride.in_front(base, eye, centers) { deck.clearing_players(HALF) } else { deck })
     let is_going = riding.stage is .Moving(_)
     let stroke = riding.at * 1.5
     for n in 0..6u64 {
@@ -385,13 +398,13 @@ priv fn Kit.draw_ferry(kit: Kit, mut scene: engine.render.Scene, state: State, t
         let swing = if is_going { stroke.sin() * 0.5 } else { (time * 1.2 + n.to_f32()).sin() * 0.06 }
         let lift = if is_going { (stroke.cos() * 0.22).max(0.0) } else { 0.0 }
         let own = math.Quat.from_rotation_y((if side > 0.0 { 0.0 } else { std.f32.PI }) + swing * side).mul(math.Quat.from_rotation_x(-lift))
-        scene.add(kit.beyond.oar, engine.render.Instance.at(base.add(v(along, -0.72, side * 1.15)), own, math.Vec3.ONE, math.Vec3.ONE, group + 1))
+        scene.add(kit.beyond.oar, engine.render.Instance.at(base.add(v(along, -0.72, side * 1.15)), own, math.Vec3.ONE, math.Vec3.ONE, group + 1).clearing_players(HALF))
     }
     // Rings on the water round it.
     for n in 0..3u64 {
         let age = (time * 0.45 + n.to_f32() / 3.0) % 1.0
         let size = 2.6 + age * 2.2
-        scene.add_unshaded(kit.beyond.ripple, engine.render.Instance.at(v(riding.at - if is_going { age * 1.6 } else { 0.0 }, POND.top + 0.03 + 0.006 * n.to_f32(), 0.0), math.Quat.IDENTITY, v(size, 0.12, size * 0.72), v(0.52, 0.70, 0.60), engine.render.NO_OUTLINE).glowing(0.10 * (1.0 - age)))
+        scene.add_unshaded(kit.beyond.ripple, engine.render.Instance.at(v(riding.at - if is_going { age * 1.6 } else { 0.0 }, POND.top + 0.03 + 0.006 * n.to_f32(), 0.0), math.Quat.IDENTITY, v(size, 0.12, size * 0.72), v(0.52, 0.70, 0.60), engine.render.NO_OUTLINE).glowing(0.10 * (1.0 - age)).clearing_players(HALF))
     }
 }
 
@@ -447,7 +460,7 @@ priv fn Kit.draw_woodpecker(kit: Kit, mut scene: engine.render.Scene, tight: Tig
     scene.add(kit.beyond.woodpecker, engine.render.Instance.at(grip, math.Quat.from_rotation_z(lean), math.Vec3.splat(1.15), math.Vec3.ONE, group))
 }
 
-priv fn Kit.draw_snail(kit: Kit, mut scene: engine.render.Scene, state: State, time: f32, group: u64) {
+priv fn Kit.draw_snail(kit: Kit, mut scene: engine.render.Scene, state: State, eye: math.Vec3, centers: [math.Vec3; 2], time: f32, group: u64) {
     let ride = RIDES[SNAIL]
     let riding = state.rides[SNAIL]
     let creep = (riding.at * 3.0).sin() * 0.02
@@ -456,7 +469,8 @@ priv fn Kit.draw_snail(kit: Kit, mut scene: engine.render.Scene, state: State, t
     let is_strolling = riding.stage is .Away && (time * STROLLS) % ((STROLL.1 - STROLL.0) * 2.0) > STROLL.1 - STROLL.0
     let yaw: f32 = if heads_back || is_strolling { std.f32.PI } else { 0.0 }
     let turn = math.Quat.from_rotation_y(yaw)
-    scene.add(kit.beyond.snail, engine.render.Instance.at(base, turn, v(1.0 + creep, 1.0, 1.0 - creep), math.Vec3.ONE, group).made_of(engine.render.GLOSS, 0.0, 0.0))
+    let shell = engine.render.Instance.at(base, turn, v(1.0 + creep, 1.0, 1.0 - creep), math.Vec3.ONE, group).made_of(engine.render.GLOSS, 0.0, 0.0)
+    scene.add(kit.beyond.snail, if ride.in_front(base, eye, centers) { shell.clearing_players(HALF) } else { shell })
     let basket = basket_at(state).add(v(0.4, 0.3, -0.75))
     scene.add(kit.beyond.rack, put(basket, 0.0, 1.0, math.Vec3.ONE, group + 1).clearing_players(HALF))
     let many: u64 = if state.is_home(TO_SNAIL) { TRACKS[TO_SNAIL].many } else { state.parcels[TO_SNAIL].arrived }
