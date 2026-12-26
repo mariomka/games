@@ -139,3 +139,127 @@ test "a card beyond the texture slots has the right paint and missing ids stay t
         assert clear == pixels.slice(4 * size, 5 * size)
     }
 }
+
+test "a saved frame has its own page, even after changing film or clearing the page" {
+    provide { std.sys.Host, MacHost, Host.Mac } {
+        let files = std.r#test.TempDir.new_in("/tmp", "engine-page")?
+        defer std.r#test.TempDir.close(move files)?
+        let path = files.join("red.bmp")?
+        let first = files.join("first.bgra")?
+        let second = files.join("second.bgra")?
+        std.sys.Fs.write(path, red_square())?
+        open_behind(WindowSize { width: 800, height: 600 }, WindowSize { width: 128, height: 128 })?
+        let picture = Host.load_page(path)?
+        let red = engine.text.Page.new()
+        red.show(picture, std.simd.f32x4.from_array([0.0, 0.0, 128.0, 128.0]), 0.0)
+        let scene = engine.render.Scene.new()
+        Host.save_next(first)
+        let _ = Host.draw(card_frame(), scene)?
+        for n in 0..12u64 {
+            if n % 2 == 0 { Host.write(red) } else { Host.write(engine.text.Page.new()) }
+            Host.save_next(second)
+            let _ = Host.draw(card_frame(), scene)?
+        }
+        let sky = std.sys.Fs.read(first)?
+        let film = std.sys.Fs.read(second)?
+        let size: u64 = 128 * 128 * 4
+        assert sky.len() == size && film.len() == 12 * size
+        for n in 0..12u64 {
+            let frame = film.slice(n * size, (n + 1) * size)
+            let middle: u64 = (64 * 128 + 64) * 4
+            if n % 2 == 0 {
+                assert frame[middle + 2] > frame[middle]
+            } else {
+                assert frame == sky
+            }
+        }
+    }
+}
+
+test "a failed Metal frame never goes to the film and a retry restores the scene and page" {
+    provide { std.sys.Host, MacHost, Host.Mac } {
+        let files = std.r#test.TempDir.new_in("/tmp", "engine-recovery")?
+        defer std.r#test.TempDir.close(move files)?
+        let path = files.join("red.bmp")?
+        let film = files.join("retry.bgra")?
+        std.sys.Fs.write(path, red_square())?
+        open_behind(WindowSize { width: 800, height: 600 }, WindowSize { width: 128, height: 128 })?
+        let page = engine.text.Page.new()
+        page.show(Host.load_page(path)?, std.simd.f32x4.from_array([0.0, 0.0, 20.0, 20.0]), 0.0)
+        Host.write(page)
+        let pen = engine.shape.Pen.new()
+        pen.card(math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.Y, math.Vec2.ZERO, math.Vec2.new(1.0, 1.0), 1.0)
+        let mesh = Host.upload(pen.mesh)?
+        let card = engine.render.Instance.at(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE, math.Vec3.ONE, 2).made_of(engine.render.CARD, 0.0, 0.0)
+        let scene = engine.render.Scene.new()
+        scene.add(mesh, card.painted(Host.load_image(path)?))
+        scene.draws[0].batch = Host.keep(scene.instances)?
+        scene.instances.clear()
+        Host.save_next(film)
+        let _ = Host.draw(card_frame(), scene)?
+        // MTLCommandBufferError codes, then a lost drawable, target, command buffer and readback.
+        let faults = [1u32, 2, 3, 4, 7, 8, 9, 10, 11, 12, 100, 101, 102, 103]
+        for code in faults {
+            MacHost.fail_next(code, 1)
+            Host.save_next(film)
+            let _ = Host.draw(card_frame(), scene)?
+        }
+        // A live submission can fail while the CPU is preparing the next frame for the film.
+        MacHost.fail_next(2, 1)
+        let _ = Host.draw(card_frame(), scene)?
+        Host.save_next(film)
+        let _ = Host.draw(card_frame(), scene)?
+        // A bad timestamp on a successful command is not a GPU sample.
+        MacHost.fail_next(104, 1)
+        Host.save_next(film)
+        let _ = Host.draw(card_frame(), scene)?
+        let next = Host.draw(card_frame(), scene)?
+        assert next.gpu_ns == 0
+        // Persistent failure must stop the capture instead of advancing with a blank frame.
+        MacHost.fail_next(2, 3)
+        Host.save_next(film)
+        let rejected = try {
+            let _ = Host.draw(card_frame(), scene)?
+            false
+        } catch { HostError { .. } => true }
+        assert rejected
+        Host.save_next(film)
+        let _ = Host.draw(card_frame(), scene)?
+        let pixels = std.sys.Fs.read(film)?
+        let size: u64 = 128 * 128 * 4
+        let frames = faults.len() + 4
+        assert pixels.len() == frames * size
+        let first = pixels.slice(0, size)
+        for n in 1..frames { assert pixels.slice(n * size, (n + 1) * size) == first }
+    }
+}
+
+test "a visible window waits for every wake event while a film keeps drawing off screen" {
+    provide { std.sys.Host, MacHost, Host.Mac } {
+        let files = std.r#test.TempDir.new_in("/tmp", "engine-wake")?
+        defer std.r#test.TempDir.close(move files)?
+        let film = files.join("wake.bgra")?
+        let size = WindowSize { width: 128, height: 128 }
+        open_behind(WindowSize { width: 800, height: 600 }, size)?
+        let scene = engine.render.Scene.new()
+        // The system, the screens and the user session can return in a different order.
+        assert MacHost.display_event(0, 1) == 0
+        assert MacHost.display_event(2, 1) == 0
+        assert MacHost.display_event(4, 1) == 0
+        Host.save_next(film)
+        let _ = Host.draw(card_frame(), scene)?
+        assert MacHost.display_event(1, 1) == 0
+        assert MacHost.display_event(5, 1) == 0
+        assert MacHost.display_event(3, 0) == 0
+        assert MacHost.display_event(3, 1) == 1
+        Host.fix_size(WindowSize { width: 192, height: 128 })
+        let _ = Host.draw(card_frame(), scene)?
+        Host.fix_size(size)
+        Host.save_next(film)
+        let _ = Host.draw(card_frame(), scene)?
+        let pixels = std.sys.Fs.read(film)?
+        let bytes: u64 = 128 * 128 * 4
+        assert pixels.len() == 2 * bytes
+        assert pixels.slice(0, bytes) == pixels.slice(bytes, 2 * bytes)
+    }
+}

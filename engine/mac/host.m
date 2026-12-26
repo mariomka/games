@@ -9,6 +9,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <os/lock.h>
+#import <os/log.h>
 #include <pthread/qos.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -16,7 +17,7 @@
 #include "types.h"
 
 enum {
-    FRAMES_IN_FLIGHT = 3,
+    FRAME_COPIES = 2,
     SAMPLES = 4,
     KEY_COUNT = 128,
     PAD_CAPACITY = 4,
@@ -44,12 +45,22 @@ static BOOL staysBehind;
 static id<MTLTexture> stage;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
+static NSMutableIndexSet *scenePictures;
 static NSMutableArray<id<MTLTexture>> *paints;
 static id<MTLBuffer> paintTable;
-static id<MTLBuffer> instanceRing[FRAMES_IN_FLIGHT];
+static NSUInteger mipmapped;
+static id<MTLBuffer> instanceRing[FRAME_COPIES];
 static NSUInteger ringIndex;
-static dispatch_semaphore_t freeFrames;
+static dispatch_semaphore_t targetsFree;
 static _Atomic uint64_t gpuNanoseconds;
+static NSString *shaderSource;
+static uint64_t frameNumber;
+enum { REFRESH_LAYER = 1, RESET_QUEUE = 2, RESET_DEVICE = 4 };
+static _Atomic unsigned repairs;
+static _Atomic unsigned failures;
+static uint32_t forcedError, forcedFrames;
+enum { SYSTEM_ASLEEP = 1, SCREENS_ASLEEP = 2, SESSION_AWAY = 4 };
+static _Atomic unsigned suspended;
 static NSMutableArray<GCController *> *fakePads;
 static AVAudioEngine *audio;
 static float stereo[AUDIO_FRAMES][2];
@@ -58,8 +69,11 @@ static float audioRamp;
 static uint64_t nextAudioTry;
 static dispatch_queue_t pageQueue;
 static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
-static id<MTLTexture> nextOverlay;
-static NSString *savePath;
+static id<MTLTexture> nextOverlay, readingPage[FRAME_COPIES];
+static dispatch_block_t latestPage;
+static BOOL drawingPage;
+static NSString *savePath, *filmPath;
+static FILE *film;
 static NSString *lastError = @"";
 static uint64_t keysDown[2], keysCommanded[2];
 static BOOL closeRequested;
@@ -71,6 +85,25 @@ static float wheelTurned;
 static uint32_t failed(NSString *what, NSError *error) {
     lastError = error ? [NSString stringWithFormat:@"%@: %@", what, error.localizedDescription] : what;
     return 0;
+}
+
+// Only the render thread replaces resources. A completion handler may still own
+// any of them.
+static void requestRepair(unsigned work, uint64_t number, NSString *reason) {
+    atomic_store(&gpuNanoseconds, 0);
+    atomic_fetch_or(&repairs, work);
+    unsigned n = atomic_fetch_add(&failures, 1) + 1;
+    if (n <= 3 || (n & (n - 1)) == 0) {
+        os_log_error(OS_LOG_DEFAULT, "Metal frame %llu: %{public}@ (failure %u)", number, reason, n);
+        fprintf(stderr, "Metal frame %llu: %s (failure %u)\n", number, reason.UTF8String, n);
+    }
+}
+
+static BOOL drainFrames(int64_t timeout) {
+    if (!targetsFree) return YES;
+    if (dispatch_semaphore_wait(targetsFree, dispatch_time(DISPATCH_TIME_NOW, timeout))) return NO;
+    dispatch_semaphore_signal(targetsFree);
+    return YES;
 }
 
 static NSString *text(const uint8_t *bytes, size_t length) {
@@ -89,7 +122,50 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 @interface WindowEvents : NSObject <NSWindowDelegate>
 @end
 
+static NSArray<NSNotificationName> *powerEvents(void) {
+    return @[
+        NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+        NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidResignActiveNotification,
+        NSWorkspaceSessionDidBecomeActiveNotification
+    ];
+}
+
+static void logDisplay(NSNotification *note) {
+    os_log(OS_LOG_DEFAULT, "Metal display: %{public}@", note.name);
+    fprintf(stderr, "Metal display: %s\n", note.name.UTF8String);
+}
+
+// A visible Mac window keeps drawing when another app has focus. A film needs no display at all.
+static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !atomic_load(&suspended)); }
+
 @implementation WindowEvents
+- (void)powerChanged:(NSNotification *)note {
+    logDisplay(note);
+    NSNotificationName name = note.name;
+    if ([name isEqual:NSWorkspaceWillSleepNotification]) atomic_fetch_or(&suspended, SYSTEM_ASLEEP);
+    if ([name isEqual:NSWorkspaceScreensDidSleepNotification]) atomic_fetch_or(&suspended, SCREENS_ASLEEP);
+    if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) atomic_fetch_or(&suspended, SESSION_AWAY);
+    if ([name isEqual:NSWorkspaceDidWakeNotification]) {
+        atomic_fetch_and(&suspended, ~SYSTEM_ASLEEP);
+        atomic_fetch_or(&repairs, RESET_QUEUE);
+    }
+    if ([name isEqual:NSWorkspaceScreensDidWakeNotification]) atomic_fetch_and(&suspended, ~SCREENS_ASLEEP);
+    if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) atomic_fetch_and(&suspended, ~SESSION_AWAY);
+}
+- (void)displayChanged:(NSNotification *)note {
+    logDisplay(note);
+    if ([note.name isEqual:NSApplicationDidChangeScreenParametersNotification])
+        atomic_fetch_or(&repairs, REFRESH_LAYER);
+}
+- (void)windowDidChangeScreen:(NSNotification *)note {
+    if (!staysBehind) logDisplay(note);
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)note {
+    if (!staysBehind) logDisplay(note);
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)note {
+    if (!staysBehind) logDisplay(note);
+}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     closeRequested = YES;
@@ -162,6 +238,14 @@ uint64_t engine_host_error(uint8_t *out, size_t capacity) {
 @end
 
 static WindowEvents *windowEvents;
+
+// Exercise the notification handler without asking macOS to go to sleep.
+uint32_t engine_host_display_event(uint32_t event, uint32_t visible) {
+    if (!staysBehind) return 0;
+    NSArray *names = powerEvents();
+    if (event < names.count) [windowEvents powerChanged:[NSNotification notificationWithName:names[event] object:nil]];
+    return mayDraw(NO, visible != 0);
+}
 
 typedef enum { INTO_SCENE, OVER_SCENE, INTO_SHADE, INTO_GLOW, ONTO_GLOW, INTO_CONTACT, INTO_WINDOW } Purpose;
 
@@ -239,7 +323,19 @@ static BOOL startPaints(void) {
     [blank replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:sizeof zero];
     paints = [NSMutableArray arrayWithObject:blank];
     paintTable = nil;
+    mipmapped = 1;
     return YES;
+}
+
+static void installLayer(void) {
+    layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO;
+    layer.maximumDrawableCount = 3;
+    layer.allowsNextDrawableTimeout = YES;
+    window.contentView.layer = layer;
+    window.contentView.wantsLayer = YES;
 }
 
 static void openWindow(NSString *title, uint32_t width, uint32_t height) {
@@ -252,6 +348,22 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
     windowEvents = [WindowEvents new];
+    atomic_store(&suspended, 0);
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    for (NSNotificationName name in powerEvents())
+        [workspace addObserver:windowEvents selector:@selector(powerChanged:) name:name object:nil];
+    if (!staysBehind) {
+        NSArray *events = @[
+            NSApplicationDidChangeScreenParametersNotification, NSApplicationDidBecomeActiveNotification,
+            NSApplicationDidResignActiveNotification, NSApplicationDidHideNotification,
+            NSApplicationDidUnhideNotification
+        ];
+        for (NSNotificationName name in events)
+            [NSNotificationCenter.defaultCenter addObserver:windowEvents
+                                                   selector:@selector(displayChanged:)
+                                                       name:name
+                                                     object:nil];
+    }
     window.releasedWhenClosed = NO;
     window.delegate = windowEvents;
     window.title = title;
@@ -260,53 +372,75 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     window.acceptsMouseMovedEvents = YES;
     [window makeFirstResponder:window.contentView];
     mousePlace = NSEvent.mouseLocation;
-    layer = [CAMetalLayer layer];
-    layer.device = device;
-    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = NO;
-    layer.maximumDrawableCount = FRAMES_IN_FLIGHT;
-    window.contentView.layer = layer;
-    window.contentView.wantsLayer = YES;
+    installLayer();
     [window center];
     if (!staysBehind) [window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
     // Asks macOS not to slow this app's timers or put it to sleep between frames.
     static id<NSObject> activity;
-    activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
-                                                            reason:@"playing"];
-    (void)activity;
+    if (!activity)
+        activity =
+            [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                         reason:@"playing"];
     if (staysBehind) return;
     // Busy apps in the background must not hold up a frame.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     [NSApp activate];
 }
 
+static BOOL openMetal(void) {
+    device = MTLCreateSystemDefaultDevice();
+    if (!device) return failed(@"no Metal device", nil);
+    if (device.argumentBuffersSupport != MTLArgumentBuffersTier2)
+        return failed(@"need Tier 2 Metal argument buffers", nil);
+    if (!startPaints()) return failed(@"no memory for paintings", nil);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
+    if (!library) return failed(@"shader does not compile", error);
+    if (!makePipelines(library, &error)) return failed(@"pipeline", error);
+    MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
+    depth.depthCompareFunction = MTLCompareFunctionLess;
+    depth.depthWriteEnabled = YES;
+    depthState = [device newDepthStencilStateWithDescriptor:depth];
+    depth.depthCompareFunction = MTLCompareFunctionGreater;
+    depth.depthWriteEnabled = NO;
+    behindDepthState = [device newDepthStencilStateWithDescriptor:depth];
+    depth.depthCompareFunction = MTLCompareFunctionLessEqual;
+    skyDepthState = [device newDepthStencilStateWithDescriptor:depth];
+    queue = [device newCommandQueue];
+    if (!queue || !depthState || !behindDepthState || !skyDepthState) return failed(@"cannot start Metal queue", nil);
+    return YES;
+}
+
+static void releaseTargets(void);
+static void releasePages(void);
+
 uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_t *shader, size_t shaderLength,
                           uint32_t width, uint32_t height) {
     @autoreleasepool {
-        device = MTLCreateSystemDefaultDevice();
-        if (!device) return failed(@"no Metal device", nil);
-        if (device.argumentBuffersSupport != MTLArgumentBuffersTier2)
-            return failed(@"need Tier 2 Metal argument buffers", nil);
-        if (!startPaints()) return failed(@"no memory for paintings", nil);
+        if (!drainFrames(250 * NSEC_PER_MSEC)) return failed(@"Metal still drawing", nil);
+        releasePages();
+        releaseTargets();
+        if (windowEvents) {
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:windowEvents];
+            [NSNotificationCenter.defaultCenter removeObserver:windowEvents];
+        }
+        window.delegate = nil;
+        [window close];
+        closeRequested = NO;
+        if (film) fclose(film);
+        film = NULL;
+        filmPath = savePath = nil;
+        shaderSource = text(shader, shaderLength);
+        if (!openMetal()) return 0;
+        frameNumber = ringIndex = 0;
+        forcedFrames = 0;
+        atomic_store(&repairs, 0);
+        atomic_store(&failures, 0);
+        atomic_store(&gpuNanoseconds, 0);
+        targetsFree = dispatch_semaphore_create(1);
         pictures = [NSMutableArray new];
-        NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:text(shader, shaderLength) options:nil error:&error];
-        if (!library) return failed(@"shader does not compile", error);
-        if (!makePipelines(library, &error)) return failed(@"pipeline", error);
-        MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
-        depth.depthCompareFunction = MTLCompareFunctionLess;
-        depth.depthWriteEnabled = YES;
-        depthState = [device newDepthStencilStateWithDescriptor:depth];
-        depth.depthCompareFunction = MTLCompareFunctionGreater;
-        depth.depthWriteEnabled = NO;
-        behindDepthState = [device newDepthStencilStateWithDescriptor:depth];
-        depth.depthWriteEnabled = YES;
-        depth.depthCompareFunction = MTLCompareFunctionLessEqual;
-        depth.depthWriteEnabled = NO;
-        skyDepthState = [device newDepthStencilStateWithDescriptor:depth];
-        queue = [device newCommandQueue];
-        freeFrames = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
+        scenePictures = [NSMutableIndexSet new];
         vertexBuffers = [NSMutableArray new];
         indexBuffers = [NSMutableArray new];
         batches = [NSMutableArray new];
@@ -318,8 +452,12 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
 
 // Mesh ids start at 1, so 0 can mean failure.
 uint32_t engine_host_upload(const Vertex *vertices, size_t vertexCount, const uint32_t *indices, size_t indexCount) {
-    id<MTLBuffer> v = [device newBufferWithBytes:vertices length:vertexCount * sizeof *vertices options:0];
-    id<MTLBuffer> i = [device newBufferWithBytes:indices length:indexCount * sizeof *indices options:0];
+    id<MTLBuffer> v = [device newBufferWithBytes:vertices
+                                          length:vertexCount * sizeof *vertices
+                                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> i = [device newBufferWithBytes:indices
+                                          length:indexCount * sizeof *indices
+                                         options:MTLResourceStorageModeShared];
     if (!v || !i) return failed(@"no memory for mesh", nil);
     [vertexBuffers addObject:v];
     [indexBuffers addObject:i];
@@ -328,7 +466,9 @@ uint32_t engine_host_upload(const Vertex *vertices, size_t vertexCount, const ui
 
 // Batch ids start at 1 too. 0 is the frame's own instances.
 uint32_t engine_host_keep(const Instance *instances, size_t count) {
-    id<MTLBuffer> batch = [device newBufferWithBytes:instances length:count * sizeof *instances options:0];
+    id<MTLBuffer> batch = [device newBufferWithBytes:instances
+                                              length:count * sizeof *instances
+                                             options:MTLResourceStorageModeShared];
     if (!batch) return failed(@"no memory for instances", nil);
     [batches addObject:batch];
     return (uint32_t)batches.count;
@@ -352,14 +492,18 @@ static id<MTLTexture> paintFrom(CGImageRef image) {
                withBytes:CGBitmapContextGetData(context)
              bytesPerRow:width * 4];
     CGContextRelease(context);
-    if (!paint) return nil;
-    id<MTLCommandBuffer> commands = [queue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-    if (!blit) return nil;
-    [blit generateMipmapsForTexture:paint];
-    [blit endEncoding];
-    [commands commit];
     return paint;
+}
+
+static BOOL uploadPaint(NSImage *picture, NSUInteger index) {
+    CGImageRef pixels = [picture CGImageForProposedRect:NULL context:nil hints:nil];
+    id<MTLTexture> paint = pixels ? paintFrom(pixels) : nil;
+    if (!paint) return NO;
+    while (paints.count < index)
+        [paints addObject:paints[0]];
+    [paints addObject:paint];
+    paintTable = nil;
+    return YES;
 }
 
 // Image ids start at 1 too.
@@ -369,13 +513,9 @@ uint32_t engine_host_load_image(const uint8_t *path, size_t length, uint32_t for
         NSImage *picture = [[NSImage alloc] initWithContentsOfFile:name];
         if (!picture.isValid) return failed([@"cannot read " stringByAppendingString:name], nil);
         if (forScene) {
-            CGImageRef pixels = [picture CGImageForProposedRect:NULL context:nil hints:nil];
-            id<MTLTexture> paint = pixels ? paintFrom(pixels) : nil;
-            if (!paint) return failed([@"cannot upload " stringByAppendingString:name], nil);
-            while (paints.count <= pictures.count)
-                [paints addObject:paints[0]];
-            [paints addObject:paint];
-            paintTable = nil;
+            NSUInteger index = pictures.count + 1;
+            if (!uploadPaint(picture, index)) return failed([@"cannot upload " stringByAppendingString:name], nil);
+            [scenePictures addIndex:index];
         }
         [pictures addObject:picture];
         return (uint32_t)pictures.count;
@@ -510,14 +650,22 @@ static id<MTLTexture> makeTarget(MTLPixelFormat format, CGSize size, NSUInteger 
     return [device newTextureWithDescriptor:wanted];
 }
 
-static void fitTargets(CGSize size) {
+static void releaseTargets(void) {
+    colorTarget = depthTarget = shapeTarget = sceneColor = stage = shadeMap = contactTarget = nil;
+    for (int g = 0; g < GLOWS; g++)
+        glows[g] = nil;
+    for (int i = 0; i < FRAME_COPIES; i++)
+        instanceRing[i] = nil;
+}
+
+static BOOL fitTargets(CGSize size) {
     layer.contentsScale = window.backingScaleFactor;
     layer.drawableSize = size;
     if (!shadeMap) {
         CGSize shade = CGSizeMake(SHADE_TEXELS, SHADE_TEXELS);
         shadeMap = makeTarget(MTLPixelFormatDepth32Float, shade, 1, MTLStorageModePrivate);
     }
-    if (sceneColor.width == size.width && sceneColor.height == size.height) return;
+    if (sceneColor.width == size.width && sceneColor.height == size.height) return YES;
     colorTarget = makeTarget(MTLPixelFormatRGBA16Float, size, SAMPLES, MTLStorageModeMemoryless);
     depthTarget = makeTarget(MTLPixelFormatDepth32Float, size, SAMPLES, MTLStorageModeMemoryless);
     shapeTarget = makeTarget(MTLPixelFormatRGBA16Float, size, SAMPLES, MTLStorageModePrivate);
@@ -527,17 +675,20 @@ static void fitTargets(CGSize size) {
     contactTarget = makeTarget(MTLPixelFormatR8Unorm, half, 1, MTLStorageModePrivate);
     for (int g = 0; g < GLOWS; g++) {
         glows[g] = makeTarget(MTLPixelFormatRG11B10Float, half, 1, MTLStorageModePrivate);
+        if (!glows[g]) return NO;
         half = CGSizeMake(MAX(1, floor(half.width / 2)), MAX(1, floor(half.height / 2)));
     }
+    return shadeMap && colorTarget && depthTarget && shapeTarget && sceneColor && contactTarget &&
+           (!staysBehind || stage);
 }
 
 static id<MTLBuffer> instancesForFrame(const Instance *instances, size_t count) {
     NSUInteger length = MAX(count, 1) * sizeof *instances;
-    ringIndex = (ringIndex + 1) % FRAMES_IN_FLIGHT;
     if (instanceRing[ringIndex].length < length) {
-        instanceRing[ringIndex] = [device newBufferWithLength:length * 2 options:0];
+        instanceRing[ringIndex] = [device newBufferWithLength:length * 2 options:MTLResourceStorageModeShared];
     }
-    memcpy(instanceRing[ringIndex].contents, instances, count * sizeof *instances);
+    if (!instanceRing[ringIndex]) return nil;
+    if (count) memcpy(instanceRing[ringIndex].contents, instances, count * sizeof *instances);
     return instanceRing[ringIndex];
 }
 
@@ -595,7 +746,7 @@ static void givePaints(id<MTLRenderCommandEncoder> encoder) {
         [encoder useResource:paint usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
 }
 
-static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
+static BOOL encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
                         size_t count) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.depthAttachment.texture = shadeMap;
@@ -603,6 +754,7 @@ static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     pass.depthAttachment.storeAction = MTLStoreActionStore;
     pass.depthAttachment.clearDepth = 1;
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return NO;
     [encoder setRenderPipelineState:shadePipeline];
     [encoder setDepthStencilState:depthState];
     [encoder setDepthBias:1 slopeScale:2 clamp:0.01f];
@@ -613,9 +765,10 @@ static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     givePaints(encoder);
     encodeDraws(encoder, instances, draws, count, HOLED_SHADES);
     [encoder endEncoding];
+    return YES;
 }
 
-static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
+static BOOL encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
                         size_t count) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = colorTarget;
@@ -630,6 +783,7 @@ static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     pass.depthAttachment.storeAction = MTLStoreActionDontCare;
     pass.depthAttachment.clearDepth = 1;
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return NO;
     [encoder setRenderPipelineState:scenePipeline];
     [encoder setDepthStencilState:depthState];
     [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
@@ -653,29 +807,36 @@ static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     [encoder setCullMode:MTLCullModeNone];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
+    return YES;
 }
 
 // Fills `into` with one triangle that reads the textures in `from`.
-static void encodeScreen(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> pipeline, const Frame *frame,
+static BOOL encodeScreen(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> pipeline, const Frame *frame,
                          id<MTLTexture> into, BOOL keeps, NSArray<id<MTLTexture>> *from) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = into;
     pass.colorAttachments[0].loadAction = keeps ? MTLLoadActionLoad : MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return NO;
     [encoder setRenderPipelineState:pipeline];
     [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
     for (NSUInteger t = 0; t < from.count; t++)
         [encoder setFragmentTexture:from[t] atIndex:t];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
+    return YES;
 }
 
 static BOOL writePng(id<MTLBuffer> pixels, NSUInteger width, NSUInteger height, NSString *path) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst;
     CGContextRef context = CGBitmapContextCreate(pixels.contents, width, height, 8, width * 4, space, layout);
+    CGColorSpaceRelease(space);
+    if (!context) return NO;
     CGImageRef image = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    if (!image) return NO;
     CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:path];
     CGImageDestinationRef file =
         CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
@@ -683,8 +844,6 @@ static BOOL writePng(id<MTLBuffer> pixels, NSUInteger width, NSUInteger height, 
     BOOL written = file && CGImageDestinationFinalize(file);
     if (file) CFRelease(file);
     CGImageRelease(image);
-    CGContextRelease(context);
-    CGColorSpaceRelease(space);
     return written;
 }
 
@@ -717,8 +876,11 @@ static uint32_t savePng(id<MTLBuffer> pixels, NSUInteger width, NSUInteger heigh
 
 // Adds a picture to the end of one file or pipe as bare BGRA rows, for an encoder to read.
 static uint32_t saveRaw(id<MTLBuffer> pixels, NSUInteger width, NSUInteger height, NSString *path) {
-    static FILE *film;
-    if (!film) film = fopen(path.UTF8String, "wb");
+    if (![filmPath isEqualToString:path]) {
+        if (film) fclose(film);
+        film = fopen(path.fileSystemRepresentation, "wb");
+        filmPath = film ? path : nil;
+    }
     BOOL isWritten = film && fwrite(pixels.contents, width * 4, height, film) == height && fflush(film) == 0;
     return isWritten ? 1 : failed([@"cannot write " stringByAppendingString:path], nil);
 }
@@ -901,14 +1063,45 @@ static void takePage(void) {
     os_unfair_lock_lock(&pageLock);
     if (nextOverlay) overlay = nextOverlay;
     nextOverlay = nil;
+    readingPage[ringIndex] = overlay;
     os_unfair_lock_unlock(&pageLock);
 }
 
-// Pages are kept and drawn over, because asking for this much memory can stall the frame. There are
-// enough of them that none is still on its way to the screen when its turn comes again.
-enum { PAGES = 6 };
+// At most one page per frame in flight, one on display, one ready and one being drawn.
+enum { PAGES = FRAME_COPIES + 3 };
 static id<MTLTexture> pages[PAGES];
 static CGContextRef canvas;
+
+static void releasePages(void) {
+    if (pageQueue)
+        dispatch_sync(pageQueue, ^{
+                      });
+    overlay = nextOverlay = nil;
+    for (int p = 0; p < PAGES; p++)
+        pages[p] = nil;
+    for (int i = 0; i < FRAME_COPIES; i++)
+        readingPage[i] = nil;
+    if (canvas) CGContextRelease(canvas);
+    canvas = NULL;
+}
+
+static BOOL pageInUse(id<MTLTexture> page) {
+    if (page == overlay || page == nextOverlay) return YES;
+    for (int i = 0; i < FRAME_COPIES; i++)
+        if (page == readingPage[i]) return YES;
+    return NO;
+}
+
+static id<MTLTexture> pageForWriting(CGSize size) {
+    os_unfair_lock_lock(&pageLock);
+    int p = 0;
+    while (p < PAGES && pages[p] && pageInUse(pages[p]))
+        p++;
+    os_unfair_lock_unlock(&pageLock);
+    if (p == PAGES) return nil;
+    if (!pages[p]) pages[p] = makeTarget(MTLPixelFormatBGRA8Unorm, size, 1, MTLStorageModeShared);
+    return pages[p];
+}
 
 static CGContextRef clearCanvas(size_t width, size_t height) {
     BOOL fits = canvas && CGBitmapContextGetWidth(canvas) == width && CGBitmapContextGetHeight(canvas) == height;
@@ -921,24 +1114,33 @@ static CGContextRef clearCanvas(size_t width, size_t height) {
     CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
     canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
     CGColorSpaceRelease(space);
+    if (!canvas) return NULL;
     CGContextTranslateCTM(canvas, 0, height);
     CGContextScaleCTM(canvas, 1, -1);
     for (int p = 0; p < PAGES; p++)
-        pages[p] = makeTarget(MTLPixelFormatBGRA8Unorm, CGSizeMake(width, height), 1, MTLStorageModeShared);
+        pages[p] = nil;
     return canvas;
 }
 
 static void drawPage(const Label *labels, size_t labelCount, const uint8_t *words, CGSize size) {
     @autoreleasepool {
+        if (!labelCount) {
+            os_unfair_lock_lock(&pageLock);
+            nextOverlay = paints.firstObject;
+            os_unfair_lock_unlock(&pageLock);
+            return;
+        }
         size_t width = (size_t)size.width, height = (size_t)size.height;
-        static int turn;
         CGContextRef context = clearCanvas(width, height);
+        id<MTLTexture> drawn = pageForWriting(size);
+        if (!context || !drawn) {
+            requestRepair(RESET_QUEUE, 0, @"no memory for a page");
+            return;
+        }
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
         for (size_t i = 0; i < labelCount; i++)
             drawLabel(&labels[i], text(words + labels[i].start, labels[i].length));
         NSGraphicsContext.currentContext = nil;
-        id<MTLTexture> drawn = pages[turn];
-        turn = (turn + 1) % PAGES;
         [drawn replaceRegion:MTLRegionMake2D(0, 0, width, height)
                  mipmapLevel:0
                    withBytes:CGBitmapContextGetData(context)
@@ -949,26 +1151,48 @@ static void drawPage(const Label *labels, size_t labelCount, const uint8_t *word
     }
 }
 
-// Text takes longer to draw than a frame lasts, so another thread does it and the page before stays
-// until it is ready.
-void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
-    CGSize size = drawnSize();
-    NSMutableData *keptLabels = [NSMutableData dataWithBytes:labels length:labelCount * sizeof *labels];
-    NSData *keptWords = [NSData dataWithBytes:words length:wordsLength];
-    dispatch_block_t draw = ^{
-      drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
-    };
-    if (!pageQueue) {
-        dispatch_queue_attr_t behind =
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
-        pageQueue = dispatch_queue_create("page", behind);
+// A page can take longer than a frame. Keep only the most recent request while one is drawing.
+static void drawLatestPage(void) {
+    for (;;) {
+        os_unfair_lock_lock(&pageLock);
+        dispatch_block_t draw = latestPage;
+        os_unfair_lock_unlock(&pageLock);
+        draw();
+        os_unfair_lock_lock(&pageLock);
+        BOOL finished = latestPage == draw;
+        drawingPage = !finished;
+        os_unfair_lock_unlock(&pageLock);
+        if (finished) return;
     }
-    // A saved picture must show its own words, so there the game waits for them.
-    if (overlay && !staysBehind) {
-        dispatch_async(pageQueue, draw);
-    } else {
-        dispatch_sync(pageQueue, draw);
-        takePage();
+}
+
+void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
+    @autoreleasepool {
+        CGSize size = drawnSize();
+        NSData *keptLabels = [NSData dataWithBytes:labels length:labelCount * sizeof *labels];
+        NSData *keptWords = [NSData dataWithBytes:words length:wordsLength];
+        dispatch_block_t draw = ^{
+          drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
+        };
+        if (!pageQueue) {
+            dispatch_queue_attr_t behind =
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+            pageQueue = dispatch_queue_create("page", behind);
+        }
+        os_unfair_lock_lock(&pageLock);
+        latestPage = draw;
+        BOOL start = !drawingPage;
+        drawingPage = YES;
+        os_unfair_lock_unlock(&pageLock);
+        if (!start) return;
+        // A saved picture must show its own words.
+        dispatch_block_t render = ^{
+          drawLatestPage();
+        };
+        if (!overlay || staysBehind)
+            dispatch_sync(pageQueue, render);
+        else
+            dispatch_async(pageQueue, render);
     }
 }
 
@@ -1053,69 +1277,248 @@ void engine_host_stay_awake(uint32_t isWanted) {
                     : nil;
 }
 
+// Meshes and scenery are shared buffers: their CPU contents survive replacing a
+// device.
+static BOOL restoreBuffers(NSMutableArray<id<MTLBuffer>> *saved) {
+    for (NSUInteger i = 0; i < saved.count; i++) {
+        id<MTLBuffer> old = saved[i];
+        id<MTLBuffer> copy = [device newBufferWithBytes:old.contents
+                                                 length:old.length
+                                                options:MTLResourceStorageModeShared];
+        if (!copy) return failed(@"cannot restore a mesh or batch", nil);
+        saved[i] = copy;
+    }
+    return YES;
+}
+
+static BOOL restoreDevice(void) {
+    if (!openMetal()) return NO;
+    if (!restoreBuffers(vertexBuffers) || !restoreBuffers(indexBuffers) || !restoreBuffers(batches)) return NO;
+    for (NSUInteger i = scenePictures.firstIndex; i != NSNotFound; i = [scenePictures indexGreaterThanIndex:i]) {
+        @autoreleasepool {
+            if (!uploadPaint(pictures[i - 1], i)) return failed(@"cannot restore a painting", nil);
+        }
+    }
+    return YES;
+}
+
+static BOOL repairRenderer(void) {
+    if (!atomic_load(&repairs)) return YES;
+    // A revoked or unavailable device may take time to return. Keep servicing
+    // AppKit between attempts.
+    unsigned n = atomic_load(&failures);
+    if (n > 1) [NSThread sleepForTimeInterval:MIN(n, 10u) * 0.01];
+    if (!drainFrames(250 * NSEC_PER_MSEC)) return NO;
+    unsigned work = atomic_exchange(&repairs, 0);
+    if (work & (RESET_DEVICE | RESET_QUEUE)) {
+        releasePages();
+        releaseTargets();
+        queue = nil;
+        mipmapped = 1;
+        if (work & RESET_DEVICE) {
+            if (!restoreDevice()) {
+                requestRepair(work, frameNumber, lastError);
+                return NO;
+            }
+        } else {
+            queue = [device newCommandQueue];
+            if (!queue) {
+                requestRepair(RESET_DEVICE, frameNumber, @"cannot replace the command queue");
+                return NO;
+            }
+        }
+        // Blood sends pages only when they change. Repaint the current one on the
+        // new device.
+        dispatch_sync(pageQueue, latestPage);
+    }
+    if (work & (RESET_DEVICE | REFRESH_LAYER)) installLayer();
+    return !atomic_load(&repairs);
+}
+
+// The first frame using a painting owns its mipmaps, including its completion
+// and any retry.
+static BOOL encodePaints(id<MTLCommandBuffer> commands) {
+    if (mipmapped >= paints.count) return YES;
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit) return NO;
+    for (NSUInteger i = mipmapped; i < paints.count; i++)
+        if (paints[i].mipmapLevelCount > 1) [blit generateMipmapsForTexture:paints[i]];
+    [blit endEncoding];
+    return YES;
+}
+
+static BOOL encodeEffects(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLTexture> screen) {
+    if (!encodeScreen(commands, contactPipeline, frame, contactTarget, NO, @[ shapeTarget ])) return NO;
+    if (!encodeScreen(commands, brightPipeline, frame, glows[0], NO, @[ sceneColor ])) return NO;
+    for (int g = 1; g < GLOWS; g++)
+        if (!encodeScreen(commands, shrinkPipeline, frame, glows[g], NO, @[ glows[g - 1] ])) return NO;
+    for (int g = GLOWS - 1; g > 0; g--)
+        if (!encodeScreen(commands, growPipeline, frame, glows[g - 1], YES, @[ glows[g] ])) return NO;
+    NSArray *all = @[ sceneColor, shapeTarget, overlay, contactTarget, glows[0] ];
+    return encodeScreen(commands, finishPipeline, frame, screen, NO, all);
+}
+
+static id<MTLBuffer> readScreen(id<MTLCommandBuffer> commands, id<MTLTexture> screen) {
+    NSUInteger width = screen.width, height = screen.height;
+    id<MTLBuffer> pixels = [device newBufferWithLength:width * height * 4 options:MTLResourceStorageModeShared];
+    if (!pixels) return nil;
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit) return nil;
+    [blit copyFromTexture:screen
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(width, height, 1)
+                        toBuffer:pixels
+               destinationOffset:0
+          destinationBytesPerRow:width * 4
+        destinationBytesPerImage:width * height * 4];
+    [blit endEncoding];
+    return pixels;
+}
+
+// Off-screen tests reach the real completion handler without intentionally
+// faulting the GPU.
+enum { LOSE_DRAWABLE = 100, LOSE_TARGET, LOSE_COMMAND, LOSE_READBACK, BAD_CLOCK };
+void engine_host_fail_next(uint32_t code, uint32_t count) {
+    if (!staysBehind) return;
+    forcedError = code;
+    forcedFrames = count;
+}
+
+static BOOL completedFrame(id<MTLCommandBuffer> done, uint64_t number, uint64_t submitted, uint32_t fault) {
+    NSError *error = done.error;
+    MTLCommandBufferStatus status = done.status;
+    if (status == MTLCommandBufferStatusCompleted && fault && fault < LOSE_DRAWABLE) {
+        status = MTLCommandBufferStatusError;
+        error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                    code:fault
+                                userInfo:@{NSLocalizedDescriptionKey : @"injected test failure"}];
+    }
+    if (status != MTLCommandBufferStatusCompleted || error) {
+        unsigned work = RESET_DEVICE;
+        switch (error.code) {
+        case MTLCommandBufferErrorInternal:
+        case MTLCommandBufferErrorTimeout:
+        case MTLCommandBufferErrorNotPermitted:
+        case MTLCommandBufferErrorOutOfMemory:
+        case MTLCommandBufferErrorMemoryless:
+            work = RESET_QUEUE;
+            break;
+        }
+        NSString *reason = [NSString stringWithFormat:@"command status %lu, %@", (unsigned long)status, error];
+        requestRepair(work, number, reason);
+        return NO;
+    }
+    double start = done.GPUStartTime, end = fault == BAD_CLOCK ? 0.0 : done.GPUEndTime;
+    double duration = (end - start) * 1.0e9;
+    uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - submitted;
+    BOOL valid = start > 0 && duration > 0 && duration <= elapsed + NSEC_PER_MSEC;
+    atomic_store(&gpuNanoseconds, valid ? (uint64_t)duration : 0);
+    if (!atomic_load(&repairs) && atomic_exchange(&failures, 0)) {
+        os_log(OS_LOG_DEFAULT, "Metal frame %llu: drawing resumed", number);
+        fprintf(stderr, "Metal frame %llu: drawing resumed\n", number);
+    }
+    return YES;
+}
+
+typedef enum { DRAW_AGAIN, DRAW_OK, SAVE_FAILED } DrawResult;
+
+static DrawResult skipped(unsigned work, NSString *reason) {
+    requestRepair(work, frameNumber, reason);
+    return DRAW_AGAIN;
+}
+
+static DrawResult drawOnce(const Frame *frame, const Instance *instances, size_t instanceCount, const Draw *draws,
+                           size_t drawCount, Timing *timing) {
+    if (!repairRenderer()) return DRAW_AGAIN;
+    uint64_t number = ++frameNumber;
+    uint32_t fault = forcedFrames ? forcedError : 0;
+    if (forcedFrames) forcedFrames--;
+    CGSize size = drawnSize();
+    if (fault == LOSE_TARGET || !fitTargets(size) || !preparePaints())
+        return skipped(RESET_QUEUE, @"cannot allocate render targets or paint table");
+
+    uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    id<CAMetalDrawable> drawable = staysBehind ? nil : [layer nextDrawable];
+    id<MTLTexture> screen = staysBehind ? stage : drawable.texture;
+    timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
+    if (!screen || fault == LOSE_DRAWABLE) return skipped(REFRESH_LAYER, @"drawable unavailable");
+
+    id<MTLCommandBuffer> commands = fault == LOSE_COMMAND ? nil : [queue commandBuffer];
+    id<MTLBuffer> own = instancesForFrame(instances, instanceCount);
+    takePage();
+    if (!commands || !own || !overlay || !encodePaints(commands) ||
+        !encodeShade(commands, frame, own, draws, drawCount) || !encodeScene(commands, frame, own, draws, drawCount) ||
+        !encodeEffects(commands, frame, screen))
+        return skipped(RESET_QUEUE, @"cannot encode the frame");
+
+    id<MTLBuffer> pixels = nil;
+    if (savePath) {
+        if (fault != LOSE_READBACK) pixels = readScreen(commands, screen);
+        if (!pixels) return skipped(RESET_QUEUE, @"cannot read the frame");
+    }
+
+    // The CPU can prepare this frame while the GPU draws the previous one. Only one submission
+    // at a time may write the shared depth, colour and shadow targets.
+    waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (dispatch_semaphore_wait(targetsFree, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
+        return skipped(RESET_QUEUE, @"GPU is still using the render targets");
+    timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
+    if (atomic_load(&repairs)) {
+        dispatch_semaphore_signal(targetsFree);
+        return DRAW_AGAIN;
+    }
+
+    // presentDrawable: would schedule presentation before the GPU has reported success.
+    __block BOOL complete = NO;
+    uint64_t submitted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      complete = completedFrame(done, number, submitted, fault);
+      if (complete && drawable) [drawable present];
+      dispatch_semaphore_signal(targetsFree);
+    }];
+    timing->gpu_ns = atomic_exchange(&gpuNanoseconds, 0);
+    [commands commit];
+    mipmapped = paints.count;
+    ringIndex = (ringIndex + 1) % FRAME_COPIES;
+    if (!pixels) return DRAW_OK;
+    BOOL ready = drainFrames(5 * NSEC_PER_SEC);
+    timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - submitted;
+    if (!ready) return skipped(RESET_QUEUE, @"capture timed out");
+    if (!complete) return DRAW_AGAIN;
+    BOOL raw = [savePath.pathExtension isEqualToString:@"bgra"];
+    BOOL written = raw ? saveRaw(pixels, screen.width, screen.height, savePath)
+                       : savePng(pixels, screen.width, screen.height, savePath);
+    return written ? DRAW_OK : SAVE_FAILED;
+}
+
 uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t instanceCount, const Draw *draws,
                           size_t drawCount, Timing *timing) {
-    @autoreleasepool {
-        CGSize size = drawnSize();
-        NSUInteger width = (NSUInteger)size.width, height = (NSUInteger)size.height;
-        fitTargets(size);
-        if (!preparePaints()) return failed(@"no memory for the paint table", nil);
-        takePage();
-
-        uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        dispatch_semaphore_wait(freeFrames, DISPATCH_TIME_FOREVER);
-        id<CAMetalDrawable> drawable = staysBehind ? nil : [layer nextDrawable];
-        id<MTLTexture> screen = staysBehind ? stage : drawable.texture;
-        timing->wait_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
-        timing->gpu_ns = atomic_load(&gpuNanoseconds);
-        if (!screen) {
-            dispatch_semaphore_signal(freeFrames);
-            return 1;
-        }
-
-        id<MTLCommandBuffer> commands = [queue commandBuffer];
-        id<MTLBuffer> own = instancesForFrame(instances, instanceCount);
-        encodeShade(commands, frame, own, draws, drawCount);
-        encodeScene(commands, frame, own, draws, drawCount);
-        encodeScreen(commands, contactPipeline, frame, contactTarget, NO, @[ shapeTarget ]);
-        encodeScreen(commands, brightPipeline, frame, glows[0], NO, @[ sceneColor ]);
-        for (int g = 1; g < GLOWS; g++)
-            encodeScreen(commands, shrinkPipeline, frame, glows[g], NO, @[ glows[g - 1] ]);
-        for (int g = GLOWS - 1; g > 0; g--)
-            encodeScreen(commands, growPipeline, frame, glows[g - 1], YES, @[ glows[g] ]);
-        NSArray *all = @[ sceneColor, shapeTarget, overlay, contactTarget, glows[0] ];
-        encodeScreen(commands, finishPipeline, frame, screen, NO, all);
-
-        id<MTLBuffer> pixels = nil;
-        if (savePath) {
-            pixels = [device newBufferWithLength:width * height * 4 options:MTLResourceStorageModeShared];
-            id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-            [blit copyFromTexture:screen
-                             sourceSlice:0
-                             sourceLevel:0
-                            sourceOrigin:MTLOriginMake(0, 0, 0)
-                              sourceSize:MTLSizeMake(width, height, 1)
-                                toBuffer:pixels
-                       destinationOffset:0
-                  destinationBytesPerRow:width * 4
-                destinationBytesPerImage:width * height * 4];
-            [blit endEncoding];
-        }
-
-        if (drawable) [commands presentDrawable:drawable];
-        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-          atomic_store(&gpuNanoseconds, (uint64_t)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-          dispatch_semaphore_signal(freeFrames);
-        }];
-        [commands commit];
-
-        if (!pixels) return 1;
-        [commands waitUntilCompleted];
-        NSString *path = savePath;
-        savePath = nil;
-        BOOL isFilm = [path.pathExtension isEqualToString:@"bgra"];
-        return isFilm ? saveRaw(pixels, width, height, path) : savePng(pixels, width, height, path);
+    BOOL visible = !staysBehind && !NSApp.hidden && !window.miniaturized &&
+                   (window.occlusionState & NSWindowOcclusionStateVisible);
+    if (!mayDraw(staysBehind, visible)) {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [NSThread sleepForTimeInterval:1.0 / 30.0];
+        timing->wait_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        timing->gpu_ns = 0;
+        return 1;
     }
+    // Drop a bad live frame. A film or still needs these exact pixels, so retry
+    // before advancing.
+    int attempts = savePath ? 3 : 1;
+    for (int n = 0; n < attempts; n++) {
+        @autoreleasepool {
+            DrawResult result = drawOnce(frame, instances, instanceCount, draws, drawCount, timing);
+            if (result == DRAW_AGAIN) continue;
+            savePath = nil;
+            return result == DRAW_OK;
+        }
+    }
+    timing->gpu_ns = 0;
+    if (!savePath) return 1;
+    savePath = nil;
+    return failed(@"Metal could not capture the frame after three attempts", nil);
 }
 
 void engine_host_save_next(const uint8_t *path, size_t length) { savePath = text(path, length); }
