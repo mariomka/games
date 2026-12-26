@@ -21,7 +21,7 @@ for (const name of names) {
         const bytes = readFileSync(input);
         const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
         const isPage = !isWorld(name);
-        const limit = isPage ? 1536 : 1024;
+        const limit = name === "harbour-storm" ? 4096 : isPage ? 1536 : 1024;
         const resize = Math.max(width, height) > limit ? ["-resize", ...(width > height ? [limit, 0] : [0, limit])] : [];
         const sharp = name.startsWith("icon-") || name.startsWith("device-");
         const format = sharp ? ["-lossless"] : ["-q", isPage ? 92 : 88, "-alpha_q", 100, "-sharp_yuv"];

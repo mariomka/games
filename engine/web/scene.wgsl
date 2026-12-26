@@ -8,6 +8,7 @@ const FAR_AWAY = 5000.0;
 @group(0) @binding(4) var repeating: sampler;
 @group(0) @binding(5) var shade_map: texture_depth_2d;
 @group(0) @binding(6) var shadow_filter: sampler_comparison;
+@group(0) @binding(13) var panorama: texture_2d<f32>;
 
 struct Mesh {
     @location(0) position: vec4f,
@@ -131,6 +132,7 @@ fn varied(v: Mesh) -> Varying {
 
 // A page or an unknown id samples transparent layer zero. Cards have normalised UVs.
 fn card_paint(id: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+    if id == PANORAMA { return textureSampleGrad(panorama, edge_filter, uv, dx, dy); }
     let boundary = textureNumLayers(large);
     if id < boundary { return textureSampleGrad(large, edge_filter, uv, id, dx, dy); }
     let layer = id - boundary + 1u;
@@ -199,7 +201,7 @@ fn built_of(color: vec3f) -> u32 {
     return select(1u, 2u, most > 0.92 && blue < 0.92);
 }
 
-// Every surface that tiles on the islands belongs to the large array.
+// Every surface that tiles belongs to the large array.
 fn grain(p: vec3f, normal: vec3f, id: u32, worn: bool) -> vec3f {
     let weight = pow(abs(normal), vec3f(6));
     let top = select(p.xz / 5.0, p.zx / 3.6, worn);

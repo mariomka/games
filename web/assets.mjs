@@ -1,4 +1,4 @@
-import { catalogue } from "./pictures.mjs";
+import { catalogue, panoramaId } from "./pictures.mjs";
 
 export async function fetchFile(name) {
     const response = await fetch(name);
@@ -41,23 +41,26 @@ export function pictures(progress) {
         return !building && !missing.size;
     }
     async function load(gpu) {
-        const {large, small, pages} = chapter;
+        const {large, small, pages, panorama} = chapter;
         let done = 0;
-        const total = missing.size + (building ? large.length + small.length : 0);
+        const sceneCount = large.length + small.length + (panorama ? 1 : 0);
+        const total = missing.size + (building ? sceneCount : 0);
         async function read(name, size, id) {
             const image = await painting(name, size);
-            if (!size || name.startsWith("stamp-")) cards.set(id, image);
+            if (id >= 512 || name.startsWith("stamp-")) cards.set(id, image);
             progress(++done / total);
             return image;
         }
         const needed = [...missing].map(id => read(pages.get(id), 0, id));
         if (building) {
-            const [big, little] = await Promise.all([
+            const [big, little, wide] = await Promise.all([
                 Promise.all(large.map((name, i) => read(name, 1024, i + 1))),
                 Promise.all(small.map((name, i) => read(name, 512, large.length + i + 1))),
+                panorama ? read(panorama, 0, panoramaId) : null,
                 ...needed,
             ]);
-            gpu.ready({large: big, small: little});
+            gpu.ready({large: big, small: little, panorama: wide});
+            wide?.close();
             for (const [i, image] of [...big, ...little].entries()) if (!cards.has(i + 1)) image.close();
             building = false;
         } else {

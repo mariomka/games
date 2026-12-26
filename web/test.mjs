@@ -1,7 +1,7 @@
 // Exercise the compiled program, including the ABI, in V8 without a display or audio device.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { catalogue } from "./pictures.mjs";
+import { catalogue, panoramaId } from "./pictures.mjs";
 import { load, save } from "./storage.mjs";
 import "./controllers.test.mjs";
 import { shader } from "./shader.mjs";
@@ -123,6 +123,8 @@ for (const run of ["tour", "tales", 0, 1, 2, 3]) {
                 if (i) press(2); // D advances one preview.
                 const name = maps[i % maps.length];
                 assert.equal(art.map, name);
+                assert.equal(art.panorama, name === "storm" ? "harbour-storm" : null);
+                if (art.panorama) assert.equal(art.register("sky-post/art/harbour-storm.png", 1), panoramaId);
                 const counts = [meshes, batches, art.large.length, art.small.length];
                 const stamps = art.small.filter(file => file.startsWith("stamp-"));
                 assert.equal(stamps.length, 10);

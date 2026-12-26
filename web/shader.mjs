@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { uniforms } from "./layout.mjs";
+import { panoramaId } from "./pictures.mjs";
 
 const source = path => readFileSync(path, "utf8");
 const native = source("engine/shader.blood");
@@ -59,5 +60,5 @@ export function shader(metal = native) {
         }
     }
     const shared = helpers.map(name => translate(metal, name));
-    return ["diagnostic(off, derivative_uniformity);", uniforms, ...shared, scene, effects].join("\n");
+    return ["diagnostic(off, derivative_uniformity);", uniforms, "const PANORAMA = " + panoramaId + "u;", ...shared, scene, effects].join("\n");
 }

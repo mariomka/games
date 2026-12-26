@@ -59,21 +59,22 @@ function screen(encoder, bind, view, add = false) {
     pass.end();
 }
 
-// Layer zero stays transparent. Normalised texture coordinates preserve each card's aspect.
+// Reserve transparent layer zero in the arrays. The one-layer panorama needs no padding.
 // Mips are generated on the GPU once, using one layer and level per view.
-function paintingArray(device, pipe, filter, size, bitmaps) {
-    const levels = Math.log2(size) + 1;
+function paintingArray(device, pipe, filter, bitmaps, first = 1) {
+    const {width, height} = bitmaps[0];
+    const levels = Math.floor(Math.log2(Math.max(width, height))) + 1;
     const texture = device.createTexture({
-        size: [size, size, bitmaps.length + 1], format: rgba, usage: painted, mipLevelCount: levels,
+        size: [width, height, bitmaps.length + first], format: rgba, usage: painted, mipLevelCount: levels,
     });
     const encoder = device.createCommandEncoder();
     for (let i = 0; i < bitmaps.length; i++) {
-        const layer = i + 1;
+        const layer = i + first;
         const view = level => texture.createView({
             dimension: "2d", baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: level, mipLevelCount: 1,
         });
         device.queue.copyExternalImageToTexture({source: bitmaps[i]},
-            {texture, origin: [0, 0, layer], premultipliedAlpha: true}, [size, size]);
+            {texture, origin: [0, 0, layer], premultipliedAlpha: true}, [width, height]);
         let previous = view(0);
         for (let level = 1; level < levels; level++) {
             const output = view(level);
@@ -151,20 +152,23 @@ export async function renderer(canvas, device, memory, source) {
     const shade = binding(device, pipe.shade, {0: uniform});
     const sky = binding(device, pipe.sky, {0: uniform});
     const ghost = binding(device, pipe.ghost, {0: uniform});
-    let target, large, small, cut, scene, holes;
+    let target, large, small, panorama, cut, scene, holes;
 
     // Pipelines, the shadow map and screen-sized attachments outlive a chapter.
     function reset() {
         large?.destroy();
         small?.destroy();
+        panorama?.destroy();
         mesh.reset();
     }
 
     function ready(arrays) {
         mesh.ready();
-        large = paintingArray(device, pipe, filter, 1024, arrays.large);
-        small = paintingArray(device, pipe, filter, 512, arrays.small);
-        const cards = {0: uniform, 1: large.createView(), 2: small.createView(), 3: edge};
+        large = paintingArray(device, pipe, filter, arrays.large);
+        small = paintingArray(device, pipe, filter, arrays.small);
+        panorama = arrays.panorama ? paintingArray(device, pipe, filter, [arrays.panorama], 0) : null;
+        const wide = (panorama ?? large).createView({dimension: "2d", arrayLayerCount: 1});
+        const cards = {0: uniform, 1: large.createView(), 2: small.createView(), 3: edge, 13: wide};
         const paints = {...cards, 4: repeating, 5: shadow, 6: comparison};
         cut = binding(device, pipe.shade_cut, cards);
         scene = binding(device, pipe.scene, paints);
