@@ -768,12 +768,29 @@ static float3 normal_of(float4 shape) {
     return float3(shape.xy, shape.w < 0.0 ? -z : z);
 }
 
-fragment float contact_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
+static bool split_pixel(texture2d_ms<float> shapes, uint2 at) {
+    float4 a = shapes.read(at, 0), b = shapes.read(at, 1);
+    float4 c = shapes.read(at, 2), d = shapes.read(at, 3);
+    return any((a != b) | (a != c) | (a != d));
+}
+
+// Each contact texel covers two by two pixels. Mark it if any of them needs all four samples
+// for ink. Odd sizes do not line up exactly, so keep all the samples there.
+static float split_samples(texture2d_ms<float> shapes, uint2 at) {
+    if (((shapes.get_width() | shapes.get_height()) & 1u) != 0) return 1.0;
+    uint2 base = at * 2;
+    bool split = split_pixel(shapes, base) || split_pixel(shapes, base + uint2(1, 0)) ||
+                 split_pixel(shapes, base + uint2(0, 1)) || split_pixel(shapes, base + uint2(1, 1));
+    return split ? 1.0 : 0.0;
+}
+
+fragment float2 contact_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
                                 texture2d_ms<float> shapes [[texture(0)]]) {
     float2 size = float2(shapes.get_width(), shapes.get_height());
     float4 here = shapes.read(uint2(in.uv * size), 0);
+    float split = split_samples(shapes, uint2(in.clip.xy));
     // Cards and clouds have no shape to shade.
-    if (here.z >= FAR_AWAY * 0.5 || abs(here.w) < 1.5) return 1.0;
+    if (here.z >= FAR_AWAY * 0.5 || abs(here.w) < 1.5) return float2(1.0, split);
     float3 normal = normal_of(here);
     float3 place = ray_through(in.uv, frame) * here.z;
     float reach = 0.75;
@@ -791,7 +808,7 @@ fragment float contact_fragment(Screen in [[stage_in]], constant Frame &frame [[
         float rise = dot(gap, normal) / max(distance, 0.001);
         hidden += smoothstep(0.12, 0.6, rise) * (1.0 - smoothstep(reach * 0.5, reach * 1.4, distance));
     }
-    return 1.0 - hidden / float(TAPS);
+    return float2(1.0 - hidden / float(TAPS), split);
 }
 
 fragment float4 bright_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
@@ -850,15 +867,17 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
     float3 color = scene.read(uint2(at)).rgb;
 
     float2 soft = 1.0 / float2(contact.get_width(), contact.get_height());
-    float open = 0.0;
+    float2 open = 0.0;
     for (int n = 0; n < 4; n++)
-        open += contact.sample(smooth, in.uv + float2(n & 1 ? 1.0 : -1.0, n & 2 ? 1.0 : -1.0) * soft).r;
-    float covered = smoothstep(0.08, 0.75, 1.0 - open * 0.25) * frame.finish.z;
+        open += contact.sample(smooth, in.uv + float2(n & 1 ? 1.0 : -1.0, n & 2 ? 1.0 : -1.0) * soft).rg;
+    float covered = smoothstep(0.08, 0.75, 1.0 - open.r * 0.25) * frame.finish.z;
     color *= mix(float3(1.0), frame.shade.rgb * 0.75, covered);
 
     // The line grows inward and outward from an edge. Near things get a thick one.
     const int2 around[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-    uint samples = shapes.get_num_samples();
+    // The four bilinear taps above include every texel within the three rings. If none is split,
+    // every sample sees exactly the same neighbours and chooses the same ink.
+    uint samples = open.g == 0.0 ? 1u : shapes.get_num_samples();
     float line = 0.0;
     float closest = FAR_AWAY;
     int2 source = at;
@@ -881,7 +900,8 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
         }
         line += strongest;
     }
-    line /= float(samples);
+    if (samples == 1) line = (line + line + line) + line;
+    line *= 0.25;
     float far = 1.0 - exp(-max(closest - frame.fog.x, 0.0) * frame.fog.y * 1.6);
     float3 body = scene.read(uint2(source)).rgb;
     float3 ink = body * body * 0.30 * frame.ink.rgb + frame.ink.rgb * 0.045;
