@@ -21,14 +21,15 @@ You need [just](https://just.systems) and the Xcode Command Line Tools (Clang).
 |---|---|---|---|
 | Move | WASD | Arrows | Left stick |
 | Jump | Space | Return | A |
-| Brace (hold) | Left Shift | Right Shift | B, X, Y or a shoulder |
+| Brace (hold) | Left Shift | Right Shift | B or right shoulder |
+| Reel or climb (hold) | Space | Return | Y or left shoulder |
 
-- Brace to become an anchor. Hold jump while bracing to pull the rope in.
-- Hanging from a braced partner, press and hold jump to climb. Hold a direction to swing further.
+- Brace to become an anchor. Hold brace and reel together to pull your partner up.
+- While hanging from a braced partner, hold reel to climb. Hold a direction to swing further.
 - Letting go while your partner swings upwards flings them.
 
 Alone, choose "Jugar solo" and a carrier. A companion plays the other one, and either key set or one controller moves yours. E (or the left stick's click) calls the companion, and Q (or the right stick's click) changes carriers. A second player takes over from the companion by touching the other keys or a controller. The companion returns after 12 seconds without input, or after a pause.
 
 F toggles full screen, Cmd+P shows frames per second, Esc pauses. Controllers join in the order they connect: the first is Pía.
 
-Five letters and ten stamps are spread over five areas, from a morning meadow to a mailbox at sunset. Letters are on the way. Stamps are for the curious.
+The islands have six letters and ten stamps across six areas, from a morning meadow to a mailbox at sunset. Letters are on the way. Stamps are for the curious.
