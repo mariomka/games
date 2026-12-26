@@ -13,7 +13,7 @@ You need [just](https://just.systems) and the Xcode Command Line Tools (Clang).
 |---|---|
 | `engine/` | Shared 3D engine: window, Metal, input, physics, camera |
 | `sky-post/` | First game, for two: rookie postal carriers tied by an elastic rope |
-| [`web/`](web/README.md) | Browser experiment on this branch. The islands, alone or on one keyboard, with WebGPU |
+| [`web/`](web/README.md) | All eight maps in desktop Chrome with WebGPU, solo or together on a keyboard, standard controllers or separate Joy-Con |
 | `sandbox/` | Throwaway app that exercises the engine. Not a game |
 
 ## Playing sky-post
