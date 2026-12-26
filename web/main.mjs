@@ -21,14 +21,22 @@ try {
     const {openGame} = await import("./game.mjs");
     const game = await openGame(canvas, {mode, progress: value => { bar.value = value; }, failed});
     let first = true;
-    function frame(now) {
+    let loading = false;
+    async function frame(now) {
         if (!running) return;
         requestAnimationFrame(frame);
-        if (document.hidden || pending >= 2) return;
+        if (loading || document.hidden || pending >= 2) return;
         const seconds = last === undefined ? 1 / 60 : (now - last) / 1000;
         last = now;
         try {
-            const state = game.tick(seconds);
+            let state = game.tick(seconds);
+            if (state instanceof Promise) {
+                loading = true;
+                state = await state;
+                loading = false;
+                last = undefined;
+                if (!running) return;
+            }
             if (!playing && state === 1) {
                 playing = true;
                 performance.mark("sky-play");

@@ -31,7 +31,7 @@ build:
     blood build sky_post.main -o build/sky-post
     blood build sandbox.main -o build/sandbox
 
-# The islands with browser imports. Xcode 21 has wasm32, and Rust ships a matching wasm-ld.
+# The game with browser imports. Keep compiler output away from the live server.
 wasm:
     #!/bin/sh
     set -eu
@@ -40,14 +40,14 @@ wasm:
         export BLOOD_WASM_LD="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld/wasm-ld"
         test -x "$BLOOD_WASM_LD" || { echo "Set BLOOD_WASM_LD to wasm-ld" >&2; exit 1; }
     fi
-    mkdir -p build/web
-    blood build web.start --target wasm32-unknown --emit cdylib -o build/web/game.wasm
+    mkdir -p build
+    blood build web.start --target wasm32-unknown --emit cdylib -o build/game.wasm
 
 # Run the real Wasm simulation through delivery without a GPU.
 test-web: wasm
     node web/test.mjs
 
-# Bundle the WebGPU host, WGSL, fonts and only the island paintings.
+# Bundle all maps. Set WEB_ROOT to stage a build away from a running game.
 web: wasm
     node web/art.mjs
     node web/build.mjs
@@ -55,9 +55,9 @@ web: wasm
 serve-web:
     node web/serve.mjs
 
-# The same fourteen cues as just play --shots, using an isolated Chrome and the running web build.
-web-shots dir:
-    node web/shots.mjs "{{ dir }}"
+# The same cues as just play --shots. Add a map name and one or more --visit positions.
+web-shots dir *places:
+    node web/shots.mjs "{{ dir }}" {{ places }}
 
 serve-report:
     node web/serve.mjs --report

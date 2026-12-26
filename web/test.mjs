@@ -1,17 +1,37 @@
 // Exercise the compiled program, including the ABI, in V8 without a display or audio device.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { catalogue } from "./pictures.mjs";
+import { load, save } from "./storage.mjs";
 
-const module = new WebAssembly.Module(readFileSync("build/web/game.wasm"));
+const module = new WebAssembly.Module(readFileSync("build/game.wasm"));
 const decoder = new TextDecoder();
-for (const mode of [0, 1, 2, 3]) {
+const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+const memory = new Map();
+Object.defineProperty(globalThis, "localStorage", {value: {getItem: key => memory.get(key) ?? null,
+    setItem: (key, value) => memory.set(key, value)}});
+const letter = "correo-del-cielo 1\nplace 4790\nletters 63\n";
+const tale = "correo-del-cielo 1\nmap islands\nbegun 1\nseen 1\n";
+memory.set("correo-del-cielo.islas.v1", JSON.stringify([letter, tale]));
+assert.deepEqual(load(), [letter, tale]);
+const shelves = maps.map((_, n) => letter.replace("4790", String(n + 1))).join("|");
+save(shelves, tale);
+assert.deepEqual(load(), [shelves, tale]);
+assert.ok(memory.has("correo-del-cielo.islas.v1"));
+
+for (const run of ["tour", "tales", 0, 1, 2, 3]) {
+    const mode = typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
     const shots = new Set();
-    const images = [];
+    let art;
     const read = (at, length) => decoder.decode(new Uint8Array(game.memory.buffer, at, length));
     const env = {
-        engine_host_load_image(at, count) {
-            return images.push(read(at, count));
+        sky_chapter(at, length) {
+            meshes = batches = 0;
+            art = catalogue(read(at, length));
+        },
+        engine_host_load_image(at, count, scene) {
+            return art.register(read(at, count), scene);
         },
         engine_host_upload() { return ++meshes; },
         engine_host_keep() { return ++batches; },
@@ -44,7 +64,11 @@ for (const mode of [0, 1, 2, 3]) {
     };
     game = new WebAssembly.Instance(module, {env}).exports;
     game.__wasm_call_ctors?.();
-    const handle = game.sky_start(mode, 0, 0, 0, 0);
+    const book = run === "tales" ? new TextEncoder().encode(tale.replace("seen 1", "seen 1023")) : null;
+    const at = book ? game.blood_alloc(book.length, 16) : 0;
+    if (book) new Uint8Array(game.memory.buffer, at, book.length).set(book);
+    const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, 0, -1);
+    if (book) game.blood_free(at, book.length);
     const step = () => game.sky_tick(handle, 1 / 60);
     assert.ok(handle);
     if (mode === 0) {
@@ -56,15 +80,65 @@ for (const mode of [0, 1, 2, 3]) {
         };
         step();
         assert.match(page, /Partida nueva/);
-        assert.doesNotMatch(page, /Mapas|Salir/);
+        assert.match(page, /Mapas/);
+        assert.doesNotMatch(page, /Salir/);
         press(1); // S
+        press(1);
+        if (run === "tales") {
+            press(1);
+            press(1);
+            press(49); // Keepsakes
+            assert.match(page, /Recuerdos/);
+            press(1);
+            press(1);
+            const titles = new Set();
+            for (let n = 0; n < 10; n++) {
+                if (n) press(2);
+                titles.add(page);
+                press(49);
+                assert.doesNotMatch(page, /Recuerdos/);
+                for (let i = 0; i < 1800 && !page.includes("Recuerdos"); i++) game.sky_tick(handle, 0.1);
+                assert.match(page, /Recuerdos/);
+            }
+            assert.equal(titles.size, 10);
+            game.sky_close(handle);
+            console.log("Replayed all ten story scenes");
+            continue;
+        }
+        if (run === "tour") {
+            press(49); // Maps
+            const sizes = new Map();
+            let warm;
+            for (let i = 0; i <= maps.length * 2; i++) {
+                if (i) press(2); // D advances one preview.
+                const name = maps[i % maps.length];
+                assert.equal(art.map, name);
+                const counts = [meshes, batches, art.large.length, art.small.length];
+                const stamps = art.small.filter(file => file.startsWith("stamp-"));
+                assert.equal(stamps.length, 10);
+                const prefix = name === "islands" ? /^stamp-\d/ : new RegExp("^stamp-" + name + "-");
+                for (const file of stamps) assert.match(file, prefix);
+                if (i < maps.length) sizes.set(name, counts);
+                else assert.deepEqual(counts, sizes.get(name));
+                if (i === maps.length) warm = game.memory.buffer.byteLength;
+            }
+            assert.equal(game.memory.buffer.byteLength, warm, "second tour grew Wasm memory");
+            const before = page;
+            assert.equal(game.sky_present(handle, 1), 1);
+            assert.equal(page, before, "rebuilding the GPU changed the page");
+            game.sky_close(handle);
+            console.log("Two tours, eight maps, stable Wasm bytes", warm);
+            continue;
+        }
         press(1);
         press(49); // Space
         assert.match(page, /Música/);
         press(0); // A turns music down.
-        assert.match(saved, /^correo-del-cielo 1\n/);
+        assert.equal(saved.split("|").length, 8);
+        for (const file of saved.split("|")) assert.match(file, /\nmusic 9\n/);
         press(53);
         press(13); // W
+        press(13);
         press(13);
         press(49);
         assert.match(page, /¿Quién juega\?/);

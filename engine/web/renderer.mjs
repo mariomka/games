@@ -82,7 +82,7 @@ function paintingArray(device, pipe, filter, size, bitmaps) {
         }
     }
     device.queue.submit([encoder.finish()]);
-    return texture.createView();
+    return texture;
 }
 
 function targets(device, pipe, width, height, uniform, filter) {
@@ -131,34 +131,45 @@ function targets(device, pipe, width, height, uniform, filter) {
     return {pass, composite, overlay, destroy: () => textures.forEach(texture => texture.destroy())};
 }
 
-export async function renderer(canvas, device, memory, pictures, source) {
+export async function renderer(canvas, device, memory, source) {
     const context = canvas.getContext("webgpu");
     const format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({device, format, alphaMode: "opaque"});
     const module = device.createShaderModule({code: await source});
-    const [pipe, arrays] = await Promise.all([pipelines(device, module, format), pictures]);
+    const pipe = await pipelines(device, module, format);
     const mesh = geometry(device, memory);
     const uniform = {buffer: mesh.uniform};
     const filter = device.createSampler(linear);
-    const large = paintingArray(device, pipe, filter, 1024, arrays.large);
-    const small = paintingArray(device, pipe, filter, 512, arrays.small);
     const shadow = device.createTexture({size: [4096, 4096], format: depth, usage: sampled | render}).createView();
     const shadows = {
         colorAttachments: [],
         depthStencilAttachment: {view: shadow, depthStoreOp: "store", depthLoadOp: "clear", depthClearValue: 1},
     };
-    const cards = {0: uniform, 1: large, 2: small, 3: device.createSampler({...mip, maxAnisotropy: 4})};
-    const paints = {
-        ...cards, 4: device.createSampler({...mip, addressModeU: "repeat", addressModeV: "repeat", maxAnisotropy: 8}),
-        5: shadow, 6: device.createSampler({...linear, compare: "less-equal"}),
-    };
+    const edge = device.createSampler({...mip, maxAnisotropy: 4});
+    const repeating = device.createSampler({...mip, addressModeU: "repeat", addressModeV: "repeat", maxAnisotropy: 8});
+    const comparison = device.createSampler({...linear, compare: "less-equal"});
     const shade = binding(device, pipe.shade, {0: uniform});
-    const cut = binding(device, pipe.shade_cut, cards);
-    const scene = binding(device, pipe.scene, paints);
-    const holes = binding(device, pipe.holes, paints);
     const sky = binding(device, pipe.sky, {0: uniform});
     const ghost = binding(device, pipe.ghost, {0: uniform});
-    let target;
+    let target, large, small, cut, scene, holes;
+
+    // Pipelines, the shadow map and screen-sized attachments outlive a chapter.
+    function reset() {
+        large?.destroy();
+        small?.destroy();
+        mesh.reset();
+    }
+
+    function ready(arrays) {
+        mesh.ready();
+        large = paintingArray(device, pipe, filter, 1024, arrays.large);
+        small = paintingArray(device, pipe, filter, 512, arrays.small);
+        const cards = {0: uniform, 1: large.createView(), 2: small.createView(), 3: edge};
+        const paints = {...cards, 4: repeating, 5: shadow, 6: comparison};
+        cut = binding(device, pipe.shade_cut, cards);
+        scene = binding(device, pipe.scene, paints);
+        holes = binding(device, pipe.holes, paints);
+    }
 
     function resize() {
         target?.destroy();
@@ -172,7 +183,7 @@ export async function renderer(canvas, device, memory, pictures, source) {
 
     function draw(frame, instances, count, draws, length) {
         const encoder = device.createCommandEncoder();
-        const list = mesh.update(encoder, frame, instances, count, draws, length);
+        const list = mesh.update(frame, instances, count, draws, length);
         const sun = encoder.beginRenderPass(shadows);
         mesh.bind(sun);
         shade(sun);
@@ -198,5 +209,5 @@ export async function renderer(canvas, device, memory, pictures, source) {
         return 1;
     }
 
-    return {upload: mesh.upload, keep: mesh.keep, ready: mesh.ready, draw, resize, write};
+    return {upload: mesh.upload, keep: mesh.keep, reset, ready, draw, resize, write};
 }

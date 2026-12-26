@@ -179,8 +179,15 @@ export function page(canvas, memory, pictures, upload) {
             sheet.width = canvas.width;
             sheet.height = canvas.height;
         }
-        ctx.clearRect(0, 0, sheet.width, sheet.height);
         const bytes = memory();
+        const labels = new DataView(bytes, at, count * Label.bytes);
+        const visible = new Set();
+        for (let n = 0; n < count; n++) {
+            const id = labels.getUint32(n * Label.bytes + Label.picture, true);
+            if (id) visible.add(id);
+        }
+        if (!pictures.prepare(visible)) return;
+        ctx.clearRect(0, 0, sheet.width, sheet.height);
         const words = new Uint8Array(bytes, text, length);
         for (let n = 0; n < count; n++) {
             ctx.save();

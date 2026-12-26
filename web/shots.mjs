@@ -8,7 +8,13 @@ import { join } from "node:path";
 const folder = process.argv[2];
 if (!folder) throw Error("Choose an output directory");
 mkdirSync(folder, {recursive: true});
-const address = "http://localhost:18996";
+const address = "http://localhost:" + (process.env.WEB_PORT ?? "18996");
+const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+const chapter = process.argv[3] ? maps.indexOf(process.argv[3]) : 0;
+const visits = process.argv.slice(4).map(Number);
+if (chapter < 0 || (process.argv[3] && !visits.length) || visits.some(x => !Number.isSafeInteger(x) || x < 0)) {
+    throw Error("Use a map name followed by one or more nonnegative integer positions");
+}
 const executable = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const profile = mkdtempSync(join(tmpdir(), "sky-post-"));
 const browser = spawn(executable, [
@@ -57,14 +63,14 @@ function send(method, params = {}, sessionId) {
 }
 
 // The following two functions run in the test tab. Keep the game clock independent of GPU speed.
-async function prepare() {
+async function prepare(chapter, visit) {
     const html = await (await fetch("/")).text();
     const page = new DOMParser().parseFromString(html, "text/html");
     document.head.replaceChildren(page.querySelector("style"));
     document.body.replaceChildren(page.querySelector("canvas"));
     const {openGame} = await import("./game.mjs");
     window.game = await openGame(document.querySelector("canvas"), {
-        mode: 1, onlyShots: true, failed: error => { window.problem = error.message; },
+        mode: 1, onlyShots: true, chapter, visit, failed: error => { window.problem = error.message; },
     });
     window.frames = 0;
 }
@@ -74,7 +80,7 @@ async function nextShot() {
     do {
         if (window.problem) throw Error(window.problem);
         if (++window.frames > 30000) throw Error("No delivery in 30000 frames");
-        status = window.game.tick(1 / 60);
+        status = await window.game.tick(1 / 60);
         if (window.frames % 100 === 0) await window.game.queue.onSubmittedWorkDone();
     } while (!window.game.shot);
     await window.game.queue.onSubmittedWorkDone();
@@ -89,9 +95,9 @@ try {
     const {targetId} = targetInfos.find(target => target.type === "page");
     const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true});
     const tab = (method, params) => send(method, params, sessionId);
-    async function evaluate(fn) {
+    async function evaluate(fn, ...args) {
         const {result, exceptionDetails} = await tab("Runtime.evaluate", {
-            expression: "(" + fn.toString() + ")()", awaitPromise: true, returnByValue: true,
+            expression: "(" + fn.toString() + ")(..." + JSON.stringify(args) + ")", awaitPromise: true, returnByValue: true,
         });
         if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
         return result.value;
@@ -103,10 +109,20 @@ try {
     const {errorText} = await tab("Page.navigate", {url: address + "/pictures.mjs"});
     if (errorText) throw Error("Start just serve-web first. " + errorText);
     await loaded;
-    await evaluate(prepare);
+    for (const visit of visits) {
+        await evaluate(prepare, chapter, visit);
+        const shot = await evaluate(nextShot);
+        if (shot.name !== "visit.png") throw Error("Missing visit");
+        const {data} = await tab("Page.captureScreenshot", {format: "png"});
+        const name = "visit-" + visit + ".png";
+        writeFileSync(join(folder, name), Buffer.from(data, "base64"));
+        console.log(shot.number, maps[chapter], name);
+        await evaluate(() => window.game.close());
+    }
+    if (!visits.length) await evaluate(prepare, 0, -1);
     const names = new Set();
     let delivered = false;
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; !visits.length && i < 14; i++) {
         const shot = await evaluate(nextShot);
         if (!/^sky-post-[a-z0-9-]+\.png$/.test(shot.name) || names.has(shot.name)) throw Error("Bad picture name");
         const {data} = await tab("Page.captureScreenshot", {format: "png"});
@@ -115,8 +131,10 @@ try {
         console.log(shot.number, shot.name);
         delivered = shot.delivered;
     }
-    if (!delivered) throw Error("The last picture missed the delivery");
-    await evaluate(() => window.game.close());
+    if (!visits.length) {
+        if (!delivered) throw Error("The last picture missed the delivery");
+        await evaluate(() => window.game.close());
+    }
 } finally {
     if (browser.pid && browser.exitCode === null && !browser.signalCode) {
         const timeout = setTimeout(() => browser.kill("SIGTERM"), 4000);

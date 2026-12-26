@@ -3,56 +3,81 @@ namespace web
 
 pub extern service Browser {
     fn save(progress: [u8], story: [u8]) = "sky_save"
+    fn chapter(name: [u8]) = "sky_chapter"
     fn error(message: [u8]) = "sky_error"
     fn shot(name: [u8]) = "sky_shot"
 }
 
-struct Game {
-    session: sky_post.session.Session
+struct Chapter {
+    map: sky_post.maps.Map
     kit: sky_post.picture.Kit
     art: sky_post.pages.Art
+}
+
+struct Game {
+    session: sky_post.session.Session
+    chapter: Option<Chapter> = .None
     overlay: sky_post.pages.Overlay = sky_post.pages.Overlay {}
     scene: engine.render.Scene
+    snapshot: engine.input.Snapshot = engine.input.Snapshot {}
     meter: engine.meter.Meter = engine.meter.Meter {}
     sounds: sky_post.sounds.Sounds
-    kept: sky_post.save.Progress
+    kept: [sky_post.save.Progress; 8]
     story: sky_post.save.Story
     demo: bool
+    visiting: bool
     shot: u64 = 0
     fullscreen: bool = false
 }
 
-priv fn open(mode: u32, progress: str, story: str) -> Game needs { engine.Host } fails { engine.HostError } {
+/// Release the old map before building the next. A replacement GPU can ask for the same map again.
+priv fn Game.rebuild(mut game: Game) needs { engine.Host, Browser } fails { engine.HostError } {
+    let map = game.session.world.route.map
+    game.chapter = .None
+    game.overlay = sky_post.pages.Overlay {}
+    Browser.chapter(sky_post.maps.name(map))
+    let paint = sky_post.picture.load_paint()?
+    let kit = sky_post.picture.load(paint, .Some(map))?
+    let art = sky_post.pages.load_art(paint.stamps)?
+    game.chapter = .Some(Chapter { map, kit, art })
+}
+
+priv fn open(mode: u32, progress: str, story: str, chapter: u32, visit: f32) -> Game needs { engine.Host, Browser } fails { engine.HostError } {
     let demo = mode != 0
-    let session = sky_post.session.Session.new(demo)
-    session.menu.islands_only = true
+    let visiting = demo && visit >= 0.0
+    let session = sky_post.session.Session.new(demo && !visiting)
+    session.menu.can_quit = false
     session.menu.asks = !demo
     if !demo {
-        session.shelf[0] = sky_post.save.parsed(progress)
-        let saved = sky_post.save.parsed_story(story)
-        // The preview can only replay the opening scene.
-        session.story.has_begun = saved.has_begun
-        session.story.seen[0] = saved.seen[0]
+        let shelves = progress.split("|")
+        for n in 0..std.num.min(shelves.len(), session.shelf.len()) { session.shelf[n] = sky_post.save.parsed(shelves[n]) }
+        session.story = sky_post.save.parsed_story(story)
         session.remember(session.shelf[0])
-    } else if mode == 2 || mode == 3 {
-        let hero = mode.to_u64() - 2
-        session.play_as(.Some(hero))
-        session.show_solo(hero)
+    } else {
+        let number = chapter.to_u64()
+        if number > 0 && number < sky_post.maps.ALL.len() {
+            session.go_to(sky_post.maps.ALL[number])
+            session.begin()
+        }
+        let solo = mode == 2 || mode == 3
+        if solo { session.play_as(.Some(mode.to_u64() - 2)) }
+        if visiting { session.visit(visit) }
+        if solo { session.show_solo(mode.to_u64() - 2) }
     }
-    let paint = sky_post.picture.load_paint()?
-    let kit = sky_post.picture.load(paint, true)?
-    let art = sky_post.pages.load_art(paint.stamps)?
-    let kept = session.progress
+    let kept = session.shelf
     let remembered = session.story
-    Game { session, kit, art, scene: engine.render.Scene.new(), sounds: sky_post.sounds.load(), kept, story: remembered, demo }
+    let game = Game { session, scene: engine.render.Scene.new(), sounds: sky_post.sounds.load(), kept, story: remembered, demo, visiting }
+    game.rebuild()?
+    game
 }
 
 /// 0 for people, 1 for the pair of bots, 2 and 3 for each scripted person with a companion.
+/// Chapter and visit are for repeatable pictures, like --map and --visit on the Mac.
 @export("sky_start")
-pub fn start(mode: u32, progress: [u8], story: [u8]) -> u64 {
+pub fn start(mode: u32, progress: [u8], story: [u8], chapter: u32, visit: f32) -> u64 {
     provide { Browser, engine.MacHost, engine.Host.Mac } {
         try {
-            let game = open(mode, std.text.from_utf8_lossy(progress), std.text.from_utf8_lossy(story))?
+            let game = open(mode, std.text.from_utf8_lossy(progress), std.text.from_utf8_lossy(story), chapter, visit)?
             std.hot.box_new(move game)
         } catch {
             engine.HostError { message } => {
@@ -63,12 +88,23 @@ pub fn start(mode: u32, progress: [u8], story: [u8]) -> u64 {
     }
 }
 
+/// The Mac's eight files and story go into one atomic storage write. No native save contains a pipe.
 priv fn Game.keep(mut game: Game) needs { Browser } {
-    let changed = game.session.progress != game.kept || game.session.story != game.story
+    let shelf = game.session.kept()
+    let changed = shelf != game.kept || game.session.story != game.story
     if !changed { return }
-    game.kept = game.session.progress
+    game.kept = shelf
     game.story = game.session.story
-    Browser.save(game.kept.text(), game.story.text())
+    let texts = [progress.text() for progress in shelf]
+    Browser.save(std.text.join(texts, "|"), game.story.text())
+}
+
+priv fn Game.present(mut game: Game) needs { engine.Host } fails { engine.HostError } {
+    if game.chapter is .Some(chapter) {
+        sky_post.picture.draw(mut game.scene, game.session, chapter.kit)
+        game.overlay.refresh(mut game.session, chapter.art, game.snapshot)
+        let _ = engine.Host.draw(sky_post.picture.frame(game.session, game.snapshot, game.meter), game.scene)?
+    }
 }
 
 priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Browser } fails { engine.HostError } {
@@ -86,14 +122,20 @@ priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Bro
     game.sounds.update(game.session, moments, seconds.to_f32().min(0.1))
     if wish == .Some(.FullScreen) { game.sounds.menu(.Confirm) }
     game.sounds.flush()
-    sky_post.picture.draw(mut game.scene, game.session, game.kit)
-    game.overlay.refresh(mut game.session, game.art, snapshot)
-    let is_due = game.demo && game.shot < sky_post.shots.COUNT && sky_post.shots.is_due(game.shot, game.session)
-    if is_due {
+    let map = game.session.world.route.map
+    let changed = game.chapter is .Some(old) && old.map != map
+    if changed { game.rebuild()? }
+    let is_due = game.demo && !game.visiting && map == .Islands && game.shot < sky_post.shots.COUNT && sky_post.shots.is_due(game.shot, game.session)
+    let visited = game.visiting && game.shot == 0 && game.session.clock_seconds > 2.4
+    if visited {
+        Browser.shot("visit.png")
+        game.shot += 1
+    } else if is_due {
         Browser.shot(sky_post.shots.name(game.shot))
         game.shot += 1
     }
-    let _ = engine.Host.draw(sky_post.picture.frame(game.session, snapshot, game.meter), game.scene)?
+    game.snapshot = snapshot
+    game.present()?
     if game.session.world.delivered { return 2 }
     let playing = game.session.stage == .Playing && !game.session.menu.is_open()
     if playing { 1 } else { 0 }
@@ -105,6 +147,26 @@ pub fn tick(handle: u64, seconds: f64) -> u32 {
     provide { Browser, engine.MacHost, engine.Host.Mac } {
         std.hot.with_box_mut<Game, u32>(handle) { game =>
             game.frame(seconds) catch {
+                engine.HostError { message } => {
+                    Browser.error(message)
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// Re-issue a frame after pictures arrive, without polling again or advancing the story.
+@export("sky_present")
+pub fn present(handle: u64, reload: u32) -> u32 {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        std.hot.with_box_mut<Game, u32>(handle) { game =>
+            try {
+                if reload != 0 { game.rebuild()? }
+                game.overlay = sky_post.pages.Overlay {}
+                game.present()?
+                1
+            } catch {
                 engine.HostError { message } => {
                     Browser.error(message)
                     0

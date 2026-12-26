@@ -1,22 +1,42 @@
-// The first seven are adjacent in the shader. Keep the two sizes separate to avoid
-// paying a 1024-square layer for every flower and stamp.
-export const large = [
-    "grass", "dirt", "rock", "wood", "path-stone", "plaster", "roof", "cloud-wake",
-    "water-foam", "title-bank", "title-isles", "cave-rock", "hollow-niches", "ivy",
-    "cloud-puffs", "leaf-platform",
+// The terrain shaders read these seven consecutive layers. Other layers belong to one chapter.
+const ground = ["grass", "dirt", "rock", "wood", "path-stone", "plaster", "roof"];
+const islands = ["cloud-wake", "water-foam", "title-bank", "title-isles", "cave-rock", "hollow-niches", "leaf-platform"];
+const leaves = [
+    "grass-blades", "leaf-cluster", "flower-daisy", "flower-buttercup", "flower-poppy",
+    "flower-lupine", "flower-cornflower", "flower-wild-rose", "flower-lily", "flower-lily-of-the-valley",
+    "leaf-fern", "leaf-heart",
 ];
-export const small = [
-    "glints", "grass-blades", "leaf-cluster", "flower-daisy", "flower-buttercup",
-    "flower-poppy", "flower-lupine", "flower-cornflower", "flower-wild-rose",
-    "flower-lily", "flower-lily-of-the-valley", "leaf-fern", "leaf-heart", "petals", "dust",
-    "stamp-1-meadow", "stamp-6-pigeon", "stamp-7-satchel", "stamp-8-bell", "stamp-2-post-ruins",
-    "stamp-9-quill", "stamp-3-windmill", "stamp-4-waterfall", "stamp-10-hollow", "stamp-5-summit",
-];
-export const pages = [
-    "title-logo", "title-bough", "title-fence", "icon-play", "icon-continue",
-    "icon-resume", "icon-options", "icon-controls", "icon-letters", "icon-album", "icon-title",
-    "icon-music", "icon-effects", "icon-fullscreen", "icon-back", "icon-meter", "icon-players",
-    "story-tomas", "story-wind", "letter", "letter-coffee", "letter-mount", "album-page",
-    "letter-1", "letter-2", "letter-3", "letter-4", "letter-5", "letter-6",
-    "device-keys-left", "device-keys-right",
-];
+const flecks = ["glints", "petals", "dust"];
+const world = new Set([...ground, ...islands, ...leaves, ...flecks, "cloud-puffs", "ivy", "harbour-storm"]);
+
+export function isWorld(name) {
+    return world.has(name) || name.startsWith("stamp-");
+}
+
+export function catalogue(map) {
+    const large = ground.slice(), small = flecks.slice();
+    const plants = map === "islands" || map === "forest" || map === "storm";
+    if (map === "islands") large.push(...islands);
+    if (map === "storm") large.push("harbour-storm");
+    if (plants) {
+        large.push("ivy");
+        small.push(...leaves);
+    }
+    if (map === "winter") small.push("leaf-cluster");
+    if (map !== "sea" && map !== "moon") large.push("cloud-puffs");
+    const names = new Map([...large, ...small].map((name, i) => [name, i + 1]));
+    const pages = new Map();
+    function register(path, scene) {
+        const name = path.slice("sky-post/art/".length, -4);
+        const known = names.get(name);
+        if (known) return known;
+        const stamp = map === "islands" ? /^stamp-\d/.test(name) : name.startsWith("stamp-" + map + "-");
+        if (scene && !isWorld(name)) throw Error("Unknown painting " + name);
+        // Only this map's stamps appear in the world. The album can still request any other stamp.
+        const id = stamp ? large.length + small.push(name) : 512 + pages.size;
+        names.set(name, id);
+        pages.set(id, name);
+        return id;
+    }
+    return {map, large, small, pages, register};
+}

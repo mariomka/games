@@ -28,11 +28,21 @@ class Packed {
 }
 
 export function geometry(device, memory) {
-    const vertices = new Packed(), indices = new Packed(), kept = new Packed();
+    let vertices, indices, kept;
     const meshes = [null], batches = [0];
     const uniform = device.createBuffer({size: Frame.bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     const usage = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     let vertex, index, instances;
+
+    function reset() {
+        vertex?.destroy();
+        index?.destroy();
+        instances?.destroy();
+        vertices = new Packed();
+        indices = new Packed();
+        kept = new Packed();
+        meshes.length = batches.length = 1;
+    }
 
     function upload(v, count, i, length) {
         const base = vertices.add(memory(), v, count, Vertex.bytes);
@@ -53,11 +63,14 @@ export function geometry(device, memory) {
 
     // Follow mac/host.m's order, including ghosts behind walls and the second draw of their coats.
     const solid = [], ghost = [], holes = [], shade = [], cut = [];
-    function update(encoder, frame, at, count, draws, length) {
+    function update(frame, at, count, draws, length) {
         const dynamic = count * Instance.bytes;
         if (kept.size + dynamic > instances.size) {
             const bigger = device.createBuffer({size: kept.size + dynamic * 2, usage});
-            encoder.copyBufferToBuffer(instances, 0, bigger, 0, kept.size);
+            const copy = device.createCommandEncoder();
+            copy.copyBufferToBuffer(instances, 0, bigger, 0, kept.size);
+            device.queue.submit([copy.finish()]);
+            instances.destroy();
             instances = bigger;
         }
         const bytes = memory();
@@ -91,7 +104,7 @@ export function geometry(device, memory) {
         }
     }
 
-    return {upload, keep, ready, uniform, update, bind, draw, solid, ghost, holes, shade, cut};
+    return {reset, upload, keep, ready, uniform, update, bind, draw, solid, ghost, holes, shade, cut};
 }
 
 function attributes(layout, fields, first, stepMode) {
