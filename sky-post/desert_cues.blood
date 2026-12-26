@@ -1,0 +1,184 @@
+/// When the market, the towers, the wind and the bush of the desert sound.
+namespace sky_post.sounds
+
+/// How often the hem of an awning shakes in its last second.
+const HEMS: f32 = 4.0
+/// Somebody who flies on in the same stream hears it again after this long, and a little more or less.
+const DRAFTS: f32 = 2.1
+/// Metres that the bush rolls between two rustles.
+const RUSTLES: f32 = 1.3
+
+struct SandsCues {
+    tassel: u64
+    awning: u64
+    hem: u64
+    goes: u64
+    bell: u64
+    surface: u64
+    sinks: u64
+    draft: u64
+    gathers: u64
+    blow: u64
+    twigs: u64
+    kick: u64
+    hoof: u64
+    rock: u64
+    /// How old each deck was a moment ago, and how often its hem had shaken.
+    ages: [f32; 9] = [0.0; 9]
+    hems: [u64; 9] = [0; 9]
+    /// The air around whoever flies, and how long until it is heard again.
+    push: math.Vec3 = math.Vec3.ZERO
+    until_draft: f32 = 0.0
+    drafts: u64 = 0
+    was_warned: bool = false
+    was_blowing: bool = false
+    /// Whether the last stone of the canyon has reached the ground.
+    has_landed: bool = true
+    /// Whether each ball that the storm rolls was in the air.
+    hops: [bool; 2] = [false; 2]
+    /// How the bush fell, and how far it has rolled.
+    falling: f32 = 0.0
+    bush: math.Vec3 = math.Vec3.ZERO
+    rolled: f32 = 0.0
+}
+
+pub fn SandsCues.new(mut mixer: engine.mixer.Mixer) -> SandsCues {
+    SandsCues {
+        tassel: mixer.add(sky_post.foley.tassel()), awning: mixer.add(sky_post.foley.awning_out()), hem: mixer.add(sky_post.foley.hem()), goes: mixer.add(sky_post.foley.awning_goes()),
+        bell: mixer.add(sky_post.foley.choked_bell()), surface: mixer.add(sky_post.foley.surface()), sinks: mixer.add(sky_post.foley.sinks()),
+        draft: mixer.add(sky_post.foley.draft()), gathers: mixer.add(sky_post.foley.gathers()), blow: mixer.add(sky_post.foley.blow()),
+        twigs: mixer.add(sky_post.foley.twigs()), kick: mixer.add(sky_post.foley.bush_kick()), hoof: mixer.add(sky_post.foley.hoof()), rock: mixer.add(sky_post.foley.into_rock()),
+    }
+}
+
+/// What the desert does by itself.
+fn Sounds.sands(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {
+    let is_here = playing && session.world.route.map == .Desert
+    if !is_here { return }
+    sounds.market(session)
+    sounds.streams(session, dt)
+    sounds.sandstorm(session)
+    sounds.canyon(session)
+    sounds.bush(session)
+}
+
+/// An awning shakes before it goes, and a tower that has waited goes down again.
+priv fn Sounds.market(mut sounds: Sounds, session: sky_post.session.Session) {
+    let bazaar = session.world.desert.bazaar
+    let clips = sounds.cues.sands
+    for n in 0..sky_post.bazaar.COUNT {
+        let deck = sky_post.bazaar.DECKS[n]
+        let before = clips.ages[n]
+        let age = bazaar.age(n)
+        sounds.cues.sands.ages[n] = age
+        let ends: f32 = if deck.kind == .Awning { sky_post.bazaar.AWNING_STAYS } else { sky_post.bazaar.TOWER_STAYS }
+        let at = math.Vec3 { y: deck.rest.max.y, ..deck.rest.center() }
+        let has_ended = before > ends - 0.3 && before < ends && (age >= ends || age == 0.0)
+        if has_ended { sounds.near_by(session, if deck.kind == .Awning { clips.goes } else { clips.sinks }, 0.66, at, 1.0) }
+        if deck.kind != .Awning { continue }
+        let shake = bazaar.shake(n)
+        let hem = if shake > 0.0 && shake < 1.0 { 1 + (shake * HEMS).to_u64() } else { 0 }
+        let is_new = moved_on(mut sounds.cues.sands.hems[n], hem)
+        if is_new && hem > 0 { sounds.near_by(session, clips.hem, 0.34 + 0.08 * hem.to_f32(), at, 0.92 + 0.06 * hem.to_f32()) }
+    }
+}
+
+/// Whoever flies hears each stream as they come into it and now and then as they go along: high up it
+/// is lighter, against them it is rougher, and hot air is the lowest.
+priv fn Sounds.streams(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    let world = session.world
+    let push = if world.desert.kite.who is .Some(i) {
+        let at = world.crew.bodies[i].center
+        let hot = sky_post.dunes.updraft(at)
+        if sky_post.winds.is_stormy(at.x) { math.Vec3.ZERO } else if hot > 0.05 { math.Vec3.Y } else { sky_post.winds.at(at, world.seconds) }
+    } else { math.Vec3.ZERO }
+    let is_new = push != sounds.cues.sands.push
+    sounds.cues.sands.push = push
+    sounds.cues.sands.until_draft -= dt
+    let is_due = push != math.Vec3.ZERO && (is_new || sounds.cues.sands.until_draft <= 0.0)
+    if !is_due { return }
+    sounds.cues.sands.drafts += 1
+    let luck = engine.shape.chance(sounds.cues.sands.drafts * 13)
+    sounds.cues.sands.until_draft = DRAFTS + luck * 1.3
+    let rate: f32 = if push.y > 0.5 { 0.74 } else if push.x < 0.0 { 1.24 } else { 0.98 }
+    let who = world.desert.kite.who ?? 0
+    sounds.effect(sounds.cues.sands.draft, if is_new { 0.52 } else { 0.24 + 0.10 * luck }, pan(session, world.crew.bodies[who].center), rate)
+}
+
+/// It gathers, blows in gusts, and is silent until it gathers again. Balls of bush hop past.
+priv fn Sounds.sandstorm(mut sounds: Sounds, session: sky_post.session.Session) {
+    let clips = sounds.cues.sands
+    let seconds = session.world.seconds
+    let is_stormy = sky_post.winds.is_stormy(session.shot.target.x)
+    let is_warned = is_stormy && sky_post.winds.warning(seconds) > 0.0
+    let is_blowing = is_stormy && sky_post.winds.strength(seconds) > 0.0
+    if is_warned && !clips.was_warned && !is_blowing { sounds.effect(clips.gathers, 0.40, -0.45, 1.0) }
+    if is_blowing && !clips.was_blowing { sounds.effect(clips.blow, 0.58, -0.10, 1.0) }
+    sounds.cues.sands.was_warned = is_warned
+    sounds.cues.sands.was_blowing = is_blowing
+    for n in 0..sky_post.winds.TUMBLERS.len() {
+        let ball = sky_post.winds.TUMBLERS[n]
+        let is_high = if ball.at(seconds) is .Some(at) { at.y - ball.top - sky_post.winds.TUMBLER_SIZE > 0.12 } else { true }
+        let has_touched = clips.hops[n] && !is_high
+        sounds.cues.sands.hops[n] = is_high
+        if has_touched && ball.at(seconds) is .Some(at) && at.x < ball.edge { sounds.near_by(session, clips.twigs, 0.62, at, 0.82) }
+    }
+}
+
+/// Each stone of the canyon thuds where it lands, so whoever runs knows that one is on its way.
+priv fn Sounds.canyon(mut sounds: Sounds, session: sky_post.session.Session) {
+    let had_landed = sounds.cues.sands.has_landed
+    let .Some(stone) = sky_post.gorge.stone(0, session.world.seconds) else { return }
+    sounds.cues.sands.has_landed = stone.rolled > 0.0
+    if stone.rolled > 0.0 && !had_landed { sounds.near_by(session, sounds.cues.sands.rock, 0.42, stone.at, 0.80) }
+}
+
+/// It rustles where it touches the tiles, and less and less as it rolls out.
+priv fn Sounds.bush(mut sounds: Sounds, session: sky_post.session.Session) {
+    let bush = session.world.desert.bush
+    let old = sounds.cues.sands
+    sounds.cues.sands.falling = bush.velocity.y
+    sounds.cues.sands.bush = bush.at
+    let way = bush.at.distance(old.bush)
+    let has_bounced = old.falling < -1.2 && bush.velocity.y > 0.0
+    if has_bounced {
+        sounds.near_by(session, old.twigs, (0.07 * -old.falling).min(0.50), bush.at, 1.0)
+        return
+    }
+    let is_rolling = bush.velocity.y == 0.0 && way < 1.0
+    if !is_rolling { return }
+    sounds.cues.sands.rolled += way
+    if sounds.cues.sands.rolled < RUSTLES { return }
+    sounds.cues.sands.rolled = 0.0
+    sounds.near_by(session, old.twigs, (0.05 * bush.velocity.length()).min(0.30), bush.at, 1.18)
+}
+
+/// A tassel that calls an awning, or a bell that calls a tower.
+fn Sounds.called(mut sounds: Sounds, session: sky_post.session.Session, n: u64) {
+    let clips = sounds.cues.sands
+    let deck = sky_post.bazaar.DECKS[n]
+    let hand = pan(session, sky_post.bazaar.TASSELS[n])
+    let floor = pan(session, deck.rest.center())
+    if deck.kind == .Tower {
+        sounds.effect(clips.bell, 0.60, hand, if n % 2 == 0 { 1.0 } else { 1.18 })
+        sounds.after(clips.surface, 0.62, floor, 1.0, 0.05)
+    } else {
+        sounds.effect(clips.tassel, 0.56, hand, 1.0)
+        sounds.after(clips.awning, 0.64, floor, 1.0, 0.03)
+    }
+}
+
+/// A rock over somebody's head, or a ball of bush that the storm rolls into them.
+fn Sounds.collided(mut sounds: Sounds, session: sky_post.session.Session, place: math.Vec3) {
+    let position = pan(session, place)
+    if sky_post.winds.is_stormy(place.x) {
+        sounds.effect(sounds.cues.sands.kick, 0.66, position, 0.74)
+        sounds.effect(sounds.cues.roofs.bump, 0.40, position, 0.9)
+    } else { sounds.effect(sounds.cues.sands.rock, 0.66, position, 1.0) }
+}
+
+/// On two legs or on four.
+fn Sounds.kicked(mut sounds: Sounds, session: sky_post.session.Session, place: math.Vec3) {
+    let is_camel = session.world.desert.bush.kicked < 0.05
+    sounds.effect(if is_camel { sounds.cues.sands.hoof } else { sounds.cues.sands.kick }, if is_camel { 0.74 } else { 0.62 }, pan(session, place), 1.0)
+}

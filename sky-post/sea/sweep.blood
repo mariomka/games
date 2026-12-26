@@ -3,6 +3,7 @@ namespace sky_post.sea.sweep
 
 const PATIENCE: f32 = 1500.0
 pub const SEEDS: u64 = 10
+const STOPS: u64 = sky_post.sea.reef.STOPS.len()
 const PARTIES: [str; 3] = ["two", "pia and companion", "olmo and companion"]
 pub const MANNERS: [Manner; 5] = [.Normal, .Slow, .Clumsy, .Mashing, .Contrary]
 const NAMES: [str; 5] = ["normal", "slow", "clumsy", "mashing", "contrary"]
@@ -30,6 +31,8 @@ pub struct Person {
     seed: u64
     wish: sky_post.sea.hands.Wish = sky_post.sea.hands.Wish { goal: math.Vec2 { x: 0.0, y: 0.0 } }
     age: f32 = 1.0
+    /// How long they have seen that it is time to change.
+    eager: f32 = 0.0
     thoughts: u64 = 0
 }
 
@@ -42,14 +45,19 @@ priv fn Person.luck(person: Person, kind: u64, per: u64) -> f32 {
 
 pub fn Person.play(mut person: Person, world: sky_post.world.World) -> engine.input.Intent {
     person.age += sky_post.world.DT
-    let pause = THOUGHT * (0.7 + person.luck(12, 1) * 0.8)
+    let pause = THOUGHT * (0.7 + person.luck(12, 1) * 0.8) + if person.is_elsewhere() { 0.35 + person.luck(15, 1) * 0.45 } else { 0.0 }
     if person.age >= pause {
         person.age = 0.0
         person.thoughts += 1
         person.wish = person.decide(world)
     }
     let me = world.crew.bodies[person.seat].center
-    let intent = person.wish.pressed(me)
+    person.eager = if person.wish.trades { person.eager + sky_post.world.DT } else { (person.eager - sky_post.world.DT * 0.35).max(0.0) }
+    let wish = person.wish
+    // Whoever has just missed the moment is ready for the next one.
+    if world.sea.gear.since_swap < sky_post.world.DT * 1.5 { person.eager = 0.0 }
+    wish.trades = wish.trades && person.eager > person.hesitation(world.sea.gear.swaps)
+    let intent = wish.pressed(me)
     match person.manner {
         .Slow => engine.input.Intent { run: intent.run.scale(0.55), ..intent }
         .Mashing => {
@@ -61,6 +69,19 @@ pub fn Person.play(mut person: Person, world: sky_post.world.World) -> engine.in
         _ => intent
     }
 }
+
+/// Two people have to tell each other that it is time. It takes them longer some times than others.
+priv fn Person.hesitation(person: Person, swaps: u64) -> f32 {
+    let luck = engine.shape.chance(person.seed * 7919 + swaps * 613 + 5)
+    match person.manner {
+        .Normal => 0.15 + luck * 0.65
+        .Slow => 0.3 + luck * 0.9
+        _ => 0.0
+    }
+}
+
+/// Every ten seconds or so somebody looks elsewhere for a moment, and the hands go on with what they did.
+priv fn Person.is_elsewhere(person: Person) -> bool { person.manner is .Normal | .Slow && person.luck(14, 1) < 0.024 }
 
 priv fn Person.decide(person: Person, world: sky_post.world.World) -> sky_post.sea.hands.Wish {
     let wish = sky_post.sea.hands.wishes(world)[person.seat]
@@ -91,7 +112,7 @@ priv fn Person.decide(person: Person, world: sky_post.world.World) -> sky_post.s
 }
 
 @derive(Copy)
-pub struct Played { pub is_done: bool, pub seconds: f32, pub falls: u64, pub stings: u64, pub drowned: u64, pub swaps: u64, pub checkpoint: u64, pub lost: [u64; 25] }
+pub struct Played { pub is_done: bool, pub seconds: f32, pub falls: u64, pub stings: u64, pub drowned: u64, pub swaps: u64, pub checkpoint: u64, pub lost: [u64; 28], pub spent: [f32; 28] }
 
 /// Two people, or the one in seat `hero` and the companion, from a checkpoint on.
 pub fn play(stop: u64, manner: Manner, hero: Option<u64>, seed: u64) -> Played {
@@ -114,7 +135,8 @@ priv fn traced(stop: u64, manner: Manner, hero: Option<u64>, seed: u64, traces: 
     let people = [Person.new(0, manner, seed), Person.new(1, manner, seed + 100)]
     let mate = sky_post.companion.Companion { seat: if hero == .Some(0) { 1 } else { 0 } }
     let next: f32 = 0.0
-    let lost: [u64; 25] = [0; 25]
+    let lost: [u64; 28] = [0; 28]
+    let spent: [f32; 28] = [0.0; 28]
     let falls = world.falls
     while world.seconds - start < PATIENCE && !world.delivered {
         let intents = [people[0].play(world), people[1].play(world)]
@@ -122,12 +144,13 @@ priv fn traced(stop: u64, manner: Manner, hero: Option<u64>, seed: u64, traces: 
         world.step(intents)
         if world.falls > falls { lost[world.checkpoint] += 1 }
         falls = world.falls
+        spent[world.checkpoint] += sky_post.world.DT
         if traces && world.seconds - start > next {
             next += 0.5
             lines.push(told(world))
         }
     }
-    Played { is_done: world.delivered, seconds: world.seconds - start, falls: world.falls, stings: world.sea.stings, drowned: world.sea.drowned, swaps: world.sea.gear.swaps, checkpoint: world.checkpoint, lost }
+    Played { is_done: world.delivered, seconds: world.seconds - start, falls: world.falls, stings: world.sea.stings, drowned: world.sea.drowned, swaps: world.sea.gear.swaps, checkpoint: world.checkpoint, lost, spent }
 }
 
 /// One line about where they are.
@@ -171,7 +194,8 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
         let falls: u64 = 0
         let stings: u64 = 0
         let drowned: u64 = 0
-        let lost: [u64; 25] = [0; 25]
+        let lost: [u64; 28] = [0; 28]
+        let spent: [f32; 28] = [0.0; 28]
         for stop in 0..stops {
             for seed in 0..(if is_whole { SEEDS } else { 3 }) {
                 let played = play(stop, MANNERS[m], hero_of(party), seed + stop * 5)
@@ -182,12 +206,18 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
                 falls += played.falls
                 stings += played.stings
                 drowned += played.drowned
-                for n in 0..lost.len() { lost[n] += played.lost[n] }
+                for n in 0..STOPS {
+                    lost[n] += played.lost[n]
+                    spent[n] += played.spent[n]
+                }
             }
         }
         std.sys.Stdio.eprintln("${PARTIES[party]}, ${NAMES[m]}${if is_whole { "" } else { ", from every checkpoint" }}: $done of $runs arrive, ${(sum / runs.to_f32()).round()} s on average and ${longest.round()} at most, $falls falls ($drowned without air), $stings stings")
         let places = ""
         for n in 0..lost.len() { if lost[n] > 0 { places = "$places $n:${lost[n]}" } }
         std.sys.Stdio.eprintln("  falls by checkpoint:$places")
+        let times = ""
+        for n in 0..STOPS { times = "$times $n:${(spent[n] / runs.to_f32()).round()}" }
+        std.sys.Stdio.eprintln("  seconds by checkpoint:$times")
     }
 }
