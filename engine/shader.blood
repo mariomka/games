@@ -165,6 +165,18 @@ struct Shade {
     uint paint [[flat]];
 };
 
+// Each entry in the argument buffer holds one GPU resource id. The first is a transparent pixel.
+struct Paint { texture2d<float> image; };
+
+struct Palette {
+    constant Paint *entries;
+    uint count;
+
+    texture2d<float> image(uint id) const {
+        return entries[id < count ? id : 0].image;
+    }
+};
+
 vertex Shade shade_cut_vertex(uint v [[vertex_id]], uint i [[instance_id]],
                               constant Vertex *vertices [[buffer(0)]],
                               constant Instance *instances [[buffer(1)]],
@@ -173,9 +185,11 @@ vertex Shade shade_cut_vertex(uint v [[vertex_id]], uint i [[instance_id]],
              tint_of(vertices[v].position.w).xy, uint(instances[i].color.w) };
 }
 
-fragment void shade_cut_fragment(Shade in [[stage_in]], array<texture2d<float>, 96> paints [[texture(0)]]) {
+fragment void shade_cut_fragment(Shade in [[stage_in]], constant Paint *entries [[buffer(3)]],
+                                 constant uint &count [[buffer(4)]]) {
     constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
-    if (paints[in.paint - 1].sample(smooth, in.uv).a < 0.5) discard_fragment();
+    Palette paints = {entries, count};
+    if (paints.image(in.paint).sample(smooth, in.uv).a < 0.5) discard_fragment();
 }
 
 vertex float4 shade_vertex(uint v [[vertex_id]], uint i [[instance_id]],
@@ -235,11 +249,11 @@ static float overcast(float3 world, constant Frame &frame) {
 
 // The marks of a material as a light and dark over a colour, about 1 on average. It reads the place on
 // the mesh, so the marks ride along with a barge. Boards lie across the way, and so does their grain.
-static float3 worn(float3 at, float3 normal, uint paint, array<texture2d<float>, 96> paints) {
+static float3 worn(float3 at, float3 normal, uint paint, Palette paints) {
     constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
     float3 weight = pow(abs(normal), 6.0);
     weight /= weight.x + weight.y + weight.z;
-    texture2d<float> image = paints[paint - 1];
+    texture2d<float> image = paints.image(paint);
     float3 seen = image.sample(repeating, at.zx / 3.6).rgb * weight.y + image.sample(repeating, at.xy / 3.6).rgb * weight.z
                 + image.sample(repeating, at.zy / 3.6).rgb * weight.x;
     float3 usual = image.sample(repeating, float2(0.5), level(12.0)).rgb;
@@ -314,12 +328,12 @@ static float3 icy(float3 at, float3 normal, float3 color, float gone) {
     return mix(color, mix(float3(0.86, 0.97, 1.0), float3(0.16, 0.20, 0.52), smoothstep(0.15, 0.45, gone)), crack * 0.78);
 }
 
-static float3 painted(float3 world, float3 normal, uint paint, float3 color, array<texture2d<float>, 96> paints) {
+static float3 painted(float3 world, float3 normal, uint paint, float3 color, Palette paints) {
     constexpr sampler repeating(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
     float3 weight = pow(abs(normal), 6.0);
     weight /= weight.x + weight.y + weight.z;
     float2 top = world.xz / 5.0, side = float2(world.x, -world.y) / 5.0, end = float2(world.z, -world.y) / 5.0;
-    texture2d<float> image = paints[paint - 1];
+    texture2d<float> image = paints.image(paint);
     float3 sum = image.sample(repeating, top).rgb * weight.y + image.sample(repeating, side).rgb * weight.z
                + image.sample(repeating, end).rgb * weight.x;
     return color * sum;
@@ -476,8 +490,9 @@ static float cutaway(float3 world, float3 view, float half_height, constant Fram
 }
 
 fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [[buffer(2)]],
-                                array<texture2d<float>, 96> paints [[texture(0)]],
-                                depth2d<float> shade [[texture(96)]]) {
+                                constant Paint *entries [[buffer(3)]], constant uint &count [[buffer(4)]],
+                                depth2d<float> shade [[texture(0)]]) {
+    Palette paints = {entries, count};
     float3 normal = normalize(in.normal);
     float3 to_eye = frame.eye.xyz - in.world;
     float away = length(to_eye);
@@ -504,7 +519,7 @@ fragment Painted scene_fragment(Varying in [[stage_in]], constant Frame &frame [
         if (kept == 0) discard_fragment();
     } else if (is_card) {
         constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
-        float4 seen = paints[in.paint - 1].sample(smooth, in.local.xy);
+        float4 seen = paints.image(in.paint).sample(smooth, in.local.xy);
         float solid = saturate((seen.a - 0.5) / max(fwidth(seen.a), 0.02) + 0.5);
         // A cloud seen from its side would be a spike, so it thins out as we turn past it.
         if (in.material == PUFF) solid *= smoothstep(0.22, 0.50, abs(dot(normalize(cross(dfdx(in.world), dfdy(in.world))), view)));
