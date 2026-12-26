@@ -52,6 +52,10 @@ web: wasm
     node web/art.mjs
     node web/build.mjs
 
+# Produce the static site without changing the locally served game.
+pages: wasm
+    node web/pages.mjs
+
 serve-web:
     node web/serve.mjs
 
@@ -59,7 +63,9 @@ serve-web:
 web-shots dir *places:
     node web/shots.mjs "{{ dir }}" {{ places }}
 
+# Bind only to this Mac's Tailscale IPv4, supplied as REPORT_ADDRESS.
 serve-report:
+    @test -n "${REPORT_ADDRESS:-}" || { echo "Set REPORT_ADDRESS first" >&2; exit 1; }
     node web/serve.mjs --report
 
 # Play the game. Options: --demo, --shots DIR, --frames N, --mute

@@ -1,10 +1,17 @@
 // Serve only the built files. The playable build stays on loopback.
 import { createServer } from "node:http";
+import { isIPv4 } from "node:net";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 
 const report = process.argv[2] === "--report";
-const address = report ? "100.75.109.102" : "127.0.0.1";
+const address = report ? process.env.REPORT_ADDRESS : "127.0.0.1";
+if (report) {
+    const [first, second] = (address ?? "").split(".").map(Number);
+    if (!isIPv4(address ?? "") || first !== 100 || second < 64 || second > 127) {
+        throw Error("Set REPORT_ADDRESS to the Tailscale IPv4 address of this Mac");
+    }
+}
 const port = report ? 18997 : 18996;
 const root = resolve(report ? "build/report" : "build/web");
 const types = {
@@ -18,7 +25,7 @@ createServer(async (req, res) => {
     const allowed = req.headers.host === address + ":" + port || (!report && req.headers.host === "localhost:" + port);
     if (!allowed || !["GET", "HEAD"].includes(req.method)) return res.writeHead(403).end();
     const path = req.url.split("?")[0];
-    const name = path === "/" ? "index.html" : path.slice(1);
+    const name = path.slice(1) + (path.endsWith("/") ? "index.html" : "");
     const type = types[extname(name)];
     if (!type || !/^[\w./-]+$/.test(name) || name.includes("..")) return res.writeHead(404).end();
     try {

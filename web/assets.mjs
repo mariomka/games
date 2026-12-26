@@ -1,7 +1,7 @@
 import { catalogue, isWorld, panoramaId } from "./pictures.mjs";
 
 export async function fetchFile(name) {
-    const response = await fetch(name);
+    const response = await fetch(new URL(name, import.meta.url));
     if (!response.ok) throw Error(name + " (" + response.status + ")");
     return response;
 }

@@ -31,6 +31,18 @@ The canvas follows the window and display scale up to five million pixels to bou
 
 Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) to the page after a button press with the tab focused. Connect a pad, press its bottom button to claim a seat, then take the other with another pad, Space or Return. The left stick and D-pad move. Bottom jumps, right or RB braces, top or LB reels, Menu pauses and the stick clicks call or swap. Face symbols follow the active pad family. Chrome still needs a click or key for sound. Disconnecting a seated pad stops play at **¿Quién juega?**. Reconnecting the same model in the same browser slot restores that seat. If the browser changes the slot, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
 
+## Static site and GitHub Pages
+
+On a clean checkout run `blood pkg fetch` to verify the two dependencies in `package.lock`, then `just pages`. Only `build/pages/` goes to the host. A fresh build excludes the local controller check, reports and Brotli sidecars. The static server needs the normal JavaScript and WebAssembly MIME types for `.mjs` and `.wasm`. The game uses a single Wasm memory without threads or SharedArrayBuffer, so it needs no cross-origin isolation headers.
+
+Relative URLs work at a domain root or under a directory. The share card defaults to `https://mariomka.github.io/games/`. For a different public address set `SITE_URL` to the final HTTPS directory with a trailing slash when running `just pages`. The entry page puts every asset under one content hash. A stale page retries once if its entry module has expired. Saved games stay on the same origin across releases. The Blood runtime licence, third-party notices and Unicode licence ship alongside both font licences in the release’s `fonts/` directory.
+
+To preview under a subpath, copy the output to an empty directory as `games/`, serve its parent with `python3 -m http.server 18998 --bind 127.0.0.1 --directory PATH_TO_PARENT` and open [localhost:18998/games/](http://localhost:18998/games/). The separate local report server requires `REPORT_ADDRESS` set to this Mac’s Tailscale IPv4 before `just serve-report`.
+
+To publish **only after approval**, merge the tested commit into `main` and push it. Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. In **Actions → Publish Correo del cielo → Run workflow**, select **main** and run it. The [manual workflow](../.github/workflows/pages.yml) builds on Apple Silicon with read-only repository access. Only the separate deployment job can publish. Pushes and pull requests never start it. Check the URL in the deployment summary and play through a checkpoint.
+
+GitHub [limits a published site](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits) to 1 GB, with a soft 100 GB monthly bandwidth limit and a ten-minute deployment timeout. The custom Actions workflow is exempt from the ten-builds-per-hour soft limit. The build prints the uncompressed site size.
+
 ### Check a controller
 
 Open [the local controller check](http://localhost:18996/joy-con.html) and press Start once to expose the pad. Press and release bottom, right, top and left in turn. **Últimos** should end in `0 1 3 2` on standard Xbox, PlayStation and Switch Pro pads. The labels differ, including B at the bottom of the Switch Pro. If a pad has numbered buttons or Chrome gives it a generic name, the filled dot in a shared prompt shows the physical position for both players.

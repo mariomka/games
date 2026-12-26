@@ -13,11 +13,16 @@ function failed(error) {
     cover.hidden = false;
     status.textContent = "No se pudo abrir el correo. " + error.message;
     bar.hidden = true;
-    document.querySelector("a").hidden = false;
+    const retry = document.querySelector("a");
+    const url = new URL(location.href);
+    url.searchParams.set("refresh", Date.now());
+    retry.href = url.href;
+    retry.hidden = false;
 }
 
 try {
-    if (!navigator.gpu) throw Error("Abre esta página en un navegador con WebGPU en localhost o HTTPS.");
+    if (!isSecureContext) throw Error("Abre el juego con HTTPS o en localhost para poder usar WebGPU.");
+    if (!navigator.gpu) throw Error("Este navegador no tiene WebGPU. Prueba con Chrome actualizado o con Safari en iOS 26 o posterior.");
     const {openGame} = await import("./game.mjs");
     const game = await openGame(canvas, {mode, progress: value => { bar.value = value; }, failed});
     let first = true;

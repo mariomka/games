@@ -45,7 +45,7 @@ export async function openGame(canvas, options) {
     }
     async function connect() {
         const adapter = await navigator.gpu.requestAdapter();
-        if (!adapter) throw Error("No hay una tarjeta gráfica disponible para WebGPU.");
+        if (!adapter) throw Error("WebGPU no está disponible en este dispositivo. Comprueba la aceleración gráfica o prueba en otro dispositivo.");
         const next = await adapter.requestDevice();
         device = next;
         lost = false;
