@@ -31,6 +31,14 @@ The canvas follows the window and display scale up to five million pixels to bou
 
 Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) to the page after a button press with the tab focused. Connect a pad, press its bottom button to claim a seat, then take the other with another pad, Space or Return. The left stick and D-pad move. Bottom jumps, right or RB braces, top or LB reels, Menu pauses and the stick clicks call or swap. Face symbols follow the active pad family. Chrome still needs a click or key for sound. Disconnecting a seated pad stops play at **¿Quién juega?**. Reconnecting the same model in the same browser slot restores that seat. If the browser changes the slot, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
 
+### Separate Joy-Con in Chrome
+
+Hold each half sideways with SL and SR facing up. At **¿Quién juega?**, press the bottom arrow on the left half or A on the right half to join. SL reels, SR braces, minus or plus pauses. The top button swaps carriers and the stick click calls the companion.
+
+Chromium [rotates a single Joy-Con](https://github.com/chromium/chromium/blob/main/device/gamepad/nintendo_controller.cc#L618-L794) for sideways use. Its [Mac mapping](https://github.com/chromium/chromium/blob/main/device/gamepad/gamepad_standard_mappings_mac.mm#L893-L905) exposes a Bluetooth pair as one virtual device with four axes and [22 buttons](https://github.com/chromium/chromium/blob/main/device/gamepad/gamepad_standard_mappings.cc#L101-L121). The host separates the two sticks and button sets and gives each a Blood Joy-Con identity. Chrome already calibrates the sticks. A docked USB grip without the four extra rail buttons remains one standard pad. The extra buttons are a Chromium convention beyond the W3C standard. This path needs no WebHID grant.
+
+Open [the local Joy-Con check](http://localhost:18996/joy-con.html) with the controllers connected. Press a button on each, circle one stick at a time, release it and press SL, SR and the bottom button separately. Check that only the matching side responds and each dot returns to the centre. The page shows Chrome's device description and button indices. It makes no pairing changes and stores nothing. Automated checks simulate the browser reports. Real controllers still need this check.
+
 [Watch two carriers](http://localhost:18996/?demo), [Pía with the companion](http://localhost:18996/?demo=pia) or [Olmo with the companion](http://localhost:18996/?demo=olmo). These runs leave storage alone.
 
 ## Check a change

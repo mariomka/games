@@ -8,7 +8,8 @@ copyFileSync("build/game.wasm", out + "game.wasm");
 writeFileSync(out + "game.wgsl", shader());
 writeFileSync(out + "layout.mjs", layout);
 cpSync("web/fonts", out + "fonts", {recursive: true});
-for (const name of ["index.html", "main.mjs", "game.mjs", "pictures.mjs", "assets.mjs", "storage.mjs"]) copyFileSync("web/" + name, out + name);
+const files = ["index.html", "main.mjs", "game.mjs", "pictures.mjs", "assets.mjs", "storage.mjs", "joy-con.html", "joy-con.mjs"];
+for (const name of files) copyFileSync("web/" + name, out + name);
 for (const name of readdirSync("engine/web")) {
     if (name.endsWith(".mjs")) copyFileSync("engine/web/" + name, out + name);
 }
