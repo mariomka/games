@@ -178,7 +178,7 @@ pub fn able(world: sky_post.world.World, i: u64, part: Part) -> engine.input.Int
     if world.forest.dazed[i] > 0.0 { return RESTING }
     if world.forest.sling.flight is .Some(flight) { return if flight.who == i { flown(world, i) } else { HOLDING } }
     if holds_on(world, i) is .Some(intent) { return intent }
-    if aboard(world, i) is .Some(intent) { return intent }
+    if aboard(world, i, HANDS_LEAP) is .Some(intent) { return intent }
     if threading(world, i) is .Some(intent) { return intent }
     let mine = place_of(me)
     let yours = place_of(you)
@@ -208,15 +208,22 @@ priv fn lane_of(world: sky_post.world.World, place: u64) -> Option<u64> {
     .None
 }
 
+/// On the rope, well below the feet of the other one.
+priv fn hangs_below(world: sky_post.world.World, i: u64) -> bool {
+    let me = world.crew.bodies[i]
+    !me.grounded && me.velocity.length() < 1.5 && feet(world.crew.bodies[1 - i]).y > me.center.y + 1.0
+}
+
 /// Whoever dangles climbs, and whoever stands above them pulls.
 priv fn holds_on(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
-    if !me.grounded && world.crew.carriers[1 - i].bracing && engine.physics.ground_below(me.center, world.solids, sky_post.crew.TUNING).is_none() {
+    let is_hung_up = hangs_below(world, i) || engine.physics.ground_below(me.center, world.solids, sky_post.crew.TUNING).is_none()
+    if !me.grounded && world.crew.carriers[1 - i].bracing && is_hung_up {
         let way = math.Vec2.new(you.center.x - me.center.x, you.center.z - me.center.z).normalize_or_zero()
         return .Some(engine.input.Intent { run: way, reel_held: true })
     }
-    let is_over_nothing = !you.grounded && engine.physics.ground_below(you.center, world.solids, sky_post.crew.TUNING).is_none()
+    let is_over_nothing = hangs_below(world, 1 - i) || !you.grounded && engine.physics.ground_below(you.center, world.solids, sky_post.crew.TUNING).is_none()
     if me.grounded && is_over_nothing { return .Some(PULLING) }
     .None
 }
@@ -413,25 +420,40 @@ priv fn at_track(world: sky_post.world.World, i: u64, part: Part, t: u64) -> eng
 /// Where each stands on it, from its middle.
 priv fn seat_on(part: Part) -> math.Vec2 { if part == .First { math.Vec2.new(0.9, 0.6) } else { math.Vec2.new(-0.9, -0.6) } }
 
+/// The roll of a leaf stands in the way of whoever starts again behind it: round it, each on their side.
+priv fn behind_leaf(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[i].center
+    for track in TRACKS {
+        let is_behind = me.x > track.leaf - 6.0 && me.x < track.leaf + 1.8
+        if !is_behind { continue }
+        let side = if me.z >= 0.0 { TRACK_Z } else { -TRACK_Z }
+        let is_beside = me.z.abs() > 1.7
+        return .Some(run(world, i, if is_beside { track.leaf + 3.0 } else { me.x.min(track.leaf - 2.0) }, side))
+    }
+    .None
+}
+
 priv fn boards(world: sky_post.world.World, i: u64, part: Part, r: u64) -> engine.input.Intent {
     let riding = world.forest.rides[r]
     let ride = RIDES[r]
     let off = seat_on(part)
+    if behind_leaf(world, i) is .Some(way) { return way }
     if !(riding.stage is .Waiting) { return run(world, i, ride.from - ride.half.x - 2.0, off.y) }
     run(world, i, riding.at + off.x, off.y)
 }
 
 /// While the back moves, or once it has arrived. Nothing when nobody rides.
-priv fn aboard(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
+priv fn aboard(world: sky_post.world.World, i: u64, leaps: f32) -> Option<engine.input.Intent> {
     let state = world.forest
     for r in 0..RIDES.len() {
         if !state.is_above(world, r, i) { continue }
         match state.rides[r].stage {
-            .Moving(_) => { return .Some(rides_on(world, i, r)) }
+            .Moving(_) => { return .Some(rides_on(world, i, r, leaps)) }
             .There(_) => {
                 let shore = RIDES[r].to + RIDES[r].half.x
                 let ahead = run(world, i, shore + 2.6, if world.crew.bodies[i].center.z > 0.0 { 0.8 } else { -0.8 })
-                let hops = world.crew.bodies[i].center.x > shore - 1.0
+                // Over and over: a key that stays down jumps only once.
+                let hops = world.crew.bodies[i].center.x > shore - 1.0 && (world.seconds * 2.0).fract() < 0.6
                 return .Some(engine.input.Intent { jump_held: hops, ..ahead })
             }
             _ => ()
@@ -440,8 +462,13 @@ priv fn aboard(world: sky_post.world.World, i: u64) -> Option<engine.input.Inten
     .None
 }
 
+/// How long before a twig they press to go over it: fingers need a while to obey, and the companion
+/// has none.
+const HANDS_LEAP: f32 = 0.52
+const COMPANION_LEAPS: f32 = 0.40
+
 /// Keeps to their half of the back, jumps over what is low and plants for what jolts.
-priv fn rides_on(world: sky_post.world.World, i: u64, r: u64) -> engine.input.Intent {
+priv fn rides_on(world: sky_post.world.World, i: u64, r: u64, leaps: f32) -> engine.input.Intent {
     let ride = RIDES[r]
     let at = world.forest.rides[r].at
     let me = world.crew.bodies[i].center
@@ -454,7 +481,7 @@ priv fn rides_on(world: sky_post.world.World, i: u64, r: u64) -> engine.input.In
         match hazard.1 {
             .Low => {
                 let seconds = (hazard.0 - me.x) / ride.speed
-                if seconds > 0.02 && seconds < 0.46 { return engine.input.Intent { run: steps, jump_held: true } }
+                if seconds > 0.02 && seconds < leaps { return engine.input.Intent { run: steps, jump_held: true } }
             }
             .Jolt => {
                 let seconds = (hazard.0 - at) / ride.speed
@@ -513,7 +540,7 @@ const NICHE_Z: f32 = 3.1
 /// The way from the landing to the niches is only free behind its back.
 priv fn is_bough_free(world: sky_post.world.World, x: f32) -> bool {
     let owl = world.forest.owl
-    match owl.wing { .Sweeping => owl.heading < 0.0 && owl.at.x < x + 1.5, .Perched(left) => owl.heading > 0.0 && left > 1.0, _ => true }
+    match owl.wing { .Sweeping => owl.heading < 0.0 && owl.at.x < x + 1.5, .Perched(_) => owl.heading > 0.0, _ => true }
 }
 
 priv fn to_niche(world: sky_post.world.World, i: u64, side: f32) -> engine.input.Intent {
@@ -531,9 +558,10 @@ priv fn on_bough(world: sky_post.world.World, i: u64, part: Part) -> engine.inpu
     if !intent.brace_held || !both_planted(world) { return intent }
     let owl = world.forest.owl
     // On its way to the left it may pass over a slack rope.
-    let is_coming = owl.heading > 0.0 && owl.at.x < NICHE_X && owl.wing is .Sweeping | .Perched(_)
+    let has_passed = owl.at.x < (if owl.heading > 0.0 { NICHE_X } else { NICHE_X - 5.0 })
+    let is_coming = has_passed && owl.wing is .Sweeping | .Perched(_)
     // A half-tight rope is worse than none.
-    let is_too_late = world.forest.sling.load < 0.2 && owl.wing == .Sweeping && owl.at.x > OWL_LEFT + 3.0
+    let is_too_late = world.forest.sling.load < 0.2 && owl.wing == .Sweeping && owl.heading > 0.0 && owl.at.x > OWL_LEFT + 3.0
     if is_coming && !is_too_late { PULLING } else { HOLDING }
 }
 
@@ -552,7 +580,7 @@ priv fn mounts(world: sky_post.world.World, i: u64, part: Part) -> engine.input.
     let back = owl_back()
     let am_up = state.is_above(world, FLIGHT_HOME, i)
     let are_up = state.is_above(world, FLIGHT_HOME, 1 - i)
-    if am_up && are_up { return rides_on(world, i, FLIGHT_HOME) }
+    if am_up && are_up { return rides_on(world, i, FLIGHT_HOME, HANDS_LEAP) }
     if am_up { return pulls_up(world, i) }
     if are_up { return climbs_up(world, i) }
     let intent = planted_at(world, i, if part == .First { MOUNT_BEHIND } else { MOUNT_FRONT }, 0.0)
@@ -595,7 +623,7 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
         let is_held = world.crew.carriers[person].bracing && you.center.x > DITCH.to
         return .Some(if is_held { engine.input.Intent { reel_held: true, ..run(world, seat, DITCH.to + 1.0, you.center.z) } } else { able(world, seat, .Second) })
     }
-    if aboard(world, seat) is .Some(intent) { return .Some(intent) }
+    if aboard(world, seat, COMPANION_LEAPS) is .Some(intent) { return .Some(intent) }
     if threading(world, seat) is .Some(intent) { return .Some(intent) }
     let mine = place_of(me)
     let yours = place_of(you)
@@ -664,7 +692,7 @@ priv fn bough_with(world: sky_post.world.World, seat: u64) -> Option<engine.inpu
     }
     let am_up = state.is_above(world, FLIGHT_HOME, seat)
     let are_up = state.is_above(world, FLIGHT_HOME, person)
-    if am_up && are_up { return .Some(rides_on(world, seat, FLIGHT_HOME)) }
+    if am_up && are_up { return .Some(rides_on(world, seat, FLIGHT_HOME, COMPANION_LEAPS)) }
     if am_up { return .Some(pulls_up(world, seat)) }
     if are_up { return .Some(climbs_up(world, seat)) }
     let is_close = world.crew.carriers[person].bracing && you.center.x > MOUNT_BEHIND - 4.0 && you.center.x < owl_back().from
