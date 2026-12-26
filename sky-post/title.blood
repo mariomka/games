@@ -1,0 +1,110 @@
+/// The name of a new area: where in the picture there is room for it, and when it shows. It waits
+/// rather than cover a carrier, and it goes away when one comes into its place.
+namespace sky_post.title
+
+/// How long a name shows, and how long is enough, all in all, for somebody to have read it.
+const SHOWN_SECONDS: f32 = 4.0
+const ENOUGH_SECONDS: f32 = 1.8
+/// Long after they have come in nobody needs telling where they are.
+const LATEST: f32 = 25.0
+/// Room has to last this long after somebody was in the way.
+const CLEAR_SECONDS: f32 = 0.5
+/// How long advice keeps its distance once the name has gone, so that it does not hop while they read.
+const AFTER_SECONDS: f32 = 4.0
+/// Room to spare around a carrier for a name to appear, in picture heights.
+const SPARE: f32 = 0.10
+/// Letters of the name and of the line under it.
+pub const NAME_SIZE: f32 = 0.072
+pub const LINE_SIZE: f32 = 0.030
+/// How tall both are together, and where the line starts.
+pub const TALL: f32 = 0.147
+pub const LINE_DOWN: f32 = 0.097
+const EDGE: f32 = 0.03
+/// Heavy letters run a little wider than `reach` reckons.
+const HEAVY_REACH: f32 = 1.12
+/// An open letter covers the picture as far as this.
+const LETTER_TO: f32 = 0.49
+
+@derive(Copy, Eq)
+pub enum Place { Top, Left, Right, Low }
+
+/// From the most usual place to the least.
+const PLACES: [Place; 4] = [.Top, .Left, .Right, .Low]
+
+@derive(Copy, Eq)
+pub struct Shown { pub area: u64, pub place: Place }
+
+/// A part of the picture, in picture heights from the top left.
+@derive(Copy)
+pub struct Box { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+
+pub fn Box.meets(box: Box, other: Box, spare: f32) -> bool {
+    box.left < other.right + spare && box.right > other.left - spare && box.top < other.bottom + spare && box.bottom > other.top - spare
+}
+
+pub struct Title {
+    pub place: Option<Place> = .None
+    /// How long it has shown in all, and how long ago it went.
+    seconds: f32 = 0.0
+    gone: f32 = 100.0
+    pub is_over: bool = false
+    /// How long nobody has been in the way.
+    clear: f32 = CLEAR_SECONDS
+    /// How long they have been in the area.
+    age: f32 = 100.0
+}
+
+/// How much smaller text gets in a narrow window.
+pub fn scale(aspect: f32) -> f32 { (aspect * sky_post.words.WIDEST).min(1.0) }
+
+/// Where the name of an area stands. The page writes it there, and nobody may be behind it.
+pub fn box_of(place: Place, map: sky_post.maps.Map, area: u64, aspect: f32) -> Box {
+    let size = scale(aspect)
+    let long = (sky_post.words.reach(sky_post.maps.area_name(map, area)) * NAME_SIZE).max(sky_post.words.reach(sky_post.maps.area_line(map, area)) * LINE_SIZE)
+    let wide = (long * HEAVY_REACH * size).min(aspect)
+    let left = match place {
+        .Left => EDGE.min(aspect - wide)
+        .Right => (aspect - wide - EDGE).max(0.0)
+        _ => (aspect - wide) * 0.5
+    }
+    let top = if place == .Low { 0.862 - TALL * size } else { 0.075 * size }
+    Box { left, top, right: left + wide, bottom: top + TALL * size }
+}
+
+/// One frame. `age` is how long they have been in the area, `people` where the carriers are in the
+/// picture, and `is_held` whether something that matters more has its place.
+pub fn Title.follow(mut title: Title, age: f32, map: sky_post.maps.Map, area: u64, aspect: f32, people: [Box; 2], is_held: bool, has_letter: bool, dt: f32) {
+    let is_new = age < title.age
+    if is_new { title = Title {} }
+    title.age = age
+    title.gone += dt
+    if title.is_over { return }
+    if title.place is .Some(place) {
+        title.seconds += dt
+        let is_covered = is_held || is_in_the_way(box_of(place, map, area, aspect), people, 0.0)
+        let is_done = title.seconds >= SHOWN_SECONDS
+        if !is_covered && !is_done { return }
+        title.is_over = is_done || title.seconds >= ENOUGH_SECONDS
+        title.place = .None
+        title.gone = 0.0
+        title.clear = 0.0
+        return
+    }
+    if age > LATEST {
+        title.is_over = true
+        return
+    }
+    let room: Option<Place> = .None
+    for place in PLACES {
+        let is_taken = place != .Low && has_letter && box_of(place, map, area, aspect).left < LETTER_TO * scale(aspect)
+        if room.is_none() && !is_taken && !is_in_the_way(box_of(place, map, area, aspect), people, SPARE) { room = .Some(place) }
+    }
+    let has_room = room.is_some() && !is_held
+    title.clear = if has_room { title.clear + dt } else { 0.0 }
+    if has_room && title.clear >= CLEAR_SECONDS { title.place = room }
+}
+
+/// Whether advice has to leave the top to the name, or to where it was a moment ago.
+pub fn Title.keeps_the_top(title: Title) -> bool { !title.is_over || title.gone < AFTER_SECONDS }
+
+priv fn is_in_the_way(box: Box, people: [Box; 2], spare: f32) -> bool { box.meets(people[0], spare) || box.meets(people[1], spare) }
