@@ -1,0 +1,196 @@
+namespace sky_post.session
+
+const LEFT_JOY: u64 = 0x0100_0000_0000_00aa
+const RIGHT_JOY: u64 = 0x0200_0000_0000_00bb
+
+priv fn plugged(ids: [u64]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+    for id in ids {
+        snapshot.pads[snapshot.pad_count.to_u64()] = engine.input.Pad { id }
+        snapshot.pad_count += 1
+    }
+    snapshot
+}
+
+priv fn pressing(still: engine.input.Snapshot, id: u64, buttons: u32) -> engine.input.Snapshot {
+    let out = still
+    for p in 0..engine.input.MAX_PADS { if out.pads[p].id == id { out.pads[p].buttons = buttons } }
+    out
+}
+
+priv fn spend(mut session: Session, snapshot: engine.input.Snapshot, seconds: f32) { for _ in 0..(seconds * 60.0).to_u64() { session.advance(snapshot, 1.0 / 60.0) } }
+
+priv fn hit(mut session: Session, still: engine.input.Snapshot, id: u64, buttons: u32) {
+    spend(mut session, pressing(still, id, buttons), 0.05)
+    spend(mut session, still, 0.05)
+}
+
+priv fn titled() -> Session {
+    let session = Session.new(false)
+    session.story.seen = [true; 10]
+    session.menu.asks = true
+    session
+}
+
+priv fn choose(mut session: Session, still: engine.input.Snapshot, id: u64, item: sky_post.menu.Item) {
+    let items = session.menu.items()
+    for n in 0..items.len() { if items[n] == item { session.menu.row = n } }
+    assert session.menu.items()[session.menu.row] == item
+    hit(mut session, still, id, engine.input.PAD_A)
+}
+
+/// Two on their Joy-Con, the right one as Pía, standing on the first lawn.
+priv fn playing(still: engine.input.Snapshot) -> Session {
+    let session = titled()
+    choose(mut session, still, LEFT_JOY, .Play)
+    assert session.menu.place == .Seats && session.stage == .Title
+    hit(mut session, still, RIGHT_JOY, engine.input.PAD_A)
+    hit(mut session, still, LEFT_JOY, engine.input.PAD_A)
+    spend(mut session, still, 2.5)
+    assert !session.menu.is_open()
+    spend(mut session, still, 8.0)
+    assert session.stage == .Playing
+    session
+}
+
+priv fn pushed(still: engine.input.Snapshot, id: u64) -> engine.input.Snapshot {
+    let out = still
+    for p in 0..engine.input.MAX_PADS { if out.pads[p].id == id { out.pads[p].stick_x = 1.0 } }
+    out
+}
+
+test "each moves the carrier they chose and is told their own buttons, and nobody else moves one" {
+    let still = plugged([77, LEFT_JOY, RIGHT_JOY])
+    let session = playing(still)
+    let from = session.world.crew.bodies[0].center.x
+    spend(mut session, pushed(still, RIGHT_JOY), 0.3)
+    assert session.world.crew.bodies[0].center.x > from + 0.5
+    let there = session.world.crew.bodies[1].center.x
+    spend(mut session, pushed(still, 77), 0.3)
+    spend(mut session, still, 0.5)
+    assert (session.world.crew.bodies[1].center.x - there).abs() < 0.4
+    let words = sky_post.words.shown(session)
+    assert sky_post.words.Hint.Jump.text(words.devices).contains("[0:@:a.circle.fill] [1:@:arrowtriangle.down.fill]")
+}
+
+test "the press that starts makes nobody jump, also while it is held" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    let session = playing(still)
+    // Asked again from the pause.
+    hit(mut session, still, LEFT_JOY, engine.input.PAD_MENU)
+    choose(mut session, still, LEFT_JOY, .Seats)
+    assert session.menu.place == .Seats
+    hit(mut session, still, LEFT_JOY, engine.input.PAD_A)
+    let held = pressing(still, RIGHT_JOY, engine.input.PAD_A)
+    for _ in 0..180u64 {
+        session.advance(held, 1.0 / 60.0)
+        assert session.world.crew.bodies[1].velocity.y < 1.0 && session.world.crew.bodies[0].velocity.y < 1.0
+    }
+    assert !session.menu.is_open() && session.party == .Pair([.Pad(LEFT_JOY), .Pad(RIGHT_JOY)])
+    spend(mut session, still, 0.1)
+    session.advance(held, 1.0 / 60.0)
+    session.advance(held, 1.0 / 60.0)
+    assert session.world.crew.bodies[1].velocity.y > 1.0
+}
+
+test "going on with the same devices does not ask again, and without one of them it does" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    let session = playing(still)
+    let chosen = session.party
+    for is_whole in [true, false] {
+        session.open_title()
+        assert session.party == .Unasked
+        let now = if is_whole { still } else { plugged([RIGHT_JOY]) }
+        spend(mut session, now, 0.1)
+        choose(mut session, now, RIGHT_JOY, .Play)
+        assert session.menu.is_open() == !is_whole
+        if is_whole { assert session.party == chosen } else {
+            assert session.asking is .Some(asking) && asking.sheet().seats == [.Some(.Pad(RIGHT_JOY)), .None]
+        }
+    }
+    // Alone is another choice.
+    for _ in 0..2u64 { hit(mut session, plugged([RIGHT_JOY]), RIGHT_JOY, engine.input.PAD_B) }
+    assert session.menu.place == .Title
+    choose(mut session, still, RIGHT_JOY, .Solo)
+    choose(mut session, still, RIGHT_JOY, .AsOlmo)
+    assert session.asking is .Some(asking) && asking.sheet().alone == .Some(1)
+    // Back to the page and the row it came from.
+    hit(mut session, still, RIGHT_JOY, engine.input.PAD_B)
+    assert session.menu.place == .Solo && session.menu.items()[session.menu.row] == .AsOlmo
+}
+
+test "alone the chosen device moves the carrier, and a menu moved with another one does not take it" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    let session = titled()
+    choose(mut session, still, LEFT_JOY, .Solo)
+    choose(mut session, still, LEFT_JOY, .AsOlmo)
+    hit(mut session, still, RIGHT_JOY, engine.input.PAD_A)
+    spend(mut session, still, 1.2)
+    assert session.stage == .Playing && !session.menu.is_open()
+    hit(mut session, still, LEFT_JOY, engine.input.PAD_MENU)
+    spend(mut session, pushed(still, LEFT_JOY), 0.1)
+    hit(mut session, still, LEFT_JOY, engine.input.PAD_B)
+    assert session.solo is .Some(solo) && solo.hero == 1 && solo.device == .Some(.Pad(RIGHT_JOY)) && solo.guest.is_none()
+}
+
+test "a controller that drops out stops the game, says whose it was and goes on when it is back" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    let session = playing(still)
+    let chosen = session.party
+    let one = plugged([LEFT_JOY])
+    let running = pushed(one, LEFT_JOY)
+    session.advance(running, 1.0 / 60.0)
+    assert session.menu.place == .Seats
+    assert session.asking is .Some(asking) && asking.sheet().lost == [.Some(.Pad(RIGHT_JOY)), .None]
+    let steps = session.world.seconds
+    spend(mut session, running, 1.0)
+    assert session.world.seconds == steps
+    // It can be left for the pause, but there is no game without it.
+    spend(mut session, one, 0.1)
+    hit(mut session, one, LEFT_JOY, engine.input.PAD_B)
+    hit(mut session, one, LEFT_JOY, engine.input.PAD_B)
+    assert session.menu.place == .Pause
+    hit(mut session, one, LEFT_JOY, engine.input.PAD_B)
+    assert session.menu.place == .Seats
+    // Back, in another order than before.
+    spend(mut session, plugged([RIGHT_JOY, LEFT_JOY]), 2.3)
+    assert !session.menu.is_open() && session.party == chosen
+}
+
+test "another device can take the place of the one that dropped out, and scripts are never asked" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    let session = playing(still)
+    let one = plugged([LEFT_JOY])
+    spend(mut session, one, 0.2)
+    let space = one
+    space.keys[engine.input.LEFT_HAND.jump / 64] |= 1 << (engine.input.LEFT_HAND.jump % 64)
+    spend(mut session, space, 0.05)
+    spend(mut session, one, 2.3)
+    assert session.party == .Pair([.LeftHand, .Pad(LEFT_JOY)]) && !session.menu.is_open()
+    let script = titled()
+    script.menu.asks = false
+    choose(mut script, still, LEFT_JOY, .Play)
+    assert !script.menu.is_open() && script.party == .Unasked
+}
+
+test "the page of maps and going on ask too, and going on alone asks for that carrier only" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    for item in [sky_post.menu.Item.Together, .AsPia, .AsOlmo] {
+        let session = titled()
+        choose(mut session, still, LEFT_JOY, .Maps)
+        assert session.menu.place == .Maps
+        choose(mut session, still, LEFT_JOY, item)
+        let hero: Option<u64> = if item == .AsPia { .Some(0) } else if item == .AsOlmo { .Some(1) } else { .None }
+        assert session.asking is .Some(asking) && asking.sheet().alone == hero
+        hit(mut session, still, LEFT_JOY, engine.input.PAD_B)
+        assert session.menu.place == .Maps
+    }
+    for hero in [Option<u64>.None, .Some(1)] {
+        let session = titled()
+        session.menu.can_continue = true
+        session.progress.hero = hero
+        session.story.map = session.world.route.map
+        choose(mut session, still, LEFT_JOY, .Continue)
+        assert session.asking is .Some(asking) && asking.sheet().alone == hero
+    }
+}

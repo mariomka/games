@@ -1,0 +1,260 @@
+/// Who plays with what: the page that asks each person to press jump on the controller or the half of
+/// the keyboard they want. Pure: devices in, seats out.
+namespace sky_post.seating
+
+/// Both halves of the keyboard and every controller.
+pub const HANDS: u64 = 2 + engine.input.MAX_PADS
+/// Long enough to see who is who and change places. Alone there is nothing to change.
+const PAIR_SECONDS: f32 = 2.0
+const ALONE_SECONDS: f32 = 1.0
+/// A press that starts at once must not be the second half of a nervous double press.
+const LEAST_SECONDS: f32 = 0.35
+/// The strip that says when it starts fills in this many steps, so the page is not written again every frame.
+pub const STEPS: u64 = 16
+/// How long a device stays lit after a touch.
+const LIT_SECONDS: f32 = 0.25
+const PUSHED: f32 = 0.55
+
+/// What the people of a game play with.
+@derive(Copy, Eq)
+pub enum Party {
+    /// Nobody has said. Halves of the keyboard and controllers go to the carriers in order.
+    Unasked
+    Alone(engine.input.Source)
+    /// By carrier.
+    Pair([engine.input.Source; 2])
+}
+
+/// Everything they need is plugged in.
+pub fn Party.is_whole(party: Party, snapshot: engine.input.Snapshot) -> bool {
+    match party {
+        .Unasked => true
+        .Alone(source) => is_there(snapshot, source)
+        .Pair(both) => is_there(snapshot, both[0]) && is_there(snapshot, both[1])
+    }
+}
+
+pub fn is_there(snapshot: engine.input.Snapshot, source: engine.input.Source) -> bool { engine.input.sources(snapshot).contains(source) }
+
+/// What a device does on this page, held or not.
+@derive(Copy, Eq)
+struct Press {
+    jump: bool = false
+    back: bool = false
+    left: bool = false
+    right: bool = false
+}
+
+@derive(Copy, Eq)
+struct Hand {
+    source: engine.input.Source
+    held: Press
+    lit: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { Waiting, Leave, Ready(Party) }
+
+@derive(Copy)
+pub struct Seating {
+    /// The carrier of whoever plays alone.
+    pub alone: Option<u64>
+    pub seats: [Option<engine.input.Source>; 2] = [.None, .None]
+    /// What dropped out, by carrier. It gets its seat back when it returns.
+    pub lost: [Option<engine.input.Source>; 2] = [.None, .None]
+    hands: [Option<Hand>; 6] = [.None; 6]
+    seconds: f32 = 0.0
+}
+
+/// All that the page needs to know, so it is written again only when it looks different.
+@derive(Copy, Eq)
+pub struct Sheet {
+    pub alone: Option<u64>
+    pub seats: [Option<engine.input.Source>; 2]
+    pub lost: [Option<engine.input.Source>; 2]
+    pub sources: [Option<engine.input.Source>; 6]
+    pub is_lit: [bool; 6]
+    /// How much of the wait is over once everybody is in, up to `STEPS`.
+    pub filled: u64
+    pub is_full: bool
+}
+
+/// Opens the page with what is still there of an earlier choice. What is held now does not count.
+pub fn Seating.new(alone: Option<u64>, offered: Party, snapshot: engine.input.Snapshot) -> Seating {
+    let seating = Seating { alone }
+    match offered {
+        .Unasked => ()
+        .Alone(source) => seating.seats[alone ?? 0] = .Some(source)
+        .Pair(both) => for i in 0..2u64 { seating.seats[i] = .Some(both[i]) }
+    }
+    seating.meet(snapshot)
+    seating
+}
+
+/// Notes who came and who went, and gives back a seat to whoever returns.
+priv fn Seating.meet(mut seating: Seating, snapshot: engine.input.Snapshot) {
+    let before = seating.hands
+    seating.hands = [.None; 6]
+    let sources = engine.input.sources(snapshot)
+    for n in 0..sources.len() {
+        let hand = Hand { source: sources[n], held: pressed(snapshot, sources[n]) }
+        for old in before { if old is .Some(known) && known.source == sources[n] { hand = known } }
+        seating.hands[n] = .Some(hand)
+    }
+    for i in 0..2u64 {
+        if seating.seats[i] is .Some(source) && !is_there(snapshot, source) {
+            seating.lost[i] = .Some(source)
+            seating.seats[i] = .None
+            seating.seconds = 0.0
+        }
+        if seating.lost[i] is .Some(source) && seating.seats[i].is_none() && is_there(snapshot, source) && seating.seat_of(source).is_none() { seating.sit(i, source) }
+    }
+}
+
+priv fn Seating.sit(mut seating: Seating, seat: u64, source: engine.input.Source) {
+    seating.seats[seat] = .Some(source)
+    seating.lost[seat] = .None
+    seating.seconds = 0.0
+}
+
+pub fn Seating.seat_of(seating: Seating, source: engine.input.Source) -> Option<u64> {
+    for i in 0..2u64 { if seating.seats[i] == .Some(source) { return .Some(i) } }
+    .None
+}
+
+priv fn Seating.first_free(seating: Seating) -> Option<u64> {
+    if seating.alone is .Some(seat) { return if seating.seats[seat].is_none() { .Some(seat) } else { .None } }
+    for i in 0..2u64 { if seating.seats[i].is_none() { return .Some(i) } }
+    .None
+}
+
+pub fn Seating.is_full(seating: Seating) -> bool { seating.first_free().is_none() }
+
+/// One frame. `is_escaping` when Esc has just gone down, which belongs to both halves of the keyboard.
+pub fn Seating.update(mut seating: Seating, snapshot: engine.input.Snapshot, is_escaping: bool, dt: f32) -> Outcome {
+    seating.meet(snapshot)
+    let was_full = seating.is_full()
+    let is_starting = false
+    for n in 0..HANDS {
+        let .Some(old) = seating.hands[n] else { continue }
+        let hand = old
+        let now = pressed(snapshot, hand.source)
+        let was = hand.held
+        hand.held = now
+        hand.lit = if is_touched(snapshot, hand.source) { LIT_SECONDS } else { (hand.lit - dt).max(0.0) }
+        seating.hands[n] = .Some(hand)
+        let seat = seating.seat_of(hand.source)
+        if now.back && !was.back {
+            let .Some(own) = seat else { return .Leave }
+            seating.stand(own)
+            continue
+        }
+        if now.jump && !was.jump {
+            if seat.is_some() { is_starting = true } else if seating.first_free() is .Some(free) { seating.sit(free, hand.source) }
+            continue
+        }
+        let must_move = seating.alone.is_none() && (seat == .Some(0) && now.right && !was.right || seat == .Some(1) && now.left && !was.left)
+        if must_move { seating.swap() }
+    }
+    if is_escaping {
+        // The last half to sit down cannot be known from Esc alone, so Olmo's leaves first.
+        let own: Option<u64> = .None
+        for i in 0..2u64 { if seating.seats[i] is .Some(.LeftHand) || seating.seats[i] is .Some(.RightHand) { own = .Some(i) } }
+        let .Some(seat) = own else { return .Leave }
+        seating.stand(seat)
+    }
+    if !seating.is_full() { return .Waiting }
+    // Whoever completed the party in this frame starts its wait.
+    if was_full { seating.seconds += dt }
+    let is_over = seating.seconds >= seating.wait() || is_starting && seating.seconds >= LEAST_SECONDS
+    if !is_over { return .Waiting }
+    if seating.alone is .Some(seat) {
+        let .Some(source) = seating.seats[seat] else { return .Waiting }
+        return .Ready(.Alone(source))
+    }
+    let .Some(first) = seating.seats[0] else { return .Waiting }
+    let .Some(second) = seating.seats[1] else { return .Waiting }
+    .Ready(.Pair([first, second]))
+}
+
+priv fn Seating.wait(seating: Seating) -> f32 { if seating.alone.is_some() { ALONE_SECONDS } else { PAIR_SECONDS } }
+
+priv fn Seating.stand(mut seating: Seating, seat: u64) {
+    seating.seats[seat] = .None
+    seating.seconds = 0.0
+}
+
+/// Whoever has the other seat, if anybody, comes to this one.
+priv fn Seating.swap(mut seating: Seating) {
+    seating.seats = [seating.seats[1], seating.seats[0]]
+    seating.lost = [seating.lost[1], seating.lost[0]]
+    seating.seconds = 0.0
+}
+
+pub fn Seating.sheet(seating: Seating) -> Sheet {
+    let sources: [Option<engine.input.Source>; 6] = [.None; 6]
+    let is_lit: [bool; 6] = [false; 6]
+    for n in 0..HANDS {
+        if seating.hands[n] is .Some(hand) {
+            sources[n] = .Some(hand.source)
+            is_lit[n] = hand.lit > 0.0
+        }
+    }
+    let filled = ((seating.seconds / seating.wait()).min(1.0) * STEPS.to_f32()).to_u64()
+    Sheet { alone: seating.alone, seats: seating.seats, lost: seating.lost, sources, is_lit, filled, is_full: seating.is_full() }
+}
+
+priv fn pressed(snapshot: engine.input.Snapshot, source: engine.input.Source) -> Press {
+    let run = engine.input.intent_from(snapshot, source).run
+    let buttons = buttons_of(snapshot, source)
+    Press {
+        jump: engine.input.intent_from(snapshot, source).jump_held,
+        back: (buttons & (engine.input.PAD_B | engine.input.PAD_MENU)) != 0,
+        left: run.x < -PUSHED, right: run.x > PUSHED,
+    }
+}
+
+priv fn buttons_of(snapshot: engine.input.Snapshot, source: engine.input.Source) -> u32 {
+    let .Pad(id) = source else { return 0 }
+    for p in 0..snapshot.pad_count.to_u64() { if snapshot.pads[p].id == id { return snapshot.pads[p].buttons } }
+    0
+}
+
+priv fn is_touched(snapshot: engine.input.Snapshot, source: engine.input.Source) -> bool {
+    buttons_of(snapshot, source) != 0 || engine.input.intent_from(snapshot, source) != engine.input.Intent {}
+}
+
+/// Which picture a device has: left Joy-Con, right one, any other controller, and the two halves of the keyboard.
+pub fn picture_of(source: engine.input.Source) -> u64 {
+    match source {
+        .LeftHand => 3
+        .RightHand => 4
+        .Pad(id) => match engine.joy_con.side(id) {
+            .Left => 0
+            .Right => 1
+            .Neither => 2
+        }
+    }
+}
+
+/// The name of a device, with a number only when another one here has the same name.
+pub fn Sheet.name(sheet: Sheet, source: engine.input.Source) -> str {
+    let kind = picture_of(source)
+    let alike: u64 = 0
+    let place: u64 = 0
+    for one in sheet.sources {
+        let .Some(other) = one else { continue }
+        if picture_of(other) != kind { continue }
+        alike += 1
+        if other == source { place = alike }
+    }
+    let name = NAMES[kind].clone()
+    if alike > 1 { "$name $place" } else { name }
+}
+
+const NAMES: [str; 5] = ["Joy-Con izquierdo", "Joy-Con derecho", "Mando", "Teclado izquierdo", "Teclado derecho"]
+
+pub fn Sheet.is_lit_by(sheet: Sheet, source: engine.input.Source) -> bool {
+    for n in 0..HANDS { if sheet.sources[n] == .Some(source) { return sheet.is_lit[n] } }
+    false
+}

@@ -1,0 +1,148 @@
+/// Draws the page that asks who plays with what: two cards for the carriers, and below them
+/// everything that can be picked up.
+namespace sky_post.pages
+
+const NAMES: [str; 2] = ["Pía", "Olmo"]
+/// The colours of the carriers, as on their keys.
+const COATS: [[f32; 3]; 2] = [[0.97, 0.55, 0.45], [0.38, 0.78, 0.78]]
+/// Of the pictures of devices, as wide as 1.
+const DEVICE_TALL: f32 = 0.6
+
+priv fn coat(seat: u64, alpha: f32) -> simd<f32, 4> { engine.text.rgba(COATS[seat][0], COATS[seat][1], COATS[seat][2], alpha) }
+
+priv fn night() -> simd<f32, 4> { engine.text.rgba(0.10, 0.14, 0.30, 0.86) }
+
+pub fn seats(mut page: engine.text.Page, sheet: sky_post.seating.Sheet, desk: Desk, mut spots: Vec<sky_post.pointer.Spot>) {
+    let height = desk.height
+    let spare = (desk.full - height) * 0.5
+    let has_lost = sheet.lost[0].is_some() || sheet.lost[1].is_some()
+    heading(mut page, if has_lost { "Falta un mando" } else { "¿Quién juega?" }, desk)
+    page.write(request(sheet), engine.text.rgba(desk.width * 0.04, spare + height * 0.232, desk.width * 0.92, height * 0.050), outlined(height * 0.029, sky_post.words.cream(1.0), 0.0))
+    let wide = height * 0.50
+    let tall = height * 0.325
+    let gap = height * 0.036
+    let top = spare + height * 0.298
+    if sheet.alone is .Some(seat) { seat_card(mut page, sheet, seat, [(desk.width - wide) * 0.5, top, wide, tall], height, desk) } else {
+        for i in 0..2u64 { seat_card(mut page, sheet, i, [desk.width * 0.5 + (i.to_f32() - 1.0) * (wide + gap) + gap * 0.5, top, wide, tall], height, desk) }
+    }
+    if sheet.is_full { wait_strip(mut page, sheet, spare + height * 0.655, desk) }
+    devices(mut page, sheet, spare + height * 0.735, desk)
+    way_back(mut page, mut spots, desk)
+    let text = seats_help(sheet)
+    sky_post.words.strip(mut page, text, engine.text.rgba(0.0, desk.full - height * 0.062, desk.width, height * 0.050), height * 0.023)
+}
+
+/// What the page asks for now.
+priv fn request(sheet: sky_post.seating.Sheet) -> str {
+    for i in 0..2u64 {
+        if sheet.lost[i] is .Some(source) {
+            let what = match sky_post.seating.picture_of(source) {
+                0 => "el Joy-Con izquierdo"
+                1 => "el Joy-Con derecho"
+                _ => "el mando"
+            }
+            return "Se ha desconectado $what de ${NAMES[i]}. Enciéndelo o pulsa saltar en otro"
+        }
+    }
+    if sheet.is_full { return "Todo listo" }
+    if sheet.alone.is_some() { "Pulsa saltar en el mando o el lado del teclado que quieras" } else { "Pulsad saltar cada uno en su mando o en su lado del teclado" }
+}
+
+priv fn seats_help(sheet: sky_post.seating.Sheet) -> str {
+    let is_empty = sheet.seats[0].is_none() && sheet.seats[1].is_none()
+    let pads: [Option<u64>; 2] = [.None, .None]
+    let has_left = false
+    let has_right = false
+    for i in 0..2u64 {
+        let .Some(source) = sheet.seats[i] else { continue }
+        if source is .Pad(id) { pads[i] = .Some(id) } else {
+            if source is .LeftHand { has_left = true } else { has_right = true }
+        }
+    }
+    let has_keys = is_empty || has_left || has_right
+    let has_pads = pads[0].is_some() || pads[1].is_some()
+    let shown = if has_pads { buttons(pads, ["@b"]) } else { "" }
+    let back = if has_keys && has_pads { "[2:Esc] $shown" } else if has_keys { "[2:Esc]" } else { shown }
+    if is_empty { return "$back  volver" }
+    if sheet.alone.is_some() { return "$back  soltar" }
+    let side = if has_pads { buttons(pads, ["@stick"]) } else { "" }
+    let arrows = if has_left && has_right { "[2:A] [2:D] [2:←] [2:→]" } else if has_left { "[2:A] [2:D]" } else { "[2:←] [2:→]" }
+    let turn = if has_keys && has_pads { "$arrows $side" } else if has_keys { arrows } else { side }
+    "$turn  cambiar de personaje     $back  soltar"
+}
+
+/// A carrier and what moves them.
+priv fn seat_card(mut page: engine.text.Page, sheet: sky_post.seating.Sheet, seat: u64, rect: [f32; 4], height: f32, desk: Desk) {
+    let taken = sheet.seats[seat]
+    let is_taken = taken.is_some()
+    let ink = if is_taken { sky_post.words.ink(1.0) } else { sky_post.words.cream(1.0) }
+    let paper = engine.text.Style {
+        size: height * 0.02, color: ink, panel: if is_taken { coat(seat, 1.0) } else { night() }, border: if is_taken { sky_post.words.ink(1.0) } else { coat(seat, 1.0) },
+        shape: engine.text.rgba(height * 0.030, height * 0.0050, height * 0.009, 0.0),
+    }
+    page.write(" ", paper_rect(rect), paper)
+    let name = engine.text.Style { face: engine.text.HEAVY, ..engine.text.plain(height * 0.044, if is_taken { ink } else { coat(seat, 1.0) }) }
+    page.write(NAMES[seat], engine.text.rgba(rect[0], rect[1] + height * 0.012, rect[2], height * 0.056), name)
+    let small = engine.text.Style { face: engine.text.HEAVY, ..engine.text.plain(height * 0.027, ink) }
+    let line = engine.text.rgba(rect[0], rect[1] + rect[3] - height * 0.056, rect[2], height * 0.040)
+    let .Some(source) = taken else {
+        let hollow = engine.text.Style {
+            size: height * 0.080, color: coat(seat, 0.85), panel: coat(seat, 0.10), border: coat(seat, 0.45),
+            shape: engine.text.rgba(height * 0.022, height * 0.0028, 0.0, 0.0), face: engine.text.HEAVY,
+        }
+        let side = height * 0.300
+        page.write("?", engine.text.rgba(rect[0] + (rect[2] - side) * 0.5, rect[1] + height * 0.076, side, height * 0.180), hollow)
+        page.write("Pulsa saltar", line, small)
+        return
+    }
+    let is_lit = sheet.is_lit_by(source)
+    let side = height * if is_lit { 0.342 } else { 0.316 }
+    let middle = rect[1] + height * 0.166
+    page.show(desk.art.devices[sky_post.seating.picture_of(source)], engine.text.rgba(rect[0] + (rect[2] - side) * 0.5, middle - side * DEVICE_TALL * 0.5, side, side * DEVICE_TALL), if is_lit { -3.0 } else { 0.0 })
+    page.write(sheet.name(source), line, small)
+}
+
+/// Fills up until the game starts.
+priv fn wait_strip(mut page: engine.text.Page, sheet: sky_post.seating.Sheet, top: f32, desk: Desk) {
+    let height = desk.height
+    let wide = height * 0.50
+    let left = (desk.width - wide) * 0.5
+    let tall = height * 0.046
+    let clear = engine.text.rgba(0.0, 0.0, 0.0, 0.0)
+    let back = engine.text.Style {
+        size: height * 0.02, color: clear, panel: night(), border: sky_post.words.ink(1.0), shape: engine.text.rgba(tall * 0.5, height * 0.0036, height * 0.006, 0.0),
+    }
+    page.write(" ", engine.text.rgba(left, top, wide, tall), back)
+    let part = sheet.filled.to_f32() / sky_post.seating.STEPS.to_f32()
+    let full = engine.text.Style { panel: amber(), border: clear, shape: engine.text.rgba(tall * 0.5, 0.0, 0.0, 0.0), ..back }
+    page.write(" ", engine.text.rgba(left, top, tall + (wide - tall) * part, tall), full)
+    // Outlined, because the fill passes under it.
+    page.write("¡Allá vamos!", engine.text.rgba(left, top, wide, tall), outlined(height * 0.028, sky_post.words.cream(1.0), 0.0))
+}
+
+/// Everything plugged in, each always in its place. Whatever somebody touches lights up.
+priv fn devices(mut page: engine.text.Page, sheet: sky_post.seating.Sheet, top: f32, desk: Desk) {
+    let height = desk.height
+    let count: u64 = 0
+    for one in sheet.sources { if one.is_some() { count += 1 } }
+    let gap = height * 0.018
+    let wide = height * 0.228
+    let tall = height * 0.180
+    let left = (desk.width - wide * count.to_f32() - gap * (count - 1).to_f32()) * 0.5
+    for n in 0..count {
+        let .Some(source) = sheet.sources[n] else { continue }
+        let is_lit = sheet.is_lit[n]
+        let seat: Option<u64> = if sheet.seats[0] == .Some(source) { .Some(0) } else if sheet.seats[1] == .Some(source) { .Some(1) } else { .None }
+        let ink = if is_lit || seat.is_some() { sky_post.words.ink(1.0) } else { sky_post.words.cream(1.0) }
+        let paper = engine.text.Style {
+            size: height * 0.02, color: ink, panel: if seat is .Some(own) { coat(own, 1.0) } else if is_lit { amber() } else { night() },
+            border: if is_lit || seat.is_some() { sky_post.words.ink(1.0) } else { sky_post.words.cream(0.92) },
+            shape: engine.text.rgba(height * 0.020, height * 0.0034, height * 0.006, 0.0),
+        }
+        let across = left + n.to_f32() * (wide + gap)
+        page.write(" ", engine.text.rgba(across, top, wide, tall), paper)
+        let side = height * if is_lit { 0.186 } else { 0.170 }
+        page.show(desk.art.devices[sky_post.seating.picture_of(source)], engine.text.rgba(across + (wide - side) * 0.5, top + height * 0.064 - side * DEVICE_TALL * 0.5, side, side * DEVICE_TALL), if is_lit { -4.0 } else { 0.0 })
+        page.write(sheet.name(source), engine.text.rgba(across, top + tall - height * 0.050, wide, height * 0.040), engine.text.Style { face: engine.text.HEAVY, ..engine.text.plain(height * 0.0215, ink) })
+    }
+}

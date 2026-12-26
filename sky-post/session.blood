@@ -93,6 +93,13 @@ pub struct Session {
     pub uses_pad: [bool; 2]
     pub menu: sky_post.menu.Menu = sky_post.menu.Menu {}
     pub pointer: sky_post.pointer.Pointer = sky_post.pointer.Pointer {}
+    /// What they play with now.
+    pub party: sky_post.seating.Party = .Unasked
+    /// What the last person alone and the last pair chose while the program is open.
+    last_alone: sky_post.seating.Party = .Unasked
+    last_pair: sky_post.seating.Party = .Unasked
+    /// The page that asks who plays with what, while it is open.
+    pub asking: Option<Asking> = .None
     /// What was ever found, and where to go on.
     pub progress: sky_post.save.Progress = sky_post.save.Progress {}
     /// The same for each map in `sky_post.maps.ALL`. The one being played is out of date.
@@ -198,6 +205,7 @@ pub fn Session.go_to(mut session: Session, map: sky_post.maps.Map) {
 
 /// Opens the page of maps, over the one it points at.
 pub fn Session.choose_map(mut session: Session) {
+    session.party = .Unasked
     session.play_as(.None)
     session.go_to(sky_post.maps.ALL[session.menu.map])
     session.start_playing()
@@ -217,7 +225,12 @@ pub fn Session.visit(mut session: Session, x: f32) {
 
 /// Hands the other carrier to the companion, or to a second person.
 pub fn Session.play_as(mut session: Session, hero: Option<u64>) {
-    session.solo = if hero is .Some(seat) { .Some(sky_post.solo.Solo.new(seat)) } else { .None }
+    session.solo = .None
+    if hero is .Some(seat) {
+        let solo = sky_post.solo.Solo.new(seat)
+        if session.party is .Alone(source) { solo.choose(source) }
+        session.solo = .Some(solo)
+    }
     session.introduced = 0.0
 }
 
@@ -382,10 +395,15 @@ priv fn Session.takes_pointer(session: Session) -> bool {
 }
 
 /// Runs the menu. Returns whether the world stands still.
-priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot, gesture: sky_post.pointer.Gesture) -> bool {
+priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot, gesture: sky_post.pointer.Gesture, dt: f32) -> bool {
     if session.bot.is_some() || session.walker.is_some() { return false }
     let is_landing = session.stage == .Landing
     let buttons = if is_landing { sky_post.menu.Buttons {} } else { sky_post.menu.read(snapshot) }
+    if session.has_lost_somebody(snapshot) { session.ask(.Drop, snapshot) }
+    if session.asking.is_some() {
+        session.listen(snapshot, gesture, dt)
+        return session.menu.is_open()
+    }
     let before = session.menu.at_rest()
     let order: Option<sky_post.menu.Order> = if session.menu.is_open() { session.menu.point(gesture) } else { .None }
     // A click that led somewhere else is all that happens in this frame.
@@ -399,52 +417,60 @@ priv fn Session.attend(mut session: Session, snapshot: engine.input.Snapshot, ge
         session.menu.letter = session.letter_to_read()
     }
     if order is .Some(wanted) {
-        match wanted {
-            .Play => if !session.story.seen[0] {
-                session.play_as(.None)
-                session.tell(.Intro, .GoOn)
-            } else {
-                session.play_as(.None)
-                session.started = 0
-                session.world = fresh_world(session.world.route.map)
-                session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
-                session.area = 0
-                session.area_seconds = 0.0
-                session.take_off()
-            }
-            .Start(hero) => {
-                session.play_as(hero)
-                let is_new_game = before.place == .Solo && !session.menu.is_testing && session.menu.start == 0 && !session.story.seen[0]
-                let is_new_season = before.place == .Maps && session.world.route.map == .Desert && session.season.is_desert_whole && !session.story.seen[sky_post.tale.number(.Parcels)]
-                if is_new_game { session.tell(.Intro, .GoOn) } else if is_new_season { session.tell(.Parcels, .GoOn) } else {
-                    session.start_at(session.menu.checkpoint())
-                    session.show_map()
-                }
-            }
-            .Continue => {
-                if before.place == .Title { session.go_to(session.story.map) }
-                let is_new_season = before.place == .Title && session.has_season_ahead()
-                if is_new_season {
-                    session.play_as(session.progress.hero)
-                    session.tell(.Parcels, .GoOn)
-                } else { session.go_on() }
-            }
-            .Tell => session.tell(sky_post.tale.TALES[session.menu.tale], .Return)
-            .Resume => ()
-            .Maps => session.choose_map()
-            .ToTitle => if session.menu.is_away && before.place == .Pause && session.telling.is_none() {
-                session.menu.map = sky_post.maps.chapter(session.world.route.map)
-                session.choose_map()
-            } else { session.open_title() }
-            .Quit => session.wish = order
-            .FullScreen => session.wish = order
-        }
+        let is_start = wanted is .Play || wanted is .Continue || wanted is .Start(_)
+        if is_start && session.menu.asks { session.gather(wanted, before, snapshot) } else if wanted is .Seats { session.ask(.Change, snapshot) } else { session.carry_out(wanted, before.place) }
     }
     session.menu.is_open()
 }
 
+/// Does what was chosen on this page of the menu.
+fn Session.carry_out(mut session: Session, order: sky_post.menu.Order, from: sky_post.menu.Place) {
+    match order {
+        .Play => if !session.story.seen[0] {
+            session.play_as(.None)
+            session.tell(.Intro, .GoOn)
+        } else {
+            session.play_as(.None)
+            session.started = 0
+            session.world = fresh_world(session.world.route.map)
+            session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+            session.area = 0
+            session.area_seconds = 0.0
+            session.take_off()
+        }
+        .Start(hero) => {
+            session.play_as(hero)
+            let is_new_game = from == .Solo && !session.menu.is_testing && session.menu.start == 0 && !session.story.seen[0]
+            let is_new_season = from == .Maps && session.world.route.map == .Desert && session.season.is_desert_whole && !session.story.seen[sky_post.tale.number(.Parcels)]
+            if is_new_game { session.tell(.Intro, .GoOn) } else if is_new_season { session.tell(.Parcels, .GoOn) } else {
+                session.start_at(session.menu.checkpoint())
+                session.show_map()
+            }
+        }
+        .Continue => {
+            if from == .Title { session.go_to(session.story.map) }
+            let is_new_season = from == .Title && session.has_season_ahead()
+            if is_new_season {
+                session.play_as(session.progress.hero)
+                session.tell(.Parcels, .GoOn)
+            } else { session.go_on() }
+        }
+        .Tell => session.tell(sky_post.tale.TALES[session.menu.tale], .Return)
+        .Resume => ()
+        .Seats => ()
+        .Maps => session.choose_map()
+        .ToTitle => if session.menu.is_away && from == .Pause && session.telling.is_none() {
+            session.menu.map = sky_post.maps.chapter(session.world.route.map)
+            session.choose_map()
+        } else { session.open_title() }
+        .Quit => session.wish = .Some(order)
+        .FullScreen => session.wish = .Some(order)
+    }
+}
+
 fn Session.open_title(mut session: Session) {
     session.telling = .None
+    session.party = .Unasked
     session.play_as(.None)
     session.go_to(.Islands)
     if !session.menu.is_testing { session.menu.last_start = sky_post.level.area_at(session.progress.reached.to_f32() / 10.0 + 6.0) }
@@ -633,7 +659,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     if snapshot.is_commanded(engine.input.KEY_P) { session.menu.settings.meter = !session.menu.settings.meter }
     let was_open = session.menu.is_open()
     let gesture = session.pointer.read(snapshot, session.takes_pointer())
-    let is_paused = session.attend(snapshot, gesture) && (session.stage == .Playing || session.stage == .Telling)
+    let is_paused = session.attend(snapshot, gesture, dt) && (session.stage == .Playing || session.stage == .Telling)
     let moving_dt: f32 = if is_paused { 0.0 } else { dt }
     session.stage_seconds += moving_dt
     let last_x = session.world.crew.bodies[0].center.x.min(session.world.crew.bodies[1].center.x)
@@ -646,10 +672,11 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     }
     session.seats = session.seats.update(snapshot)
     let played = session.without_back(snapshot, was_open || is_paused)
-    let held: [engine.input.Intent; 2] = [
-        engine.input.intent(played, session.seats, 0),
-        engine.input.intent(played, session.seats, 1),
-    ]
+    let held: [engine.input.Intent; 2] = match session.party {
+        .Pair(both) => [engine.input.intent_from(played, both[0]), engine.input.intent_from(played, both[1])]
+        .Alone(source) => [engine.input.intent_from(played, source), engine.input.Intent {}]
+        .Unasked => [engine.input.intent(played, session.seats, 0), engine.input.intent(played, session.seats, 1)]
+    }
     if session.solo is .Some(playing) {
         let was_called = playing.companion.called
         let solo = playing

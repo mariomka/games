@@ -1,0 +1,115 @@
+/// Asks who plays with what before a game starts, when somebody wants to change and when a controller
+/// drops out in the middle of play.
+namespace sky_post.session
+
+/// What comes after the page.
+@derive(Copy, Eq)
+pub enum Reason {
+    /// This order of the menu, chosen on this page and row.
+    Begin(sky_post.menu.Order, sky_post.menu.Place, u64)
+    /// Back to the game, asked for in the pause.
+    Change
+    /// Back to the game, which stopped because something dropped out.
+    Drop
+}
+
+@derive(Copy)
+pub struct Asking {
+    reason: Reason
+    seating: sky_post.seating.Seating
+    was_escaping: bool
+}
+
+pub fn Asking.sheet(asking: Asking) -> sky_post.seating.Sheet { asking.seating.sheet() }
+
+/// The carrier of whoever would play alone after this order.
+priv fn Session.hero_of(session: Session, order: sky_post.menu.Order, from: sky_post.menu.Place) -> Option<u64> {
+    match order {
+        .Start(hero) => hero
+        .Continue => {
+            let is_elsewhere = from == .Title && session.story.map != session.world.route.map
+            if is_elsewhere { session.shelf[sky_post.maps.chapter(session.story.map)].hero } else { session.progress.hero }
+        }
+        _ => .None
+    }
+}
+
+/// Starts at once with what they chose last if it is all there. Otherwise asks.
+fn Session.gather(mut session: Session, order: sky_post.menu.Order, before: sky_post.menu.Menu, snapshot: engine.input.Snapshot) {
+    let hero = session.hero_of(order, before.place)
+    let last = if hero.is_some() { session.last_alone } else { session.last_pair }
+    if last != .Unasked && last.is_whole(snapshot) {
+        session.party = last
+        session.is_muted = [true, true]
+        session.carry_out(order, before.place)
+        return
+    }
+    session.open_seats(.Begin(order, before.place, before.row), hero, last, snapshot)
+}
+
+/// Opens the page over a game. A change starts from nothing, so that everybody presses again.
+fn Session.ask(mut session: Session, reason: Reason, snapshot: engine.input.Snapshot) {
+    let hero: Option<u64> = if session.solo is .Some(solo) { .Some(solo.hero) } else { .None }
+    session.open_seats(reason, hero, if reason == .Drop { session.party } else { .Unasked }, snapshot)
+}
+
+priv fn Session.open_seats(mut session: Session, reason: Reason, hero: Option<u64>, offered: sky_post.seating.Party, snapshot: engine.input.Snapshot) {
+    session.asking = .Some(Asking { reason, seating: sky_post.seating.Seating.new(hero, offered, snapshot), was_escaping: snapshot.is_down(engine.input.KEY_ESCAPE) })
+    session.menu.place = .Seats
+    session.menu.hold(sky_post.menu.read(snapshot))
+    session.pointer.forget()
+}
+
+/// Whether something that somebody plays with has gone in the middle of a game.
+fn Session.has_lost_somebody(session: Session, snapshot: engine.input.Snapshot) -> bool {
+    let is_in_play = (session.stage == .Playing || session.stage == .Telling) && !session.menu.is_open()
+    is_in_play && !session.party.is_whole(snapshot)
+}
+
+/// One frame of the page.
+fn Session.listen(mut session: Session, snapshot: engine.input.Snapshot, gesture: sky_post.pointer.Gesture, dt: f32) {
+    let .Some(open) = session.asking else { return }
+    let asking = open
+    session.menu.hold(sky_post.menu.read(snapshot))
+    let is_escaping = snapshot.is_down(engine.input.KEY_ESCAPE)
+    let outcome = asking.seating.update(snapshot, is_escaping && !asking.was_escaping, dt)
+    asking.was_escaping = is_escaping
+    session.asking = .Some(asking)
+    if gesture == .Press(.Back) { outcome = .Leave }
+    match outcome {
+        .Waiting => ()
+        .Leave => session.leave_seats(asking.reason)
+        .Ready(party) => session.seat(party, asking.reason)
+    }
+}
+
+priv fn Session.leave_seats(mut session: Session, reason: Reason) {
+    session.asking = .None
+    session.is_muted = [true, true]
+    session.pointer.forget()
+    if reason is .Begin(_, place, row) {
+        session.menu.place = place
+        session.menu.row = row
+        return
+    }
+    // Without the controller that is missing the game cannot go on, but one can leave it.
+    session.menu.open(.Pause)
+}
+
+/// Everybody is in. The press that says so makes nobody jump.
+priv fn Session.seat(mut session: Session, party: sky_post.seating.Party, reason: Reason) {
+    session.asking = .None
+    session.party = party
+    session.is_muted = [true, true]
+    session.menu.place = .Closed
+    session.pointer.forget()
+    if party is .Alone(source) {
+        session.last_alone = party
+        if session.solo is .Some(playing) {
+            let solo = playing
+            solo.choose(source)
+            session.solo = .Some(solo)
+        }
+    } else { session.last_pair = party }
+    if reason is .Begin(order, place, _) { session.carry_out(order, place) }
+}

@@ -1,0 +1,160 @@
+namespace sky_post.seating
+
+const FRAME: f32 = 1.0 / 60.0
+const STILL: engine.input.Snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+const LEFT_JOY: u64 = 0x0100_0000_0000_00aa
+const RIGHT_JOY: u64 = 0x0200_0000_0000_00bb
+const XBOX: u64 = 77
+
+priv fn plugged(ids: [u64]) -> engine.input.Snapshot {
+    let snapshot = STILL
+    for id in ids {
+        snapshot.pads[snapshot.pad_count.to_u64()] = engine.input.Pad { id }
+        snapshot.pad_count += 1
+    }
+    snapshot
+}
+
+priv fn pressing(snapshot: engine.input.Snapshot, id: u64, buttons: u32) -> engine.input.Snapshot {
+    let out = snapshot
+    for p in 0..engine.input.MAX_PADS { if out.pads[p].id == id { out.pads[p].buttons = buttons } }
+    out
+}
+
+priv fn pushing(snapshot: engine.input.Snapshot, id: u64, x: f32) -> engine.input.Snapshot {
+    let out = snapshot
+    for p in 0..engine.input.MAX_PADS { if out.pads[p].id == id { out.pads[p].stick_x = x } }
+    out
+}
+
+priv fn typing(snapshot: engine.input.Snapshot, key: u64) -> engine.input.Snapshot {
+    let out = snapshot
+    out.keys[key / 64] |= 1 << (key % 64)
+    out
+}
+
+/// A press and its release.
+priv fn Seating.tap(mut seating: Seating, held: engine.input.Snapshot, still: engine.input.Snapshot) -> Outcome {
+    let outcome = seating.update(held, false, FRAME)
+    if outcome != .Waiting { return outcome }
+    seating.update(still, false, FRAME)
+}
+
+priv fn Seating.pass(mut seating: Seating, still: engine.input.Snapshot, seconds: f32) -> Outcome {
+    for _ in 0..(seconds * 60.0).to_u64() {
+        let outcome = seating.update(still, false, FRAME)
+        if outcome != .Waiting { return outcome }
+    }
+    .Waiting
+}
+
+test "the first press takes Pía and the second Olmo, whatever they press, and then it starts by itself" {
+    let still = plugged([XBOX, LEFT_JOY, RIGHT_JOY, 88])
+    let sources: [(engine.input.Source, engine.input.Snapshot); 6] = [
+        (.LeftHand, typing(still, engine.input.LEFT_HAND.jump)), (.RightHand, typing(still, engine.input.RIGHT_HAND.jump)),
+        (.Pad(XBOX), pressing(still, XBOX, engine.input.PAD_A)), (.Pad(LEFT_JOY), pressing(still, LEFT_JOY, engine.input.PAD_A)),
+        (.Pad(RIGHT_JOY), pressing(still, RIGHT_JOY, engine.input.PAD_A)), (.Pad(88), pressing(still, 88, engine.input.PAD_A)),
+    ]
+    for first in sources {
+        for second in sources {
+            if first.0 == second.0 { continue }
+            let seating = Seating.new(.None, .Unasked, still)
+            assert seating.tap(first.1, still) == .Waiting && seating.seats == [.Some(first.0), .None]
+            assert seating.pass(still, 5.0) == .Waiting
+            assert seating.tap(second.1, still) == .Waiting
+            assert seating.pass(still, PAIR_SECONDS - 0.2) == .Waiting
+            assert seating.pass(still, 0.4) == .Ready(.Pair([first.0, second.0]))
+        }
+    }
+}
+
+test "the press that opened the page takes nobody until it comes up and goes down again" {
+    let still = plugged([XBOX])
+    let held = pressing(still, XBOX, engine.input.PAD_A)
+    let seating = Seating.new(.None, .Unasked, held)
+    assert seating.pass(held, 1.0) == .Waiting && seating.seats[0].is_none()
+    let _ = seating.update(still, false, FRAME)
+    let _ = seating.tap(held, still)
+    assert seating.seats[0] == .Some(.Pad(XBOX))
+}
+
+test "alone one press is enough, for the carrier chosen before" {
+    for hero in 0..2u64 {
+        let still = plugged([LEFT_JOY])
+        let seating = Seating.new(.Some(hero), .Unasked, still)
+        let _ = seating.tap(pressing(still, LEFT_JOY, engine.input.PAD_A), still)
+        assert seating.seats[hero] == .Some(.Pad(LEFT_JOY)) && seating.seats[1 - hero].is_none()
+        // Nobody else can sit down, and the stick changes nothing.
+        let _ = seating.tap(typing(still, engine.input.LEFT_HAND.jump), still)
+        let _ = seating.tap(pushing(still, LEFT_JOY, if hero == 0 { 1.0 } else { -1.0 }), still)
+        assert seating.seats[hero] == .Some(.Pad(LEFT_JOY)) && seating.seats[1 - hero].is_none()
+        assert seating.pass(still, ALONE_SECONDS + 0.1) == .Ready(.Alone(.Pad(LEFT_JOY)))
+    }
+}
+
+test "one more press starts at once, but not the second half of a double one" {
+    let still = plugged([LEFT_JOY, RIGHT_JOY])
+    let seating = Seating.new(.None, .Unasked, still)
+    let again = pressing(still, RIGHT_JOY, engine.input.PAD_A)
+    let _ = seating.tap(pressing(still, LEFT_JOY, engine.input.PAD_A), still)
+    let _ = seating.tap(again, still)
+    assert seating.tap(again, still) == .Waiting
+    let _ = seating.pass(still, LEAST_SECONDS)
+    assert seating.tap(again, still) == .Ready(.Pair([.Pad(LEFT_JOY), .Pad(RIGHT_JOY)]))
+}
+
+test "whoever pushes towards the other card changes places, and the wait begins again" {
+    let still = plugged([LEFT_JOY])
+    let seating = Seating.new(.None, .Unasked, still)
+    let _ = seating.tap(pressing(still, LEFT_JOY, engine.input.PAD_A), still)
+    // Away from the other card is nowhere.
+    let _ = seating.tap(pushing(still, LEFT_JOY, -1.0), still)
+    assert seating.seats == [.Some(.Pad(LEFT_JOY)), .None]
+    let _ = seating.tap(pushing(still, LEFT_JOY, 1.0), still)
+    assert seating.seats == [.None, .Some(.Pad(LEFT_JOY))]
+    let _ = seating.tap(typing(still, engine.input.RIGHT_HAND.jump), still)
+    assert seating.seats == [.Some(.RightHand), .Some(.Pad(LEFT_JOY))]
+    let _ = seating.pass(still, PAIR_SECONDS - 0.2)
+    let _ = seating.tap(typing(still, engine.input.RIGHT_HAND.right), still)
+    assert seating.seats == [.Some(.Pad(LEFT_JOY)), .Some(.RightHand)]
+    assert seating.pass(still, PAIR_SECONDS - 0.2) == .Waiting
+}
+
+test "back lets go of a carrier, and from a free device it leaves the page" {
+    let still = plugged([LEFT_JOY, XBOX])
+    let seating = Seating.new(.None, .Unasked, still)
+    let _ = seating.tap(pressing(still, LEFT_JOY, engine.input.PAD_A), still)
+    assert seating.tap(pressing(still, LEFT_JOY, engine.input.PAD_B), still) == .Waiting && seating.seats[0].is_none()
+    assert seating.tap(pressing(still, LEFT_JOY, engine.input.PAD_B), still) == .Leave
+    // Esc belongs to the keyboard.
+    let _ = seating.tap(typing(still, engine.input.LEFT_HAND.jump), still)
+    assert seating.update(still, true, FRAME) == .Waiting && seating.seats[0].is_none()
+    assert seating.update(still, true, FRAME) == .Leave
+}
+
+test "a device that drops out leaves its seat, and has it back when it returns" {
+    let both = plugged([LEFT_JOY, RIGHT_JOY])
+    let pair: Party = .Pair([.Pad(LEFT_JOY), .Pad(RIGHT_JOY)])
+    let one = plugged([RIGHT_JOY])
+    assert pair.is_whole(both) && !pair.is_whole(one)
+    let seating = Seating.new(.None, pair, one)
+    assert seating.seats == [.None, .Some(.Pad(RIGHT_JOY))] && seating.lost[0] == .Some(.Pad(LEFT_JOY))
+    assert seating.pass(one, 5.0) == .Waiting
+    assert seating.pass(both, PAIR_SECONDS + 0.2) == .Ready(pair)
+    // Or another one takes its place, and the first one comes too late.
+    let other = Seating.new(.None, pair, one)
+    let _ = other.tap(typing(one, engine.input.LEFT_HAND.jump), one)
+    let _ = other.pass(both, 0.5)
+    assert other.seats == [.Some(.LeftHand), .Some(.Pad(RIGHT_JOY))]
+}
+
+test "two alike have numbers, and only what is touched lights up" {
+    let still = plugged([XBOX, LEFT_JOY, 88])
+    let seating = Seating.new(.None, .Unasked, still)
+    let _ = seating.update(pushing(still, 88, 0.5), false, FRAME)
+    let sheet = seating.sheet()
+    assert sheet.name(.Pad(XBOX)) == "Mando 1" && sheet.name(.Pad(88)) == "Mando 2" && sheet.name(.Pad(LEFT_JOY)) == "Joy-Con izquierdo"
+    assert sheet.is_lit_by(.Pad(88)) && !sheet.is_lit_by(.Pad(XBOX)) && !sheet.is_lit_by(.LeftHand)
+    let _ = seating.pass(still, 0.5)
+    assert !seating.sheet().is_lit_by(.Pad(88))
+}

@@ -1671,6 +1671,13 @@ void engine_host_move_fake_joy_con(uint32_t product, uint32_t buttons, uint32_t 
     os_unfair_lock_unlock(&joyConLock);
 }
 
+void engine_host_drop_fake_joy_con(uint32_t product) {
+    os_unfair_lock_lock(&joyConLock);
+    for (int j = 0; j < JOY_CON_CAPACITY; j++)
+        if (joyCons[j].last.serial == product) joyCons[j] = (JoyConSlot){0};
+    os_unfair_lock_unlock(&joyConLock);
+}
+
 // Queues a genuine key event, handled the same way as a person typing. Needs an open window.
 void engine_host_type_key(uint32_t key, uint32_t down, uint32_t command) {
     NSUInteger shift = key == 56 ? NX_DEVICELSHIFTKEYMASK : key == 60 ? NX_DEVICERSHIFTKEYMASK : 0;
