@@ -19,7 +19,6 @@ for (const name of ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"])
     copyFileSync(join(blood, name), out + "fonts/" + notice);
 }
 const files = ["index.html", "share.jpg", "touch.css", "main.mjs", "game.mjs", "display.mjs", "pictures.mjs", "assets.mjs", "storage.mjs"];
-if (!pages) files.push("joy-con.html", "joy-con.mjs");
 for (const name of files) copyFileSync("web/" + name, out + name);
 for (const name of readdirSync("engine/web")) {
     if (name.endsWith(".mjs")) copyFileSync("engine/web/" + name, out + name);

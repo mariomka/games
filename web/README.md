@@ -62,7 +62,7 @@ Open the printed HTTPS address on the phone. [Serve](https://tailscale.com/docs/
 
 ## Static site and GitHub Pages
 
-On a clean checkout run `blood pkg fetch` to verify the two dependencies in `package.lock`, then `just pages`. Only `build/pages/` goes to the host. A fresh build excludes the local controller check, reports and Brotli sidecars. The static server needs the normal JavaScript and WebAssembly MIME types for `.mjs` and `.wasm`. The game uses a single Wasm memory without threads or SharedArrayBuffer, so it needs no cross-origin isolation headers.
+On a clean checkout run `blood pkg fetch` to verify the two dependencies in `package.lock`, then `just pages`. Only `build/pages/` goes to the host. A fresh build excludes local reports and Brotli sidecars. The static server needs the normal JavaScript and WebAssembly MIME types for `.mjs` and `.wasm`. The game uses a single Wasm memory without threads or SharedArrayBuffer, so it needs no cross-origin isolation headers.
 
 Relative URLs work at a domain root or under a directory. The share card defaults to `https://mariomka.github.io/games/`. For a different public address set `SITE_URL` to the final HTTPS directory with a trailing slash when running `just pages`. The entry page puts every asset under one content hash. A stale page retries once if its entry module has expired. Saved games stay on the same origin across releases. The Blood runtime licence, third-party notices and Unicode licence ship alongside both font licences in the release’s `fonts/` directory.
 
@@ -72,19 +72,17 @@ To publish **only after approval**, merge the tested commit into `main` and push
 
 GitHub [limits a published site](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits) to 1 GB, with a soft 100 GB monthly bandwidth limit and a ten-minute deployment timeout. The custom Actions workflow is exempt from the ten-builds-per-hour soft limit. The build prints the uncompressed site size.
 
-### Check a controller
+### Controller layouts
 
-Open [the local controller check](http://localhost:18996/joy-con.html) and press Start once to expose the pad. Press and release bottom, right, top and left in turn. **Últimos** should end in `0 1 3 2` on standard Xbox, PlayStation and Switch Pro pads. The labels differ, including B at the bottom of the Switch Pro. If a pad has numbered buttons or Chrome gives it a generic name, the filled dot in a shared prompt shows the physical position for both players.
+Xbox and PlayStation controllers jump with the bottom face button. On the Switch Pro the same button is labelled B. If a pad has numbered buttons or Chrome gives it a generic name, the filled dot in a shared prompt shows the physical position for both players.
 
-On the Microntek USB Joystick (`0079:0006`), expect `2 1 0 3`. Chromium's [Mac mapper](https://github.com/chromium/chromium/blob/159.0.8154.113/device/gamepad/gamepad_standard_mappings_mac.mm#L333-L342) converts the hat and sticks but leaves the [clockwise face buttons](https://github.com/libretro/retroarch-joypad-autoconfig/blob/master/udev/Microntek%20%20%20%20%20%20%20%20%20%20%20%20%20%20USB%20Joystick%20%20%20%20%20%20%20%20%20%20.cfg) in device order despite `mapping: "standard"`. The host draws the positions and corrects this product name and ID with 16 buttons and four axes, or the raw 12-button, ten-axis HID layout with its hat on axis 9. [Other devices share this ID](https://github.com/mdqinc/SDL_GameControllerDB/issues/202). Unknown raw layouts stay visible here without claiming a seat in the game.
+On the Microntek USB Joystick (`0079:0006`), bottom, right, top and left correspond to indices `2 1 0 3`. Chromium's [Mac mapper](https://github.com/chromium/chromium/blob/159.0.8154.113/device/gamepad/gamepad_standard_mappings_mac.mm#L333-L342) converts the hat and sticks but leaves the [clockwise face buttons](https://github.com/libretro/retroarch-joypad-autoconfig/blob/master/udev/Microntek%20%20%20%20%20%20%20%20%20%20%20%20%20%20USB%20Joystick%20%20%20%20%20%20%20%20%20%20.cfg) in device order despite `mapping: "standard"`. The host draws the positions and corrects this product name and ID with 16 buttons and four axes, or the raw 12-button, ten-axis HID layout with its hat on axis 9. [Other devices share this ID](https://github.com/mdqinc/SDL_GameControllerDB/issues/202). Unknown raw layouts cannot claim a seat.
 
 ### Separate Joy-Con in Chrome
 
 Hold each half sideways with SL and SR facing up. At **¿Quién juega?**, press the bottom arrow on the left half or A on the right half to join. SL reels, SR braces, minus or plus pauses. The top button swaps carriers and the stick click calls the companion.
 
 Chromium [rotates a single Joy-Con](https://github.com/chromium/chromium/blob/main/device/gamepad/nintendo_controller.cc#L618-L794) for sideways use. Its [Mac mapping](https://github.com/chromium/chromium/blob/main/device/gamepad/gamepad_standard_mappings_mac.mm#L893-L905) exposes a Bluetooth pair as one virtual device with four axes and [22 buttons](https://github.com/chromium/chromium/blob/main/device/gamepad/gamepad_standard_mappings.cc#L101-L121). The host separates the two sticks and button sets and gives each a Blood Joy-Con identity. Chrome already calibrates the sticks. A docked USB grip without the four extra rail buttons remains one standard pad. The extra buttons are a Chromium convention beyond the W3C standard. This path needs no WebHID grant.
-
-Open [the local Joy-Con check](http://localhost:18996/joy-con.html) with the controllers connected. Press a button on each, circle one stick at a time, release it and press SL, SR and the bottom button separately. Check that only the matching side responds and each dot returns to the centre. The page shows Chrome's device description and button indices. It makes no pairing changes and stores nothing. Automated checks simulate the browser reports. Real controllers still need this check.
 
 [Watch two carriers](http://localhost:18996/?demo), [Pía with the companion](http://localhost:18996/?demo=pia) or [Olmo with the companion](http://localhost:18996/?demo=olmo). These runs leave storage alone.
 

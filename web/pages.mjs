@@ -1,4 +1,4 @@
-// A fresh directory keeps diagnostics, old art, local reports and Brotli sidecars out of Pages.
+// A fresh directory keeps old art, local reports and Brotli sidecars out of Pages.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
