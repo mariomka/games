@@ -1,0 +1,158 @@
+/// What the canyon asks of whoever runs: loose ledges that break off under a foot, stones that the
+/// wind rolls back along a terrace, and a long low arch that only a short line fits under. Pure.
+namespace sky_post.gorge
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3 { x, y, z } }
+
+// Ledges.
+
+pub const COUNT: u64 = 3
+const THICK: f32 = 0.5
+/// They stick out of needles of rock behind the way.
+pub const ROOT_Z: f32 = -6.0
+const TIP_Z: f32 = 1.9
+
+priv fn ledge(from: f32, top: f32) -> math.Aabb { math.Aabb { min: v(from, top - THICK, ROOT_Z), max: v(from + 3.4, top, TIP_Z) } }
+
+pub const LEDGES: [math.Aabb; 3] = [ledge(290.2, 3.8), ledge(296.4, 3.4), ledge(302.8, 3.0)]
+/// It shakes this long under the first foot before it breaks off.
+pub const BREAKS: f32 = 0.75
+const FALLS: f32 = 12.0
+/// After this long the needle pushes out another one, or sooner once both are back on the sand.
+const GONE: f32 = 5.0
+const GONE_BEFORE_A_TRY: f32 = 1.2
+const COMES_OUT: f32 = 0.6
+const AWAY: f32 = 60.0
+const HALF: f32 = 0.85
+/// Where the sand before them ends.
+pub const BRINK: f32 = 288.0
+
+/// How long ago somebody first stood on each, or 0.
+@derive(Copy)
+pub struct Ledges { since: [f32; 3] = [0.0; 3] }
+
+priv fn stands_on(body: engine.physics.Body, solid: math.Aabb) -> bool {
+    let feet = body.center.y - HALF
+    body.grounded && (feet - solid.max.y).abs() < 0.2 && body.center.x > solid.min.x - 0.4 && body.center.x < solid.max.x + 0.4 && body.center.z < solid.max.z + 0.4
+}
+
+/// One step. Returns which ledge has just begun to give.
+pub fn Ledges.step(mut ledges: Ledges, bodies: [engine.physics.Body; 2], dt: f32) -> Option<u64> {
+    let loosened: Option<u64> = .None
+    let are_back = bodies[0].grounded && bodies[1].grounded && bodies[0].center.x < BRINK && bodies[1].center.x < BRINK
+    for n in 0..COUNT {
+        let age = ledges.since[n]
+        let rest = LEDGES[n]
+        if age == 0.0 {
+            if stands_on(bodies[0], rest) || stands_on(bodies[1], rest) {
+                ledges.since[n] = dt
+                loosened = .Some(n)
+            }
+            continue
+        }
+        let is_in_the_way = bodies.any(|body| body.center.x > rest.min.x - 0.6 && body.center.x < rest.max.x + 0.6 && (body.center.y - rest.max.y).abs() < 3.0)
+        let is_early = are_back && age > BREAKS + GONE_BEFORE_A_TRY && age < BREAKS + GONE
+        if is_early { age = BREAKS + GONE }
+        let must_wait = is_in_the_way && age >= BREAKS + GONE_BEFORE_A_TRY && age + dt >= BREAKS + GONE
+        let next = if must_wait { age.min(BREAKS + GONE - dt) } else { age + dt }
+        ledges.since[n] = if next > BREAKS + GONE + COMES_OUT { 0.0 } else { next }
+    }
+    loosened
+}
+
+/// Where a ledge is now.
+pub fn Ledges.at(ledges: Ledges, n: u64) -> math.Aabb {
+    let age = ledges.since[n]
+    let rest = LEDGES[n]
+    if age <= BREAKS { return rest }
+    let fallen = age - BREAKS
+    if fallen < GONE { return moved(rest, v(0.0, -(FALLS * fallen * fallen).min(AWAY), 0.0)) }
+    moved(rest, v(0.0, 0.0, (TIP_Z - ROOT_Z) * (((fallen - GONE) / COMES_OUT).min(1.0) - 1.0)))
+}
+
+priv fn moved(solid: math.Aabb, by: math.Vec3) -> math.Aabb { math.Aabb { min: solid.min.add(by), max: solid.max.add(by) } }
+
+/// Whether it will still bear somebody who gets there `later`.
+pub fn Ledges.bears(ledges: Ledges, n: u64, later: f32) -> bool { ledges.since[n] == 0.0 || ledges.since[n] + later < BREAKS }
+
+/// How hard it shakes, from 0 to 1.
+pub fn Ledges.shake(ledges: Ledges, n: u64) -> f32 { if ledges.since[n] > BREAKS { 0.0 } else { ledges.since[n] / BREAKS } }
+
+// Stones.
+
+/// Every so often one drops from the needle at the end of the terrace, rolls back against whoever runs
+/// and leaves over its own side before the place where people get ready.
+pub const STONES_OUT: u64 = 3
+const EVERY: f32 = 2.1
+pub const STONE_SIZE: f32 = 0.80
+const TERRACE: f32 = 2.0
+/// The mouth it drops from.
+pub const MOUTH: math.Vec3 = v(338.6, 8.2, -7.0)
+const LANDS_X: f32 = 335.4
+const DROPS: f32 = 0.7
+const SPEED: f32 = 5.6
+const VEERS_X: f32 = 324.0
+const VEER: f32 = 5.0
+pub const LANE: f32 = 1.25
+const SIDE: f32 = 4.6
+
+@derive(Copy)
+pub struct Stone {
+    pub at: math.Vec3
+    /// Which side of the terrace it keeps to, -1 or 1.
+    pub side: f32
+    /// How far it has rolled.
+    pub rolled: f32
+}
+
+/// The stone that came out `back` stones ago.
+pub fn stone(back: u64, seconds: f32) -> Option<Stone> {
+    let latest = (seconds / EVERY).floor()
+    let number = latest - back.to_f32()
+    if number < 0.0 { return .None }
+    let age = seconds - number * EVERY
+    let side: f32 = if engine.shape.chance(number.to_u64() * 17 + 5) < 0.5 { -1.0 } else { 1.0 }
+    let ground = TERRACE + STONE_SIZE
+    if age < DROPS {
+        let t = age / DROPS
+        return .Some(Stone { at: v(MOUTH.x + (LANDS_X - MOUTH.x) * t, MOUTH.y + (ground - MOUTH.y) * t * t, MOUTH.z + (side * LANE - MOUTH.z) * t), side, rolled: 0.0 })
+    }
+    let rolled = (age - DROPS) * SPEED
+    let x = LANDS_X - rolled
+    let across = LANE + (VEERS_X - x).max(0.0) / SPEED * VEER
+    let over = (across - SIDE).max(0.0) / VEER
+    let y = ground - 13.0 * over * over
+    if y < -40.0 { return .None }
+    .Some(Stone { at: v(x, y, side * across), side, rolled })
+}
+
+/// The stone that hits somebody here.
+pub fn struck(place: math.Vec3, seconds: f32) -> Option<Stone> {
+    for back in 0..STONES_OUT { if stone(back, seconds) is .Some(one) && one.at.distance(place) < STONE_SIZE + 0.55 { return .Some(one) } }
+    .None
+}
+
+/// The side to run on, if a stone comes towards somebody.
+pub fn clear_lane(place: math.Vec3, seconds: f32) -> Option<f32> {
+    let nearest: f32 = 12.0
+    let lane: Option<f32> = .None
+    for back in 0..STONES_OUT {
+        let .Some(one) = stone(back, seconds) else { continue }
+        let off = one.at.x - place.x
+        if off < -0.8 || off > nearest || one.at.y < TERRACE { continue }
+        nearest = off
+        lane = .Some(-one.side * LANE)
+    }
+    lane
+}
+
+// The arch.
+
+/// Long, and too low for whoever flies on a long line.
+pub const ARCH: math.Aabb = math.Aabb { min: math.Vec3 { x: 365.4, y: 8.0, z: -7.6 }, max: math.Vec3 { x: 371.8, y: 20.0, z: 5.2 } }
+/// An open cloth reaches this much higher than the head below it.
+pub const CLOTH: f32 = 2.0
+/// The line has to be this short under it.
+pub const SHORT: f32 = 3.5
+/// Where whoever runs plants to take it in.
+pub const TAKES_IN: (f32, f32) = (362.0, 365.2)
