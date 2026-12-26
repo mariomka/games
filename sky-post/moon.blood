@@ -14,10 +14,15 @@ const LIGHT: engine.physics.Tuning = engine.physics.Tuning { gravity: GRAVITY, j
 /// Whoever has the parcel weighs all of it while they stand.
 const LADEN: engine.physics.Tuning = engine.physics.Tuning { run_speed: 3.5, jump_speed: 4.8, ..LIGHT }
 
+/// Hands do more where nobody weighs much: a flight that falls just short still catches the edge.
+const SCRAMBLE: f32 = 1.7
+
 // The pull.
 
 /// How much rope runs out between two who fly.
 const FREE_ROPE: f32 = 12.0
+/// A way along the rope this much longer than the straight one goes round a rock.
+const WOUND: f32 = 4.0
 /// Someone this far below a partner who stands gets no more of it.
 const TOO_LOW: f32 = 1.5
 /// A press this soon after leaving the ground is still about the jump.
@@ -26,7 +31,7 @@ const ALOFT_SECONDS: f32 = 0.15
 const LANDING_ROOM: f32 = 0.5
 /// How fast a full pull brings each towards the other, and how fast it sends both up.
 const PULL_SPEED: f32 = 5.5
-const PULL_LIFT: f32 = 6.2
+const PULL_LIFT: f32 = 6.6
 /// A pull does nothing with the rope this short, and all it can with `STRETCHED` metres more.
 const SHORT: f32 = 1.5
 const STRETCHED: f32 = 3.0
@@ -43,17 +48,17 @@ const HAUL_REST: f32 = 1.1
 // The hooks.
 
 /// How close a hook has to be to throw the rope over it, and how fast it swings whoever flies.
-pub const HOOK_REACH: f32 = 8.0
+pub const HOOK_REACH: f32 = 8.8
 const SLING_SPEED: f32 = 9.0
-const SLING_LIFT: f32 = 6.8
+const SLING_LIFT: f32 = 7.1
 /// Nearer than this to the plumb of a hook, a pull goes up more than on.
 const SLING_EASES: f32 = 1.5
 
 // The crust.
 
-pub const CRUSTS: u64 = 6
+pub const CRUSTS: u64 = 4
 /// How long it bears someone, when it cracks for the second time, and how long it stays away.
-pub const CRUST_SECONDS: f32 = 2.9
+pub const CRUST_SECONDS: f32 = 3.6
 const SECOND_CRACK: f32 = 1.7
 const CRUST_GONE: f32 = 3.0
 const GONE_DEPTH: f32 = 400.0
@@ -80,12 +85,15 @@ const HIT_THROW: (f32, f32) = (5.0, 4.6)
 
 // The lanterns.
 
-pub const FLOWERS: u64 = 7
+pub const FLOWERS: u64 = 6
 /// How long one burns, and how long before the end its flowers begin to close.
-pub const BURN_SECONDS: f32 = 16.0
+pub const BURN_SECONDS: f32 = 21.0
 pub const WANING_SECONDS: f32 = 3.0
 /// How close a body has to come, from its middle.
-const TOUCH: f32 = 1.6
+const TOUCH: f32 = 1.75
+/// The same for the rope, where it hangs, and how far from both it is not worth looking.
+const ROPE_TOUCH: f32 = 1.1
+const ROPE_FAR: f32 = 9.0
 const RECORD_REACH: f32 = 1.3
 const RINGS_AGAIN: f32 = 1.0
 /// How long after the delivery the lamplighter breathes in and sneezes, and how it lifts whoever has
@@ -129,7 +137,7 @@ pub struct State {
     pub since_pull: f32 = 100.0
     pub pulls: u64 = 0
     /// How long each crust has been stepped on, or 0.
-    pub crusts: [f32; 6] = [0.0; 6]
+    pub crusts: [f32; 4] = [0.0; 4]
     first_crust: u64 = 0
     /// How far each seesaw has tipped, from 0 to 1, and how long it still stays that way.
     pub tipped: [f32; 3] = [0.0; 3]
@@ -175,6 +183,7 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
         state.resting[i] = (state.resting[i] - DT).max(0.0)
         world.crew.legs[i] = if state.is_laden(i) { LADEN } else { LIGHT }
     }
+    world.crew.scramble = SCRAMBLE
     state.since_pull += DT
     state.since_hook += DT
     world.moon = state
@@ -195,6 +204,12 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
 
 /// Nothing holds the rope back while they fly.
 priv fn run_out(mut crew: sky_post.crew.Crew) {
+    let both_stand = crew.bodies[0].grounded && crew.bodies[1].grounded
+    let together = crew.bodies[0].center.distance(crew.bodies[1].center)
+    let is_same_rock = stop_of(crew.bodies[0]) == stop_of(crew.bodies[1])
+    let is_wound = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center) > together + WOUND
+    // Someone who swings under a stone and up its other side has the rope round it.
+    if both_stand && is_same_rock && is_wound { crew.rope = sky_post.rope.Rope {} }
     let is_held = crew.carriers[0].bracing || crew.carriers[1].bracing
     if is_held { return }
     let is_running = false
@@ -405,12 +420,21 @@ pub fn State.opens_for(state: State, n: u64) -> f32 { state.lanterns[lantern_of(
 /// How long a flower has been open without a break.
 pub fn State.lit_for(state: State, n: u64) -> f32 { state.lit[lantern_of(n)] }
 
+/// The rope lights a lantern too, when it swings against it.
+priv fn is_brushed(world: sky_post.world.World, at: math.Vec3) -> bool {
+    let bodies = world.crew.bodies
+    let is_far = bodies[0].center.distance(at) > ROPE_FAR || bodies[1].center.distance(at) > ROPE_FAR
+    if is_far || (bodies[0].grounded && bodies[1].grounded) { return false }
+    for point in world.crew.rope.curve(bodies[0].center, bodies[1].center, []) { if point.distance(at) < ROPE_TOUCH { return true } }
+    false
+}
+
 priv fn burn(mut world: sky_post.world.World) {
     let bodies = world.crew.bodies
     for n in 0..LANTERNS.len() {
         let at = LANTERNS[n].at
         let was = world.moon.lanterns[n]
-        let is_touched = bodies[0].center.distance(at) < TOUCH || bodies[1].center.distance(at) < TOUCH
+        let is_touched = bodies[0].center.distance(at) < TOUCH || bodies[1].center.distance(at) < TOUCH || is_brushed(world, at)
         let now = if is_touched { BURN_SECONDS } else { (was - DT).max(0.0) }
         if is_touched && was < BURN_SECONDS - 1.0 { world.tell(.Lunar(.Lit(at))) }
         if was > 0.0 && now == 0.0 { world.tell(.Lunar(.Faded(at))) }
@@ -419,7 +443,10 @@ priv fn burn(mut world: sky_post.world.World) {
     }
     for n in 0..FLOWERS {
         let shell = flower(n).shell()
-        world.solids[world.moon.first_crust + CRUSTS + n] = if world.moon.opens_for(n) > 0.0 { shell } else { away(shell) }
+        let place = world.moon.first_crust + CRUSTS + n
+        // It does not open into somebody who is passing.
+        let has_room = world.solids[place].max.y == shell.max.y || (sky_post.crew.is_free(bodies[0].center, [shell]) && sky_post.crew.is_free(bodies[1].center, [shell]))
+        world.solids[place] = if world.moon.opens_for(n) > 0.0 && has_room { shell } else { away(shell) }
     }
     world.moon.since_bell += DT
     let reaches_bell = bodies[0].center.distance(RECORD) < RECORD_REACH || bodies[1].center.distance(RECORD) < RECORD_REACH
