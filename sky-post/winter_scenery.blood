@@ -53,6 +53,7 @@ struct Piece {
     at: math.Vec3
     color: math.Vec3
     material: u64
+    is_cliff: bool = false
 }
 
 pub struct Kit {
@@ -108,6 +109,30 @@ priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
 priv fn top_of(solid: math.Aabb) -> math.Vec3 { v(solid.center().x, solid.max.y, solid.center().z) }
 
+priv fn meet(mut drops: sky_post.terrain.Drops, solid: math.Aabb, floor: math.Aabb) {
+    let below = floor.max.y >= solid.min.y && floor.max.y < solid.max.y
+    if !below { return }
+    let drop = solid.max.y - floor.max.y
+    let x = solid.max.x.min(floor.max.x) - solid.min.x.max(floor.min.x)
+    let z = solid.max.z.min(floor.max.z) - solid.min.z.max(floor.min.z)
+    if x < 0.0 || z < 0.0 { return }
+    if z > 0.0 {
+        if floor.min.x < solid.min.x { drops.left = drops.left.max(drop) }
+        if floor.max.x > solid.max.x { drops.right = drops.right.max(drop) }
+    }
+    if x > 0.0 {
+        if floor.min.z < solid.min.z { drops.back = drops.back.max(drop) }
+        if floor.max.z > solid.max.z { drops.front = drops.front.max(drop) }
+    }
+}
+
+priv fn foundation(solid: math.Aabb, seed: u64) -> (engine.mesh.Mesh, bool) {
+    let drops = sky_post.terrain.Drops {}
+    for floor in sky_post.winter.SNOW { meet(mut drops, solid, floor) }
+    for rink in sky_post.winter.RINKS { meet(mut drops, solid, rink.ice) }
+    (sky_post.winter_models.rock(solid.extents(), seed, false, drops), drops.is_tall())
+}
+
 pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
     let pieces: Vec<Piece> = []
     for n in 0..(sky_post.winter.SNOW.len() + 1) {
@@ -115,8 +140,9 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         // The cliff is all ice, and drawn apart.
         if solid == sky_post.peaks.CLIFF { continue }
         let at = top_of(solid)
-        pieces.push(Piece { mesh: engine.Host.upload(sky_post.winter_models.snow(solid.extents(), 11 + n))?, at, color: SNOW, material: engine.render.SNOW })
-        pieces.push(Piece { mesh: engine.Host.upload(sky_post.winter_models.rock(solid.extents(), 31 + n, false))?, at, color: ROCK, material: engine.render.MATTE })
+        let (rock, is_cliff) = foundation(solid, 31 + n)
+        pieces.push(Piece { mesh: engine.Host.upload(sky_post.winter_models.snow(solid.extents(), 11 + n))?, at, color: SNOW, material: engine.render.SNOW, is_cliff })
+        pieces.push(Piece { mesh: engine.Host.upload(rock)?, at, color: ROCK, material: engine.render.MATTE, is_cliff })
     }
     for n in 0..sky_post.winter.RINKS.len() {
         let solid = sky_post.winter.RINKS[n].ice
@@ -355,7 +381,8 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     let time = session.blend_seconds()
     let group = first
     for piece in kit.pieces {
-        scene.add(piece.mesh, thing(piece.at, WHITE, piece.color, group).made_of(piece.material, 0.0, 0.0))
+        let shown = thing(piece.at, WHITE, piece.color, group).made_of(piece.material, 0.0, 0.0)
+        scene.add(piece.mesh, if piece.is_cliff { shown.clearing_players(sky_post.crew.TUNING.half_height()) } else { shown })
         group += 1
     }
     for n in 0..sky_post.winter.FIRS.len() {

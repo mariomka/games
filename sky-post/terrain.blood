@@ -120,15 +120,39 @@ pub fn island(solid: math.Aabb, seed: u64, is_wall: bool) -> Land {
     Land { turf: turf.mesh, rock }
 }
 
-/// Layered rock under a rim, narrowing to a ragged keel.
-pub fn cliff(solid: math.Aabb, seed: u64, is_wall: bool) -> engine.mesh.Mesh {
+/// How far each face stands above a lower floor.
+@derive(Copy)
+pub struct Drops {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    pub back: f32 = 0.0
+    pub front: f32 = 0.0
+}
+
+priv fn Drops.depth(drops: Drops) -> f32 { drops.left.max(drops.right).max(drops.back).max(drops.front) }
+
+pub fn Drops.is_tall(drops: Drops) -> bool { drops.depth() > WALL }
+
+/// Keep the edge by the lower floor straight and let the exposed sides recede.
+priv fn Drops.free_side(drops: Drops, solid: math.Aabb, point: math.Vec3, half: f32) -> f32 {
+    let away = half
+    if drops.left > WALL { away = away.min(point.x - solid.min.x) }
+    if drops.right > WALL { away = away.min(solid.max.x - point.x) }
+    if drops.back > WALL { away = away.min(point.z - solid.min.z) }
+    if drops.front > WALL { away = away.min(solid.max.z - point.z) }
+    away / half
+}
+
+/// Layered rock under a rim. Keep a sheer face down to an adjoining floor before tapering.
+pub fn cliff(solid: math.Aabb, seed: u64, is_wall: bool, drops: Drops = Drops {}) -> engine.mesh.Mesh {
     let pen = engine.shape.Pen.new()
     let rim = rims(solid, 1.05)
     let size = solid.extents()
     let half = size.x.min(size.z) * 0.5
-    let wall = if is_wall { size.y } else { WALL }
+    let meets_floor = drops.is_tall()
+    let wall = if is_wall { size.y } else { WALL.max(drops.depth()) }
     let keel = if is_wall { 0.0 } else { 2.2 + half * 1.25 }
-    let wall_rows: u64 = if is_wall { (size.y / 0.6).to_u64() } else { 4 }
+    let wall_rows: u64 = if is_wall { (size.y / 0.6).to_u64() } else { wall.max(4.0).to_u64() }
     let keel_rows: u64 = if is_wall { 0 } else { 7 }
     let shift = seed.to_f32() * 7.3
     let rows: Vec<Vec<math.Vec3>> = []
@@ -136,6 +160,8 @@ pub fn cliff(solid: math.Aabb, seed: u64, is_wall: bool) -> engine.mesh.Mesh {
         let row: Vec<math.Vec3> = []
         for k in 0..rim.len() {
             let at = rim[k]
+            let free = if meets_floor { drops.free_side(solid, at.point, half) } else { 1.0 }
+            let slope = if meets_floor { ((wall - WALL) * 0.5).min(half * 0.52) * free } else { 0.0 }
             let along = at.point.x * 0.7 + at.point.z * 1.1 + shift
             let rough = engine.shape.chance(seed * 131 + k * 17 + r * 1009)
             let is_ledge = r % 2 == 1
@@ -146,11 +172,16 @@ pub fn cliff(solid: math.Aabb, seed: u64, is_wall: bool) -> engine.mesh.Mesh {
                 let bulge = if is_ledge { 0.0 } else { 0.10 }
                 inset = 0.05 + bulge + rough * 0.10
                 if !is_wall { inset += t * t * 0.5 + engine.shape.hills(along * 0.8, t * 3.0) * t * 0.7 }
-                depth = 0.12 + t * (wall - 0.12) + (if is_wall || r == 0 { 0.0 } else { (rough - 0.5) * 0.3 })
+                if meets_floor {
+                    let face = (rough - 0.5) * 0.24 + bulge * 0.7
+                    inset = face.lerp(inset, free) + slope * t * t
+                }
+                depth = 0.12 + t * (wall - 0.12) + (if is_wall || r == 0 || meets_floor && r == wall_rows { 0.0 } else { (rough - 0.5) * 0.3 })
             } else {
                 let t = (r - wall_rows).to_f32() / keel_rows.to_f32()
                 let ragged = 0.45 + engine.shape.hills(along * 0.55, 3.0) * 0.95
                 inset = (0.9 + t * (half - 0.9)).min(half * 0.985) - (if is_ledge { 0.28 } else { 0.0 }) * (1.0 - t)
+                if meets_floor { inset += slope * (1.0 - t) }
                 depth = wall + keel * t * (0.75 + 0.25 * t) * ragged + (rough - 0.5) * 0.45 * (1.0 - t)
             }
             // Each side narrows with its neighbours, or their columns would cross and stick out past the corners.
