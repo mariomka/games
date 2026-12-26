@@ -8,7 +8,7 @@ const source = path => readFileSync(path, "utf8");
 const native = source("engine/shader.blood");
 const scene = source("engine/web/scene.wgsl");
 const effects = source("engine/web/effects.wgsl");
-const helpers = ["hash", "noise", "layered", "flattened", "snowy", "facet", "icy",
+const helpers = ["hash", "noise", "layered", "gathered", "flattened", "snowy", "facet", "icy",
     "scattered", "barren", "woven", "northern_lights"];
 
 function translate(metal, name) {
@@ -34,6 +34,7 @@ function translate(metal, name) {
         .replace(/\bfloat2\(x, y\)/g, "vec2f(f32(x), f32(y))")
         .replace(/\bfloat[23]?\b/g, word => types[word])
         .replace(/if \((.+)\) (return [^;]+|solid = [^;]+);$/gm, "if ($1) { $2; }")
+        .replace("else second = min(second, far);", "else { second = min(second, far); }")
         .replace("return size.z >= size.x ? at.xy : at.zy;", "return select(at.zy, at.xy, size.z >= size.x);")
         .replace("smoothstep(0.20, 0.42, off)", "smoothstep(vec2f(0.20), vec2f(0.42), off)")
         .replace("(is_over ? thick.x : thick.y)", "select(thick.y, thick.x, is_over)")

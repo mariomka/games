@@ -463,6 +463,14 @@ fn shade(v: Varying, holes: bool) -> Painted {
     // Many lamps together never blind: the sum levels off.
     color += albedo * frame.lamp_color.rgb * (1.0 - exp(-lamplight * 1.3)) * 0.95;
 
+    if frame.light.w > 0.0 && !is_airborne && v.material != FAR {
+        let bent = v.world.xz + (noise(v.world.xz * 0.6 + time * 0.15) - 0.5) * 0.9 + v.world.y * vec2f(0.35, 0.12);
+        let net = gathered(bent * 0.62, time) * 0.75 + gathered(bent * 0.27 + 5.0, time * 0.8) * 0.45;
+        let patches = 0.35 + 0.65 * smoothstep(0.30, 0.62, noise(v.world.xz * 0.16 - time * 0.05));
+        let raised = select(smoothstep(0.05, 0.75, normal.y) + 0.10, 0.22, v.material == CAST);
+        color += frame.sky_glow.rgb * (albedo * 0.7 + 0.3) * net * patches * raised * (0.25 + 0.75 * shadow) * frame.light.w;
+    }
+
     let air = sky(-view);
     var haze = 1.0 - exp(-max(away - frame.fog.x, 0.0) * frame.fog.y);
     let t = saturate((v.world.y - frame.fog.z) / (frame.fog.w - frame.fog.z));
@@ -524,6 +532,14 @@ fn ray_through(uv: vec2f) -> vec3f {
     if frame.forward.w > 0.0 {
         let light = northern_lights(lifted) * frame.forward.w;
         color = color * (1.0 - saturate(light.g) * 0.45) + light;
+    }
+    if frame.light.w > 0.0 {
+        // The surface from below folds into the distance.
+        let high = max(lifted.y, 0.02);
+        let roof = lifted.xz / high * 2.6 + frame.eye.x * 0.05;
+        let net = gathered(roof * 0.9, frame.eye.w * 1.1) * 0.7 + gathered(roof * 0.42 + 3.0, frame.eye.w * 0.8) * 0.6;
+        let near_top = smoothstep(0.13, 0.34, lifted.y);
+        color += frame.sky_glow.rgb * near_top * (0.16 + 0.85 * net) * frame.light.w;
     }
     return Solid(vec4f(color, 1), vec4f(0.0, 0.0, FAR_AWAY, 0.0));
 }
