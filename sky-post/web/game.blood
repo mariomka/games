@@ -3,11 +3,20 @@ namespace web
 
 pub extern service Browser {
     fn save(progress: [u8], story: [u8]) = "sky_save"
+    /// While a landscape is built: its map, and at the end `Chapter` as words.
     fn chapter(name: [u8]) = "sky_chapter"
+    fn built(words: [u32]) = "sky_built"
+    /// The landscape to get ready, or -1, and 1 when the game already stands in it.
+    fn want(map: i32, is_now: u32) = "sky_want"
+    /// Draw the landscape that `sky_adopt` brought from now on, and let go of the last one.
+    fn show() = "sky_show"
+    /// Pictures of the page of now and the next one.
+    fn expect(pictures: [u32]) = "sky_expect"
     fn error(message: [u8]) = "sky_error"
     fn shot(name: [u8]) = "sky_shot"
 }
 
+@derive(engine.wire.Wire)
 struct Chapter {
     map: sky_post.maps.Map
     kit: sky_post.picture.Kit
@@ -17,6 +26,15 @@ struct Chapter {
 struct Game {
     session: sky_post.session.Session
     chapter: Option<Chapter> = .None
+    /// Built beside the game and already on the GPU.
+    next: Option<Chapter> = .None
+    asked: Option<(sky_post.maps.Map, bool)> = .None
+    /// The last picture of `chapter`. It stays while the landscape of another map is on its way.
+    last: Option<engine.render.Frame> = .None
+    /// How closed the curtain was when the game got to a map ahead of its landscape.
+    closed: Option<f32> = .None
+    /// The pages of the story whose pictures the host was told to have ready.
+    expected: Vec<sky_post.session.Sheet> = []
     overlay: sky_post.pages.Overlay = sky_post.pages.Overlay {}
     scene: engine.render.Scene
     snapshot: engine.input.Snapshot = engine.input.Snapshot {}
@@ -31,19 +49,90 @@ struct Game {
     lens: Lens = Lens {}
 }
 
-/// Release the old map before building the next. A replacement GPU can ask for the same map again.
-priv fn Game.rebuild(mut game: Game) needs { engine.Host, Browser } fails { engine.HostError } {
-    let map = game.session.world.route.map
-    game.chapter = .None
-    game.overlay = sky_post.pages.Overlay {}
-    Browser.chapter(sky_post.maps.name(map))
+/// Everything a map is drawn with. It runs in an instance without a game, in a worker of the browser.
+priv fn build_chapter(map: sky_post.maps.Map) -> Chapter needs { engine.Host } fails { engine.HostError } {
     let paint = sky_post.picture.load_paint()?
     let kit = sky_post.picture.load(paint, .Some(map))?
     let art = sky_post.pages.load_art(paint.stamps)?
-    game.chapter = .Some(Chapter { map, kit, art })
+    Chapter { map, kit, art }
 }
 
-priv fn open(mode: u32, progress: str, story: str, chapter: u32, visit: f32) -> Game needs { engine.Host, Browser } fails { engine.HostError } {
+@export("sky_build")
+pub fn build(number: u32) {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        let map = sky_post.maps.ALL[number.to_u64()]
+        Browser.chapter(sky_post.maps.name(map))
+        try {
+            let words: Vec<u32> = []
+            engine.wire.Wire.pack(build_chapter(map)?, mut words)
+            Browser.built(words)
+        } catch {
+            engine.HostError { message } => Browser.error(message)
+        }
+    }
+}
+
+/// The landscape the game asked for is on the GPU.
+@export("sky_adopt")
+pub fn adopt(handle: u64, words: [u32]) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        let at: u64 = 0
+        game.next = .Some(engine.wire.Wire.unpack<Chapter>(words, mut at))
+        0
+    }
+}
+
+/// Whether the game stands in a map whose landscape has yet to come.
+priv fn Game.is_early(game: Game) -> bool {
+    if game.chapter is .Some(chapter) { chapter.map != game.session.world.route.map } else { true }
+}
+
+/// Changes the landscape once the next one is ready, and asks for the one to come. The story tells
+/// which that is from the delivery on, so it has all the closing scenes to get ready.
+priv fn Game.travel(mut game: Game) needs { Browser } {
+    let map = game.session.world.route.map
+    let has_arrived = game.next is .Some(next) && next.map == map
+    if has_arrived {
+        game.chapter = std.mem.take(mut game.next)
+        game.asked = .None
+        game.overlay = sky_post.pages.Overlay {}
+        game.expected = []
+        if game.closed is .Some(closed) { game.session.curtain.closed = closed }
+        game.closed = .None
+        Browser.show()
+    }
+    let is_early = game.is_early()
+    if is_early && game.closed.is_none() { game.closed = .Some(game.session.curtain.closed) }
+    if !is_early { game.closed = .None }
+    let wanted: Option<(sky_post.maps.Map, bool)> = if is_early { .Some((map, true)) } else {
+        if game.session.map_ahead() is .Some(ahead) && ahead != map { .Some((ahead, false)) } else { .None }
+    }
+    if wanted == game.asked { return }
+    let is_same = game.asked is .Some(old) && wanted is .Some(new) && old.0 == new.0
+    if !is_same { game.next = .None }
+    game.asked = wanted
+    if wanted is .Some(new) { Browser.want(sky_post.maps.chapter(new.0).to_i32(), if new.1 { 1 } else { 0 }) } else { Browser.want(-1, 0) }
+}
+
+/// Has the postcards of the story decoded before their turn.
+priv fn Game.look_ahead(mut game: Game) needs { Browser } {
+    let ahead = game.session.pages_ahead()
+    if ahead == game.expected { return }
+    let .Some(chapter) = game.chapter else { return }
+    let pictures: Vec<u32> = []
+    for sheet in ahead {
+        let shown = sky_post.words.shown(game.session)
+        shown.main = .Tale
+        shown.sheet = .Some(sheet)
+        let spots: Vec<sky_post.pointer.Spot> = []
+        let page = sky_post.words.page(shown, chapter.art, game.snapshot.width.to_f32(), game.snapshot.height.to_f32(), mut spots)
+        for label in page.labels { if label.picture != 0 { pictures.push(label.picture) } }
+    }
+    game.expected = ahead
+    Browser.expect(pictures)
+}
+
+priv fn open(mode: u32, progress: str, story: str, chapter: u32, visit: f32) -> Game needs { Browser } {
     let demo = mode != 0
     let visiting = demo && visit >= 0.0
     let session = sky_post.session.Session.new(demo && !visiting)
@@ -70,7 +159,7 @@ priv fn open(mode: u32, progress: str, story: str, chapter: u32, visit: f32) -> 
     let kept = session.shelf
     let remembered = session.story
     let game = Game { session, scene: engine.render.Scene.new(), sounds: sky_post.sounds.load(), kept, story: remembered, demo, visiting }
-    game.rebuild()?
+    game.travel()
     game
 }
 
@@ -78,17 +167,7 @@ priv fn open(mode: u32, progress: str, story: str, chapter: u32, visit: f32) -> 
 /// Chapter and visit are for repeatable pictures, like --map and --visit on the Mac.
 @export("sky_start")
 pub fn start(mode: u32, progress: [u8], story: [u8], chapter: u32, visit: f32) -> u64 {
-    provide { Browser, engine.MacHost, engine.Host.Mac } {
-        try {
-            let game = open(mode, std.text.from_utf8_lossy(progress), std.text.from_utf8_lossy(story), chapter, visit)?
-            std.hot.box_new(move game)
-        } catch {
-            engine.HostError { message } => {
-                Browser.error(message)
-                0
-            }
-        }
-    }
+    provide { Browser } { std.hot.box_new(open(mode, std.text.from_utf8_lossy(progress), std.text.from_utf8_lossy(story), chapter, visit)) }
 }
 
 /// The Mac's eight files and story go into one atomic storage write. No native save contains a pipe.
@@ -102,8 +181,25 @@ priv fn Game.keep(mut game: Game) needs { Browser } {
     Browser.save(std.text.join(texts, "|"), game.story.text())
 }
 
-priv fn Game.present(mut game: Game) needs { engine.Host } fails { engine.HostError } {
+/// The world they have left, still swaying, under the page of now. Only a change of map that nobody
+/// could foresee gets here, such as another one on the page of maps.
+priv fn Game.linger(mut game: Game, chapter: Chapter, seconds: f32) needs { engine.Host } fails { engine.HostError } {
+    let .Some(frame) = game.last else { return }
+    let eye = std.simd.f32x4.to_array(frame.eye)
+    frame.eye = std.simd.f32x4.from_array([eye[0], eye[1], eye[2], eye[3] + seconds])
+    if game.session.menu.is_open() {
+        game.overlay.refresh(mut game.session, chapter.art, game.snapshot)
+        let curtain = std.simd.f32x4.to_array(frame.curtain)
+        frame.curtain = std.simd.f32x4.from_array([game.session.curtain.dim, game.session.curtain.text, curtain[2], 0.0])
+    }
+    game.last = .Some(frame)
+    let _ = engine.Host.draw(frame, game.scene)?
+}
+
+priv fn Game.present(mut game: Game, seconds: f32) needs { engine.Host } fails { engine.HostError } {
+    let is_early = game.is_early()
     if game.chapter is .Some(chapter) {
+        if is_early { return game.linger(chapter, seconds)? }
         let original = game.session.shot
         let pixels = game.snapshot
         if game.lens.width > 0 {
@@ -123,6 +219,7 @@ priv fn Game.present(mut game: Game) needs { engine.Host } fails { engine.HostEr
             let top = if playing { 121.0 * scale } else { game.lens.high - 24.0 * scale }
             frame.meter_place = std.simd.f32x4.from_array([game.lens.left + 10.0 * scale, game.lens.top + top, (scale * 2.0).round().max(1.0), 1.0])
         }
+        game.last = .Some(frame)
         let _ = engine.Host.draw(frame, game.scene)?
     }
 }
@@ -153,7 +250,9 @@ priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Bro
     let snapshot = engine.Host.poll()
     game.handoff(mut snapshot)
     game.meter.add(seconds)
-    game.session.advance(snapshot, seconds)
+    // A scene or a game waits for its landscape. Menus go on.
+    let waits = game.is_early() && !game.session.menu.is_open()
+    if !waits { game.session.advance(snapshot, seconds) }
     let wish = game.session.take_wish()
     let fullscreen = snapshot.is_down(engine.input.KEY_F)
     let wants_fullscreen = fullscreen && !game.fullscreen || wish == .Some(.FullScreen)
@@ -165,9 +264,9 @@ priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Bro
     game.sounds.update(game.session, moments, seconds.to_f32().min(0.1))
     if wish == .Some(.FullScreen) { game.sounds.menu(.Confirm) }
     game.sounds.flush()
+    game.travel()
+    game.look_ahead()
     let map = game.session.world.route.map
-    let changed = game.chapter is .Some(old) && old.map != map
-    if changed { game.rebuild()? }
     let is_due = game.demo && !game.visiting && map == .Islands && game.shot < sky_post.shots.COUNT && sky_post.shots.is_due(game.shot, game.session)
     let visited = game.visiting && game.shot == 0 && game.session.clock_seconds > 2.4
     if visited {
@@ -178,7 +277,7 @@ priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Bro
         game.shot += 1
     }
     game.snapshot = snapshot
-    game.present()?
+    game.present(seconds.to_f32())?
     if game.session.world.delivered { return 2 }
     let playing = game.session.stage == .Playing && !game.session.menu.is_open()
     if playing { 1 } else { 0 }
@@ -195,6 +294,15 @@ pub fn pixels(handle: u64, width: u32, height: u32, left: f32, top: f32, wide: f
         game.lens.wide = wide.max(1.0)
         game.lens.high = high.max(1.0)
         game.overlay = sky_post.pages.Overlay {}
+        0
+    }
+}
+
+/// Ends the map as if both had just got there, like `finish` in a `--drive` script. Only `scenes.mjs` calls it.
+@export("sky_finish")
+pub fn finish(handle: u64) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.session.finish_map()
         0
     }
 }
@@ -253,15 +361,23 @@ pub fn tick(handle: u64, seconds: f64) -> u32 {
     }
 }
 
-/// Re-issue a frame after pictures arrive, without polling again or advancing the story.
+/// Re-issue a frame without polling again or advancing the story. With `reload` for a new GPU, which
+/// needs the landscape once more.
 @export("sky_present")
 pub fn present(handle: u64, reload: u32) -> u32 {
     provide { Browser, engine.MacHost, engine.Host.Mac } {
         std.hot.with_box_mut<Game, u32>(handle) { game =>
             try {
-                if reload != 0 { game.rebuild()? }
+                if reload != 0 {
+                    game.next = .None
+                    game.asked = .Some((game.session.world.route.map, true))
+                    game.closed = .None
+                    Browser.want(sky_post.maps.chapter(game.session.world.route.map).to_i32(), 1)
+                    return 1
+                }
+                game.travel()
                 game.overlay = sky_post.pages.Overlay {}
-                game.present()?
+                game.present(0.0)?
                 1
             } catch {
                 engine.HostError { message } => {

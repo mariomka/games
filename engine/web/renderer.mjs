@@ -1,4 +1,5 @@
-import { geometry } from "./geometry.mjs";
+import { geometry, sorter, uniforms, vertexLayout } from "./geometry.mjs";
+import { Frame } from "./layout.mjs";
 
 const hdr = "rgba16float", rgba = "rgba8unorm", depth = "depth32float";
 const render = GPUTextureUsage.RENDER_ATTACHMENT;
@@ -60,30 +61,28 @@ function screen(encoder, bind, view, add = false) {
 }
 
 // Reserve transparent layer zero in the arrays. The one-layer panorama needs no padding.
-// Mips are generated on the GPU once, using one layer and level per view.
-function paintingArray(device, pipe, filter, bitmaps, first = 1) {
-    const {width, height} = bitmaps[0];
-    const levels = Math.floor(Math.log2(Math.max(width, height))) + 1;
-    const texture = device.createTexture({
-        size: [width, height, bitmaps.length + first], format: rgba, usage: painted, mipLevelCount: levels,
+function paintings(device, width, height, layers) {
+    return device.createTexture({
+        size: [width, height, layers], format: rgba, usage: painted | GPUTextureUsage.COPY_SRC,
+        mipLevelCount: Math.floor(Math.log2(Math.max(width, height))) + 1,
     });
+}
+
+// Mips are generated on the GPU once, using one layer and level per view.
+function paint(device, pipe, filter, texture, layer, bitmap) {
+    const view = level => texture.createView({
+        dimension: "2d", baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: level, mipLevelCount: 1,
+    });
+    device.queue.copyExternalImageToTexture({source: bitmap},
+        {texture, origin: [0, 0, layer], premultipliedAlpha: true}, [texture.width, texture.height]);
     const encoder = device.createCommandEncoder();
-    for (let i = 0; i < bitmaps.length; i++) {
-        const layer = i + first;
-        const view = level => texture.createView({
-            dimension: "2d", baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: level, mipLevelCount: 1,
-        });
-        device.queue.copyExternalImageToTexture({source: bitmaps[i]},
-            {texture, origin: [0, 0, layer], premultipliedAlpha: true}, [width, height]);
-        let previous = view(0);
-        for (let level = 1; level < levels; level++) {
-            const output = view(level);
-            screen(encoder, binding(device, pipe.mip, {7: filter, 8: previous}), output);
-            previous = output;
-        }
+    let previous = view(0);
+    for (let level = 1; level < texture.mipLevelCount; level++) {
+        const output = view(level);
+        screen(encoder, binding(device, pipe.mip, {7: filter, 8: previous}), output);
+        previous = output;
     }
     device.queue.submit([encoder.finish()]);
-    return texture;
 }
 
 function targets(device, pipe, width, height, uniform, filter, samples) {
@@ -140,9 +139,8 @@ export async function renderer(canvas, device, memory, source, phone) {
     context.configure({device, format, alphaMode: "opaque"});
     const module = device.createShaderModule({code: await source});
     const samples = phone ? 1 : 4;
-    const mesh = geometry(device, memory, phone);
-    const pipe = await pipelines(device, module, format, mesh.buffers, samples);
-    const uniform = {buffer: mesh.uniform};
+    const pipe = await pipelines(device, module, format, vertexLayout(phone), samples);
+    const uniform = {buffer: uniforms(device)};
     const filter = device.createSampler(linear);
     const side = phone ? 1024 : 4096;
     const shadow = device.createTexture({size: [side, side], format: depth, usage: sampled | render}).createView();
@@ -156,27 +154,56 @@ export async function renderer(canvas, device, memory, source, phone) {
     const shade = binding(device, pipe.shade, {0: uniform});
     const sky = binding(device, pipe.sky, {0: uniform});
     const ghost = binding(device, pipe.ghost, {0: uniform});
-    let target, large, small, panorama, cut, scene, holes;
+    const order = sorter();
+    const crumbs = device.createBuffer({size: 4, usage: GPUBufferUsage.COPY_DST});
+    // The landscape that is ready before its time, and what is left of the last one. Letting go of
+    // all of it at once would take too long for one frame.
+    let target, shown, waiting;
+    const leaving = [];
 
-    // Pipelines, the shadow map and screen-sized attachments outlive a chapter.
-    function reset() {
-        large?.destroy();
-        small?.destroy();
-        panorama?.destroy();
-        mesh.reset();
+    // Pipelines, the shadow map and screen-sized attachments outlive a landscape. Each one brings its
+    // own buffers and paintings, so the next can fill up while this one is on the screen.
+    function landscape(parcel, layers) {
+        const sides = phone ? [512, 256] : [1024, 512];
+        const mesh = geometry(device, parcel);
+        const large = paintings(device, sides[0], sides[0], layers[0] + 1);
+        const small = paintings(device, sides[1], sides[1], layers[1] + 1);
+        let panorama;
+        function place(array, n, bitmap) {
+            if (array === "panorama") {
+                panorama = paintings(device, bitmap.width, bitmap.height, 1);
+                paint(device, pipe, filter, panorama, 0, bitmap);
+            } else paint(device, pipe, filter, array === "large" ? large : small, n + 1, bitmap);
+        }
+        function finish() {
+            const wide = (panorama ?? large).createView({dimension: "2d", arrayLayerCount: 1});
+            const cards = {0: uniform, 1: large.createView(), 2: small.createView(), 3: edge, 13: wide};
+            const paints = {...cards, 4: repeating, 5: shadow, 6: comparison};
+            made.cut = binding(device, pipe.shade_cut, cards);
+            made.scene = binding(device, pipe.scene, paints);
+            made.holes = binding(device, pipe.holes, paints);
+            waiting = made;
+        }
+        const textures = () => [large, small, panorama].filter(Boolean);
+        const owned = () => [...mesh.buffers(), ...textures()];
+        // The system takes memory the GPU has not used for a while out of its reach, and the first
+        // frame of a map would wait for all of it to come back.
+        function touch(encoder) {
+            for (const buffer of mesh.buffers()) encoder.copyBufferToBuffer(buffer, 0, crumbs, 0, 4);
+            for (const texture of textures()) encoder.copyTextureToBuffer({texture}, {buffer: crumbs}, [1, 1]);
+        }
+        function destroy() {
+            if (waiting === made) waiting = undefined;
+            for (const each of owned()) each.destroy();
+        }
+        const made = {mesh, writes: mesh.writes, place, finish, touch, destroy, owned};
+        return made;
     }
 
-    function ready(arrays) {
-        mesh.ready();
-        large = paintingArray(device, pipe, filter, arrays.large);
-        small = paintingArray(device, pipe, filter, arrays.small);
-        panorama = arrays.panorama ? paintingArray(device, pipe, filter, [arrays.panorama], 0) : null;
-        const wide = (panorama ?? large).createView({dimension: "2d", arrayLayerCount: 1});
-        const cards = {0: uniform, 1: large.createView(), 2: small.createView(), 3: edge, 13: wide};
-        const paints = {...cards, 4: repeating, 5: shadow, 6: comparison};
-        cut = binding(device, pipe.shade_cut, cards);
-        scene = binding(device, pipe.scene, paints);
-        holes = binding(device, pipe.holes, paints);
+    function show(next) {
+        if (shown) leaving.push(...shown.owned());
+        shown = next;
+        waiting = undefined;
     }
 
     function resize() {
@@ -190,25 +217,32 @@ export async function renderer(canvas, device, memory, source, phone) {
     }
 
     function draw(frame, instances, count, draws, length) {
+        if (!shown) return 1;
+        const {mesh, cut, scene, holes} = shown;
+        const bytes = memory();
         const encoder = device.createCommandEncoder();
-        const list = mesh.update(frame, instances, count, draws, length);
+        leaving.shift()?.destroy();
+        waiting?.touch(encoder);
+        device.queue.writeBuffer(uniform.buffer, 0, bytes, frame, Frame.bytes);
+        mesh.update(bytes, instances, count);
+        const list = order.sort(bytes, draws, length);
         const sun = encoder.beginRenderPass(shadows);
         mesh.bind(sun);
         shade(sun);
-        mesh.draw(sun, list, mesh.shade);
+        mesh.draw(sun, list, order.shade);
         cut(sun);
-        mesh.draw(sun, list, mesh.cut);
+        mesh.draw(sun, list, order.cut);
         sun.end();
         const view = encoder.beginRenderPass(target.pass);
         mesh.bind(view);
         scene(view);
-        mesh.draw(view, list, mesh.solid);
+        mesh.draw(view, list, order.solid);
         ghost(view);
-        mesh.draw(view, list, mesh.ghost);
+        mesh.draw(view, list, order.ghost);
         scene(view);
-        mesh.draw(view, list, mesh.ghost);
+        mesh.draw(view, list, order.ghost);
         holes(view);
-        mesh.draw(view, list, mesh.holes);
+        mesh.draw(view, list, order.holes);
         sky(view);
         view.draw(3);
         view.end();
@@ -217,5 +251,5 @@ export async function renderer(canvas, device, memory, source, phone) {
         return 1;
     }
 
-    return {upload: mesh.upload, keep: mesh.keep, reset, ready, draw, resize, write};
+    return {landscape, show, draw, resize, write};
 }

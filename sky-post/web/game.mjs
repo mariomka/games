@@ -1,4 +1,4 @@
-import { fetchFile, pictures } from "./assets.mjs";
+import { chapters, fetchFile, pictures, workshop } from "./assets.mjs";
 import { saveSlots } from "./storage.mjs";
 import { renderer } from "./renderer.mjs";
 import { page } from "./page.mjs";
@@ -38,7 +38,8 @@ export async function openGame(canvas, options) {
     const paper = touch ? document.querySelector("#paper") : null;
     const view = paper?.parentElement;
     const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
-    const art = pictures(progress, phone);
+    const work = workshop(phone);
+    const art = pictures(work.paint, failed);
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl").then(response => response.text());
 
     function measurePaper(wide, high) {
@@ -77,28 +78,43 @@ export async function openGame(canvas, options) {
         WebAssembly.compileStreaming(fetchFile("game.wasm")), connect(),
         document.fonts.load("900 24px Nunito"), document.fonts.load("700 24px Kalam"),
     ]);
+    const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
+    const coming = chapters({module, workshop: work, gpu: () => gpu, adopt, progress, failed});
     const env = {
-        sky_chapter(at, length) {
-            gpu.reset();
-            art.begin(read(at, length));
+        // Only a landscape under construction calls these. See chapter.mjs.
+        sky_chapter: unexpected, sky_built: unexpected, engine_host_load_image: unexpected,
+        engine_host_upload: unexpected, engine_host_keep: unexpected,
+        sky_want: (map, isNow) => coming.want(map, isNow === 1),
+        sky_show() {
+            const {land, plan} = coming.take();
+            gpu.show(land);
+            art.begin(plan);
         },
-        engine_host_load_image: (at, length, scene) => art.register(read(at, length), scene),
-        engine_host_upload: (...args) => gpu.upload(...args),
-        engine_host_keep: (...args) => gpu.keep(...args),
+        sky_expect: (at, count) => art.expect(new Uint32Array(memory(), at, count)),
         engine_host_poll: keys.poll, engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
-        engine_host_write: page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view),
-        engine_host_draw: (...args) => art.pending || (onlyShots && !shot) ? 1 : gpu.draw(...args),
+        engine_host_write: sheet.write,
+        engine_host_draw(...args) {
+            sheet.refresh();
+            return onlyShots && !shot ? 1 : gpu.draw(...args);
+        },
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
         sky_shot: (at, length) => { shot = read(at, length); },
         sky_save: (at, length, story, bytes) => save(read(at, length), read(story, bytes)),
     };
+    function unexpected() { throw Error("The game cannot build a landscape"); }
+    function adopt(words) {
+        const at = wasm.blood_alloc(words.byteLength, 16);
+        new Uint32Array(memory(), at, words.length).set(words);
+        wasm.sky_adopt(game, at, words.length);
+        wasm.blood_free(at, words.byteLength);
+    }
     wasm = new WebAssembly.Instance(module, {env}).exports;
     wasm.__wasm_call_ctors?.();
     game = start(wasm, mode, chapter, visit);
     if (touch) measurePaper(canvas.width, canvas.height);
-    await art.load(gpu);
+    await coming.hurry();
     const listen = {signal: events.signal};
     const changed = () => { sizeChanged = true; };
     window.addEventListener("resize", changed, listen);
@@ -128,31 +144,39 @@ export async function openGame(canvas, options) {
     portrait.addEventListener("change", () => { keys.clear(); changed(); }, listen);
     visibility();
 
-    async function present(state) {
-        if (lost) {
-            // The session, controller seats, mixer and saves belong to Blood, outside the device.
-            await connect();
-            if (events.signal.aborted) return state;
-            wasm.sky_present(game, 1);
-        }
-        await art.load(gpu);
+    async function reconnect() {
+        // The session, controller seats, mixer and saves belong to Blood, outside the device.
+        coming.cancel();
+        await connect();
+        if (events.signal.aborted) return 0;
+        wasm.sky_present(game, 1);
+        return settle(0);
+    }
+    // Scripted pictures and a new device wait for all of it.
+    async function settle(state) {
+        await coming.hurry();
+        if (!events.signal.aborted && !lost) wasm.sky_present(game, 0);
+        await art.idle();
         if (!events.signal.aborted && !lost) wasm.sky_present(game, 0);
         return state;
     }
     function tick(seconds) {
-        if (lost) return present(0);
+        if (lost) return reconnect();
         if (sizeChanged) resize();
         shot = undefined;
+        coming.step();
         const state = wasm.sky_tick(game, seconds);
         if (touch) {
             keys.panel.show(wasm.sky_touch(game));
             const height = wasm.sky_paper(game);
             if (keys.page(Math.abs(height), height >= 0)) changed();
         }
-        return art.pending ? present(state) : state;
+        return onlyShots && (shot || coming.isUrgent) ? settle(state) : state;
     }
     function close() {
         events.abort();
+        coming.cancel();
+        work.close();
         wasm.sky_close(game);
         art.close();
         device.destroy();

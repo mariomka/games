@@ -241,19 +241,17 @@ function label(ctx, data, words, pictures, button, phone) {
 export function page(canvas, memory, pictures, upload, button, view) {
     const sheet = new OffscreenCanvas(1, 1);
     const ctx = sheet.getContext("2d");
-    return (at, count, text, length) => {
+    let waiting;
+    // A page stays off the screen until its pictures are decoded. The last one stays and the game goes on.
+    function refresh() {
+        if (!waiting) return;
+        const {labels, words, count, visible} = waiting;
+        if (!pictures.prepare(visible)) return;
+        waiting = undefined;
         if (sheet.width !== canvas.width || sheet.height !== canvas.height) {
             sheet.width = canvas.width;
             sheet.height = canvas.height;
         }
-        const bytes = memory();
-        const labels = new DataView(bytes, at, count * Label.bytes);
-        const visible = new Set();
-        for (let n = 0; n < count; n++) {
-            const id = labels.getUint32(n * Label.bytes + Label.picture, true);
-            if (id) visible.add(id);
-        }
-        if (!pictures.prepare(visible)) return;
         ctx.resetTransform();
         ctx.clearRect(0, 0, sheet.width, sheet.height);
         if (view) {
@@ -265,13 +263,25 @@ export function page(canvas, memory, pictures, upload, button, view) {
             ctx.clip();
             ctx.translate(0, -view.scrollTop);
         }
-        const words = new Uint8Array(bytes, text, length);
         for (let n = 0; n < count; n++) {
             ctx.save();
-            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures, button, !!view);
+            label(ctx, new DataView(labels, n * Label.bytes, Label.bytes), words, pictures, button, !!view);
             ctx.restore();
         }
         if (view) ctx.restore();
         upload(sheet);
-    };
+    }
+    function write(at, count, text, length) {
+        const bytes = memory();
+        const labels = bytes.slice(at, at + count * Label.bytes), words = new Uint8Array(bytes, text, length).slice();
+        const data = new DataView(labels);
+        const visible = new Set();
+        for (let n = 0; n < count; n++) {
+            const id = data.getUint32(n * Label.bytes + Label.picture, true);
+            if (id) visible.add(id);
+        }
+        waiting = {labels, words, count, visible};
+        refresh();
+    }
+    return {write, refresh};
 }

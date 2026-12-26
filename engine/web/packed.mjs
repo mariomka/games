@@ -1,45 +1,84 @@
-// A single vertex/index pair lets the host issue an entire pass without rebinding per mesh.
-// Copy each slice before the game can reuse it or grow Wasm memory.
-export class Packed {
-    pieces = [];
+// Vertices, indices and kept instances of a landscape, gathered in even chunks. The builder fills them
+// outside the game's thread and the renderer uploads them one at a time, then lets go of each.
+
+export const CHUNK = 1 << 20;
+
+class Packed {
+    chunks = [];
     size = 0;
 
-    add(bytes, start, length, stride) {
-        const first = this.size / stride;
-        this.pieces.push(new Uint8Array(bytes, start, length * stride).slice());
-        this.size += length * stride;
-        return first;
+    // Copy at once, before Wasm can reuse the slice or grow its memory.
+    add(bytes) {
+        for (let from = 0; from < bytes.length;) {
+            const at = this.size % CHUNK;
+            if (at === 0) this.chunks.push(new Uint8Array(CHUNK));
+            const piece = bytes.subarray(from, from + CHUNK - at);
+            this.chunks.at(-1).set(piece, at);
+            from += piece.length;
+            this.size += piece.length;
+        }
     }
 
-    // Positions include an exact packed tint. Only normals and small part numbers can be rounded.
-    compact(bytes, start, count) {
-        const first = this.size / 24;
-        const source = new Float32Array(bytes, start, count * 8);
-        const piece = new Uint8Array(count * 24);
-        const positions = new Float32Array(piece.buffer), normals = new Float16Array(piece.buffer);
-        for (let n = 0; n < count; n++) {
-            for (let i = 0; i < 4; i++) {
-                positions[n * 6 + i] = source[n * 8 + i];
-                normals[n * 12 + 8 + i] = source[n * 8 + 4 + i];
-            }
+    // GPU writes come in multiples of four bytes.
+    finish() {
+        const rest = this.size % CHUNK;
+        if (rest) this.chunks.push(this.chunks.pop().slice(0, Math.ceil(rest / 4) * 4));
+        return {chunks: this.chunks, size: Math.ceil(this.size / 4) * 4};
+    }
+}
+
+function halved({chunks, size}) {
+    const narrow = new Packed();
+    for (const chunk of chunks) narrow.add(new Uint8Array(new Uint16Array(new Uint32Array(chunk.buffer, 0, chunk.length / 4)).buffer));
+    return narrow.finish();
+}
+
+// Positions include an exact packed tint. Only normals and small part numbers can be rounded.
+function rounded(source, count) {
+    const positions = new Float32Array(count * 6), normals = new Float16Array(positions.buffer);
+    for (let n = 0; n < count; n++) {
+        for (let i = 0; i < 4; i++) {
+            positions[n * 6 + i] = source[n * 8 + i];
+            normals[n * 12 + 8 + i] = source[n * 8 + 4 + i];
         }
-        this.pieces.push(piece);
-        this.size += piece.byteLength;
-        return first;
+    }
+    return new Uint8Array(positions.buffer);
+}
+
+export function isCompact(phone) { return phone && typeof Float16Array === "function"; }
+
+// `structs` is the generated layout.
+export function packer(memory, phone, {Vertex, Instance}) {
+    const compact = isCompact(phone);
+    const vertices = new Packed(), indices = new Packed(), kept = new Packed();
+    const meshes = [null], batches = [0];
+    let vertexCount = 0, indexCount = 0, instanceCount = 0, narrow = phone;
+
+    function upload(at, count, i, length) {
+        const bytes = memory();
+        vertices.add(compact ? rounded(new Float32Array(bytes, at, count * 8), count) : new Uint8Array(bytes, at, count * Vertex.bytes));
+        // Indices are local to a mesh. A few maps contain a mesh too big for 16 bits.
+        if (count > 65536) narrow = false;
+        indices.add(new Uint8Array(bytes, i, length * 4));
+        const id = meshes.push({base: vertexCount, first: indexCount, length}) - 1;
+        vertexCount += count;
+        indexCount += length;
+        return id;
     }
 
-    upload(device, usage, extra = 0, narrow = false) {
-        const size = narrow ? Math.ceil(this.size / 8) * 4 : this.size + extra;
-        const buffer = device.createBuffer({size, usage, mappedAtCreation: true});
-        const data = narrow ? new Uint16Array(buffer.getMappedRange()) : new Uint8Array(buffer.getMappedRange());
-        let offset = 0;
-        for (const piece of this.pieces) {
-            const values = narrow ? new Uint32Array(piece.buffer) : piece;
-            data.set(values, offset);
-            offset += values.length;
-        }
-        buffer.unmap();
-        this.pieces.length = 0;
-        return buffer;
+    function keep(at, count) {
+        kept.add(new Uint8Array(memory(), at, count * Instance.bytes));
+        const id = batches.push(instanceCount) - 1;
+        instanceCount += count;
+        return id;
     }
+
+    function finish() {
+        const index = indices.finish();
+        return {
+            vertex: vertices.finish(), index: narrow ? halved(index) : index, kept: kept.finish(),
+            narrow, meshes, batches, instanceCount,
+        };
+    }
+    return {upload, keep, finish};
 }

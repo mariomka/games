@@ -1,0 +1,258 @@
+/// Values as plain words, to hand them from one running copy of a program to another. The browser
+/// builds a map beside the game this way. Both ends are the same build, so nothing is checked.
+namespace engine.wire
+
+/// `@derive(engine.wire.Wire)` writes both for a struct or an enum.
+@deriver(engine.wire.derive_wire, uses: [])
+pub trait Wire {
+    fn pack(x: Self, mut out: Vec<u32>)
+    fn unpack(words: [u32], mut at: u64) -> Self
+}
+
+pub fn derive_wire(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let mode = std.meta.OverflowMode.Default
+    let (pack, unpack) = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => (put(mut b, s, std.meta.struct_ops(0, fields), .None), take(mut b, s, fields, .None)),
+        std.meta.DefShape.Enum { variants, .. } => {
+            let arms: Vec<std.meta.MatchArm> = []
+            let last = variants.len() - 1
+            let read = take(mut b, s, variants[last].fields, .Some(variants[last].name.clone()))
+            for n in 0..variants.len() {
+                let pat = std.meta.variant_bind_pat(mut b, s.target, variants[n].name, "f_", variants[n].fields)
+                let body = put(mut b, s, std.meta.local_ops("f_", variants[n].fields), .Some(n))
+                arms.push(std.meta.arm(mut b, pat, body))
+            }
+            for n in 0..last {
+                let i = last - 1 - n
+                let made = take(mut b, s, variants[i].fields, .Some(variants[i].name.clone()))
+                let tag = std.meta.local(mut b, "tag")
+                read = quote { if $tag == $i { $made } else { $read } }
+            }
+            let x = std.meta.param(mut b, 0)
+            let codec = s.trait_def
+            let words = std.meta.param(mut b, 0)
+            let at = std.meta.param(mut b, 1)
+            let ty = std.meta.u64_ty(mut b)
+            let first: Vec<std.meta.Step> = [std.meta.Step.Let { name: "tag", ty, value: quote { $codec.unpack($words, mut $at) } }]
+            (quote { match $x { ..$arms } }, std.meta.seq(mut b, first, read))
+        }
+        _ => fail std.meta.Refused { field: "", reason: "only structs and enums" }
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "pack", overflow: mode, body: pack },
+        std.meta.ImplFn { name: "unpack", overflow: mode, body: unpack },
+    ])
+}
+
+priv fn put(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.Operand>, tag: Option<u64>) -> std.meta.Expr {
+    let stmts: Vec<std.meta.Expr> = []
+    let codec = s.trait_def
+    let out = std.meta.param(mut b, 1)
+    if tag is .Some(n) { stmts.push(quote { $codec.pack($n, mut $out) }) }
+    for op in ops {
+        let value = std.meta.read_op(mut b, op)
+        stmts.push(quote { $codec.pack($value, mut $out) })
+    }
+    quote { ..$stmts; }
+}
+
+priv fn take(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, variant: Option<str>) -> std.meta.Expr {
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let codec = s.trait_def
+    let target = s.target
+    for n in 0..fields.len() {
+        let name = std.meta.numbered("value_", n)
+        let words = std.meta.param(mut b, 0)
+        let at = std.meta.param(mut b, 1)
+        steps.push(std.meta.Step.Let { name: name.clone(), ty: fields[n].ty, value: quote { $codec.unpack($words, mut $at) } })
+        let value = std.meta.local(mut b, name)
+        inits.push(std.meta.FieldInit { name: fields[n].name.clone(), value })
+    }
+    let built = match variant {
+        .None => quote { $target { ..$inits } }
+        .Some(name) => if std.meta.is_positional(fields.view_of()) && fields.len() > 0 { std.meta.positional_variant(mut b, target, name, inits) } else { quote { $target.$name { ..$inits } } }
+    }
+    std.meta.seq(mut b, steps, built)
+}
+
+impl Wire for u32 {
+    fn pack(x: u32, mut out: Vec<u32>) { out.push(x) }
+    fn unpack(words: [u32], mut at: u64) -> u32 {
+        at += 1
+        words[at - 1]
+    }
+}
+
+impl Wire for u64 {
+    fn pack(x: u64, mut out: Vec<u32>) {
+        out.push((x & 0xFFFFFFFF).to_u32())
+        out.push((x >> 32).to_u32())
+    }
+    fn unpack(words: [u32], mut at: u64) -> u64 {
+        at += 2
+        words[at - 2].to_u64() | (words[at - 1].to_u64() << 32)
+    }
+}
+
+impl Wire for f32 {
+    fn pack(x: f32, mut out: Vec<u32>) { out.push(std.f32.to_bits(x)) }
+    fn unpack(words: [u32], mut at: u64) -> f32 { std.f32.from_bits(Wire.unpack<u32>(words, mut at)) }
+}
+
+impl Wire for bool {
+    fn pack(x: bool, mut out: Vec<u32>) { out.push(if x { 1 } else { 0 }) }
+    fn unpack(words: [u32], mut at: u64) -> bool { Wire.unpack<u32>(words, mut at) == 1 }
+}
+
+impl<T: Wire> Wire for Vec<T> {
+    fn pack(x: Vec<T>, mut out: Vec<u32>) {
+        Wire.pack(x.len(), mut out)
+        for item in x { Wire.pack(item, mut out) }
+    }
+    fn unpack(words: [u32], mut at: u64) -> Vec<T> {
+        let count = Wire.unpack<u64>(words, mut at)
+        let out: Vec<T> = []
+        for _ in 0..count { out.push(Wire.unpack<T>(words, mut at)) }
+        out
+    }
+}
+
+impl<T: Wire> Wire for Option<T> {
+    fn pack(x: Option<T>, mut out: Vec<u32>) {
+        match x {
+            .Some(item) => {
+                out.push(1)
+                Wire.pack(item, mut out)
+            }
+            .None => out.push(0)
+        }
+    }
+    fn unpack(words: [u32], mut at: u64) -> Option<T> {
+        if Wire.unpack<bool>(words, mut at) { .Some(Wire.unpack<T>(words, mut at)) } else { .None }
+    }
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn pack(x: (A, B), mut out: Vec<u32>) {
+        Wire.pack(x.0, mut out)
+        Wire.pack(x.1, mut out)
+    }
+    fn unpack(words: [u32], mut at: u64) -> (A, B) { (Wire.unpack<A>(words, mut at), Wire.unpack<B>(words, mut at)) }
+}
+
+impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
+    fn pack(x: (A, B, C), mut out: Vec<u32>) {
+        Wire.pack(x.0, mut out)
+        Wire.pack(x.1, mut out)
+        Wire.pack(x.2, mut out)
+    }
+    fn unpack(words: [u32], mut at: u64) -> (A, B, C) { (Wire.unpack<A>(words, mut at), Wire.unpack<B>(words, mut at), Wire.unpack<C>(words, mut at)) }
+}
+
+impl<T: Wire> Wire for [T; 2] {
+    fn pack(x: [T; 2], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 2] { [Wire.unpack(words, mut at), Wire.unpack(words, mut at)] }
+}
+
+impl<T: Wire> Wire for [T; 3] {
+    fn pack(x: [T; 3], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 3] { [Wire.unpack(words, mut at), Wire.unpack(words, mut at), Wire.unpack(words, mut at)] }
+}
+
+impl<T: Wire> Wire for [T; 4] {
+    fn pack(x: [T; 4], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 4] { [Wire.unpack(words, mut at), Wire.unpack(words, mut at), Wire.unpack(words, mut at), Wire.unpack(words, mut at)] }
+}
+
+impl<T: Wire + std.Copy> Wire for [T; 5] {
+    fn pack(x: [T; 5], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 5] {
+        let out: [T; 5] = [Wire.unpack<T>(words, mut at); 5]
+        for n in 1..5u64 { out[n] = Wire.unpack<T>(words, mut at) }
+        out
+    }
+}
+
+impl<T: Wire + std.Copy> Wire for [T; 6] {
+    fn pack(x: [T; 6], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 6] {
+        let out: [T; 6] = [Wire.unpack<T>(words, mut at); 6]
+        for n in 1..6u64 { out[n] = Wire.unpack<T>(words, mut at) }
+        out
+    }
+}
+
+impl<T: Wire + std.Copy> Wire for [T; 8] {
+    fn pack(x: [T; 8], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 8] {
+        let out: [T; 8] = [Wire.unpack<T>(words, mut at); 8]
+        for n in 1..8u64 { out[n] = Wire.unpack<T>(words, mut at) }
+        out
+    }
+}
+
+impl<T: Wire + std.Copy> Wire for [T; 10] {
+    fn pack(x: [T; 10], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 10] {
+        let out: [T; 10] = [Wire.unpack<T>(words, mut at); 10]
+        for n in 1..10u64 { out[n] = Wire.unpack<T>(words, mut at) }
+        out
+    }
+}
+
+impl<T: Wire + std.Copy> Wire for [T; 15] {
+    fn pack(x: [T; 15], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 15] {
+        let out: [T; 15] = [Wire.unpack<T>(words, mut at); 15]
+        for n in 1..15u64 { out[n] = Wire.unpack<T>(words, mut at) }
+        out
+    }
+}
+
+impl<T: Wire + std.Copy> Wire for [T; 16] {
+    fn pack(x: [T; 16], mut out: Vec<u32>) { for item in x { Wire.pack(item, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> [T; 16] {
+        let out: [T; 16] = [Wire.unpack<T>(words, mut at); 16]
+        for n in 1..16u64 { out[n] = Wire.unpack<T>(words, mut at) }
+        out
+    }
+}
+
+impl Wire for math.Vec2 {
+    fn pack(x: math.Vec2, mut out: Vec<u32>) { for part in [x.x, x.y] { Wire.pack(part, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> math.Vec2 { math.Vec2 { x: Wire.unpack<f32>(words, mut at), y: Wire.unpack<f32>(words, mut at) } }
+}
+
+impl Wire for math.Vec3 {
+    fn pack(x: math.Vec3, mut out: Vec<u32>) { for part in [x.x, x.y, x.z] { Wire.pack(part, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> math.Vec3 { math.Vec3 { x: Wire.unpack<f32>(words, mut at), y: Wire.unpack<f32>(words, mut at), z: Wire.unpack<f32>(words, mut at) } }
+}
+
+impl Wire for math.Quat {
+    fn pack(x: math.Quat, mut out: Vec<u32>) { for part in [x.x, x.y, x.z, x.w] { Wire.pack(part, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> math.Quat { math.Quat { x: Wire.unpack<f32>(words, mut at), y: Wire.unpack<f32>(words, mut at), z: Wire.unpack<f32>(words, mut at), w: Wire.unpack<f32>(words, mut at) } }
+}
+
+priv fn pack_lanes(x: simd<f32, 4>, mut out: Vec<u32>) { for lane in std.simd.f32x4.to_array(x) { Wire.pack(lane, mut out) } }
+
+priv fn unpack_lanes(words: [u32], mut at: u64) -> simd<f32, 4> {
+    let lanes: [f32; 4] = Wire.unpack<[f32; 4]>(words, mut at)
+    std.simd.f32x4.from_array(lanes)
+}
+
+/// `simd` can have no impl of its own.
+impl Wire for engine.render.Instance {
+    fn pack(x: engine.render.Instance, mut out: Vec<u32>) { for lanes in [x.placement, x.scale, x.rotation, x.color, x.extra] { pack_lanes(lanes, mut out) } }
+    fn unpack(words: [u32], mut at: u64) -> engine.render.Instance {
+        engine.render.Instance {
+            placement: unpack_lanes(words, mut at), scale: unpack_lanes(words, mut at), rotation: unpack_lanes(words, mut at),
+            color: unpack_lanes(words, mut at), extra: unpack_lanes(words, mut at),
+        }
+    }
+}

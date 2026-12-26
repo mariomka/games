@@ -1,8 +1,10 @@
 // Exercise the compiled program, including the ABI, in V8 without a display or audio device.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { catalogue, panoramaId, phoneLayer } from "./pictures.mjs";
+import { buildChapter } from "./chapter.mjs";
+import { panoramaId, phoneLayer } from "./pictures.mjs";
 import { saveSlots } from "../../engine/web/storage.mjs";
+import { packer } from "../../engine/web/packed.mjs";
 import { structs } from "../../engine/web/tools/layout.mjs";
 import { controllers } from "../../engine/web/controllers.mjs";
 import { Fingers } from "../../engine/web/touch.mjs";
@@ -80,7 +82,17 @@ function checkPhoneView(data) {
     }
 }
 
-for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
+const assemble = (map, phone) => buildChapter(module, map, memory => packer(memory, phone, structs));
+const built = new Map();
+function landscape(map) {
+    if (!built.has(map)) built.set(map, assemble(map, false));
+    return built.get(map);
+}
+const same = assemble(4, true);
+assert.deepEqual(same.words, landscape(4).words, "a phone draws from another landscape");
+assert.equal(same.geometry.index.size, Math.ceil(landscape(4).geometry.index.size / 8) * 4);
+
+for (const run of ["tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
     const mode = typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
     const shots = new Set();
@@ -88,18 +100,23 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const pads = controllers(Pad, Snapshot);
     const targets = new Map();
     let tap, drift = 0, picture;
-    let art;
+    let art, wanted, adopted, shown, expected = [];
+    const wants = [];
     const read = (at, length) => decoder.decode(new Uint8Array(game.memory.buffer, at, length));
     const env = {
-        sky_chapter(at, length) {
-            meshes = batches = 0;
-            art = catalogue(read(at, length));
+        ...Object.fromEntries(["sky_chapter", "sky_built", "engine_host_load_image", "engine_host_upload", "engine_host_keep"]
+            .map(name => [name, () => assert.fail(name + " would stop the game to build a landscape")])),
+        sky_want(map, isNow) {
+            wanted = map < 0 ? undefined : map;
+            wants.push([maps[map], isNow]);
         },
-        engine_host_load_image(at, count, scene) {
-            return art.register(read(at, count), scene);
+        sky_show() {
+            const {geometry, plan} = landscape(shown = adopted);
+            meshes = geometry.meshes.length - 1;
+            batches = geometry.batches.length - 1;
+            art = plan;
         },
-        engine_host_upload() { return ++meshes; },
-        engine_host_keep() { return ++batches; },
+        sky_expect(at, count) { expected = [...new Uint32Array(game.memory.buffer, at, count)].map(id => art.pages.get(id)); },
         engine_host_poll(at) {
             const view = new DataView(game.memory.buffer, at);
             view.setBigUint64(Snapshot.keys, keys, true);
@@ -153,14 +170,31 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     };
     game = new WebAssembly.Instance(module, {env}).exports;
     game.__wasm_call_ctors?.();
-    const book = run === "tales" ? new TextEncoder().encode(tale.replace("seen 1", "seen 1023")) : null;
+    const book = run === "tales" ? new TextEncoder().encode(tale.replace("seen 1", "seen 1023"))
+        : run === "journey" ? new TextEncoder().encode(tale) : null;
     const at = book ? game.blood_alloc(book.length, 16) : 0;
     if (book) new Uint8Array(game.memory.buffer, at, book.length).set(book);
     const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, 0, -1);
     if (fingers) game.sky_pixels(handle, 1278, 590, 0, 0, 1278, 590);
     if (book) game.blood_free(at, book.length);
-    const step = () => game.sky_tick(handle, 1 / 60);
+    // The worker's part, done in no time.
+    function deliver() {
+        if (wanted === undefined) return;
+        const {words} = landscape(wanted);
+        const at = game.blood_alloc(words.byteLength, 16);
+        new Uint32Array(game.memory.buffer, at, words.length).set(words);
+        game.sky_adopt(handle, at, words.length);
+        game.blood_free(at, words.byteLength);
+        adopted = wanted;
+        wanted = undefined;
+    }
+    function step(seconds = 1 / 60) {
+        deliver();
+        return game.sky_tick(handle, seconds);
+    }
     assert.ok(handle);
+    assert.equal(game.sky_present(handle, 0), 1);
+    assert.equal(frames, 0, "drew without a landscape");
     if (mode === 0) {
         const press = key => {
             keys = 1n << BigInt(key);
@@ -211,6 +245,30 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
             console.log("Touch seats, pause and keyboard handoff passed");
             continue;
         }
+        if (run === "journey") {
+            // The story plays through. Each landscape is asked for at the delivery, and is there before
+            // the game gets to it, so no frame waits. A postcard is expected before its scene.
+            press(49);
+            for (let n = 0; n < maps.length; n++) {
+                for (let i = 0; i < 3000 && (step() !== 1 || shown !== n); i++) if (i % 20 === 0) press(i % 40 ? 36 : 49);
+                assert.equal(maps[shown], maps[n], "the story did not get there");
+                wants.length = 0;
+                game.sky_finish(handle);
+                step();
+                step();
+                const next = n === 3 || n === 7 ? "islands" : maps[n + 1];
+                assert.deepEqual(wants, [[next, 0]], "the next landscape has to be asked for at the delivery");
+                assert.ok(expected.length && expected.every(name => name.startsWith("story-") || name.startsWith("mark-")), expected);
+                for (let i = 0; i < 100; i++) step();
+                press(49);
+                for (let i = 0; i < 6000 && shown === n; i++) step();
+                assert.equal(maps[shown], next);
+                assert.ok(!wants.some(([, isNow]) => isNow), "a scene waited for its landscape");
+            }
+            game.sky_close(handle);
+            console.log("Eight closing scenes, every landscape ahead of its map");
+            continue;
+        }
         press(1); // S
         press(1);
         if (run === "tales") {
@@ -226,7 +284,7 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
                 titles.add(page);
                 press(49);
                 assert.doesNotMatch(page, /Recuerdos/);
-                for (let i = 0; i < 1800 && !page.includes("Recuerdos"); i++) game.sky_tick(handle, 0.1);
+                for (let i = 0; i < 1800 && !page.includes("Recuerdos"); i++) step(0.1);
                 assert.match(page, /Recuerdos/);
             }
             assert.equal(titles.size, 10);
@@ -238,12 +296,12 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
             press(49); // Maps
             const sizes = new Map();
             let warm;
-            for (let i = 0; i <= maps.length * 2; i++) {
+            for (let i = 0; i <= maps.length * 3; i++) {
                 if (i) press(2); // D advances one preview.
+                step();
                 const name = maps[i % maps.length];
                 assert.equal(art.map, name);
                 assert.equal(art.panorama, name === "storm" ? "harbour-storm" : null);
-                if (art.panorama) assert.equal(art.register("sky-post/art/harbour-storm.png", 1), panoramaId);
                 const counts = [meshes, batches, art.large.length, art.small.length];
                 for (const large of art.large) assert.deepEqual(phoneLayer(large), [512, 512], large);
                 for (const small of art.small) assert.deepEqual(phoneLayer(small), [256, 256], small);
@@ -254,14 +312,16 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
                 for (const file of stamps) assert.match(file, prefix);
                 if (i < maps.length) sizes.set(name, counts);
                 else assert.deepEqual(counts, sizes.get(name));
-                if (i === maps.length) warm = game.memory.buffer.byteLength;
+                if (i === maps.length * 2) warm = game.memory.buffer.byteLength;
             }
-            assert.equal(game.memory.buffer.byteLength, warm, "second tour grew Wasm memory");
+            assert.equal(game.memory.buffer.byteLength, warm, "a third tour grew Wasm memory");
             const before = page;
             assert.equal(game.sky_present(handle, 1), 1);
+            deliver();
+            assert.equal(game.sky_present(handle, 0), 1);
             assert.equal(page, before, "rebuilding the GPU changed the page");
             game.sky_close(handle);
-            console.log("Two tours, eight maps, stable Wasm bytes", warm);
+            console.log("Three tours, eight maps, stable Wasm bytes", warm);
             continue;
         }
         press(1);

@@ -1,60 +1,65 @@
 import { Draw, Frame, Instance, Vertex } from "./layout.mjs";
-import { Packed } from "./packed.mjs";
+import { isCompact } from "./packed.mjs";
 
-export function geometry(device, memory, phone) {
-    const compact = phone && typeof Float16Array === "function";
-    let vertices, indices, kept;
-    let narrow;
-    const meshes = [null], batches = [0];
-    const uniform = device.createBuffer({size: Frame.bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+// The buffers of one landscape. Its chunks arrive over several frames.
+export function geometry(device, {vertex, index, kept, narrow, meshes, batches, instanceCount}) {
     const usage = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    let vertex, index, instances;
-
-    function reset() {
-        vertex?.destroy();
-        index?.destroy();
-        instances?.destroy();
-        vertices = new Packed();
-        indices = new Packed();
-        narrow = phone;
-        kept = new Packed();
-        meshes.length = batches.length = 1;
-    }
-
-    function upload(v, count, i, length) {
-        const base = compact ? vertices.compact(memory(), v, count) : vertices.add(memory(), v, count, Vertex.bytes);
-        // Indices are local to a mesh. A few maps contain a mesh too big for 16 bits.
-        if (count > 65536) narrow = false;
-        const first = indices.add(memory(), i, length, 4);
-        return meshes.push({base, first, length}) - 1;
-    }
-
-    function keep(at, count) {
-        return batches.push(kept.add(memory(), at, count, Instance.bytes)) - 1;
-    }
-
-    function ready() {
-        vertex = vertices.upload(device, GPUBufferUsage.VERTEX);
-        index = indices.upload(device, GPUBufferUsage.INDEX, 0, narrow);
-        instances = kept.upload(device, usage, 1024 * Instance.bytes);
-        batches[0] = kept.size / Instance.bytes;
-    }
-
-    // Follow mac/host.m's order, including ghosts behind walls and the second draw of their coats.
-    const solid = [], ghost = [], holes = [], shade = [], cut = [];
-    function update(frame, at, count, draws, length) {
-        const dynamic = count * Instance.bytes;
-        if (kept.size + dynamic > instances.size) {
-            const bigger = device.createBuffer({size: kept.size + dynamic * 2, usage});
-            const copy = device.createCommandEncoder();
-            copy.copyBufferToBuffer(instances, 0, bigger, 0, kept.size);
-            device.queue.submit([copy.finish()]);
-            instances.destroy();
-            instances = bigger;
+    const make = (size, usage) => device.createBuffer({size, usage: usage | GPUBufferUsage.COPY_DST});
+    const own = {
+        vertex: make(vertex.size, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC),
+        index: make(index.size, GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC),
+        instances: make(kept.size + 1024 * Instance.bytes, usage),
+    };
+    // This frame's own instances follow the kept ones.
+    batches[0] = instanceCount;
+    const writes = [];
+    for (const [buffer, {chunks}] of [[own.vertex, vertex], [own.index, index], [own.instances, kept]]) {
+        let offset = 0;
+        for (const chunk of chunks) {
+            const at = offset;
+            writes.push(() => device.queue.writeBuffer(buffer, at, chunk));
+            offset += chunk.length;
         }
-        const bytes = memory();
-        device.queue.writeBuffer(uniform, 0, bytes, frame, Frame.bytes);
-        device.queue.writeBuffer(instances, kept.size, bytes, at, dynamic);
+        chunks.length = 0;
+    }
+
+    function room(dynamic) {
+        if (kept.size + dynamic <= own.instances.size) return;
+        const bigger = make(kept.size + dynamic * 2, usage);
+        const copy = device.createCommandEncoder();
+        copy.copyBufferToBuffer(own.instances, 0, bigger, 0, kept.size);
+        device.queue.submit([copy.finish()]);
+        own.instances.destroy();
+        own.instances = bigger;
+    }
+
+    function update(bytes, at, count) {
+        room(count * Instance.bytes);
+        device.queue.writeBuffer(own.instances, kept.size, bytes, at, count * Instance.bytes);
+    }
+
+    function bind(pass) {
+        pass.setVertexBuffer(0, own.vertex);
+        pass.setVertexBuffer(1, own.instances);
+        pass.setIndexBuffer(own.index, narrow ? "uint16" : "uint32");
+    }
+
+    function draw(pass, list, offsets) {
+        for (let n = 0; n < offsets.length; n++) {
+            const i = offsets[n];
+            const mesh = meshes[list[i + Draw.mesh / 4]];
+            const first = batches[list[i + Draw.batch / 4]] + list[i + Draw.first / 4];
+            pass.drawIndexed(mesh.length, list[i + Draw.count / 4], mesh.first, mesh.base, first);
+        }
+    }
+
+    return {writes, update, bind, draw, buffers: () => Object.values(own)};
+}
+
+// Follow mac/host.m's order, including ghosts behind walls and the second draw of their coats.
+export function sorter() {
+    const solid = [], ghost = [], holes = [], shade = [], cut = [];
+    function sort(bytes, draws, length) {
         const list = new Uint32Array(bytes, draws, length * Draw.bytes / 4);
         solid.length = ghost.length = holes.length = shade.length = cut.length = 0;
         for (let i = 0; i < list.length; i += Draw.bytes / 4) {
@@ -67,24 +72,11 @@ export function geometry(device, memory, phone) {
         }
         return list;
     }
+    return {sort, solid, ghost, holes, shade, cut};
+}
 
-    function bind(pass) {
-        pass.setVertexBuffer(0, vertex);
-        pass.setVertexBuffer(1, instances);
-        pass.setIndexBuffer(index, narrow ? "uint16" : "uint32");
-    }
-
-    function draw(pass, list, offsets) {
-        for (let n = 0; n < offsets.length; n++) {
-            const i = offsets[n];
-            const mesh = meshes[list[i + Draw.mesh / 4]];
-            const first = batches[list[i + Draw.batch / 4]] + list[i + Draw.first / 4];
-            pass.drawIndexed(mesh.length, list[i + Draw.count / 4], mesh.first, mesh.base, first);
-        }
-    }
-
-    return {buffers: compact ? compactBuffers : buffers, reset, upload, keep, ready, uniform, update, bind, draw,
-        solid, ghost, holes, shade, cut};
+export function uniforms(device) {
+    return device.createBuffer({size: Frame.bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
 }
 
 function attributes(layout, fields, first, stepMode) {
@@ -105,3 +97,4 @@ const compactBuffers = [
     ]},
     buffers[1],
 ];
+export const vertexLayout = phone => isCompact(phone) ? compactBuffers : buffers;
