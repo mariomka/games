@@ -166,7 +166,8 @@ pub struct Shown {
     pub banner: Option<sky_post.title.Shown>
     pub letters: u64
     pub stamps: u64
-    pub pads: [bool; 2]
+    /// Which device moves each carrier, also when a guest takes over.
+    pub devices: [engine.input.Source; 2]
     pub voice: Option<Voice>
     pub can_restart: bool
     /// Whether the parcel arrived worse than it left.
@@ -257,7 +258,7 @@ pub fn raised_top(session: sky_post.session.Session) -> f32 {
 
 pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
-    Shown { main: main(session), map: world.route.map, letters_total: world.route.letters.len(), stamps_total: world.route.stamps.len(), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), pads: session.uses_pad, voice: voice(session), can_restart: world.can_restart(), is_spoilt: world.desert.grains > 0.0, menu: session.menu.at_rest(), found: session.progress, shelf: session.shelf, sheet: if session.telling is .Some(telling) { .Some(telling.sheet()) } else { .None }, pointed: session.pointer.pointed }
+    Shown { main: main(session), map: world.route.map, letters_total: world.route.letters.len(), stamps_total: world.route.stamps.len(), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), devices: devices(session), voice: voice(session), can_restart: world.can_restart(), is_spoilt: world.desert.grains > 0.0, menu: session.menu.at_rest(), found: session.progress, shelf: session.shelf, sheet: if session.telling is .Some(telling) { .Some(telling.sheet()) } else { .None }, pointed: session.pointer.pointed }
 }
 
 /// How to speak to someone who plays alone.
@@ -269,8 +270,22 @@ pub struct Voice {
     pub has_hold: bool
 }
 
+priv fn default_devices(pads: [bool; 2]) -> [engine.input.Source; 2] {
+    [if pads[0] { engine.input.Source.Pad(0) } else { .LeftHand }, if pads[1] { .Pad(0) } else { .RightHand }]
+}
+
+priv fn devices(session: sky_post.session.Session) -> [engine.input.Source; 2] {
+    let both = default_devices(session.uses_pad)
+    if session.solo is .Some(solo) && solo.guest is .Some(guest) {
+        if solo.device is .Some(device) { both[solo.hero] = device }
+        both[1 - solo.hero] = guest
+    }
+    both
+}
+
 priv fn voice(session: sky_post.session.Session) -> Option<Voice> {
     let .Some(solo) = session.solo else { return .None }
+    if solo.guest.is_some() { return .None }
     let me = session.world.crew.bodies[solo.hero]
     let you = session.world.crew.bodies[1 - solo.hero]
     let has_hold = match session.tip {
@@ -457,21 +472,25 @@ priv fn sign_at(center: math.Vec3) -> Option<u64> {
     .None
 }
 
-/// Both carriers' keys for one action, each in its owner's colour.
-priv fn keys(left: str, right: str, button: str, pads: [bool; 2]) -> str {
-    let first = if pads[0] { button } else { left }
-    let second = if pads[1] { button } else { right }
-    "[0:$first] [1:$second]"
-}
-
-/// The key of whoever plays alone, in the colour of their carrier.
-priv fn Voice.key(voice: Voice, left: str, right: str, button: str) -> str {
-    let key = match voice.device {
+priv fn key_on(hero: u64, device: engine.input.Source, left: str, right: str, button: str) -> str {
+    let key = match device {
         .LeftHand => left
         .RightHand => right
         .Pad(_) => button
     }
-    "[${voice.hero}:$key]"
+    "[$hero:$key]"
+}
+
+/// Both carriers' keys for one action, each in its owner's colour.
+priv fn keys(left: str, right: str, button: str, devices: [engine.input.Source; 2]) -> str {
+    let first = key_on(0, devices[0], left, right, button)
+    let second = key_on(1, devices[1], left, right, button)
+    "$first $second"
+}
+
+/// The key of whoever plays alone, in the colour of their carrier.
+priv fn Voice.key(voice: Voice, left: str, right: str, button: str) -> str {
+    key_on(voice.hero, voice.device, left, right, button)
 }
 
 /// Advice for one person. Nothing here means that the common words will do.
@@ -527,12 +546,12 @@ pub fn Hint.solo_text(hint: Hint, voice: Voice) -> Option<str> {
     .Some(text)
 }
 
-pub fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
-    let jump = keys("Espacio", "Intro", "@a", pads)
+pub fn Hint.text(hint: Hint, devices: [engine.input.Source; 2]) -> str {
+    let jump = keys("Espacio", "Intro", "@a", devices)
     // Reels the rope in, or climbs it. On a controller it is not the jump.
-    let climb = keys("Espacio", "Intro", "@lb", pads)
-    let brace = keys("⇧ izq", "⇧ der", "@rb", pads)
-    let run = keys("W A S D", "↑ ← ↓ →", "@stick", pads)
+    let climb = keys("Espacio", "Intro", "@lb", devices)
+    let brace = keys("⇧ izq", "⇧ der", "@rb", devices)
+    let run = keys("W A S D", "↑ ← ↓ →", "@stick", devices)
     match hint {
         .None => ""
         .Company => ""
@@ -579,11 +598,21 @@ pub fn Hint.text(hint: Hint, pads: [bool; 2]) -> str {
     }
 }
 
+priv fn Shown.confirm(shown: Shown) -> str {
+    if shown.voice is .Some(voice) { voice.key("Espacio", "Intro", "@a") } else { keys("Espacio", "Intro", "@a", shown.devices) }
+}
+
+pub fn Shown.advice_text(shown: Shown) -> str {
+    if shown.voice is .Some(voice) && shown.advice.solo_text(voice) is .Some(text) { return text }
+    shown.advice.text(shown.devices)
+}
+
 pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut spots: Vec<sky_post.pointer.Spot>) -> engine.text.Page {
     let page = engine.text.Page.new()
     // Everything is sized by height, so a narrow window counts as a lower one.
     let height = full.min(width * WIDEST)
-    let desk = sky_post.pages.Desk { art, pads: shown.pads, width, height, full, pointed: shown.pointed }
+    let pads = [shown.devices[0] is .Pad(_), shown.devices[1] is .Pad(_)]
+    let desk = sky_post.pages.Desk { art, pads, width, height, full, pointed: shown.pointed }
     let tall = height * PAPER_HEIGHT
     let corner: [f32; 4] = [height * PAPER_LEFT, height * 0.07, tall * LETTER_SHAPE, tall]
     match shown.main {
@@ -592,21 +621,20 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut sp
         .Nothing => ()
         .Playing => ()
         .Tale => if shown.sheet is .Some(sheet) {
-            sky_post.pages.told(mut page, sheet, if shown.voice is .Some(voice) { voice.key("Espacio", "Intro", "@a") } else { keys("Espacio", "Intro", "@a", shown.pads) }, desk, mut spots)
+            sky_post.pages.told(mut page, sheet, shown.confirm(), desk, mut spots)
         }
         .Letter(n) => card(mut page, Card { letter: art.letter, stamp: art.stamps[sky_post.maps.chapter(shown.map)][sky_post.prints.corner(shown.map, n)], note: "${sky_post.maps.note_name(shown.map)} ${n + 1} de ${shown.letters_total}  ·  En «${sky_post.maps.notes_name(shown.map)}»" }, sky_post.maps.letter(shown.map, n), corner)
         .Ending => {
             let has_all = shown.stamps == shown.stamps_total
             card(mut page, Card { letter: art.letter, stamp: art.stamps[sky_post.maps.chapter(shown.map)][sky_post.prints.last_corner(shown.map)], cups: if shown.map == .Islands { art.cups } else { 0 }, note: tallied(shown) }, sky_post.maps.ending(shown.map, has_all, shown.is_spoilt), corner)
-            let again = if shown.voice is .Some(voice) { voice.key("Espacio", "Intro", "@a") } else { keys("Espacio", "Intro", "@a", shown.pads) }
+            let again = shown.confirm()
             if shown.can_restart {
                 let wide = height * 0.36
                 sky_post.pages.button(mut page, mut spots, .GoOn, "$again  seguir", [(width - wide) * 0.5, full - height * 0.10, wide, height * 0.072], height * 0.0265, desk)
             }
         }
     }
-    let common = shown.advice.text(shown.pads)
-    let advice = if shown.voice is .Some(voice) { shown.advice.solo_text(voice) ?? common } else { common }
+    let advice = shown.advice_text()
     let has_advice = advice.len() > 0
     if has_advice {
         let down = if shown.is_advice_high { height * shown.raised_top } else { full - height * 0.125 }
