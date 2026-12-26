@@ -35,10 +35,7 @@ priv fn at_end(map: sky_post.maps.Map) -> Session {
     let session = Session.new(false)
     session.go_to(map)
     session.start_playing()
-    session.world.checkpoint = session.world.route.checkpoints.len() - 1
-    let places = session.world.route.checkpoints[session.world.checkpoint].places
-    for i in 0..2u64 { session.world.crew.place(i, places[i]) }
-    session.world.finish()
+    session.finish_map()
     pass(mut session, QUIET, 2.0)
     session
 }
@@ -66,11 +63,12 @@ test "every tale plays to its end without a fall, with both in the picture, and 
         let session = Session.new(false)
         session.tell(tale, .GoOn)
         let falls: u64 = 0
-        while session.telling is .Some(telling) {
+        while session.telling is .Some(telling) && telling.tale == tale {
             session.advance(QUIET, TICK)
             falls = std.num.max(falls, session.world.falls)
             let is_bare = telling.scene().over == .Nothing
-            if !is_bare || telling.seconds == 0.0 || session.telling.is_none() { continue }
+            let is_on = session.telling is .Some(now) && now.tale == tale
+            if !is_bare || telling.seconds == 0.0 || !is_on { continue }
             let view = session.rig.view_projection(session.shot, 1280.0 / 720.0)
             for center in session.shown_centers() {
                 let clip = view.mul_vec4(center.extend(1.0))
@@ -79,8 +77,13 @@ test "every tale plays to its end without a fall, with both in the picture, and 
         }
         assert falls == 0
         assert session.story.seen[sky_post.tale.number(tale)]
+        let next = sky_post.tale.leads_to(tale, session.season)
+        if next is .Tale(following) {
+            assert session.telling is .Some(telling) && telling.tale == following
+            continue
+        }
         pass(mut session, QUIET, 5.0)
-        let .Map(map) = sky_post.tale.leads_to(tale, session.season) else {
+        let .Map(map) = next else {
             assert session.stage == .Title
             continue
         }
@@ -253,6 +256,59 @@ test "the second season follows the first one, map by map, to the last parcel" {
         assert over.kept()[sky_post.maps.chapter(leg.0)].stamps == found
         if sky_post.tale.leads_to(leg.1, WHOLE) is .Map(next) { assert over.world.route.map == next && over.story.map == next } else { assert over.stage == .Title }
     }
+}
+
+test "one game goes from the end of the roofs to the last parcel and back to the title, and can be gone on with at every map" {
+    let session = at_end(.Roofs)
+    for map in [sky_post.maps.Map.Desert, .Forest, .Sea, .Moon] {
+        tap(mut session, engine.input.LEFT_HAND.jump)
+        assert session.telling.is_some()
+        watch(mut session)
+        pass(mut session, QUIET, 5.0)
+        assert session.stage == .Playing && session.world.route.map == map && session.story.map == map
+        // Whoever stops here comes back here.
+        let restarted = Session.new(false)
+        restarted.shelf = session.kept()
+        restarted.story = sky_post.save.parsed_story(session.story.text())
+        restarted.remember(restarted.shelf[0])
+        tap(mut restarted, engine.input.LEFT_HAND.jump)
+        assert restarted.world.route.map == map && restarted.telling.is_none()
+        session.finish_map()
+        pass(mut session, QUIET, 2.0)
+    }
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.telling is .Some(telling) && telling.tale == .Gift
+    watch(mut session)
+    assert session.stage == .Title && session.menu.can_continue
+    for n in sky_post.tale.number(.Ending)..sky_post.tale.TALES.len() { assert session.menu.seen[n] }
+}
+
+/// A game kept at the last checkpoint of the roofs, or at an earlier one, once the first season was over.
+priv fn kept_on_roofs(is_at_end: bool) -> Session {
+    let session = Session.new(false)
+    let points = sky_post.roofs.route().checkpoints
+    let place = (points[if is_at_end { points.len() - 1 } else { 2 }].from * 10.0).to_u64()
+    session.shelf[sky_post.maps.chapter(.Roofs)] = sky_post.save.Progress { place, reached: place, hero: .Some(1) }
+    session.story = sky_post.save.parsed_story("correo-del-cielo 1\nmap roofs\nbegun 1\nseen 31\n")
+    session.remember(session.shelf[0])
+    session
+}
+
+test "whoever finished the first season before there was another goes on with its opening" {
+    let session = kept_on_roofs(true)
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.telling is .Some(telling) && telling.tale == .Parcels
+    watch(mut session)
+    assert session.world.route.map == .Desert && session.story.map == .Desert
+    assert session.solo is .Some(solo) && solo.hero == 1
+    // Not whoever is playing the roofs again, nor while the season is on trial.
+    let halfway = kept_on_roofs(false)
+    tap(mut halfway, engine.input.LEFT_HAND.jump)
+    assert halfway.telling.is_none() && halfway.world.route.map == .Roofs && halfway.world.checkpoint == 2
+    let early = kept_on_roofs(true)
+    early.season = sky_post.maps.Season { is_open: false, ..WHOLE }
+    tap(mut early, engine.input.LEFT_HAND.jump)
+    assert early.telling.is_none() && early.world.route.map == .Roofs
 }
 
 test "choosing the first map of the second season tells its opening once, when that map is whole" {
