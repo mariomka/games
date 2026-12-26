@@ -17,6 +17,8 @@ try {
         execFileSync(process.execPath, [script, "--pages"], {env, stdio: "inherit"});
     }
     const hash = createHash("sha256");
+    const retry = readFileSync("web/retry.js", "utf8");
+    hash.update(retry);
     const index = join(content, "index.html");
     let bytes = 0;
     const files = readdirSync(content, {recursive: true, withFileTypes: true})
@@ -30,10 +32,11 @@ try {
     // One release prefix for all imports, fonts, textures, shaders and Wasm.
     const release = "v-" + hash.digest("hex").slice(0, 16);
     const html = readFileSync(index, "utf8")
+        .replace('<script type="module"', '<script>\n' + retry + '</script>\n<script type="module"')
         .replace('property="og:url" content="./"', 'property="og:url" content="' + base.href + '"')
         .replace('content="share.jpg"', 'content="' + new URL(release + "/share.jpg", base) + '"')
         .replaceAll("url(fonts/", "url(" + release + "/fonts/")
-        .replace(/((?:src|href)=")(art\/|main\.mjs)/g, "$1" + release + "/$2");
+        .replace(/((?:src|href)=")(art\/|main\.mjs|touch\.css)/g, "$1" + release + "/$2");
     const root = new URL(release + "/", base);
     for (const [, path] of html.matchAll(/(?:src="|href="|url\()([^")]+)/g)) {
         const url = new URL(path, base);

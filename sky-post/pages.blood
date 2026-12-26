@@ -91,6 +91,8 @@ pub struct Desk {
     pub pointed: Option<sky_post.pointer.Target> = .None
 }
 
+pub fn Desk.has_screen(desk: Desk) -> bool { desk.plugged[0] == .Some(engine.input.SCREEN) || desk.plugged[1] == .Some(engine.input.SCREEN) }
+
 /// Notes that what is drawn here can be clicked.
 priv fn mark(mut spots: Vec<sky_post.pointer.Spot>, target: sky_post.pointer.Target, rect: [f32; 4]) { spots.push(sky_post.pointer.Spot { target, rect }) }
 
@@ -110,6 +112,10 @@ pub fn button(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>,
 /// Back from the pages without rows, in the corner all of them leave free.
 priv fn way_back(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, desk: Desk) {
     let height = desk.height
+    if desk.has_screen() {
+        button(mut page, mut spots, .Back, "‹  Volver", [height * 0.033, height * 0.035, height * 0.259, height * 0.126], height * 0.041, desk)
+        return
+    }
     button(mut page, mut spots, .Back, "‹  Volver", [height * 0.035, height * 0.040, height * 0.185, height * 0.062], height * 0.030, desk)
 }
 
@@ -165,7 +171,7 @@ pub fn draw(mut page: engine.text.Page, menu: sky_post.menu.Menu, map: sky_post.
             way_back(mut page, mut spots, desk)
         }
     }
-    help(mut page, menu.place, desk)
+    if !desk.has_screen() { help(mut page, menu.place, desk) }
 }
 
 priv fn amber() -> simd<f32, 4> { engine.text.rgba(AMBER[0], AMBER[1], AMBER[2], 1.0) }
@@ -196,29 +202,39 @@ priv fn heading(mut page: engine.text.Page, text: str, desk: Desk) {
 
 /// The rows of a menu, the chosen one on a strip of paper. `top` is a part of the height.
 priv fn list(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, menu: sky_post.menu.Menu, map: sky_post.maps.Map, desk: Desk, top: f32) {
-    let height = desk.height
     let items = menu.items()
+    // Two short columns leave room for a thumb even with the browser bars visible.
+    let touch = desk.has_screen()
+    let columns: u64 = if touch && items.len() > 4 && menu.place != .Options { 2 } else { 1 }
+    let rows = (items.len() + columns - 1) / columns
+    let height = if touch { desk.height * 1.34 } else { desk.height }
+    let start = if touch && menu.place == .Options { 0.28 } else { top }
     // A tall window has room above the carriers on the title.
     let is_title = menu.place == .Title
-    let spare = (desk.full - height) * if is_title { 0.6 } else { 1.0 }
-    let wide = height * 0.56
+    let spare = (desk.full - desk.height) * if is_title { 0.6 } else { 1.0 }
+    let beside_carriers = touch && is_title
+    let wide = if beside_carriers { (desk.width * 0.28).min(height * 0.49) } else { height * if touch && columns == 1 { 0.68 } else { 0.56 } }
+    let gap = if columns == 2 { height * 0.03 } else { 0.0 }
+    let span = wide * columns.to_f32() + gap
     // A window as tall as wide leaves the carriers no room on the left, so there the title list moves right.
     let beside = if is_title { (desk.width * 0.45).min(desk.width - wide - height * 0.04) } else { 0.0 }
     let is_narrow = desk.width < desk.full * 1.25
-    let left = if is_narrow { beside.max((desk.width - wide) * 0.5) } else { (desk.width - wide) * 0.5 }
+    let left = if beside_carriers { desk.width * 0.68 - span * 0.5 } else if is_narrow && !touch { beside.max((desk.width - wide) * 0.5) } else { (desk.width - span) * 0.5 }
     // Many rows stand closer, to stay above the line at the bottom.
-    let room = 0.905 - top
-    let tight = (room / (items.len().to_f32() * 0.0665)).min(1.0)
+    let room = if touch { (0.959 - start) / 1.34 } else { 0.905 - top }
+    let tight = (room / (rows.to_f32() * 0.0665)).min(if touch { 1.50 } else { 1.0 })
     let pitch = 0.0665 * tight
+    let first = spare * 0.5 + desk.height * start
     // The rows stand on a dark card, whatever the world shows behind them.
     let edge = height * 0.018
     let back = engine.text.Style {
         size: height * 0.02, color: sky_post.words.ink(1.0), panel: engine.text.rgba(0.10, 0.14, 0.30, 0.80), border: sky_post.words.cream(0.92),
         shape: engine.text.rgba(height * 0.030, height * 0.0034, height * 0.008, 0.0),
     }
-    page.write(" ", engine.text.rgba(left - edge, spare * 0.5 + height * top - edge, wide + edge * 2.0, height * (items.len().to_f32() * pitch - 0.0065 * tight) + edge * 2.0), back)
+    page.write(" ", engine.text.rgba(left - edge, first - edge, span + edge * 2.0, height * (rows.to_f32() * pitch - 0.0065 * tight) + edge * 2.0), back)
     for n in 0..items.len() {
-        let down = spare * 0.5 + height * (top + n.to_f32() * pitch)
+        let left = left + (n / rows).to_f32() * (wide + gap)
+        let down = if touch { first + height * (n % rows).to_f32() * pitch } else { spare * 0.5 + height * (top + n.to_f32() * pitch) }
         let is_chosen = n == menu.row
         mark(mut spots, .Row(n), [left, down, wide, height * pitch])
         if is_chosen {
@@ -247,17 +263,18 @@ priv fn list(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, 
         if choice is .Some(name) {
             // The arrows stand still while the words between them change.
             let first = left + height * 0.213
-            let last = left + wide - height * 0.040
-            let arrow = height * 0.034
+            let last = left + wide - height * if touch { 0.098 } else { 0.040 }
+            let arrow = height * if touch { 0.093 } else { 0.034 }
             for side in [(first, "‹", sky_post.pointer.Target.Before(n)), (last, "›", sky_post.pointer.Target.After(n))] {
                 let is_pointed = desk.pointed == .Some(side.2)
-                let look = engine.text.Style { size: height * if is_pointed { 0.046 } else { 0.034 }, ..style }
+                let look = engine.text.Style { size: height * if touch { 0.053 } else if is_pointed { 0.046 } else { 0.034 }, ..style }
                 page.write(side.1, engine.text.rgba(side.0, down + height * 0.002, arrow, height * 0.052 * tight), look)
                 mark(mut spots, side.2, [side.0, down, arrow, height * pitch])
             }
             // The longest names shrink to fit between them.
             let shrunk = (NAME_ROOM / name.len().to_f32()).min(1.0)
-            page.write(name, engine.text.rgba(first + arrow, down + height * 0.006, last - first - arrow, height * 0.050), engine.text.Style { size: height * 0.0265 * shrunk, ..style })
+            let middle = if touch { 0.019 } else { 0.006 }
+            page.write(name, engine.text.rgba(first + arrow, down + height * middle, last - first - arrow, height * 0.050), engine.text.Style { size: height * 0.0265 * shrunk, ..style })
         }
         if items[n] == .Meter {
             let row = engine.text.Style { size: height * 0.028, ..style }
@@ -280,15 +297,15 @@ const ON_TRIAL: str = "En pruebas"
 /// The maps on the page of the chosen one, with what was found on each.
 priv fn chapters(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, chosen: u64, shelf: [sky_post.save.Progress; 8], desk: Desk) {
     let height = desk.height
-    let wide = height * 0.36
+    let wide = height * if desk.has_screen() { 0.32 } else { 0.36 }
     let tall = height * 0.175
     let gap = height * 0.022
     let left = (desk.width - wide * 4.0 - gap * 3.0) * 0.5
     let top = (desk.full - height) * 0.5 + height * 0.265
     let first = sky_post.maps.first_beside(chosen)
     let end = std.num.min(first + sky_post.maps.PER_PAGE, sky_post.maps.ALL.len())
-    let arrow = height * 0.050
-    let beside = [top + tall * 0.24, arrow, tall * 0.52]
+    let arrow = height * if desk.has_screen() { 0.125 } else { 0.050 }
+    let beside = if desk.has_screen() { [top, arrow, tall] } else { [top + tall * 0.24, arrow, tall * 0.52] }
     if first > 0 { button(mut page, mut spots, .MapsBefore, "‹", [left - height * 0.013 - arrow, beside[0], beside[1], beside[2]], height * 0.046, desk) }
     if end < sky_post.maps.ALL.len() { button(mut page, mut spots, .MapsAfter, "›", [desk.width - left + height * 0.013, beside[0], beside[1], beside[2]], height * 0.046, desk) }
     for n in first..end {
@@ -407,7 +424,11 @@ priv fn buttons(pads: [Option<u64>; 2], names: [str]) -> str {
 }
 
 /// Two buttons for the same thing.
-priv fn either(pads: [Option<u64>; 2], thumb: str, finger: str) -> str { "${buttons(pads, [thumb.clone()])} o ${buttons(pads, [finger.clone()])}" }
+priv fn either(pads: [Option<u64>; 2], thumb: str, finger: str) -> str {
+    let first = buttons(pads, [thumb.clone()])
+    let second = buttons(pads, [finger.clone()])
+    if first == second { first } else { "$first o $second" }
+}
 
 /// Which buttons work here, at the bottom.
 priv fn help(mut page: engine.text.Page, place: sky_post.menu.Place, desk: Desk) {
@@ -444,7 +465,9 @@ priv fn controls(mut page: engine.text.Page, desk: Desk) {
     let height = desk.height
     let box = board(mut page, desk)
     let pads = desk.plugged
-    let columns: [str; 4] = ["", "Pía", "Olmo", "Mando"]
+    let touch = desk.has_screen()
+    let device = if touch && pads[0].is_some() && pads[1].is_some() { "Pantalla y mando" } else if touch { "Pantalla" } else { "Mando" }
+    let columns: [str; 4] = ["", "Pía", "Olmo", device]
     let rows: [[str; 4]; 7] = [
         ["Moverse", "[0:W] [0:A] [0:S] [0:D]", "[1:↑] [1:←] [1:↓] [1:→]", buttons(pads, ["@stick"])],
         ["Saltar", "[0:Espacio]", "[1:Intro]", buttons(pads, ["@a"])],
@@ -469,7 +492,7 @@ priv fn controls(mut page: engine.text.Page, desk: Desk) {
             page.write(text, engine.text.rgba(left, down, box[2] * wides[c], height * 0.055), if c == 0 { head } else { body })
         }
     }
-    let note = "Para subir al otro, plántate y recoge cuerda a la vez. Si cuelgas tú, basta con recoger."
+    let note = if touch { "Para seguir plantado, desliza el dedo desde [2:@:brace] hasta [2:@:jump] o [2:@:reel] sin levantarlo" } else { "Para subir al otro, plántate y recoge cuerda a la vez. Si cuelgas tú, basta con recoger." }
     page.write(note, engine.text.rgba(box[0] + box[2] * 0.05, box[1] + height * 0.470, box[2] * 0.90, height * 0.05), body)
     let alone = "A solas, WASD o flechas.    [2:E] ${buttons(pads, ["@left"])}  llamar    [2:Q] ${buttons(pads, ["@right"])}  cambiar de cartero"
     page.write(alone, engine.text.rgba(box[0] + box[2] * 0.05, box[1] + height * 0.525, box[2] * 0.90, height * 0.05), body)
@@ -502,8 +525,8 @@ priv fn letters(mut page: engine.text.Page, route: sky_post.maps.Route, letter: 
 /// Both stay at the edges of the window, so they do not move from one letter to the next.
 priv fn beside_letters(mut page: engine.text.Page, mut spots: Vec<sky_post.pointer.Spot>, desk: Desk) {
     let height = desk.height
-    let wide = height * 0.060
-    let tall = height * 0.110
+    let wide = height * if desk.has_screen() { 0.128 } else { 0.060 }
+    let tall = height * if desk.has_screen() { 0.145 } else { 0.110 }
     let edge = height * 0.035
     let top = (desk.full - tall) * 0.5
     button(mut page, mut spots, .LetterBefore, "‹", [edge, top, wide, tall], height * 0.052, desk)

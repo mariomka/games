@@ -2,17 +2,18 @@
 const rate = 44100, capacity = 3072;
 
 export function audio(memory, signal) {
-    let context, end = 0;
+    let context, end = 0, suspended = false;
     function unlock() {
-        if (!window.AudioContext) return;
+        if (suspended || !window.AudioContext) return;
         context ??= new AudioContext({latencyHint: "interactive"});
         if (context.state !== "running") context.resume().catch(error => console.warn(error.message));
     }
-    document.addEventListener("visibilitychange", () => {
+    function suspend(blocked) {
+        suspended = blocked;
         if (!context) return;
-        if (document.hidden) context.suspend();
+        if (blocked) context.suspend().catch(error => console.warn(error.message));
         else unlock();
-    }, {signal});
+    }
     signal.addEventListener("abort", () => context?.close(), {once: true});
 
     function room() {
@@ -36,5 +37,5 @@ export function audio(memory, signal) {
         source.start(start);
         end = start + buffer.duration;
     }
-    return {unlock, room, write};
+    return {unlock, room, write, suspend};
 }

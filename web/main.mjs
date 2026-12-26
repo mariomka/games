@@ -10,6 +10,7 @@ function failed(error) {
     if (!running) return;
     console.error(error);
     running = false;
+    document.body.classList.remove("portrait", "playing-touch");
     cover.hidden = false;
     status.textContent = "No se pudo abrir el correo. " + error.message;
     bar.hidden = true;
@@ -30,7 +31,8 @@ try {
     async function frame(now) {
         if (!running) return;
         requestAnimationFrame(frame);
-        if (loading || document.hidden || pending >= 2) return;
+        if (game.blocked) { last = undefined; return; }
+        if (loading || pending >= 2) return;
         const seconds = last === undefined ? 1 / 60 : (now - last) / 1000;
         last = now;
         try {

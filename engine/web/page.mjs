@@ -1,4 +1,5 @@
 import { Label } from "./layout.mjs";
+import { icons as touchIcons } from "./touch-icons.mjs";
 
 const capInk = "#2b2145", owners = ["#f78c73", "#61c7c7", "#fff"];
 const angles = {"↑": 0, "↓": Math.PI, "→": Math.PI / 2, "←": -Math.PI / 2};
@@ -15,7 +16,8 @@ function box(ctx, color, x, y, w, h, radius) {
 }
 
 const faces = ["north", "east", "south", "west"];
-const icons = new Set(["stick", "menu", "circle", "cross", "triangle", "square", ...faces]);
+const touch = new Map(Object.entries(touchIcons).map(([name, path]) => ["@:" + name, new Path2D(path)]));
+const icons = new Set(["stick", "menu", "circle", "cross", "triangle", "square", ...faces, ...touch.keys()]);
 
 function symbol(ctx, icon, size) {
     ctx.scale(size, size);
@@ -23,7 +25,14 @@ function symbol(ctx, icon, size) {
     ctx.lineWidth = 0.1;
     ctx.lineCap = "round";
     ctx.beginPath();
-    if (faces.includes(icon)) {
+    if (touch.has(icon)) {
+        ctx.scale(1 / 24, 1 / 24);
+        ctx.translate(-12, -12);
+        ctx.lineWidth = 2.2;
+        ctx.lineJoin = "round";
+        ctx.stroke(touch.get(icon));
+        return;
+    } else if (faces.includes(icon)) {
         ctx.lineWidth = 0.05;
         for (const face of faces) {
             const selected = icon === face;

@@ -77,7 +77,7 @@ export function controllers(Pad, Snapshot) {
         }
         return side | BigInt(seat + 1);
     }
-    function poll(data, focused) {
+    function poll(data, focused, screen) {
         let count = 0, first, found = false;
         showPositions = false;
         let pads = [];
@@ -96,6 +96,7 @@ export function controllers(Pad, Snapshot) {
             data.setUint32(at + Pad.buttons, buttons, true);
             count++;
         }
+        if (screen) put(screen.id, screen.x, screen.y, screen.read());
         for (const pad of pads) {
             if (!pad?.connected) continue;
             const held = index => focused && pad.buttons[index]?.pressed ? 1 : 0;

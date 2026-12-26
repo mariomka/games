@@ -25,12 +25,14 @@ export async function openGame(canvas, options) {
     if (!navigator.gpu) throw Error("Este navegador necesita WebGPU y aceleración por hardware.");
     const events = new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
+    const touch = mode === 0 && (phone || navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches);
+    const portrait = matchMedia("(orientation: portrait)");
     let wasm, shot, device, gpu, lost = false, sizeChanged = false;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
     const sound = audio(memory, events.signal);
-    const keys = input(canvas, memory, sound.unlock, events.signal);
+    const keys = input(canvas, memory, sound.unlock, events.signal, touch);
     const art = pictures(progress, phone);
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl").then(response => response.text());
 
@@ -84,7 +86,29 @@ export async function openGame(canvas, options) {
     wasm.__wasm_call_ctors?.();
     const game = start(wasm, mode, chapter, visit);
     await art.load(gpu);
-    window.addEventListener("resize", () => { sizeChanged = true; }, {signal: events.signal});
+    const listen = {signal: events.signal};
+    const changed = () => { sizeChanged = true; };
+    window.addEventListener("resize", changed, listen);
+    window.visualViewport?.addEventListener("resize", changed, listen);
+    let blocked = false;
+    function visibility() {
+        const turn = phone && portrait.matches;
+        blocked = document.hidden || turn;
+        document.body.classList.toggle("portrait", turn);
+        if (blocked) {
+            keys.clear();
+            if (touch) {
+                wasm.sky_suspend(game);
+                keys.panel.show(0);
+            }
+        }
+        sound.suspend(blocked);
+        changed();
+    }
+    document.addEventListener("visibilitychange", visibility, listen);
+    window.addEventListener("pageshow", visibility, listen);
+    portrait.addEventListener("change", visibility, listen);
+    visibility();
 
     async function present(state) {
         if (lost) {
@@ -102,6 +126,7 @@ export async function openGame(canvas, options) {
         if (sizeChanged) resize();
         shot = undefined;
         const state = wasm.sky_tick(game, seconds);
+        if (keys.panel?.show(wasm.sky_touch(game))) changed();
         return art.pending ? present(state) : state;
     }
     function close() {
@@ -110,5 +135,5 @@ export async function openGame(canvas, options) {
         art.close();
         device.destroy();
     }
-    return {tick, close, resize, get queue() { return device.queue; }, memory, get shot() { return shot; }};
+    return {tick, close, resize, get blocked() { return blocked; }, get queue() { return device.queue; }, memory, get shot() { return shot; }};
 }

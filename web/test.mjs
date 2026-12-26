@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { catalogue, panoramaId, phoneLayer } from "./pictures.mjs";
 import { load, save } from "./storage.mjs";
+import { structs } from "./layout.mjs";
+import { controllers } from "../engine/web/controllers.mjs";
+import { Fingers } from "../engine/web/touch.mjs";
 import "./controllers.test.mjs";
 import "./display.test.mjs";
+import "./touch.test.mjs";
 import { shader } from "./shader.mjs";
 
 const metal = readFileSync("engine/shader.blood", "utf8");
@@ -34,10 +38,15 @@ save(shelves, tale);
 assert.deepEqual(load(), [shelves, tale]);
 assert.ok(memory.has("correo-del-cielo.islas.v1"));
 
-for (const run of ["tour", "tales", 0, 1, 2, 3]) {
+const {Snapshot, Pad, Mouse, Label} = structs;
+for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const mode = typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
     const shots = new Set();
+    const fingers = run === "touch" ? new Fingers() : null;
+    const pads = controllers(Pad, Snapshot);
+    const targets = new Map();
+    let tap;
     let art;
     const read = (at, length) => decoder.decode(new Uint8Array(game.memory.buffer, at, length));
     const env = {
@@ -52,16 +61,34 @@ for (const run of ["tour", "tales", 0, 1, 2, 3]) {
         engine_host_keep() { return ++batches; },
         engine_host_poll(at) {
             const view = new DataView(game.memory.buffer, at);
-            view.setBigUint64(0, keys, true);
-            view.setUint32(116, 1920, true);
-            view.setUint32(120, 1080, true);
+            view.setBigUint64(Snapshot.keys, keys, true);
+            view.setUint32(Snapshot.width, fingers ? 852 : 1920, true);
+            view.setUint32(Snapshot.height, fingers ? 393 : 1080, true);
+            if (!fingers) return;
+            pads.poll(view, true, fingers);
+            view.setUint32(Snapshot.mouse + Mouse.has_pressed, tap ? 1 : 0, true);
+            if (tap) {
+                view.setFloat32(Snapshot.mouse + Mouse.pressed_x, tap[0], true);
+                view.setFloat32(Snapshot.mouse + Mouse.pressed_y, tap[1], true);
+                tap = undefined;
+            }
         },
         engine_host_draw(frame, instances, count, draws, length) {
             assert.ok(count && length);
             frames++;
             return 1;
         },
-        engine_host_write(labels, count, at, length) { page = read(at, length); },
+        engine_host_write(labels, count, at, length) {
+            page = read(at, length);
+            if (!fingers) return;
+            targets.clear();
+            for (let i = 0; i < count; i++) {
+                const label = new DataView(game.memory.buffer, labels + i * Label.bytes, Label.bytes);
+                const text = read(at + label.getUint32(Label.start, true), label.getUint32(Label.length, true));
+                const [x, y, w, h] = new Float32Array(game.memory.buffer, labels + i * Label.bytes + Label.rect, 4);
+                targets.set(text, [x + w / 2, y + h / 2]);
+            }
+        },
         engine_host_show_pointer() {},
         engine_host_toggle_fullscreen() {},
         engine_host_audio_room() { return frames < 60 ? 735n : -1n; },
@@ -97,6 +124,30 @@ for (const run of ["tour", "tales", 0, 1, 2, 3]) {
         assert.match(page, /Partida nueva/);
         assert.match(page, /Mapas/);
         assert.doesNotMatch(page, /Salir/);
+        if (fingers) {
+            for (const text of ["Mapas", "Con Pía", "Pía"]) {
+                tap = targets.get(text);
+                assert.ok(tap, "Missing touch target " + text);
+                step();
+                step();
+            }
+            assert.match(page, /Todo listo/);
+            for (let n = 0; n < 180 && step() !== 1; n++) {}
+            assert.equal(game.sky_touch(handle), 2);
+            fingers.start(1, "pause");
+            fingers.end(1);
+            step();
+            assert.match(page, /Pausa/);
+            assert.equal(game.sky_touch(handle), 0);
+            tap = targets.get("Seguir jugando");
+            step();
+            assert.equal(game.sky_touch(handle), 2);
+            press(2);
+            assert.equal(game.sky_touch(handle), 0, "keyboard did not take over");
+            game.sky_close(handle);
+            console.log("Touch seats, pause and keyboard handoff passed");
+            continue;
+        }
         press(1); // S
         press(1);
         if (run === "tales") {
@@ -167,6 +218,13 @@ for (const run of ["tour", "tales", 0, 1, 2, 3]) {
         assert.match(page, /Todo listo/);
         press(36);
         for (let n = 0; n < 3600 && step() !== 1; n++) {}
+        assert.equal(step(), 1);
+        assert.equal(game.sky_touch(handle), 0);
+        game.sky_suspend(handle);
+        game.sky_suspend(handle);
+        assert.equal(step(), 0);
+        assert.match(page, /Pausa/);
+        press(53);
         assert.equal(step(), 1);
         press(53);
         assert.match(page, /Pausa/);
