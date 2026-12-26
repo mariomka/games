@@ -1,28 +1,20 @@
 // Serve only the built files. The playable build stays on loopback.
 import { createServer } from "node:http";
-import { isIPv4 } from "node:net";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 
-const report = process.argv[2] === "--report";
-const address = report ? process.env.REPORT_ADDRESS : "127.0.0.1";
-if (report) {
-    const [first, second] = (address ?? "").split(".").map(Number);
-    if (!isIPv4(address ?? "") || first !== 100 || second < 64 || second > 127) {
-        throw Error("Set REPORT_ADDRESS to the Tailscale IPv4 address of this Mac");
-    }
-}
-const port = report ? 18997 : 18996;
-const root = resolve(report ? "build/report" : "build/web");
+const address = "127.0.0.1";
+const port = 18996;
+const root = resolve("build/web");
 const types = {
     ".html": "text/html; charset=utf-8", ".css": "text/css", ".mjs": "text/javascript",
     ".js": "text/javascript", ".json": "application/json", ".wasm": "application/wasm",
     ".wgsl": "text/plain", ".txt": "text/plain", ".woff2": "font/woff2",
-    ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".csv": "text/csv",
+    ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg",
 };
 
 createServer(async (req, res) => {
-    const allowed = req.headers.host === address + ":" + port || (!report && req.headers.host === "localhost:" + port);
+    const allowed = req.headers.host === address + ":" + port || req.headers.host === "localhost:" + port;
     if (!allowed || !["GET", "HEAD"].includes(req.method)) return res.writeHead(403).end();
     const path = req.url.split("?")[0];
     const name = path.slice(1) + (path.endsWith("/") ? "index.html" : "");
@@ -37,10 +29,8 @@ createServer(async (req, res) => {
         res.setHeader("Content-Length", data.length);
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
-        if (!report) {
-            res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-            res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-        }
+        res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+        res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
         res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
         const art = type === "image/webp" || type === "font/woff2";
         res.setHeader("Cache-Control", art ? "private, max-age=300" : "no-cache");
@@ -50,4 +40,4 @@ createServer(async (req, res) => {
     } catch {
         res.writeHead(404).end();
     }
-}).listen(port, address, () => console.log("Serving", root, "at", "http://" + (report ? address : "localhost") + ":" + port + "/"));
+}).listen(port, address, () => console.log("Serving", root, "at", "http://localhost:" + port + "/"));
