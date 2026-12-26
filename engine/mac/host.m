@@ -58,8 +58,11 @@ static float audioRamp;
 static uint64_t nextAudioTry;
 static dispatch_queue_t pageQueue;
 static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
-static id<MTLTexture> nextOverlay;
-static NSString *savePath;
+static id<MTLTexture> nextOverlay, readingPage[FRAMES_IN_FLIGHT];
+static dispatch_block_t latestPage;
+static BOOL drawingPage;
+static NSString *savePath, *filmPath;
+static FILE *film;
 static NSString *lastError = @"";
 static uint64_t keysDown[2], keysCommanded[2];
 static BOOL closeRequested;
@@ -272,9 +275,10 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     [NSApp finishLaunching];
     // Asks macOS not to slow this app's timers or put it to sleep between frames.
     static id<NSObject> activity;
-    activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
-                                                            reason:@"playing"];
-    (void)activity;
+    if (!activity)
+        activity =
+            [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                         reason:@"playing"];
     if (staysBehind) return;
     // Busy apps in the background must not hold up a frame.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -717,8 +721,11 @@ static uint32_t savePng(id<MTLBuffer> pixels, NSUInteger width, NSUInteger heigh
 
 // Adds a picture to the end of one file or pipe as bare BGRA rows, for an encoder to read.
 static uint32_t saveRaw(id<MTLBuffer> pixels, NSUInteger width, NSUInteger height, NSString *path) {
-    static FILE *film;
-    if (!film) film = fopen(path.UTF8String, "wb");
+    if (![filmPath isEqualToString:path]) {
+        if (film) fclose(film);
+        film = fopen(path.fileSystemRepresentation, "wb");
+        filmPath = film ? path : nil;
+    }
     BOOL isWritten = film && fwrite(pixels.contents, width * 4, height, film) == height && fflush(film) == 0;
     return isWritten ? 1 : failed([@"cannot write " stringByAppendingString:path], nil);
 }
@@ -901,14 +908,32 @@ static void takePage(void) {
     os_unfair_lock_lock(&pageLock);
     if (nextOverlay) overlay = nextOverlay;
     nextOverlay = nil;
+    readingPage[ringIndex] = overlay;
     os_unfair_lock_unlock(&pageLock);
 }
 
-// Pages are kept and drawn over, because asking for this much memory can stall the frame. There are
-// enough of them that none is still on its way to the screen when its turn comes again.
-enum { PAGES = 6 };
+// At most one page per frame in flight, one on display, one ready and one being drawn.
+enum { PAGES = FRAMES_IN_FLIGHT + 3 };
 static id<MTLTexture> pages[PAGES];
 static CGContextRef canvas;
+
+static BOOL pageInUse(id<MTLTexture> page) {
+    if (page == overlay || page == nextOverlay) return YES;
+    for (int i = 0; i < FRAMES_IN_FLIGHT; i++)
+        if (page == readingPage[i]) return YES;
+    return NO;
+}
+
+static id<MTLTexture> pageForWriting(CGSize size) {
+    os_unfair_lock_lock(&pageLock);
+    int p = 0;
+    while (p < PAGES && pages[p] && pageInUse(pages[p]))
+        p++;
+    os_unfair_lock_unlock(&pageLock);
+    if (p == PAGES) return nil;
+    if (!pages[p]) pages[p] = makeTarget(MTLPixelFormatBGRA8Unorm, size, 1, MTLStorageModeShared);
+    return pages[p];
+}
 
 static CGContextRef clearCanvas(size_t width, size_t height) {
     BOOL fits = canvas && CGBitmapContextGetWidth(canvas) == width && CGBitmapContextGetHeight(canvas) == height;
@@ -921,24 +946,33 @@ static CGContextRef clearCanvas(size_t width, size_t height) {
     CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
     canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
     CGColorSpaceRelease(space);
+    if (!canvas) return NULL;
     CGContextTranslateCTM(canvas, 0, height);
     CGContextScaleCTM(canvas, 1, -1);
     for (int p = 0; p < PAGES; p++)
-        pages[p] = makeTarget(MTLPixelFormatBGRA8Unorm, CGSizeMake(width, height), 1, MTLStorageModeShared);
+        pages[p] = nil;
     return canvas;
 }
 
 static void drawPage(const Label *labels, size_t labelCount, const uint8_t *words, CGSize size) {
     @autoreleasepool {
+        if (!labelCount) {
+            os_unfair_lock_lock(&pageLock);
+            nextOverlay = paints.firstObject;
+            os_unfair_lock_unlock(&pageLock);
+            return;
+        }
         size_t width = (size_t)size.width, height = (size_t)size.height;
-        static int turn;
         CGContextRef context = clearCanvas(width, height);
+        id<MTLTexture> drawn = pageForWriting(size);
+        if (!context || !drawn) {
+            fprintf(stderr, "Metal: no memory for a %zu x %zu page\n", width, height);
+            return;
+        }
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
         for (size_t i = 0; i < labelCount; i++)
             drawLabel(&labels[i], text(words + labels[i].start, labels[i].length));
         NSGraphicsContext.currentContext = nil;
-        id<MTLTexture> drawn = pages[turn];
-        turn = (turn + 1) % PAGES;
         [drawn replaceRegion:MTLRegionMake2D(0, 0, width, height)
                  mipmapLevel:0
                    withBytes:CGBitmapContextGetData(context)
@@ -949,26 +983,48 @@ static void drawPage(const Label *labels, size_t labelCount, const uint8_t *word
     }
 }
 
-// Text takes longer to draw than a frame lasts, so another thread does it and the page before stays
-// until it is ready.
-void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
-    CGSize size = drawnSize();
-    NSMutableData *keptLabels = [NSMutableData dataWithBytes:labels length:labelCount * sizeof *labels];
-    NSData *keptWords = [NSData dataWithBytes:words length:wordsLength];
-    dispatch_block_t draw = ^{
-      drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
-    };
-    if (!pageQueue) {
-        dispatch_queue_attr_t behind =
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
-        pageQueue = dispatch_queue_create("page", behind);
+// A page can take longer than a frame. Keep only the most recent request while one is drawing.
+static void drawLatestPage(void) {
+    for (;;) {
+        os_unfair_lock_lock(&pageLock);
+        dispatch_block_t draw = latestPage;
+        os_unfair_lock_unlock(&pageLock);
+        draw();
+        os_unfair_lock_lock(&pageLock);
+        BOOL finished = latestPage == draw;
+        drawingPage = !finished;
+        os_unfair_lock_unlock(&pageLock);
+        if (finished) return;
     }
-    // A saved picture must show its own words, so there the game waits for them.
-    if (overlay && !staysBehind) {
-        dispatch_async(pageQueue, draw);
-    } else {
-        dispatch_sync(pageQueue, draw);
-        takePage();
+}
+
+void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength) {
+    @autoreleasepool {
+        CGSize size = drawnSize();
+        NSData *keptLabels = [NSData dataWithBytes:labels length:labelCount * sizeof *labels];
+        NSData *keptWords = [NSData dataWithBytes:words length:wordsLength];
+        dispatch_block_t draw = ^{
+          drawPage(keptLabels.bytes, labelCount, keptWords.bytes, size);
+        };
+        if (!pageQueue) {
+            dispatch_queue_attr_t behind =
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+            pageQueue = dispatch_queue_create("page", behind);
+        }
+        os_unfair_lock_lock(&pageLock);
+        latestPage = draw;
+        BOOL start = !drawingPage;
+        drawingPage = YES;
+        os_unfair_lock_unlock(&pageLock);
+        if (!start) return;
+        // A saved picture must show its own words.
+        dispatch_block_t render = ^{
+          drawLatestPage();
+        };
+        if (!overlay || staysBehind)
+            dispatch_sync(pageQueue, render);
+        else
+            dispatch_async(pageQueue, render);
     }
 }
 
@@ -1060,7 +1116,6 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         NSUInteger width = (NSUInteger)size.width, height = (NSUInteger)size.height;
         fitTargets(size);
         if (!preparePaints()) return failed(@"no memory for the paint table", nil);
-        takePage();
 
         uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dispatch_semaphore_wait(freeFrames, DISPATCH_TIME_FOREVER);
@@ -1075,6 +1130,7 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
 
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         id<MTLBuffer> own = instancesForFrame(instances, instanceCount);
+        takePage();
         encodeShade(commands, frame, own, draws, drawCount);
         encodeScene(commands, frame, own, draws, drawCount);
         encodeScreen(commands, contactPipeline, frame, contactTarget, NO, @[ shapeTarget ]);
