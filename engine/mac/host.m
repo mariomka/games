@@ -17,7 +17,7 @@
 #include "types.h"
 
 enum {
-    FRAMES_IN_FLIGHT = 3,
+    FRAME_COPIES = 2,
     SAMPLES = 4,
     KEY_COUNT = 128,
     PAD_CAPACITY = 4,
@@ -49,9 +49,9 @@ static NSMutableIndexSet *scenePictures;
 static NSMutableArray<id<MTLTexture>> *paints;
 static id<MTLBuffer> paintTable;
 static NSUInteger mipmapped;
-static id<MTLBuffer> instanceRing[FRAMES_IN_FLIGHT];
+static id<MTLBuffer> instanceRing[FRAME_COPIES];
 static NSUInteger ringIndex;
-static dispatch_semaphore_t slots[FRAMES_IN_FLIGHT];
+static dispatch_semaphore_t targetsFree;
 static _Atomic uint64_t gpuNanoseconds;
 static NSString *shaderSource;
 static uint64_t frameNumber;
@@ -69,7 +69,7 @@ static float audioRamp;
 static uint64_t nextAudioTry;
 static dispatch_queue_t pageQueue;
 static os_unfair_lock pageLock = OS_UNFAIR_LOCK_INIT;
-static id<MTLTexture> nextOverlay, readingPage[FRAMES_IN_FLIGHT];
+static id<MTLTexture> nextOverlay, readingPage[FRAME_COPIES];
 static dispatch_block_t latestPage;
 static BOOL drawingPage;
 static NSString *savePath, *filmPath;
@@ -93,22 +93,16 @@ static void requestRepair(unsigned work, uint64_t number, NSString *reason) {
     atomic_store(&gpuNanoseconds, 0);
     atomic_fetch_or(&repairs, work);
     unsigned n = atomic_fetch_add(&failures, 1) + 1;
-    if (n <= FRAMES_IN_FLIGHT || (n & (n - 1)) == 0) {
+    if (n <= 3 || (n & (n - 1)) == 0) {
         os_log_error(OS_LOG_DEFAULT, "Metal frame %llu: %{public}@ (failure %u)", number, reason, n);
         fprintf(stderr, "Metal frame %llu: %s (failure %u)\n", number, reason.UTF8String, n);
     }
 }
 
-static BOOL idle(dispatch_semaphore_t slot, dispatch_time_t deadline) {
-    if (dispatch_semaphore_wait(slot, deadline)) return NO;
-    dispatch_semaphore_signal(slot);
-    return YES;
-}
-
-static BOOL drainFrames(void) {
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC);
-    for (int i = 0; i < FRAMES_IN_FLIGHT; i++)
-        if (slots[i] && !idle(slots[i], deadline)) return NO;
+static BOOL drainFrames(int64_t timeout) {
+    if (!targetsFree) return YES;
+    if (dispatch_semaphore_wait(targetsFree, dispatch_time(DISPATCH_TIME_NOW, timeout))) return NO;
+    dispatch_semaphore_signal(targetsFree);
     return YES;
 }
 
@@ -338,7 +332,7 @@ static void installLayer(void) {
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = NO;
-    layer.maximumDrawableCount = FRAMES_IN_FLIGHT;
+    layer.maximumDrawableCount = 3;
     layer.allowsNextDrawableTimeout = YES;
     window.contentView.layer = layer;
     window.contentView.wantsLayer = YES;
@@ -424,7 +418,7 @@ static void releasePages(void);
 uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_t *shader, size_t shaderLength,
                           uint32_t width, uint32_t height) {
     @autoreleasepool {
-        if (!drainFrames()) return failed(@"Metal still drawing", nil);
+        if (!drainFrames(250 * NSEC_PER_MSEC)) return failed(@"Metal still drawing", nil);
         releasePages();
         releaseTargets();
         if (windowEvents) {
@@ -444,8 +438,7 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         atomic_store(&repairs, 0);
         atomic_store(&failures, 0);
         atomic_store(&gpuNanoseconds, 0);
-        for (int i = 0; i < FRAMES_IN_FLIGHT; i++)
-            slots[i] = dispatch_semaphore_create(1);
+        targetsFree = dispatch_semaphore_create(1);
         pictures = [NSMutableArray new];
         scenePictures = [NSMutableIndexSet new];
         vertexBuffers = [NSMutableArray new];
@@ -661,7 +654,7 @@ static void releaseTargets(void) {
     colorTarget = depthTarget = shapeTarget = sceneColor = stage = shadeMap = contactTarget = nil;
     for (int g = 0; g < GLOWS; g++)
         glows[g] = nil;
-    for (int i = 0; i < FRAMES_IN_FLIGHT; i++)
+    for (int i = 0; i < FRAME_COPIES; i++)
         instanceRing[i] = nil;
 }
 
@@ -1075,7 +1068,7 @@ static void takePage(void) {
 }
 
 // At most one page per frame in flight, one on display, one ready and one being drawn.
-enum { PAGES = FRAMES_IN_FLIGHT + 3 };
+enum { PAGES = FRAME_COPIES + 3 };
 static id<MTLTexture> pages[PAGES];
 static CGContextRef canvas;
 
@@ -1086,7 +1079,7 @@ static void releasePages(void) {
     overlay = nextOverlay = nil;
     for (int p = 0; p < PAGES; p++)
         pages[p] = nil;
-    for (int i = 0; i < FRAMES_IN_FLIGHT; i++)
+    for (int i = 0; i < FRAME_COPIES; i++)
         readingPage[i] = nil;
     if (canvas) CGContextRelease(canvas);
     canvas = NULL;
@@ -1094,7 +1087,7 @@ static void releasePages(void) {
 
 static BOOL pageInUse(id<MTLTexture> page) {
     if (page == overlay || page == nextOverlay) return YES;
-    for (int i = 0; i < FRAMES_IN_FLIGHT; i++)
+    for (int i = 0; i < FRAME_COPIES; i++)
         if (page == readingPage[i]) return YES;
     return NO;
 }
@@ -1315,7 +1308,7 @@ static BOOL repairRenderer(void) {
     // AppKit between attempts.
     unsigned n = atomic_load(&failures);
     if (n > 1) [NSThread sleepForTimeInterval:MIN(n, 10u) * 0.01];
-    if (!drainFrames()) return NO;
+    if (!drainFrames(250 * NSEC_PER_MSEC)) return NO;
     unsigned work = atomic_exchange(&repairs, 0);
     if (work & (RESET_DEVICE | RESET_QUEUE)) {
         releasePages();
@@ -1395,11 +1388,14 @@ void engine_host_fail_next(uint32_t code, uint32_t count) {
 
 static BOOL completedFrame(id<MTLCommandBuffer> done, uint64_t number, uint64_t submitted, uint32_t fault) {
     NSError *error = done.error;
-    if (fault && fault < LOSE_DRAWABLE)
+    MTLCommandBufferStatus status = done.status;
+    if (status == MTLCommandBufferStatusCompleted && fault && fault < LOSE_DRAWABLE) {
+        status = MTLCommandBufferStatusError;
         error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                     code:fault
                                 userInfo:@{NSLocalizedDescriptionKey : @"injected test failure"}];
-    if (done.status != MTLCommandBufferStatusCompleted || error) {
+    }
+    if (status != MTLCommandBufferStatusCompleted || error) {
         unsigned work = RESET_DEVICE;
         switch (error.code) {
         case MTLCommandBufferErrorInternal:
@@ -1410,14 +1406,14 @@ static BOOL completedFrame(id<MTLCommandBuffer> done, uint64_t number, uint64_t 
             work = RESET_QUEUE;
             break;
         }
-        NSString *reason = [NSString stringWithFormat:@"command status %lu, %@", (unsigned long)done.status, error];
+        NSString *reason = [NSString stringWithFormat:@"command status %lu, %@", (unsigned long)status, error];
         requestRepair(work, number, reason);
         return NO;
     }
-    double start = done.GPUStartTime, end = done.GPUEndTime;
+    double start = done.GPUStartTime, end = fault == BAD_CLOCK ? 0.0 : done.GPUEndTime;
     double duration = (end - start) * 1.0e9;
     uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - submitted;
-    BOOL valid = fault != BAD_CLOCK && start > 0 && duration > 0 && duration <= elapsed + NSEC_PER_MSEC;
+    BOOL valid = start > 0 && duration > 0 && duration <= elapsed + NSEC_PER_MSEC;
     atomic_store(&gpuNanoseconds, valid ? (uint64_t)duration : 0);
     if (!atomic_load(&repairs) && atomic_exchange(&failures, 0)) {
         os_log(OS_LOG_DEFAULT, "Metal frame %llu: drawing resumed", number);
@@ -1428,8 +1424,7 @@ static BOOL completedFrame(id<MTLCommandBuffer> done, uint64_t number, uint64_t 
 
 typedef enum { DRAW_AGAIN, DRAW_OK, SAVE_FAILED } DrawResult;
 
-static DrawResult skipped(dispatch_semaphore_t slot, unsigned work, NSString *reason) {
-    dispatch_semaphore_signal(slot);
+static DrawResult skipped(unsigned work, NSString *reason) {
     requestRepair(work, frameNumber, reason);
     return DRAW_AGAIN;
 }
@@ -1441,25 +1436,14 @@ static DrawResult drawOnce(const Frame *frame, const Instance *instances, size_t
     uint32_t fault = forcedFrames ? forcedError : 0;
     if (forcedFrames) forcedFrames--;
     CGSize size = drawnSize();
-    if (fault == LOSE_TARGET || !fitTargets(size) || !preparePaints()) {
-        requestRepair(RESET_QUEUE, number, @"cannot allocate render targets or paint table");
-        return DRAW_AGAIN;
-    }
+    if (fault == LOSE_TARGET || !fitTargets(size) || !preparePaints())
+        return skipped(RESET_QUEUE, @"cannot allocate render targets or paint table");
 
     uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    dispatch_semaphore_t slot = slots[ringIndex];
-    if (dispatch_semaphore_wait(slot, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC))) {
-        requestRepair(RESET_QUEUE, number, @"GPU is still using the frame slot");
-        return DRAW_AGAIN;
-    }
-    if (atomic_load(&repairs)) {
-        dispatch_semaphore_signal(slot);
-        return DRAW_AGAIN;
-    }
     id<CAMetalDrawable> drawable = staysBehind ? nil : [layer nextDrawable];
     id<MTLTexture> screen = staysBehind ? stage : drawable.texture;
     timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
-    if (!screen || fault == LOSE_DRAWABLE) return skipped(slot, REFRESH_LAYER, @"drawable unavailable");
+    if (!screen || fault == LOSE_DRAWABLE) return skipped(REFRESH_LAYER, @"drawable unavailable");
 
     id<MTLCommandBuffer> commands = fault == LOSE_COMMAND ? nil : [queue commandBuffer];
     id<MTLBuffer> own = instancesForFrame(instances, instanceCount);
@@ -1467,34 +1451,41 @@ static DrawResult drawOnce(const Frame *frame, const Instance *instances, size_t
     if (!commands || !own || !overlay || !encodePaints(commands) ||
         !encodeShade(commands, frame, own, draws, drawCount) || !encodeScene(commands, frame, own, draws, drawCount) ||
         !encodeEffects(commands, frame, screen))
-        return skipped(slot, RESET_QUEUE, @"cannot encode the frame");
+        return skipped(RESET_QUEUE, @"cannot encode the frame");
 
     id<MTLBuffer> pixels = nil;
     if (savePath) {
         if (fault != LOSE_READBACK) pixels = readScreen(commands, screen);
-        if (!pixels) return skipped(slot, RESET_QUEUE, @"cannot read the frame");
+        if (!pixels) return skipped(RESET_QUEUE, @"cannot read the frame");
     }
 
-    // presentDrawable: schedules presentation before the GPU has reported
-    // success.
+    // The CPU can prepare this frame while the GPU draws the previous one. Only one submission
+    // at a time may write the shared depth, colour and shadow targets.
+    waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (dispatch_semaphore_wait(targetsFree, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
+        return skipped(RESET_QUEUE, @"GPU is still using the render targets");
+    timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
+    if (atomic_load(&repairs)) {
+        dispatch_semaphore_signal(targetsFree);
+        return DRAW_AGAIN;
+    }
+
+    // presentDrawable: would schedule presentation before the GPU has reported success.
     __block BOOL complete = NO;
     uint64_t submitted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
       complete = completedFrame(done, number, submitted, fault);
       if (complete && drawable) [drawable present];
-      dispatch_semaphore_signal(slot);
+      dispatch_semaphore_signal(targetsFree);
     }];
     timing->gpu_ns = atomic_exchange(&gpuNanoseconds, 0);
     [commands commit];
     mipmapped = paints.count;
-    ringIndex = (ringIndex + 1) % FRAMES_IN_FLIGHT;
+    ringIndex = (ringIndex + 1) % FRAME_COPIES;
     if (!pixels) return DRAW_OK;
-    BOOL ready = idle(slot, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    BOOL ready = drainFrames(5 * NSEC_PER_SEC);
     timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - submitted;
-    if (!ready) {
-        requestRepair(RESET_QUEUE, number, @"capture timed out");
-        return DRAW_AGAIN;
-    }
+    if (!ready) return skipped(RESET_QUEUE, @"capture timed out");
     if (!complete) return DRAW_AGAIN;
     BOOL raw = [savePath.pathExtension isEqualToString:@"bgra"];
     BOOL written = raw ? saveRaw(pixels, screen.width, screen.height, savePath)
