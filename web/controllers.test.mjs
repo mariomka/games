@@ -104,7 +104,105 @@ try {
     assert.equal(pads.symbol("@:a.circle.fill"), "A");
     assert.equal(pads.symbol("@:r.joystick.fill"), "stick");
     assert.equal(pads.symbol("@:l.joystick.press.down.fill"), "L3");
+
+    // USB Joystick 0079:0006, bcdDevice 0107. This is the 8-byte idle input report
+    // recorded on the Mac. Replay one switch at a time in its 12-bit HID button field.
+    const idle = Uint8Array.of(0x80, 0x80, 0x00, 0x80, 0x80, 0x0f, 0x00, 0x00);
+    const dpad = [[12], [12, 15], [15], [13, 15], [13], [13, 14], [14], [12, 14]];
+    function joystick(held = [], hat = 15, mapping = "standard") {
+        const bytes = idle.slice();
+        const mask = held.reduce((bits, i) => bits | 1 << i, 0);
+        bytes[5] = hat | mask << 4;
+        bytes[6] = mask >> 4;
+        const buttons = [];
+        for (let i = 0; i < 12; i++) {
+            if ((bytes[5] >> 4 | bytes[6] << 4) & 1 << i) buttons.push(i);
+        }
+        // Chromium's MapperDragonRiseGeneric converts the hat to buttons 12–15.
+        // It leaves the 12 hardware buttons in their original order.
+        const direction = bytes[5] & 15;
+        const axis = i => bytes[i] * 2 / 255 - 1;
+        const raw = mapping === "";
+        const axes = raw ? [axis(0), axis(1), axis(3), 0, 0, axis(4), 0, 0, 0, direction * 2 / 7 - 1]
+            : [axis(0), axis(1), axis(3), axis(4)];
+        if (!raw) buttons.push(...(dpad[direction] ?? []));
+        const id = "USB Joystick           (" + (raw ? "" : "STANDARD GAMEPAD ") + "Vendor: 0079 Product: 0006)";
+        return {...pad(0, id, buttons, axes, raw ? 12 : 16), mapping};
+    }
+    function press(device) {
+        devices = [device];
+        assert.equal(check(), 1);
+        return read(0);
+    }
+    // Physical order: bottom, right, left, top, R1, Start, L3, R3, L1.
+    const directions = [[0, 1], [1, 1], [1, 0], [1, -1], [0, -1], [-1, -1], [-1, 0], [-1, 1]];
+    const reports = [
+        [joystick(), [2, 1, 3, 0, 5, 9, 10, 11, 4], ["south", "east", "west", "north"]],
+        [joystick([], 15, ""), [2, 1, 3, 0, 5, 9, 10, 11, 4], ["south", "east", "west", "north"]],
+        // Chrome on macOS uses the GameController vendor name without USB IDs here.
+        [pad(0, "Xbox Wireless Controller (STANDARD GAMEPAD)", [], [0, 0, 0, 0]),
+            [0, 1, 2, 3, 5, 9, 10, 11, 4], ["A", "B", "X", "Y"]],
+        [pad(0, "DualSense Wireless Controller (STANDARD GAMEPAD)", [], [0, 0, 0, 0]),
+            [0, 1, 2, 3, 5, 9, 10, 11, 4], ["cross", "circle", "square", "triangle"]],
+        [pad(0, "Wireless Controller (STANDARD GAMEPAD)", [], [0, 0, 0, 0]),
+            [0, 1, 2, 3, 5, 9, 10, 11, 4], ["south", "east", "west", "north"]],
+        [pad(0, "Switch Pro (STANDARD GAMEPAD Vendor: 057e Product: 2009)", [], [0, 0, 0, 0]),
+            [0, 1, 2, 3, 5, 9, 10, 11, 4], ["B", "A", "Y", "X"]],
+    ];
+    for (const [device, keys, faces] of reports) {
+        const active = (pressed, hat = 15) => {
+            if (device.id.startsWith("USB Joystick")) return joystick(pressed, hat, device.mapping);
+            return pad(0, device.id, [...pressed, ...(dpad[hat] ?? [])], device.axes);
+        };
+        const before = press(device);
+        assert.equal(before.buttons, 0);
+        for (const [bit, key] of keys.entries()) {
+            const result = press(active([key]));
+            assert.equal(result.buttons, 1 << bit, device.id + " button " + key);
+            assert.equal(result.id, before.id);
+        }
+        assert.deepEqual(["@a", "@b", "@x", "@y"].map(pads.symbol), faces);
+        assert.equal(press(active([6, 7, 8])).buttons, 0);
+        assert.equal(press(active([keys[0], keys[4], keys[8]])).buttons, 273);
+        assert.ok(Math.abs(before.x) < 0.01 && Math.abs(before.y) < 0.01);
+        for (const [hat, [x, y]] of directions.entries()) {
+            const result = press(active([], hat));
+            assert.ok(Math.abs(result.x - x) < 0.01 && Math.abs(result.y - y) < 0.01, device.id + " hat " + hat);
+            assert.equal(result.buttons, 0);
+        }
+        const pushed = press({...device, axes: [0.25, -0.5, ...device.axes.slice(2)]});
+        assert.equal(pushed.x, 0.25);
+        assert.equal(pushed.y, 0.5);
+        pads.poll(data, false);
+        assert.deepEqual(read(0), {id: before.id, x: 0, y: 0, buttons: 0});
+    }
+    devices = [joystick([2, 4], 1), pad(1, joy("2006"), [0, 5])];
+    assert.equal(check(), 2);
+    const numbered = read(0);
+    assert.equal(numbered.buttons, 257);
+    assert.equal(numbered.x, 1);
+    assert.equal(read(1).buttons, 17);
+    assert.deepEqual(["@lb", "@rb", "@menu", "@left", "@right"].map(pads.symbol), ["L1", "R1", "Start", "L3", "R3"]);
+    devices[0] = null;
+    assert.equal(check(), 1);
+    assert.equal(press(joystick()).id, numbered.id);
+    // Both players see the same face prompt. A press on the other pad must not
+    // replace the numbered pad's position with a letter it doesn't have.
+    devices = [joystick(), pad(1, "Xbox", [0])];
+    assert.equal(check(), 2);
+    assert.equal(pads.symbol("@a"), "south");
+    devices[0] = null;
+    assert.equal(check(), 1);
+    assert.equal(pads.symbol("@a"), "A");
+    // The VID/PID is shared by other firmware. Do not repair it by number alone.
+    const other = joystick([0]);
+    assert.equal(press({...other, id: other.id.replace("USB Joystick", "Arcade Stick")}).buttons, 1);
+    assert.equal(press({...other, id: other.id.replace("0079", "054c")}).buttons, 1);
+    assert.equal(press({...other, axes: [0, 0]}).buttons, 1);
+    const raw = joystick([0], 15, "");
+    devices = [{...raw, id: "Unknown joystick"}, {...raw, axes: [0, 0]}];
+    assert.equal(check(), 0);
 } finally {
     delete navigator.getGamepads;
 }
-console.log("Standard controllers, separate Joy-Con, button bits, focus and reconnection passed");
+console.log("Microntek, Xbox, PlayStation, Switch Pro, separate Joy-Con, focus and reconnection passed");

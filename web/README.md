@@ -31,6 +31,12 @@ The canvas follows the window and display scale up to five million pixels to bou
 
 Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) to the page after a button press with the tab focused. Connect a pad, press its bottom button to claim a seat, then take the other with another pad, Space or Return. The left stick and D-pad move. Bottom jumps, right or RB braces, top or LB reels, Menu pauses and the stick clicks call or swap. Face symbols follow the active pad family. Chrome still needs a click or key for sound. Disconnecting a seated pad stops play at **¿Quién juega?**. Reconnecting the same model in the same browser slot restores that seat. If the browser changes the slot, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
 
+### Check a controller
+
+Open [the local controller check](http://localhost:18996/joy-con.html) and press Start once to expose the pad. Press and release bottom, right, top and left in turn. **Últimos** should end in `0 1 3 2` on standard Xbox, PlayStation and Switch Pro pads. The labels differ, including B at the bottom of the Switch Pro. If a pad has numbered buttons or Chrome gives it a generic name, the filled dot in a shared prompt shows the physical position for both players.
+
+On the Microntek USB Joystick (`0079:0006`), expect `2 1 0 3`. Chromium's [Mac mapper](https://github.com/chromium/chromium/blob/159.0.8154.113/device/gamepad/gamepad_standard_mappings_mac.mm#L333-L342) converts the hat and sticks but leaves the [clockwise face buttons](https://github.com/libretro/retroarch-joypad-autoconfig/blob/master/udev/Microntek%20%20%20%20%20%20%20%20%20%20%20%20%20%20USB%20Joystick%20%20%20%20%20%20%20%20%20%20.cfg) in device order despite `mapping: "standard"`. The host draws the positions and corrects this product name and ID with 16 buttons and four axes, or the raw 12-button, ten-axis HID layout with its hat on axis 9. [Other devices share this ID](https://github.com/mdqinc/SDL_GameControllerDB/issues/202). Unknown raw layouts stay visible here without claiming a seat in the game.
+
 ### Separate Joy-Con in Chrome
 
 Hold each half sideways with SL and SR facing up. At **¿Quién juega?**, press the bottom arrow on the left half or A on the right half to join. SL reels, SR braces, minus or plus pauses. The top button swaps carriers and the stick click calls the companion.

@@ -14,7 +14,8 @@ function box(ctx, color, x, y, w, h, radius) {
     ctx.fill();
 }
 
-const icons = new Set(["stick", "menu", "circle", "cross", "triangle"]);
+const faces = ["north", "east", "south", "west"];
+const icons = new Set(["stick", "menu", "circle", "cross", "triangle", "square", ...faces]);
 
 function symbol(ctx, icon, size) {
     ctx.scale(size, size);
@@ -22,7 +23,20 @@ function symbol(ctx, icon, size) {
     ctx.lineWidth = 0.1;
     ctx.lineCap = "round";
     ctx.beginPath();
-    if (icon === "circle") {
+    if (faces.includes(icon)) {
+        ctx.lineWidth = 0.05;
+        for (const face of faces) {
+            const selected = icon === face;
+            ctx.beginPath();
+            ctx.arc(0, -0.32, selected ? 0.16 : 0.1, 0, Math.PI * 2);
+            if (selected) ctx.fill();
+            else ctx.stroke();
+            ctx.rotate(Math.PI / 2);
+        }
+        return;
+    } else if (icon === "square") {
+        ctx.rect(-0.28, -0.28, 0.56, 0.56);
+    } else if (icon === "circle") {
         ctx.arc(0, 0, 0.33, 0, Math.PI * 2);
     } else if (icon === "cross") {
         for (const sign of [-1, 1]) {

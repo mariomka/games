@@ -46,18 +46,43 @@ function panel(side, title, jump) {
 
 const showLeft = panel(left, "Joy-Con izquierdo", "↓");
 const showRight = panel(right, "Joy-Con derecho", "A");
+const recent = new Map();
+function describe(pad) {
+    const pressed = pad.buttons.flatMap((button, i) => button.pressed ? [i] : []);
+    let history = recent.get(pad.index);
+    if (history?.name !== pad.id) {
+        history = {name: pad.id, held: [], sequence: []};
+        recent.set(pad.index, history);
+    }
+    for (const i of pressed) {
+        if (history.held.includes(i)) continue;
+        history.sequence.push(i);
+        if (history.sequence.length > 16) history.sequence.shift();
+    }
+    history.held = pressed;
+    const lines = [
+        "Mando " + (pad.index + 1) + " · " + pad.id,
+        "mapping: " + JSON.stringify(pad.mapping) + " · " + pad.buttons.length + " botones · " + pad.axes.length + " ejes",
+    ];
+    const keys = pads.bindings(pad);
+    if (keys) {
+        lines.push("Saltar " + keys[0] + " · Plantarse " + keys[1] + " o " + keys[4] +
+            " · Recoger " + keys[3] + " o " + keys[8] + " · Pausa " + keys[5]);
+    } else if (!pad.mapping) {
+        lines.push("Sin asignación conocida. Se muestran los datos del navegador.");
+    }
+    lines.push("Pulsados " + (pressed.join(", ") || "—") + " · Últimos " + (history.sequence.join(" ") || "—"));
+    lines.push("Ejes " + pad.axes.map((value, i) => i + "=" + value.toFixed(2)).join("  "));
+    return lines.join("\n");
+}
+
 function update() {
-    pads.poll(data, document.hasFocus());
+    const devices = pads.poll(data, document.hasFocus());
     showLeft();
     showRight();
-    const sources = [];
-    for (const pad of navigator.getGamepads()) {
-        if (!pad?.connected) continue;
-        const held = pad.buttons.flatMap((button, i) => button.pressed ? [i] : []);
-        sources.push(pad.id + " · " + pad.axes.length + " ejes · " + pad.buttons.length +
-            " botones · Pulsados " + (held.join(", ") || "—"));
-    }
-    const summary = sources.join("\n") || "Chrome aún no ha detectado ningún mando.";
+    for (const index of recent.keys()) if (!devices[index]?.connected) recent.delete(index);
+    const sources = devices.filter(pad => pad?.connected).map(describe);
+    const summary = sources.join("\n\n") || "Chrome aún no ha detectado ningún mando.";
     if (output.textContent !== summary) output.textContent = summary;
     requestAnimationFrame(update);
 }
