@@ -83,14 +83,37 @@ pub struct Kit {
     cone: u32
     button: u32
     leaves: Vec<u32>
-    puff: u32
+    puff: MovingCap
     ring: u32
     dot: u32
     acorn: u32
     lamp: u32
-    cap: u32
+    cap: MovingCap
     gear: Rigging
     beyond: Beyond
+}
+
+struct MovingCap {
+    top: u32
+    rim: u32
+}
+
+priv fn moving_cap(perch: Perch, color: math.Vec3, seed: u64) -> MovingCap needs { engine.Host } fails { engine.HostError } {
+    let half = math.Vec2.new((perch.to - perch.from) * 0.5, perch.wide)
+    let top = engine.shape.Pen.new()
+    let rim = engine.shape.Pen.new()
+    crown(mut top, half, color, CREAM, seed)
+    rim_and_stem(mut rim, half, color, CREAM, ROOTS, seed)
+    MovingCap { top: engine.Host.upload(top.mesh)?, rim: engine.Host.upload(rim.mesh)? }
+}
+
+fn MovingCap.draw(cap: MovingCap, mut scene: engine.render.Scene, instance: engine.render.Instance, centers: [math.Vec3; 2]) {
+    let height = std.simd.f32x4.to_array(instance.placement)[1]
+    let climbing = centers.any(|p| p.y - HALF < height - 0.05)
+    let on_top = centers.any(|p| (p.y - HALF - height).abs() < 0.5)
+    let rim = if climbing { instance.clearing_players(HALF) } else { instance }
+    scene.add(cap.top, if on_top { instance } else { rim })
+    scene.add(cap.rim, rim)
 }
 
 priv fn put(at: math.Vec3, yaw: f32, size: f32, tint: math.Vec3, group: u64) -> engine.render.Instance {
@@ -112,12 +135,10 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         undergrowth(mut ground[part], land.0, plants, paint, 80 + land.1 * 7, land.1 != 1, blocks)
         group += 3
     }
-    let caps: Vec<u32> = []
-    for n in 0..2u64 {
-        let cap = CAPS[n]
-        caps.push(engine.Host.upload(mushroom(math.Vec2.new((cap.to - cap.from) * 0.5, cap.wide), RED, CREAM, ROOTS, 3 + n))?)
-        // The second one gives way, so it is drawn with everything that moves.
-        if n == 0 { ground[0].add(caps[0], put(v(middle(cap), cap.top, cap.z), 0.0, 1.0, math.Vec3.ONE, group), true) }
+    let first = CAPS[0]
+    let fixed = engine.Host.upload(mushroom(math.Vec2.new((first.to - first.from) * 0.5, first.wide), RED, CREAM, ROOTS, 3))?
+    ground[0].add(fixed, put(v(middle(first), first.top, first.z), 0.0, 1.0, math.Vec3.ONE, group), true)
+    for n in 0..SHELVES.len() {
         let shelf = SHELVES[n]
         let bracket = engine.Host.upload(mushroom(math.Vec2.new((shelf.to - shelf.from) * 0.5, shelf.wide + 0.1), ORANGE, CREAM.lerp(ORANGE, 0.5), 0.0, 9 + n))?
         ground[0].add(bracket, put(v(middle(shelf), shelf.top, shelf.z), 0.0, 1.0, math.Vec3.ONE, group + 1), true)
@@ -156,7 +177,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     group += 2
     let beyond = load_beyond(mut ground, plants, paint, group)?
     deep_forest(mut ground, plants, paint, beyond.1)?
-    let puff = engine.Host.upload(mushroom(math.Vec2.new((PUFF.to - PUFF.from) * 0.5, PUFF.wide), v(1.0, 0.86, 0.60), CREAM, ROOTS, 33))?
+    let puff = moving_cap(PUFF, v(1.0, 0.86, 0.60), 33)?
     let made = front_door()
     let dot = engine.shape.Pen.new()
     dot.ball(math.Vec3.ZERO, math.Vec3.ONE, 10)
@@ -166,7 +187,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         shell: engine.Host.upload(beetle_shell())?, leg: engine.Host.upload(beetle_leg())?,
         cone: engine.Host.upload(cone(CONE.extents().scale(0.5)))?, button: engine.Host.upload(button())?,
         leaves: [engine.Host.upload(slide(track))? for track in TRACKS],
-        puff, ring: mark, dot: engine.Host.upload(dot.mesh)?, acorn: engine.Host.upload(acorn())?, lamp: engine.Host.upload(lamp())?, cap: caps[1], gear: load_gear()?,
+        puff, ring: mark, dot: engine.Host.upload(dot.mesh)?, acorn: engine.Host.upload(acorn())?, lamp: engine.Host.upload(lamp())?, cap: moving_cap(CAPS[1], RED, 4)?, gear: load_gear()?,
     }
 }
 
@@ -292,11 +313,13 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
         scene.add(kit.leaves[t], leaf.clearing_players(HALF))
         kit.draw_goods(mut scene, world.forest, t, time, next + 4)
     }
-    kit.draw_puff(mut scene, world.forest.puff, time, next + 5)
+    let centers = session.shown_centers()
+    kit.draw_puff(mut scene, world.forest.puff, time, next + 5, centers)
     let cap = CAPS[1]
     let worry = (world.forest.tired.sunk / CAP_DEEP).clamp(0.0, 1.0)
     let tilt = if world.forest.tired.is_tipped { 0.5 } else { 0.03 * worry * (time * 9.0).sin() }
-    scene.add(kit.cap, engine.render.Instance.at(v(middle(cap), world.forest.tired.top(), cap.z), math.Quat.from_rotation_z(-tilt), math.Vec3.ONE, math.Vec3.ONE, next + 6).clearing_players(HALF))
+    let at = v(middle(cap), world.forest.tired.top(), cap.z)
+    kit.cap.draw(mut scene, engine.render.Instance.at(at, math.Quat.from_rotation_z(-tilt), math.Vec3.ONE, math.Vec3.ONE, next + 6), centers)
     show_rigging(kit.gear, mut scene, world, kit.dot, time, next + 7)
     draw_beyond(kit, mut scene, world, x, time, next + 11)
     kit.draw_ways(mut scene, world, time)
@@ -372,14 +395,15 @@ priv fn Kit.draw_goods(kit: Kit, mut scene: engine.render.Scene, state: State, t
 }
 
 /// Folded up small until the parcel is home. It trembles before it bursts, more and more.
-priv fn Kit.draw_puff(kit: Kit, mut scene: engine.render.Scene, puff: Puff, time: f32, group: u64) {
+priv fn Kit.draw_puff(kit: Kit, mut scene: engine.render.Scene, puff: Puff, time: f32, group: u64, centers: [math.Vec3; 2]) {
     let grown = if puff.is_away() { 0.0 } else { (puff.grown * 3.0).min(1.0) }
     let worry = if puff.is_away() { 0.0 } else { (puff.age / PUFF_LASTS).clamp(0.0, 1.0) }
     let shiver = worry * worry * 0.045 * (time * (18.0 + worry * 22.0)).sin()
     let wide = 0.34 + 0.66 * grown + shiver
     let at = v(middle(PUFF), PUFF.top - 2.2 * (1.0 - grown), 0.0)
-    let tint = v(1.25, 1.18, 1.0).lerp(v(1.35, 0.72, 0.46), worry * worry)
-    scene.add(kit.puff, engine.render.Instance.at(at, math.Quat.IDENTITY, v(wide, 1.0, wide), tint, group).glowing(0.16 + 0.10 * worry).clearing_players(HALF))
+    let tint = v(0.90, 0.94, 1.0).lerp(v(1.0, 0.56, 0.42), worry * worry)
+    let shown = engine.render.Instance.at(at, math.Quat.IDENTITY, v(wide, 1.0, wide), tint, group).glowing(0.025 + 0.035 * worry)
+    kit.puff.draw(mut scene, shown, centers)
 }
 
 /// Where a loaded rope would throw whom, in the colour of their coat, or the parcel, in cream.
