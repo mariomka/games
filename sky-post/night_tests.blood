@@ -246,3 +246,115 @@ test "no leaves blow inside the clock tower" {
     assert is_sheltered(TOWER_LEFT)
     assert is_sheltered(ATTIC_AT.x)
 }
+
+test "even the lower carrier clears the whole roof of every oncoming tram" {
+    let line = CABLES[LINE_CABLE]
+    let anchor = line.from.sub(v(0.0, BALANCED_FEET, 0.0))
+    let world = placed(anchor, anchor)
+    for lower in 0..2u64 {
+        let hands = [PLANT, PLANT]
+        hands[1 - lower] = engine.input.Intent { jump_held: true }
+        let ride = sky_post.cable.Ride.new(CABLES, LINE_CABLE, world.crew.bodies, lower)
+        let arrived = false
+        for _ in 0..1800u64 {
+            let news = ride.step(CABLES, [], hands, [false, false], DT)
+            let me = ride.centers(CABLES)[lower]
+            for off in [-CAR_HALF, 0.0, CAR_HALF] {
+                let x = me.x + off
+                let roof = clipped(x)
+                if me.x < roof.min.x || me.x > roof.max.x { continue }
+                assert me.y - HALF > roof.max.y
+                assert me.y - HALF > roof.max.y - off * track_slope(x)
+            }
+            if news == .Arrived { arrived = true; break }
+        }
+        assert arrived
+    }
+}
+
+test "the loose carriage warning follows the passengers on the second train" {
+    let world = aboard(1, 2)
+    world.roofs.trams.services[1].stage = .Going
+    world.roofs.trams.services[1].cars[0].is_loose = true
+    assert hint(world) != .Roofs(.Loose)
+    let back = TRAINS[1].box(0, 0.0)
+    world.crew.place(1, v(back.max.x - 0.2, back.max.y + HALF, 0.0))
+    assert hint(world) == .Roofs(.Loose)
+    world.roofs.trams.services[1].stage = .Back
+    assert hint(world) != .Roofs(.Loose)
+}
+
+test "both companions keep the landing ahead of them after every hoist" {
+    for h in HOISTS..CABLES.len() {
+        let hook = CABLES[h].to
+        let seats = [hook.add(v(0.36, -2.4, 0.66)), hook.add(v(-0.36, -2.4, -0.66))]
+        for seat in 0..2u64 {
+            let world = placed(seats[0], seats[1])
+            world.crew.carry(seats, .Some(hook), [STILL, STILL], DT)
+            get_off(mut world, HOP_OFF)
+            let companion = sky_post.companion.Companion { seat }
+            for _ in 0..60u64 {
+                let intents = [STILL, STILL]
+                intents[seat] = companion.play(mut world, STILL)
+                world.step(intents)
+            }
+            let me = world.crew.bodies[seat]
+            assert me.grounded && me.center.x >= seats[seat].x
+            assert world.falls == 0 && companion.rejoins == 0
+        }
+    }
+}
+
+test "the moving bell passes under the two beams at the ends of its arc" {
+    let bottom = beams()[0].0.y - 0.2
+    for angle in [-BELL_SWING, BELL_SWING] {
+        let tilt = math.Quat.from_rotation_z(angle)
+        for vertex in bell().vertices {
+            let p = std.simd.f32x4.to_array(vertex.position)
+            let moving = bell_hinge().add(tilt.mul_vec3(v(p[0], p[1], p[2])))
+            assert moving.y < bottom
+        }
+    }
+}
+
+test "a tap from either carrier still catches the cable over the trams" {
+    let start = CABLES[LINE_CABLE].from.x
+    let platform = v(start - 0.3, ROOFS[NEAR_STOP].top, 0.0)
+    for seat in 0..2u64 {
+        let world = placed(platform.add(v(0.0, 0.0, LANE)), platform.add(v(0.0, 0.0, -LANE)))
+        kept_at(mut world, [STILL, STILL], 0.15)
+        assert world.roofs.ride.is_none()
+        let hands = [STILL, STILL]
+        hands[seat] = engine.input.Intent { jump_held: true }
+        world.step(hands)
+        kept_at(mut world, [STILL, STILL], 0.6)
+        assert world.roofs.ride is .Some(ride) && ride.cable == LINE_CABLE
+    }
+}
+
+test "a tram still rolls both passengers back onto the platform after a knock" {
+    let x = oncoming_x(1, 0.0)
+    let roof = track_top(x)
+    let at = v(x, roof + 0.2, 0.0)
+    let world = placed(at.add(v(0.0, 0.0, 0.8)), at.add(v(0.0, 0.0, -0.8)))
+    world.roofs.is_dropped = true
+    let station = ROOFS[NEAR_STOP]
+    kept_at(mut world, [STILL, STILL], (x - station.to + CAR_HALF + 1.0) / COMING_SPEED)
+    for body in world.crew.bodies {
+        assert body.center.x <= station.to + 0.1
+        assert body.grounded && (feet(body) - station.top).abs() < 0.1
+    }
+    assert world.falls == 0
+}
+
+test "oncoming boards pass beneath both platforms without sharing their surface" {
+    for n in [NEAR_STOP, FAR_STOP] {
+        let stop = ROOFS[n]
+        let edge = if n == NEAR_STOP { stop.to } else { stop.from }
+        for i in 0..101u64 {
+            let x = edge + (i.to_f32() * 0.02 - 1.0) * CAR_HALF
+            let high_end = track_top(x) + track_slope(x).abs() * CAR_HALF
+            assert high_end < stop.top - 0.01
+        }
+    }
+}
