@@ -76,18 +76,21 @@ test "the companion never changes by itself" {
 }
 
 test "nobody hops over a gap in lead boots" {
-    // Both isles and the lookout. The first column has the stream, which carries whoever leaps.
-    for stop in [6u64, 7, 17] {
+    // Both isles, the lookout and the landing. The first column has the stream, which carries whoever leaps.
+    for stop in [6u64, 7, 17, 18] {
+        let here = sky_post.sea.reef.STOPS[stop].perch
+        // On the way down, try every timing of a running jump off the edge.
+        let phases: u64 = if here == sky_post.sea.reef.LOOKOUT || here == sky_post.sea.reef.LANDING { 40 } else { 1 }
         for lead in 0..2u64 {
-            let world = standing_at(stop)
-            world.sea.gear.lead = lead
-            let here = sky_post.sea.reef.STOPS[stop].perch
-            for n in 0..(9.0 / DT).to_u64() {
-                // Jumps again and again, and the bubble pulls along.
-                let leap = if n % 40 < 20 { LEAP } else { RIGHT }
-                world.step([leap, leap])
+            for phase in 0..phases {
+                let world = standing_at(stop)
+                world.sea.gear.lead = lead
+                for n in 0..(9.0 / DT).to_u64() {
+                    let leap = if (n + phase) % 40 < 20 { LEAP } else { RIGHT }
+                    world.step([leap, leap])
+                }
+                assert world.sea.furthest <= here
             }
-            assert world.sea.furthest <= here
         }
     }
 }
@@ -152,18 +155,78 @@ test "a jellyfish costs air, and throws whoever touches it" {
     assert world.crew.bodies[high].center.x < from - 0.8
 }
 
-test "a loose column gives way under boots, and comes back" {
-    let world = standing_at(17)
-    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE[0]]
+test "either carrier can stop for another breath and trade boots on the landing" {
+    for lead in 0..2u64 {
+        let world = standing_at(18)
+        world.sea.gear.lead = lead
+        world.sea.gear.air = 0.1
+        pass(mut world, 90.0, [IDLE, IDLE])
+        assert world.sea.on == .Some(sky_post.sea.reef.LANDING)
+        assert world.sea.gear.air == 1.0 && world.sea.gear.swaps == 0
+        pass(mut world, 0.2, [HOLD, HOLD])
+        pass(mut world, 3.0, [IDLE, IDLE])
+        assert world.sea.gear.lead == 1 - lead && world.sea.gear.swaps == 1
+        assert world.sea.on == .Some(sky_post.sea.reef.LANDING)
+        assert world.sea.gear.air == 1.0 && world.sea.stings == 0 && world.falls == 0
+    }
+}
+
+test "the companion lets either carrier wait at the landing, even as the jelly rises" {
+    for seat in 0..2u64 {
+        for phase in 0..8u64 {
+            let world = standing_at(18)
+            world.seconds = sky_post.sea.reef.JELLIES[1].period * phase.to_f32() / 8.0
+            let mate = sky_post.companion.Companion { seat }
+            for _ in 0..(12.0 / DT).to_u64() {
+                let intents = [IDLE, IDLE]
+                intents[seat] = mate.play(mut world, IDLE)
+                world.step(intents)
+            }
+            assert world.sea.gear.air == 1.0 && world.sea.gear.swaps == 0
+            assert world.sea.stings == 0 && world.falls == 0
+        }
+    }
+}
+
+priv fn onto_column(mut world: sky_post.world.World) {
+    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE]
     let low = world.sea.gear.lead
     world.crew.place(low, math.Vec3.new(column.land, column.top + HALF + 0.02, 0.0))
     world.crew.place(1 - low, math.Vec3.new(column.land, column.top + 3.0, 0.0))
+}
+
+test "the landing counts only once both are across and catches the next fall" {
+    let world = standing_at(17)
+    let stop = world.route.checkpoints[18]
+    let low = world.sea.gear.lead
+    world.crew.place(low, stop.places[low])
+    world.crew.place(1 - low, math.Vec3.new(stop.from - 2.0, stop.places[low].y + 3.0, 0.0))
+    pass(mut world, 0.2, [IDLE, IDLE])
+    assert world.sea.on == .Some(sky_post.sea.reef.LANDING) && world.checkpoint == 17
+    world.crew.place(1 - low, stop.places[1 - low])
+    pass(mut world, 0.2, [IDLE, IDLE])
+    assert world.checkpoint == 18
+    // Slip off the column while it is still shaking.
+    onto_column(mut world)
+    pass(mut world, 2.0, [IDLE, IDLE])
+    assert world.sea.loose > 0.0
+    let gap: f32 = 330.0
+    for i in 0..2u64 { world.crew.place(i, math.Vec3.new(gap, sky_post.sea.reef.abyss(gap) - 1.0, 0.0)) }
+    pass(mut world, 0.3, [IDLE, IDLE])
+    assert world.falls == 1 && world.checkpoint == 18
+    assert world.sea.on == .Some(sky_post.sea.reef.LANDING) && world.sea.loose == 0.0
+}
+
+test "a loose column gives way under boots, and comes back" {
+    let world = standing_at(18)
+    let low = world.sea.gear.lead
+    onto_column(mut world)
     pass(mut world, LOOSE_SECONDS - 0.4, [IDLE, IDLE])
     assert world.crew.bodies[low].grounded && world.falls == 0
     pass(mut world, 6.0, [IDLE, IDLE])
     assert world.falls == 1
     pass(mut world, GONE_SECONDS + 1.0, [IDLE, IDLE])
-    assert world.sea.loose[0] == 0.0
+    assert world.sea.loose == 0.0
 }
 
 test "only lead opens a gate, from either side" {
@@ -337,7 +400,7 @@ test "a reef throws back a lift that nobody has tipped" {
 }
 
 test "the squid catches whoever stops, and a blow sends it back" {
-    let world = standing_at(22)
+    let world = standing_at(23)
     let ledge = sky_post.sea.reef.PERCHES[31]
     let low = world.sea.gear.lead
     world.crew.place(low, math.Vec3.new(ledge.land, ledge.top + HALF + 0.02, 0.0))
@@ -346,7 +409,7 @@ test "the squid catches whoever stops, and a blow sends it back" {
     assert world.sea.squid.is_awake
     pass(mut world, 30.0, [IDLE, IDLE])
     assert world.falls >= 1 && world.sea.squid.caught >= 1
-    let brave = standing_at(23)
+    let brave = standing_at(24)
     let arm = sky_post.sea.reef.PERCHES[33]
     brave.sea.squid.is_awake = true
     brave.sea.squid.at = 31.5
@@ -357,7 +420,7 @@ test "the squid catches whoever stops, and a blow sends it back" {
 }
 
 test "boots that only step on an arm are swept off the ledge" {
-    let world = standing_at(23)
+    let world = standing_at(24)
     let low = world.sea.gear.lead
     let arm = sky_post.sea.reef.PERCHES[33]
     world.sea.squid.is_awake = true
@@ -442,8 +505,8 @@ test "every fall at a checkpoint makes it kinder, and getting on ends that" {
         assert world.sea.mercy() > last
         last = world.sea.mercy()
     }
-    let shelf = world.route.checkpoints[18]
-    for i in 0..2u64 { world.crew.place(i, shelf.places[i]) }
+    let landing = world.route.checkpoints[18]
+    for i in 0..2u64 { world.crew.place(i, landing.places[i]) }
     pass(mut world, 0.5, [IDLE, IDLE])
     assert world.checkpoint == 18 && world.sea.mercy() == 1.0
 }
@@ -462,12 +525,12 @@ test "whoever falls from a lift halfway comes back aboard, past the last reef" {
 }
 
 priv fn dangling() -> sky_post.world.World {
-    let world = standing_at(17)
-    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE[1]]
+    let world = standing_at(18)
+    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE]
     let edge = math.Vec3.new(column.from, column.top + HALF, 0.0)
     world.crew.place(0, edge.add(math.Vec3.new(0.2, 0.0, 0.0)))
     world.crew.place(1, edge.sub(math.Vec3.new(sky_post.crew.TUNING.radius, 7.24, 0.0)))
-    world.sea.furthest = sky_post.sea.reef.LOOSE[0]
+    world.sea.furthest = sky_post.sea.reef.LANDING
     pass(mut world, 0.12, [IDLE, IDLE])
     world
 }
@@ -486,7 +549,7 @@ test "a bubble on the lip can save dangling boots with a change before they drow
     world.sea.gear.air = 0.21
     assert sky_post.sea.words.hint(world) == .Sea(.Rescue)
     pass(mut world, 0.3, [HOLD, HOLD])
-    assert world.sea.on == .Some(sky_post.sea.reef.LOOSE[1])
+    assert world.sea.on == .Some(sky_post.sea.reef.LOOSE)
     assert sky_post.sea.words.hint(world) != .Sea(.Rescue)
     assert world.sea.gear.swaps == 1 && world.falls == 0
 }
@@ -503,13 +566,13 @@ test "a companion with dangling boots still needs an invitation to change" {
             if n < 120 { assert world.sea.gear.swaps == 0 }
         }
         assert world.sea.gear.swaps == 1 && world.falls == 0
-        assert world.sea.on == .Some(sky_post.sea.reef.LOOSE[1])
+        assert world.sea.on == .Some(sky_post.sea.reef.LOOSE)
     }
 }
 
 test "the rescue hint stays at the lip and goes out as soon as the column is gone" {
     let world = dangling()
-    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE[1]]
+    let column = sky_post.sea.reef.PERCHES[sky_post.sea.reef.LOOSE]
     world.crew.bodies[0].center.x = column.from - 0.1
     assert rescue(world) is .Some(place) && place > column.from + 0.5
     // A kick takes the bubble a few centimetres off the stone.
@@ -519,7 +582,7 @@ test "the rescue hint stays at the lip and goes out as soon as the column is gon
     world.crew.bodies[0].center.x = column.from - sky_post.crew.TUNING.radius
     assert rescue(world).is_none()
     world.crew.bodies[0].center.x = column.from + 0.1
-    world.sea.loose[1] = LOOSE_SECONDS
+    world.sea.loose = LOOSE_SECONDS
     crumble(mut world)
     assert rescue(world).is_none()
     world.step([IDLE, IDLE])
