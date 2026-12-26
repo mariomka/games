@@ -232,6 +232,14 @@ priv fn Companion.fly(mut companion: Companion, world: sky_post.world.World) -> 
         let toward = if off.length() > 0.4 { off } else { flat(you.center.sub(me.center)) }
         return engine.input.Intent { run: toward.normalize_or_zero(), jump_held: true }
     }
+    // Keep up on the short shore before the first barge. Turning back to the original
+    // landing spot leaves no time to board if the other carrier runs straight on.
+    let shore = sky_post.level.BARGE_SHORE.solid
+    let runs_on = you.grounded && you.center.x > companion.aim.x && you.center.x < shore.max.x
+    if world.route.map == .Islands && companion.aim.x >= shore.min.x && runs_on {
+        companion.aim.x = you.center.x
+        companion.aim.z = you.center.z + companion.side
+    }
     companion.settle_aim(world)
     // Not onto their head.
     let is_on_them = !companion.is_mounting && math.Vec2.new(companion.aim.x - you.center.x, companion.aim.z - you.center.z).length() < 0.95
@@ -298,6 +306,8 @@ pub fn Companion.is_waiting_for_help(companion: Companion, world: sky_post.world
 /// Where dawdling behind costs a fall: loose ground, decks and the way to the mailbox.
 priv fn Companion.is_tight(companion: Companion, world: sky_post.world.World) -> bool {
     let you = world.crew.bodies[1 - companion.seat]
+    let shore = sky_post.level.BARGE_SHORE.solid
+    if world.route.map == .Islands && you.center.x > shore.min.x && you.center.x < shore.max.x { return true }
     if you.center.distance(world.route.finish.place) < 5.0 { return true }
     for bench in world.route.benches { if you.center.distance(bench) < 2.0 { return true } }
     for n in world.first_slab..world.first_leaf {
@@ -650,7 +660,14 @@ priv fn Companion.come(mut companion: Companion, world: sky_post.world.World, ne
         return engine.input.Intent { run: from_the_edge(world, me) }
     }
     // Not after someone who may be about to fall.
-    let is_risky = !you.grounded && !is_sinking(world, me) && landing(world, you.center, you.velocity).is_none()
+    let is_risky = false
+    if !you.grounded && !is_sinking(world, me) {
+        let target = landing(world, you.center, you.velocity)
+        if world.route.map == .Islands && target is .Some(n) && n >= world.first_barge && n < world.first_moving {
+            if companion.board(world, n) is .Some(intent) { return intent }
+        }
+        is_risky = target.is_none()
+    }
     if apart.y.abs() > 0.3 { companion.side = if apart.y > 0.0 { 1.0 } else { -1.0 } }
     let behind = apart.scale(near * 0.8 / distance.max(0.01))
     let lane: f32 = if near < NEAR { 0.25 } else { 0.7 }
@@ -658,6 +675,26 @@ priv fn Companion.come(mut companion: Companion, world: sky_post.world.World, ne
     let goal = if distance > near && !must_leave { math.Vec2.new(you.center.x + behind.x, aside) } else { math.Vec2.new(you.center.x, you.center.z) }
     if is_risky && ground_ahead(world, me, goal.sub(flat(me.center)).normalize_or_zero().scale(JUMP_LEAD * 1.6)).is_none() { return engine.input.Intent {} }
     companion.go(world, goal, distance)
+}
+
+/// Run to the lip for a departing barge. Jump onto a rising lift as soon as a boot can reach it.
+priv fn Companion.board(mut companion: Companion, world: sky_post.world.World, n: u64) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[companion.seat]
+    let you = world.crew.bodies[1 - companion.seat]
+    let deck = world.solids[n]
+    if me.velocity.x < FULL_RUN || me.center.x >= you.center.x || me.center.x >= deck.min.x { return .None }
+    if me.center.z < deck.min.z || me.center.z > deck.max.z { return .None }
+    let run = math.Vec2.new(1.0, 0.0)
+    let speed = sky_post.tuning.CARRIER.run_speed
+    let is_lift = n == world.first_barge + LIFT_BARGE
+    if !is_lift && ground_ahead(world, me, run.scale(speed * sky_post.world.DT)).is_some() { return .Some(engine.input.Intent { run }) }
+    let leap = math.Vec3.new(speed, sky_post.tuning.CARRIER.jump_speed, 0.0)
+    let toe = me.center.add(math.Vec3.X.scale(sky_post.crew.TUNING.radius * 0.9))
+    let .Some(at) = landing(world, toe, leap) else { return .None }
+    if at != n { return .None }
+    companion.aim_on = .Some(n)
+    companion.aim = math.Vec3.new(deck.center().x, 0.0, me.center.z)
+    .Some(engine.input.Intent { run, jump_held: true })
 }
 
 /// Runs towards a point, over gaps and steps, and never off an edge it cannot cross.
