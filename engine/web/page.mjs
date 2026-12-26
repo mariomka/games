@@ -1,0 +1,192 @@
+import { Label } from "./layout.mjs";
+
+const capInk = "#2b2145", owners = ["#f78c73", "#61c7c7", "#fff"];
+const angles = {"↑": 0, "↓": Math.PI, "→": Math.PI / 2, "←": -Math.PI / 2};
+const decoder = new TextDecoder();
+function font(face, size) {
+    return face === 2 ? "700 " + size + "px Kalam" : (face === 1 ? "900 " : "700 ") + size + "px Nunito";
+}
+
+function box(ctx, color, x, y, w, h, radius) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, radius);
+    ctx.fill();
+}
+
+function keycap(ctx, part, x, middle, size) {
+    const {width, height, owner, text} = part;
+    const line = Math.max(1, size * 0.09), y = middle - height / 2;
+    box(ctx, capInk, x + line, y + line, width - line * 2, height - line * 2, size * 0.36);
+    box(ctx, owners[owner], x + line * 2, y + line * 2, width - line * 4, height - line * 4 - size * 0.12, size * 0.28);
+    ctx.save();
+    ctx.translate(x + width / 2, middle - size * 0.06);
+    ctx.fillStyle = capInk;
+    if (part.arrows) {
+        ctx.strokeStyle = capInk;
+        ctx.lineWidth = size * 0.1;
+        ctx.lineCap = "round";
+        const start = (part.arrows.length - 1) / 2;
+        for (const [i, arrow] of part.arrows.entries()) {
+            ctx.save();
+            ctx.translate((i - start) * size * 0.95, 0);
+            ctx.rotate(angles[arrow]);
+            ctx.beginPath();
+            ctx.moveTo(0, size * 0.33);
+            ctx.lineTo(0, -size * 0.33);
+            ctx.moveTo(-size * 0.27, -size * 0.06);
+            ctx.lineTo(0, -size * 0.33);
+            ctx.lineTo(size * 0.27, -size * 0.06);
+            ctx.stroke();
+            ctx.restore();
+        }
+    } else {
+        ctx.font = font(1, size * 0.82);
+        ctx.textAlign = "center";
+        const shift = text.startsWith("⇧ ");
+        if (shift) {
+            ctx.save();
+            ctx.translate(-width / 2 + size * 0.73, 0);
+            ctx.scale(size, size);
+            ctx.strokeStyle = capInk;
+            ctx.lineWidth = 0.09;
+            ctx.beginPath();
+            ctx.moveTo(-0.13, 0.3);
+            for (const [px, py] of [[-0.13, 0], [-0.32, 0], [0, -0.32], [0.32, 0], [0.13, 0], [0.13, 0.3]]) ctx.lineTo(px, py);
+            ctx.closePath();
+            ctx.stroke();
+            ctx.restore();
+        }
+        ctx.fillText(shift ? text.slice(2) : text, shift ? size * 0.48 : 0, size * 0.05);
+    }
+    ctx.restore();
+}
+
+function linesOf(ctx, words, size, face, width) {
+    const lines = [];
+    let line;
+    function next() {
+        line = {width: 0, height: size * (face === 2 ? 1.60 : 1.2), parts: []};
+        lines.push(line);
+    }
+    next();
+    ctx.font = font(face, size);
+    let gap = 0;
+    for (const [token, owner, name] of words.matchAll(/\[([012]):([^\]]+)\]|\n|[^\S\n]+|[^\s[]+|\[/g)) {
+        if (token === "\n") { next(); gap = 0; continue; }
+        if (!token.trim()) { gap += ctx.measureText(token).width; continue; }
+        let part;
+        if (owner) {
+            const text = name.replace("⌘", "Cmd");
+            ctx.font = font(1, size * 0.82);
+            const title = text.startsWith("⇧ ") ? text.slice(2) : text;
+            const arrows = /^[↑↓←→ ]+$/.test(text) ? text.split(" ") : null;
+            const wide = arrows ? arrows.length * size * 0.95 - size * 0.25
+                : ctx.measureText(title).width + (title === text ? 0 : size * 0.96);
+            const height = Math.ceil(size * 1.5);
+            part = {text, owner, arrows, width: Math.max(height, Math.ceil(wide + size * 0.8)), height};
+            ctx.font = font(face, size);
+        } else if (token === "●" || token === "○") {
+            part = {dot: true, filled: token === "●", width: size * 0.8, height: 0};
+        } else {
+            part = {text: token, width: ctx.measureText(token).width, height: 0};
+        }
+        if (line.width && line.width + gap + part.width > width * 1.02) next();
+        part.x = line.width + (line.width ? gap : 0);
+        line.width = part.x + part.width;
+        line.height = Math.max(line.height, part.height);
+        line.parts.push(part);
+        gap = 0;
+    }
+    return lines;
+}
+
+function label(ctx, data, words, pictures) {
+    const f = at => data.getFloat32(at, true);
+    const u = at => data.getUint32(at, true);
+    const color = at => "rgba(" + [f(at) * 255, f(at + 4) * 255, f(at + 8) * 255, f(at + 12)].join(",") + ")";
+    const x = f(Label.rect), y = f(Label.rect + 4), w = f(Label.rect + 8), h = f(Label.rect + 12);
+    const radius = f(Label.shape), border = f(Label.shape + 4), drop = f(Label.shape + 8), tilt = f(Label.shape + 12);
+    const picture = u(Label.picture);
+    ctx.translate(x + w / 2, y + h / 2);
+    ctx.rotate(tilt * Math.PI / 180);
+    if (picture) {
+        const image = pictures.get(picture);
+        if (!image) throw Error("Missing page image " + picture);
+        ctx.drawImage(image, -w / 2, -h / 2, w, h);
+        return;
+    }
+    const size = f(Label.size), face = u(Label.face), align = u(Label.align);
+    const start = u(Label.start), text = decoder.decode(words.subarray(start, start + u(Label.length)));
+    // The local fonts have different advances and baselines from the two native faces.
+    const advance = face === 2 ? 0.96 : 0.95;
+    const lines = linesOf(ctx, text, size, face, w / advance);
+    const height = lines.reduce((sum, line) => sum + line.height, 0);
+    const width = Math.max(...lines.map(line => line.width)) * advance;
+    const panel = f(Label.panel + 12) > 0;
+    if (panel) {
+        const wide = align === 2 ? Math.min(w, Math.ceil(width) + size * 2.2) : w;
+        const outer = (ink, dy) => box(ctx, ink, -wide / 2 - border, -h / 2 - border + dy,
+            wide + 2 * border, h + 2 * border, radius + border);
+        if (drop > 0) outer("rgba(26,18,51,0.35)", drop);
+        outer(color(Label.border), 0);
+        box(ctx, color(Label.panel), -wide / 2, -h / 2, wide, h, radius);
+    }
+    if (!text) return;
+    const fit = Math.min(1, w / width, h / height);
+    ctx.scale(fit * advance, fit);
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = border * 2;
+    ctx.strokeStyle = color(Label.border);
+    ctx.fillStyle = color(Label.color);
+    let top = -height / 2;
+    for (const line of lines) {
+        const left = align === 1 ? -w / (fit * advance) / 2 : -line.width / 2;
+        const mid = top + line.height / 2 + size * (face === 2 ? 0.28 : 0.095);
+        for (const part of line.parts) {
+            const at = left + part.x;
+            if (part.owner) {
+                ctx.save();
+                keycap(ctx, part, at, mid, size);
+                ctx.restore();
+            } else if (part.dot) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(at + part.width / 2, mid, size * 0.30, 0, Math.PI * 2);
+                ctx.strokeStyle = ctx.fillStyle;
+                ctx.lineWidth = size * 0.09;
+                ctx.stroke();
+                if (part.filled) ctx.fill();
+                ctx.restore();
+            } else {
+                if (!panel && border > 0) {
+                    if (drop) ctx.strokeText(part.text, at, mid + drop);
+                    ctx.strokeText(part.text, at, mid);
+                }
+                ctx.fillText(part.text, at, mid);
+            }
+        }
+        top += line.height;
+    }
+}
+
+export function page(canvas, memory, pictures, upload) {
+    const sheet = new OffscreenCanvas(1, 1);
+    const ctx = sheet.getContext("2d");
+    return (at, count, text, length) => {
+        if (sheet.width !== canvas.width || sheet.height !== canvas.height) {
+            sheet.width = canvas.width;
+            sheet.height = canvas.height;
+        }
+        ctx.clearRect(0, 0, sheet.width, sheet.height);
+        const bytes = memory();
+        const words = new Uint8Array(bytes, text, length);
+        for (let n = 0; n < count; n++) {
+            ctx.save();
+            label(ctx, new DataView(bytes, at + n * Label.bytes, Label.bytes), words, pictures);
+            ctx.restore();
+        }
+        upload(sheet);
+    };
+}

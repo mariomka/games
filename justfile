@@ -47,6 +47,21 @@ wasm:
 test-web: wasm
     node web/test.mjs
 
+# Bundle the WebGPU host, WGSL, fonts and only the island paintings.
+web: wasm
+    node web/art.mjs
+    node web/build.mjs
+
+serve-web:
+    node web/serve.mjs
+
+# The same fourteen cues as just play --shots, using an isolated Chrome and the running web build.
+web-shots dir:
+    node web/shots.mjs "{{ dir }}"
+
+serve-report:
+    node web/serve.mjs --report
+
 # Play the game. Options: --demo, --shots DIR, --frames N, --mute
 play *args: build
     ./build/sky-post {{ args }}

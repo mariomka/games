@@ -1,0 +1,538 @@
+// The islands' Metal passes in WGSL. Frame and the material numbers come from Blood.
+// All sample and derivative branches depend on flat, per-primitive material data.
+const FAR_AWAY = 5000.0;
+@group(0) @binding(1) var large: texture_2d_array<f32>;
+@group(0) @binding(2) var small: texture_2d_array<f32>;
+@group(0) @binding(3) var edge_filter: sampler;
+@group(0) @binding(4) var repeating: sampler;
+@group(0) @binding(5) var shade_map: texture_depth_2d;
+@group(0) @binding(6) var shadow_filter: sampler_comparison;
+
+struct Mesh {
+    @location(0) position: vec4f,
+    @location(1) normal: vec4f,
+    @location(2) placement: vec4f,
+    @location(3) scale: vec4f,
+    @location(4) rotation: vec4f,
+    @location(5) color: vec4f,
+    @location(6) extra: vec4f,
+}
+
+struct Varying {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) color: vec3f,
+    @location(3) local: vec3f,
+    @location(4) @interpolate(flat) phase: f32,
+    @location(5) @interpolate(flat) glow: f32,
+    @location(6) @interpolate(flat) span: f32,
+    @location(7) @interpolate(flat) fade: f32,
+    @location(8) @interpolate(flat) surface: u32,
+    @location(9) @interpolate(flat) paint: u32,
+    @location(10) @interpolate(flat) material: u32,
+}
+
+struct Solid {
+    @location(0) color: vec4f,
+    @location(1) shape: vec4f,
+}
+
+struct Painted {
+    @location(0) color: vec4f,
+    @location(1) shape: vec4f,
+    @builtin(sample_mask) kept: u32,
+}
+
+fn through(columns: array<vec4f, 4>, p: vec3f) -> vec4f {
+    return columns[0] * p.x + columns[1] * p.y + columns[2] * p.z + columns[3];
+}
+
+fn turned(v: vec3f, q: vec4f) -> vec3f {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+fn tint_of(w: f32) -> vec3f {
+    if w < 1.5 { return vec3f(1); }
+    let bits = u32(w) - 2u;
+    return vec3f(f32((bits >> 15u) & 255u), f32((bits >> 7u) & 255u), f32(bits & 127u) * 2.00787) / 255.0;
+}
+
+fn hash(p: vec2f) -> f32 {
+    var q = fract(p.xyx * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn noise(p: vec2f) -> f32 {
+    let cell = floor(p);
+    let uv = fract(p);
+    let f = uv * uv * (3.0 - 2.0 * uv);
+    return mix(mix(hash(cell), hash(cell + vec2f(1, 0)), f.x),
+               mix(hash(cell + vec2f(0, 1)), hash(cell + vec2f(1)), f.x), f.y);
+}
+
+fn layered(point: vec2f) -> f32 {
+    var p = point;
+    var sum = 0.0;
+    var size = 0.5;
+    for (var i = 0; i < 4; i++) {
+        sum += noise(p) * size;
+        p = p * 2.03 + 17.1;
+        size *= 0.5;
+    }
+    return sum;
+}
+
+fn standing(v: Mesh) -> vec3f {
+    let local = v.position.xyz * v.scale.xyz;
+    var world = turned(local, v.rotation) + v.placement.xyz;
+    let material = u32(v.extra.x);
+    let time = frame.eye.w;
+    let way = frame.wind.xy;
+    if material == GRASS || material == BLADES {
+        let height = max(local.y, 0.0);
+        let gust = sin(dot(world.xz, way) * 0.42 - time * 2.1) * 0.5 + 0.5;
+        let flutter = sin(world.x * 2.3 + world.z * 1.7 + time * 4.0 + v.extra.w) * 0.18;
+        let lean = 1.15 * tanh((0.25 + gust * 0.8 + flutter) * frame.wind.z * v.extra.y / 1.15);
+        let upright = 1.0 / sqrt(1.0 + lean * lean);
+        let shift = way * lean * upright * height;
+        world += vec3f(shift.x, -(1.0 - upright) * height, shift.y);
+        for (var p = 0; p < 2; p++) {
+            let off = v.placement.xz - frame.players[p].xz;
+            var near = 1.0 - smoothstep(0.25, 0.95, length(off));
+            near *= 1.0 - smoothstep(0.2, 0.9, abs(v.placement.y - frame.players[p].y));
+            let bent = normalize(off + 0.0001) * near * height * 0.9;
+            world += vec3f(bent.x, -near * height * 0.6, bent.y);
+        }
+    } else if material == FOLIAGE || material == CARD {
+        let reach = max(local.y, 0.0) * v.extra.y;
+        let swing = sin(time * 1.25 + v.extra.w + world.x * 0.3) * 0.6 + sin(time * 2.7 + v.extra.w * 2.0) * 0.25 + 0.4;
+        let shift = way * swing * reach * frame.wind.z;
+        world += vec3f(shift.x, 0, shift.y);
+        world.y += sin(time * 3.1 + dot(world, vec3f(1.7, 2.3, 1.1))) * 0.02 * min(v.extra.y * 10.0, 1.0);
+    } else if material == CLOUD || material == PUFF {
+        world.x += sin(time * 0.07 + v.extra.w) * v.scale.x * 0.16;
+        world.y += sin(time * 0.23 + v.extra.w) * v.scale.y * 0.03;
+    }
+    return world;
+}
+
+fn varied(v: Mesh) -> Varying {
+    var o: Varying;
+    o.world = standing(v);
+    o.clip = through(frame.view_projection, o.world);
+    o.normal = turned(v.normal.xyz / max(v.scale.xyz, vec3f(0.0001)), v.rotation);
+    let tint = tint_of(v.position.w);
+    o.material = u32(v.extra.x);
+    let card = o.material == CARD || o.material == BLADES || o.material == PUFF;
+    o.color = v.color.rgb * select(tint, pow(vec3f(tint.z), vec3f(1.35, 0.85, 0.80)), card);
+    o.local = select(v.position.xyz, tint, card);
+    o.paint = u32(v.color.w);
+    o.glow = v.extra.z;
+    o.phase = v.extra.w;
+    o.span = v.extra.y;
+    o.fade = v.scale.w;
+    let group = u32(v.placement.w);
+    let part = select(u32(v.normal.w), 0u, o.material == ROPE);
+    o.surface = select(2u + (group * 8u + part) % 1000u, group, group < 2u);
+    return o;
+}
+
+@vertex fn scene_vertex(v: Mesh) -> Varying { return varied(v); }
+
+@vertex fn ghost_vertex(v: Mesh) -> Varying {
+    var o = varied(v);
+    let nearer = through(frame.view_projection, o.world + normalize(frame.eye.xyz - o.world) * 0.32);
+    o.clip.z = nearer.z / nearer.w * o.clip.w;
+    return o;
+}
+
+@fragment fn ghost_fragment(v: Varying) -> @location(0) vec4f {
+    let stripe = fract((v.clip.x + v.clip.y) / (frame.viewport.y * 0.011));
+    if stripe > 0.76 { discard; }
+    return vec4f(v.color * 0.95 + frame.rim.rgb * 0.22 + 0.10, 1.0);
+}
+
+// A page or an unknown id samples transparent layer zero. Cards have normalised UVs.
+fn card_paint(id: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+    let boundary = textureNumLayers(large);
+    if id < boundary { return textureSampleGrad(large, edge_filter, uv, id, dx, dy); }
+    let layer = id - boundary + 1u;
+    return textureSampleGrad(small, edge_filter, uv, select(0u, layer, layer < textureNumLayers(small)), dx, dy);
+}
+
+struct Shade {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) paint: u32,
+}
+
+fn sun_position(v: Mesh) -> vec4f {
+    let p = through(frame.sun_projection, standing(v));
+    return vec4f(p.xy, clamp(p.z, 0.0, p.w), p.w);
+}
+
+@vertex fn shade_vertex(v: Mesh) -> @builtin(position) vec4f { return sun_position(v); }
+
+@vertex fn shade_cut_vertex(v: Mesh) -> Shade {
+    return Shade(sun_position(v), tint_of(v.position.w).xy, u32(v.color.w));
+}
+
+@fragment fn shade_cut_fragment(v: Shade) {
+    if card_paint(v.paint, v.uv, dpdx(v.uv), dpdy(v.uv)).a < 0.5 { discard; }
+}
+
+fn sky(ray: vec3f) -> vec3f {
+    let rise = ray.y + frame.sky_top.w;
+    var color = mix(frame.sky_horizon.rgb, frame.sky_top.rgb, smoothstep(0.0, 0.21, rise));
+    color = mix(color, frame.sky_low.rgb, 1.0 - smoothstep(-0.30, 0.0, rise));
+    let lifted = normalize(vec3f(ray.x, rise, ray.z));
+    let toward = max(dot(lifted, frame.sun_seen.xyz), 0.0);
+    color += frame.sky_glow.rgb * (pow(toward, 6.0) * 0.35 + pow(toward, 40.0) * 0.5) * frame.sky_glow.w;
+    return color;
+}
+
+fn sunlit(world: vec3f, normal: vec3f) -> f32 {
+    let at = through(frame.sun_projection, world + normal * 0.07);
+    let uv = at.xy * vec2f(0.5, -0.5) + 0.5;
+    let border = abs(at.xy);
+    if max(border.x, border.y) > 0.98 || at.z > 1.0 { return 1.0; }
+    let texel = 1.0 / f32(textureDimensions(shade_map).x);
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let offset = vec2f(f32(x), f32(y)) * texel * 1.1;
+            sum += textureSampleCompareLevel(shade_map, shadow_filter, uv + offset, at.z - 0.0006);
+        }
+    }
+    return smoothstep(0.25, 0.75, sum / 9.0);
+}
+
+fn overcast(world: vec3f) -> f32 {
+    let at = (world.xz + frame.light.xz * world.y) * 0.085 - frame.wind.xy * frame.eye.w * 0.028;
+    let cover = noise(at) * 0.65 + noise(at * 2.3 + 7.0) * 0.35;
+    return max(1.0 - smoothstep(0.60, 0.68, cover), frame.wind.w);
+}
+
+fn built_of(color: vec3f) -> u32 {
+    let most = max(color.r, max(color.g, color.b));
+    let green = color.g / most;
+    let blue = color.b / most;
+    if color.r == most && green < 0.58 && most > 0.70 { return 3u; }
+    if green < 0.80 || most < 0.55 { return 0u; }
+    return select(1u, 2u, most > 0.92 && blue < 0.92);
+}
+
+// Every surface that tiles on the islands belongs to the large array.
+fn grain(p: vec3f, normal: vec3f, id: u32, worn: bool) -> vec3f {
+    let weight = pow(abs(normal), vec3f(6));
+    let top = select(p.xz / 5.0, p.zx / 3.6, worn);
+    let side = select(vec2f(p.x, -p.y) / 5.0, p.xy / 3.6, worn);
+    let end = select(vec2f(p.z, -p.y) / 5.0, p.zy / 3.6, worn);
+    let seen = textureSample(large, repeating, top, id).rgb * weight.y
+             + textureSample(large, repeating, side, id).rgb * weight.z
+             + textureSample(large, repeating, end, id).rgb * weight.x;
+    let sum = seen / (weight.x + weight.y + weight.z);
+    if !worn { return sum; }
+    let usual = textureSampleLevel(large, repeating, vec2f(0.5), id, 12.0).rgb;
+    return mix(vec3f(1.0), sum / max(usual, vec3f(0.05)), 0.85);
+}
+
+struct Water {
+    color: vec3f,
+    foamy: vec2f,
+    solid: f32,
+}
+
+fn falls(local: vec3f, phase: f32, time: f32, base: vec3f) -> Water {
+    var color = base;
+    let down = -local.y;
+    let run = local.z * 0.8 + down * 16.0;
+    let u = local.x + sin(run * 0.35 + phase) * 0.02;
+    // It gathers speed, so the pattern stretches on the way down.
+    let moved = pow(max(run + 2.0, 0.0), 0.8) * 1.7 - time * 3.4;
+    // Folds of deeper and lighter water.
+    let fold = noise(vec2f(u * 11.0 + phase + noise(vec2f(u * 3.0, moved * 0.3)) * 1.2, moved * 0.09));
+    color *= vec3f(1.10, 1.28, 1.30);
+    color = mix(color * vec3f(0.60, 0.80, 0.93), color, smoothstep(0.34, 0.40, fold));
+    color = mix(color, color * vec3f(1.55, 1.20, 1.08), smoothstep(0.60, 0.66, fold));
+    // Torn clumps of foam ride down with it, trail threads and break up.
+    let slant = moved * 0.36 - u * 0.5 - noise(vec2f(u * 7.0 + phase, moved * 0.10)) * 1.7;
+    let across = fract(slant * 0.5);
+    let thread_length = 0.04 + 0.30 * noise(vec2f(u * 26.0 + phase, floor(slant * 0.5) * 3.7 + moved * 0.08));
+    let broken = noise(vec2f(u * 6.0 - phase, moved * 0.35)) * 0.6 + noise(vec2f(u * 15.0, moved * 0.5)) * 0.4;
+    var foam = smoothstep(0.0, 0.03, across - (1.0 - thread_length)) * smoothstep(0.47, 0.53, broken);
+    // Fine bright threads between them.
+    foam = max(foam, 0.8 * smoothstep(0.70, 0.74, noise(vec2f(u * 30.0 + phase, moved * 0.07)) * 0.82 + broken * 0.22));
+    // Foam where it bends over the lip, dripping into the fall.
+    let drip = noise(vec2f(u * 13.0 + phase, time * 0.9)) * 1.5 + noise(vec2f(u * 31.0, time * 1.6)) * 0.6;
+    foam = max(foam, smoothstep(-0.05, 0.08, run - 0.12) * (1.0 - smoothstep(-0.05, 0.05, run - 0.35 - drip)));
+    // And at the sides, wider further down.
+    let torn = noise(vec2f(moved * 0.9, phase + sign(u) * 7.0)) * 0.6 + noise(vec2f(moved * 2.6, phase - sign(u) * 3.0)) * 0.4;
+    let side = 0.5 - abs(u);
+    foam = max(foam, 1.0 - smoothstep(0.0, 0.015, side - 0.02 - torn * (0.03 + down * 0.06)));
+    // It breaks into spray before the clouds.
+    let ragged = noise(vec2f(u * 8.0, moved * 0.8)) * 0.6 + noise(vec2f(u * 19.0, moved * 1.6)) * 0.4;
+    foam = max(foam, smoothstep(0.0, 0.05, down - 0.72 + ragged * 0.45));
+    let foamy = vec2f(foam, 0.80 + 0.20 * smoothstep(0.35, 0.45, broken));
+    let veil = step(0.015 + torn * 0.045, side) * 0.5 + step(0.035 + torn * 0.085, side) * 0.5;
+    let end = 1.0 - smoothstep(0.62, 1.0, down + (ragged - 0.5) * 0.35);
+    return Water(color, foamy, veil * end);
+}
+
+fn spray(local: vec2f, phase: f32, time: f32, color: vec3f) -> Water {
+    let age = fract(time * 0.28 + phase);
+    let turn = floor(time * 0.28 + phase);
+    let at = local - vec2f((hash(vec2f(turn, phase * 9.0)) - 0.5) * 0.35, -0.22 + age * 0.34);
+    let angle = atan2(at.y, at.x);
+    let size = 0.10 + 0.20 * sqrt(age);
+    let lumps = abs(sin(angle * 2.5 + turn * 1.7 + phase * 5.0)) * 0.05 + abs(sin(angle * 4.0 - phase * 3.0)) * 0.02;
+    let off = length(at) - size - lumps * (0.5 + age);
+    let foamy = vec2f(1.0, 0.45 + 0.55 * smoothstep(-0.12, 0.04, at.y + at.x * 0.3));
+    let solid = (1.0 - smoothstep(-0.008, 0.008, off)) * (1.0 - smoothstep(0.35, 0.95, age)) * smoothstep(0.0, 0.08, age);
+    return Water(color, foamy, solid);
+}
+
+// Thin an obstacle across both carriers, keeping their silhouettes readable.
+fn cutaway(world: vec3f, view: vec3f, half_height: f32) -> f32 {
+    var share = 1.0;
+    for (var p = 0; p < 2; p++) {
+        let radius = frame.players[p].w;
+        let delta = frame.players[p].xyz + vec3f(0, half_height, 0) - world;
+        let behind = -dot(delta, view);
+        if behind <= 0.0 { continue; }
+        var across = delta + view * behind;
+        across.y = max(0.0, abs(across.y) - (half_height - radius));
+        let rim = smoothstep(1.25 * radius, 2.5 * radius, length(across));
+        share = min(share, mix(0.25, 1.0, rim));
+    }
+    return share;
+}
+
+fn shade(v: Varying, holes: bool) -> Painted {
+    let normal = normalize(v.normal);
+    let to_eye = frame.eye.xyz - v.world;
+    let away = length(to_eye);
+    let view = to_eye / away;
+    let sun = frame.light.xyz;
+    let time = frame.eye.w;
+    var albedo = v.color;
+    var kept = 15u;
+    let is_water = holes && v.material == WATER;
+    let is_card = holes && (v.material == CARD || v.material == BLADES || v.material == PUFF);
+    var foamy = vec2f(0);
+    if is_water {
+        var water: Water;
+        if v.glow > 0.0 { water = spray(v.local.xy, v.phase, time, albedo); }
+        else { water = falls(v.local, v.phase, time, albedo); }
+        foamy = water.foamy;
+        albedo = water.color;
+        kept = (1u << u32(saturate(water.solid) * 4.0 + 0.5)) - 1u;
+        if kept == 0u { discard; }
+    } else if is_card {
+        let seen = card_paint(v.paint, v.local.xy, dpdx(v.local.xy), dpdy(v.local.xy));
+        var solid = saturate((seen.a - 0.5) / max(fwidth(seen.a), 0.02) + 0.5);
+        // A cloud seen from its side would be a spike, so it thins out as we turn past it.
+        if v.material == PUFF { solid *= smoothstep(0.22, 0.50, abs(dot(normalize(cross(dpdx(v.world), dpdy(v.world))), view))); }
+        kept = (1u << u32(solid * 4.0 + 0.5)) - 1u;
+        if kept == 0 { discard; }
+        albedo *= seen.rgb / max(seen.a, 0.01);
+        // Little light reaches the foot of the grass, and the tips catch most of it.
+        if v.material == BLADES { albedo *= mix(1.12, 0.74, smoothstep(0.35, 1.0, v.local.y)); }
+    } else if v.material == TURF {
+        albedo *= grain(v.world, normal, v.paint, false);
+        // A trodden way wanders along the middle. `sky_post.terrain.way` is the same curve.
+        let middle = sin(v.world.x * 0.31) * 0.75 + sin(v.world.x * 0.83 + 1.7) * 0.3;
+        let ragged = (layered(v.world.xz * 1.6) - 0.47) * 1.5 + (noise(v.world.xz * 7.0) - 0.5) * 0.25;
+        let off = abs(v.world.z - middle) + ragged;
+        // Worn away in patches, with crumbs of earth in the grass and tufts in the earth.
+        let crumbs = (noise(v.world.xz * 19.0) - 0.5) * 0.34;
+        let trodden = (1.0 - smoothstep(0.90, 1.16, off + crumbs)) * step(0.9, normal.y) * v.span;
+        var dirt = grain(v.world, normal, v.paint + 1u, false) * vec3f(1.0, 1.07, 1.45);
+        dirt *= 0.90 + 0.14 * (1.0 - smoothstep(0.2, 0.9, off));
+        albedo = mix(albedo * (1.0 - 0.13 * (1.0 - smoothstep(1.05, 1.55, off)) * v.span), dirt, trodden);
+    } else if v.material == WORN {
+        albedo *= grain(v.local, normal, v.paint, true);
+    } else if v.material == BUILT {
+        albedo *= grain(v.world, normal, v.paint + built_of(albedo), true);
+    } else if v.paint > 0u {
+        albedo *= grain(v.world, normal, v.paint, false);
+    }
+
+    if v.material == ROPE {
+        let around = atan2(v.local.x, v.local.z) / 6.2832;
+        let along = (v.phase + (v.local.y + 0.5) * v.span) * 9.5;
+        // Three strands laid together. Each is round, so the light rolls over it.
+        let strand = fract(along + around * 3.0);
+        let groove = smoothstep(0.0, 0.16, strand) * (1.0 - smoothstep(0.84, 1.0, strand));
+        albedo *= mix(0.50, 1.02, groove) * mix(1.0, 0.86, smoothstep(0.50, 0.58, strand));
+    }
+
+    let facing = dot(normal, sun);
+    var lit: f32;
+    var tone: f32;
+    var shadow = 1.0;
+    if v.material != CLOUD && v.material != PUFF && v.material != FAR {
+        shadow = sunlit(v.world, normal);
+    }
+    if v.material == GRASS {
+        lit = shadow;
+        let drift = noise(v.world.xz * 0.35 + time * 0.12 * frame.wind.xy);
+        tone = 0.78 + 0.22 * smoothstep(0.35, 0.65, drift);
+    } else if is_card {
+        lit = shadow * smoothstep(-0.25, 0.15, facing);
+        tone = 0.88 + 0.12 * smoothstep(0.35, 0.65, noise(v.world.xz * 0.35 + time * 0.12 * frame.wind.xy));
+    } else if v.material == CLOUD {
+        lit = smoothstep(-0.55, 0.45, facing + (noise(v.world.xy * 0.4) - 0.5) * 0.2);
+        tone = 1.0;
+    } else if v.material == FOLIAGE {
+        lit = min(smoothstep(-0.12, 0.10, facing), shadow);
+        tone = 0.80 + 0.20 * smoothstep(0.42, 0.56, facing);
+    } else {
+        lit = min(smoothstep(0.0, 0.07, facing), shadow);
+        tone = 0.86 + 0.14 * smoothstep(0.50, 0.60, facing);
+    }
+
+    // Cloud shadows drift over everything that stands on the ground.
+    let is_airborne = v.material == PUFF || v.material == CLOUD || v.material == GLOW || v.material == ROPE || is_water;
+    let open_sky = select(overcast(v.world), 1.0, is_airborne);
+    lit *= mix(select(0.40, 0.75, v.material == CAST), 1.0, open_sky);
+
+    // The rope is what matters most, so it stays light in the shade.
+    if v.material == ROPE { lit = max(lit, 0.6); }
+    if is_water { lit = max(lit, 0.8); }
+
+    // Shade is cooler and a little richer than light, never just darker.
+    let up = normal.y * 0.5 + 0.5;
+    var ambient = mix(frame.bounce.rgb, frame.shade.rgb, up);
+    // The bright clouds below light the cliffs.
+    let is_cliff = v.paint > 0 && v.material == 0;
+    if is_cliff { ambient *= mix(1.78, 1.42, up) * vec3f(1.00, 1.00, 0.90); }
+    if is_cliff {
+        // Moss creeps over the ledges, and sun has bleached the corners that stick out.
+        let moss = smoothstep(0.58, 0.90, normal.y + (noise(v.world.xz * 2.3 + v.world.y) - 0.5) * 0.9);
+        albedo = mix(albedo, vec3f(0.55, 0.62, 0.30), moss * 0.75);
+        let dust = smoothstep(0.55, 0.75, layered(v.world.xy * 0.5 + v.world.z * 0.4));
+        albedo = mix(albedo, albedo * vec3f(1.12, 1.06, 0.98), dust);
+    }
+    let grey = dot(albedo, vec3f(0.3, 0.59, 0.11));
+    var deep = max(mix(vec3f(grey), albedo, select(1.18, 0.78, is_cliff)), vec3f(0)) * ambient;
+    // The carriers never sink into the dark.
+    if v.material == CAST { deep *= max(1.16, 0.72 / dot(ambient, vec3f(0.3, 0.59, 0.11))); }
+    // Pale walls and coats keep their colour better than leaves do under a yellow sun.
+    var sunlight = frame.sun_color.rgb;
+    let is_green = is_card || v.material == GRASS || v.material == FOLIAGE || v.material == TURF;
+    if !is_green { sunlight = mix(vec3f(dot(sunlight, vec3f(0.33))), sunlight, 0.68); }
+    if v.material == CAST { sunlight *= max(1.0, 0.95 / dot(sunlight, vec3f(0.3, 0.59, 0.11))); }
+    let bright = albedo * sunlight * tone;
+    var color = mix(deep, bright, lit);
+
+    // The picture has the light and shade of a cloud. The sky decides their colours.
+    if v.material == PUFF { color = mix(frame.cloud_shade.rgb, frame.cloud.rgb, smoothstep(0.62, 0.97, grey)) * v.glow; }
+
+    // Foam and spray are the same stuff as clouds.
+    if is_water { color = mix(color, mix(frame.cloud_shade.rgb, frame.cloud.rgb, foamy.y), foamy.x); }
+
+    let edge = 1.0 - max(dot(normal, view), 0.0);
+    let has_rim = (v.paint == 0 || v.material == WORN || v.material == BUILT) && !is_water && v.material != GRASS && v.material != FAR && normal.y < 0.8;
+    if has_rim {
+        let rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + vec3f(0, 0.4, -0.7))));
+        color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * select(0.35, 0.8, v.material == CAST) * (0.25 + albedo);
+    }
+    let is_polished = v.material == GLOSS;
+    if is_polished {
+        let shine = pow(max(dot(normal, normalize(sun + view)), 0.0), 60.0);
+        color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
+    }
+    // Sun glints on falling water and on polished things wink on and off.
+    let can_glint = is_water || is_polished;
+    if can_glint {
+        let cell = select((v.world.xy + v.world.z) * 9.0,
+                          v.local.xz * vec2f(46.0, 5.0) + vec2f(0.0, v.local.y * 60.0 - time * 7.0), is_water);
+        let inside = fract(cell) - 0.5;
+        let wink = pow(max(sin(time * 3.0 + hash(floor(cell)) * 40.0), 0.0), 18.0) * step(0.80, hash(floor(cell) + 3.0));
+        let star = max(0.0, 1.0 - length(inside * vec2f(2.2, 2.2))) * wink;
+        color += frame.sun_color.rgb * smoothstep(0.25, 0.7, star) * 0.9 * shadow * (1.0 - foamy.x);
+    }
+    if v.material == FOLIAGE || v.material == GRASS || v.material == CARD || v.material == BLADES {
+        // Leaves turned away from the sun let some of it through, yellower than it came.
+        let behind = select(0.0, (1.0 - smoothstep(-0.55, 0.10, facing)) * smoothstep(0.0, 0.7, shadow + 0.25), is_card);
+        let glow = pow(max(dot(-view, sun), 0.0), 3.0) * 0.35 * shadow;
+        color += albedo * frame.sun_color.rgb * vec3f(1.05, 1.10, 0.55) * (glow + behind * 0.55) * open_sky;
+    }
+    if v.material != PUFF && !is_water { color += albedo * v.glow; }
+    var lamplight = 0.0;
+    for (var n = 0; n < 8; n++) {
+        let strength = frame.lamps[n].w;
+        if strength <= 0.0 { continue; }
+        let way = frame.lamps[n].xyz - v.world;
+        let gap = length(way);
+        let near = saturate(1.0 - gap / frame.lamp_color.w);
+        let lit_side = select(0.35 + 0.65 * smoothstep(-0.15, 0.45, dot(normal, way / max(gap, 0.01))),
+                              0.8, is_card || v.material == PUFF);
+        lamplight += near * near * lit_side * strength;
+    }
+    // Many lamps together never blind: the sum levels off.
+    color += albedo * frame.lamp_color.rgb * (1.0 - exp(-lamplight * 1.3)) * 0.95;
+
+    let air = sky(-view);
+    var haze = 1.0 - exp(-max(away - frame.fog.x, 0.0) * frame.fog.y);
+    let t = saturate((v.world.y - frame.fog.z) / (frame.fog.w - frame.fog.z));
+    let mist = t * t * (3.0 - 2.0 * t);
+    haze = 1.0 - (1.0 - min(haze, 0.93)) * (1.0 - mist);
+    if v.material == GLOW { haze *= 0.6; }
+    if v.material == PUFF { haze *= 0.32; }
+    if v.material == FAR { haze *= 0.80; }
+    color = mix(color, air, haze);
+
+    let flat_normal = v.material == GRASS || v.material == ROPE || is_card || is_water;
+    let plain = select(normal, vec3f(0, 1, 0), flat_normal);
+    let surface = select(f32(v.surface), -f32(v.surface), plain.z < 0.0);
+    if holes {
+        var fade = v.fade;
+        if fade > 1.0 { fade = cutaway(v.world, view, v.fade - 1.0); }
+        let part = (1u << u32(abs(fade) * 4.0 + 0.5)) - 1u;
+        if fade != 0.0 { kept &= select(15u & ~part, part, fade > 0.0); }
+    }
+    return Painted(vec4f(color, 1), vec4f(plain.xy, 1.0 / v.clip.w, surface), kept);
+}
+
+@fragment fn scene_fragment(v: Varying) -> Solid {
+    let pixel = shade(v, false);
+    return Solid(pixel.color, pixel.shape);
+}
+
+@fragment fn holes_fragment(v: Varying) -> Painted { return shade(v, true); }
+
+struct Screen {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn screen_vertex(@builtin(vertex_index) n: u32) -> Screen {
+    let uv = vec2f(f32((n << 1u) & 2u), f32(n & 2u));
+    return Screen(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1, 1), uv);
+}
+
+fn ray_through(uv: vec2f) -> vec3f {
+    return frame.forward.xyz + frame.right.xyz * (uv.x * 2.0 - 1.0) + frame.above.xyz * (1.0 - uv.y * 2.0);
+}
+
+@fragment fn sky_fragment(v: Screen) -> Solid {
+    let ray = normalize(ray_through(v.uv));
+    var color = sky(ray);
+    let lifted = normalize(vec3f(ray.x, ray.y + frame.sky_top.w, ray.z));
+    let disk = smoothstep(0.9984, 0.9988, dot(lifted, frame.sun_seen.xyz));
+    // Pale in the middle, and the colour of the light around it at the rim.
+    let core = smoothstep(0.9986, 0.9998, dot(lifted, frame.sun_seen.xyz));
+    let warm = frame.sky_glow.rgb / max(max(frame.sky_glow.r, frame.sky_glow.g), max(frame.sky_glow.b, 0.01));
+    color = mix(color, mix(warm, vec3f(1.0, 0.95, 0.80), 0.35 + core * 0.55) * (1.22 + core * 0.30), disk * saturate(frame.sky_glow.w * 1.7));
+    // High thin clouds: long soft strokes that lie nearly level.
+    var plane = vec2f(atan2(lifted.x, -lifted.z) * 2.2 + frame.eye.x * 0.0015 + frame.eye.w * 0.004, lifted.y * 15.0);
+    plane.y += sin(plane.x * 1.3) * 0.7 + plane.x * 0.5;
+    let stroke = noise(vec2f(plane.x * 1.1, plane.y)) * 0.7 + noise(vec2f(plane.x * 2.6 + 9.0, plane.y * 1.9 + 4.0)) * 0.3;
+    let veil = smoothstep(0.04, 0.24, lifted.y);
+    color = mix(color, frame.cloud.rgb, smoothstep(0.52, 0.80, stroke) * 0.60 * veil);
+    return Solid(vec4f(color, 1), vec4f(0.0, 0.0, FAR_AWAY, 0.0));
+}
