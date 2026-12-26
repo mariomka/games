@@ -1074,10 +1074,14 @@ enum { PAGES = FRAME_COPIES + 3 };
 static id<MTLTexture> pages[PAGES];
 static CGContextRef canvas;
 
-static void releasePages(void) {
+static void waitForPage(void) {
     if (pageQueue)
         dispatch_sync(pageQueue, ^{
                       });
+}
+
+static void releasePages(void) {
+    waitForPage();
     overlay = nextOverlay = nil;
     for (int p = 0; p < PAGES; p++)
         pages[p] = nil;
@@ -1187,11 +1191,10 @@ void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *wo
         drawingPage = YES;
         os_unfair_lock_unlock(&pageLock);
         if (!start) return;
-        // A saved picture must show its own words.
         dispatch_block_t render = ^{
           drawLatestPage();
         };
-        if (!overlay || staysBehind)
+        if (!overlay)
             dispatch_sync(pageQueue, render);
         else
             dispatch_async(pageQueue, render);
@@ -1517,6 +1520,8 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         timing->gpu_ns = 0;
         return 1;
     }
+    // Let the page draw alongside the game until a picture needs its exact words.
+    if (savePath) waitForPage();
     // Drop a bad live frame. A film or still needs these exact pixels, so retry
     // before advancing.
     int attempts = savePath ? 3 : 1;
