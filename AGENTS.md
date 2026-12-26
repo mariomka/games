@@ -22,7 +22,6 @@ See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its c
 | `just types` | Regenerates `engine/mac/types.h` |
 | `just pages` | Build the public site in `build/pages/` without deploying |
 | `just serve-web` | Serve `build/web/` on loopback |
-| `just serve-report` | Serve `build/report/` on the Tailscale IPv4 in `REPORT_ADDRESS` |
 
 ## Rules
 

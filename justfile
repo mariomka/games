@@ -61,9 +61,3 @@ pages:
 [group('Workspace')]
 serve-web:
     node engine/web/tools/serve.mjs
-
-# Bind only to this Mac's Tailscale IPv4, supplied as REPORT_ADDRESS.
-[group('Workspace')]
-serve-report:
-    @test -n "${REPORT_ADDRESS:-}" || { echo "Set REPORT_ADDRESS first" >&2; exit 1; }
-    node engine/web/tools/serve.mjs --report
