@@ -53,6 +53,7 @@ static id<MTLBuffer> instanceRing[FRAME_COPIES];
 static NSUInteger ringIndex;
 static dispatch_semaphore_t targetsFree;
 static _Atomic uint64_t gpuNanoseconds;
+static _Atomic bool reportedBadTime;
 static NSString *shaderSource;
 static uint64_t frameNumber;
 enum { REFRESH_LAYER = 1, RESET_QUEUE = 2, RESET_DEVICE = 4 };
@@ -438,6 +439,7 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
         atomic_store(&repairs, 0);
         atomic_store(&failures, 0);
         atomic_store(&gpuNanoseconds, 0);
+        atomic_store(&reportedBadTime, false);
         targetsFree = dispatch_semaphore_create(1);
         pictures = [NSMutableArray new];
         scenePictures = [NSMutableIndexSet new];
@@ -1379,12 +1381,14 @@ static id<MTLBuffer> readScreen(id<MTLCommandBuffer> commands, id<MTLTexture> sc
 
 // Off-screen tests reach the real completion handler without intentionally
 // faulting the GPU.
-enum { LOSE_DRAWABLE = 100, LOSE_TARGET, LOSE_COMMAND, LOSE_READBACK, BAD_CLOCK };
+enum { LOSE_DRAWABLE = 100, LOSE_TARGET, LOSE_COMMAND, LOSE_READBACK, BAD_CLOCK, STALE_DRAWABLE };
 void engine_host_fail_next(uint32_t code, uint32_t count) {
     if (!staysBehind) return;
     forcedError = code;
     forcedFrames = count;
 }
+
+uint64_t engine_host_draw_attempts(void) { return frameNumber; }
 
 static BOOL completedFrame(id<MTLCommandBuffer> done, uint64_t number, uint64_t submitted, uint32_t fault) {
     NSError *error = done.error;
@@ -1415,6 +1419,10 @@ static BOOL completedFrame(id<MTLCommandBuffer> done, uint64_t number, uint64_t 
     uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - submitted;
     BOOL valid = start > 0 && duration > 0 && duration <= elapsed + NSEC_PER_MSEC;
     atomic_store(&gpuNanoseconds, valid ? (uint64_t)duration : 0);
+    if (!valid && !atomic_exchange(&reportedBadTime, true)) {
+        os_log_error(OS_LOG_DEFAULT, "Metal frame %llu: ignoring invalid GPU times %f to %f", number, start, end);
+        fprintf(stderr, "Metal frame %llu: ignoring invalid GPU times %f to %f\n", number, start, end);
+    }
     if (!atomic_load(&repairs) && atomic_exchange(&failures, 0)) {
         os_log(OS_LOG_DEFAULT, "Metal frame %llu: drawing resumed", number);
         fprintf(stderr, "Metal frame %llu: drawing resumed\n", number);
@@ -1444,6 +1452,11 @@ static DrawResult drawOnce(const Frame *frame, const Instance *instances, size_t
     id<MTLTexture> screen = staysBehind ? stage : drawable.texture;
     timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
     if (!screen || fault == LOSE_DRAWABLE) return skipped(REFRESH_LAYER, @"drawable unavailable");
+    // The final pass reads the scene at the drawable's pixel coordinates, even during a display change.
+    if (fault == STALE_DRAWABLE) size.width += 1;
+    if (screen.width != size.width || screen.height != size.height)
+        return skipped(REFRESH_LAYER, [NSString stringWithFormat:@"drawable %lux%lu, expected %.0fx%.0f", screen.width,
+                                                                 screen.height, size.width, size.height]);
 
     id<MTLCommandBuffer> commands = fault == LOSE_COMMAND ? nil : [queue commandBuffer];
     id<MTLBuffer> own = instancesForFrame(instances, instanceCount);
@@ -1462,9 +1475,9 @@ static DrawResult drawOnce(const Frame *frame, const Instance *instances, size_t
     // The CPU can prepare this frame while the GPU draws the previous one. Only one submission
     // at a time may write the shared depth, colour and shadow targets.
     waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (dispatch_semaphore_wait(targetsFree, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
-        return skipped(RESET_QUEUE, @"GPU is still using the render targets");
+    long busy = dispatch_semaphore_wait(targetsFree, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC));
     timing->wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - waitStart;
+    if (busy) return skipped(RESET_QUEUE, @"GPU is still using the render targets");
     if (atomic_load(&repairs)) {
         dispatch_semaphore_signal(targetsFree);
         return DRAW_AGAIN;
