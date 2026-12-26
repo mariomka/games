@@ -54,8 +54,8 @@ types:
 
 # Produce the static site without changing the locally served game.
 [group('Workspace')]
-pages: wasm
-    node sky-post/web/pages.mjs
+pages:
+    node tools/pages.mjs
 
 # Serve the local game on loopback.
 [group('Workspace')]

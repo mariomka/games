@@ -1,0 +1,38 @@
+# Web builds
+
+Run commands from the workspace root. Each game supplies a web recipe. The shared renderer, input, audio and storage live here, along with the [build tools](tools/).
+
+The local build uses the following tools on Apple Silicon.
+
+| Tool | Purpose |
+| --- | --- |
+| Blood 0.0.22, Apple Clang 21.0.0 | Compile the same game and engine for [wasm32-unknown](https://github.com/anomalyco/blood/blob/v0.0.22/docs/targets.md). |
+| wasm-ld 21.1.8 | Link the freestanding module. The recipe checks `BLOOD_WASM_LD`, then PATH, then the linker shipped with the installed Rust 1.94.0 toolchain. |
+| Node 24.22.3 | Generate layouts, compress with Brotli, serve locally and run the checks. No npm install. |
+| cwebp 1.6.0 | Encode the browser copies of the artwork. |
+| just 1.59.0 | Run the recipes from this workspace. |
+
+## Games site
+
+On a clean checkout run `blood pkg fetch` to verify the two dependencies in `package.lock`, then `just pages`. Only `build/pages/` goes to the host. A fresh build excludes local reports and Brotli sidecars. The static server needs the normal JavaScript and WebAssembly MIME types for `.mjs` and `.wasm`. The game uses a single Wasm memory without threads or SharedArrayBuffer, so it needs no cross-origin isolation headers.
+
+The [site builder](../../tools/pages.mjs) fills the [home page](../../tools/home.html) from its `games` list. To list a game, add one entry with its folder, build recipe, Spanish copy and cover painting. The recipe builds into `WEB_ROOT` and uses [bundle.mjs](tools/bundle.mjs) to include the runtime. The site builder asks it to skip local Brotli copies. The home page needs no JavaScript and uses a 1080-pixel WebP cover at quality 85. Stable links lead to the latest game even from a cached home page.
+
+Relative URLs work at the domain root or under a directory. `SITE_URL` defaults to `https://mariomka.github.io/games/`. For a different public address set it to the final HTTPS directory with a trailing slash when running `just pages`. Each game has its own directory, icon and share preview. Its entry page puts every asset under one content hash and retries once if the entry module has expired. Saved games stay on the same origin across releases. The Blood runtime licence, third-party notices and Unicode licence ship alongside both font licences in the release's `fonts/` directory.
+
+To preview under a subpath, copy the output to an empty directory as `games/`, serve its parent with `python3 -m http.server 18998 --bind 127.0.0.1 --directory PATH_TO_PARENT` and open [localhost:18998/games/](http://localhost:18998/games/). The separate local report server requires `REPORT_ADDRESS` set to this Mac’s Tailscale IPv4 before `just serve-report`.
+
+To publish **only after approval**, merge the tested commit into `main` and push it. Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. In **Actions → Publish games → Run workflow**, select **main** and run it. The [manual workflow](../../.github/workflows/pages.yml) builds on Ubuntu x64 with read-only repository access. A run from another branch only builds and keeps the site as an artifact for three days. Only the separate deployment job can publish. Pushes and pull requests never start it. Check the URL in the deployment summary and play through a checkpoint.
+
+GitHub [limits a published site](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits) to 1 GB, with a soft 100 GB monthly bandwidth limit and a ten-minute deployment timeout. The custom Actions workflow is exempt from the ten-builds-per-hour soft limit. The build prints the uncompressed site size.
+
+## Type and symbols
+
+The two WOFF2 files are self-hosted Latin subsets, unchanged from the listed archives. Both carry the SIL Open Font License 1.1. No Apple font or SF Symbol files are included.
+
+| File | Source | Licence |
+| --- | --- | --- |
+| `fonts/nunito.woff2` | [@fontsource-variable/nunito 6.0.0](https://www.npmjs.com/package/@fontsource-variable/nunito/v/6.0.0), `nunito-latin-wght-normal.woff2` for the rounded interface | [Nunito OFL](fonts/nunito-OFL.txt) |
+| `fonts/kalam.woff2` | [@fontsource/kalam 6.0.0](https://www.npmjs.com/package/@fontsource/kalam/v/6.0.0), `kalam-latin-700-normal.woff2` for handwriting | [Kalam OFL](fonts/kalam-OFL.txt) |
+
+The host draws arrows, Shift, keycaps, controller symbols and volume dots with Canvas paths. It writes “Cmd” for the Command key.

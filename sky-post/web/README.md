@@ -4,15 +4,7 @@ See the [game guide](../README.md) for all eight maps, controls, seating and sav
 
 ## Build and play
 
-Start at the repository root with the pinned Blood toolchain. The build used the following installed tools on Apple Silicon.
-
-| Tool | Purpose |
-| --- | --- |
-| Blood 0.0.22, Apple Clang 21.0.0 | Compile the same game and engine for [wasm32-unknown](https://github.com/anomalyco/blood/blob/v0.0.22/docs/targets.md). |
-| wasm-ld 21.1.8 | Link the freestanding module. The recipe checks `BLOOD_WASM_LD`, then PATH, then the linker shipped with the installed Rust 1.94.0 toolchain. |
-| Node 24.22.3 | Generate layouts, compress with Brotli, serve locally and run the checks. No npm install. |
-| cwebp 1.6.0 | Encode the browser copies of the artwork. |
-| just 1.59.0 | Run the recipes from this workspace. |
+Use the [shared web toolchain](../../engine/web/README.md) and run these commands from the repository root.
 
 ```sh
 just web
@@ -23,7 +15,7 @@ Open [localhost:18996](http://localhost:18996/) in desktop Chrome with hardware 
 
 On desktop the canvas follows the window and display scale up to five million pixels to bound the multisampled render targets. Both 1920 × 1080 and 3440 × 1440 fit at native resolution. Larger windows retain their aspect ratio at a lower internal scale. If WebGPU loses a device, the browser rebuilds the current landscape and page from the running session. Hidden tabs and art loading pause the clock.
 
-Browser saves use the local storage key `correo-del-cielo.v1` for eight progress records and the story. A first run can read the original `correo-del-cielo.islas.v1` without changing it. The origin and browser profile identify a save. Paths and release names have no effect.
+Browser saves use the local storage key `correo-del-cielo.v1` for eight progress records and the story.
 
 ## Phones
 
@@ -46,21 +38,13 @@ python3 -m http.server 18998 --bind 127.0.0.1 --directory build/pages
 tailscale serve --https=8443 http://127.0.0.1:18998
 ```
 
-Open the printed HTTPS address on the phone. [Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) exposes the build to permitted tailnet clients until you press Ctrl+C in both terminals. Avoid Funnel. [Certificate transparency](https://tailscale.com/docs/how-to/set-up-https-certificates) can disclose the machine and tailnet DNS names publicly. This origin has its own browser save.
+Open the printed HTTPS address on the phone and tap **Correo del cielo**. [Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) exposes the build to permitted tailnet clients until you press Ctrl+C in both terminals. Avoid Funnel. [Certificate transparency](https://tailscale.com/docs/how-to/set-up-https-certificates) can disclose the machine and tailnet DNS names publicly. This origin has its own browser save.
 
-## Static site and GitHub Pages
+## Static site
 
-On a clean checkout run `blood pkg fetch` to verify the two dependencies in `package.lock`, then `just pages`. Only `build/pages/` goes to the host. A fresh build excludes local reports and Brotli sidecars. The static server needs the normal JavaScript and WebAssembly MIME types for `.mjs` and `.wasm`. The game uses a single Wasm memory without threads or SharedArrayBuffer, so it needs no cross-origin isolation headers.
+See the [site build and release steps](../../engine/web/README.md#games-site). `just pages` places the game in `build/pages/sky-post/` with its icon and share preview. `just serve-web` still opens the game directly at the local root.
 
-Relative URLs work at a domain root or under a directory. The share card defaults to `https://mariomka.github.io/games/`. For a different public address set `SITE_URL` to the final HTTPS directory with a trailing slash when running `just pages`. The entry page puts every asset under one content hash. A stale page retries once if its entry module has expired. Saved games stay on the same origin across releases. The Blood runtime licence, third-party notices and Unicode licence ship alongside both font licences in the release’s `fonts/` directory.
-
-To preview under a subpath, copy the output to an empty directory as `games/`, serve its parent with `python3 -m http.server 18998 --bind 127.0.0.1 --directory PATH_TO_PARENT` and open [localhost:18998/games/](http://localhost:18998/games/). The separate local report server requires `REPORT_ADDRESS` set to this Mac’s Tailscale IPv4 before `just serve-report`.
-
-To publish **only after approval**, merge the tested commit into `main` and push it. Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. In **Actions → Publish games → Run workflow**, select **main** and run it. The [manual workflow](../../.github/workflows/pages.yml) builds on Ubuntu x64 with read-only repository access. A run from another branch only builds and keeps the site as an artifact for three days. Only the separate deployment job can publish. Pushes and pull requests never start it. Check the URL in the deployment summary and play through a checkpoint.
-
-GitHub [limits a published site](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits) to 1 GB, with a soft 100 GB monthly bandwidth limit and a ten-minute deployment timeout. The custom Actions workflow is exempt from the ten-builds-per-hour soft limit. The build prints the uncompressed site size.
-
-### Controller layouts
+## Controller layouts
 
 Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) after a button press with the tab focused. Face symbols follow the active controller family. Reconnecting the same model in the same browser slot restores the seat. If the slot changes, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
 
@@ -90,7 +74,7 @@ just play --map winter --visit 100 --shots build/compare/mac --size 1920x1080 --
 just web-shots build/compare/chrome winter 100
 ```
 
-`just test-web` runs the compiled module in V8. It checks two tours of all eight maps, storage migration, the title, seating, options, pause, audio samples and delivery by the pair and both solo characters. `just web-shots` launches a separate headless Chrome with a disposable profile and a private DevTools pipe. Set `CHROME` to the executable if needed. The test advances Blood at 60 display steps per second and submits only the frames selected by `sky-post/shots.blood`. Use the live game to measure performance.
+`just test-web` runs the compiled module in V8. It checks two tours of all eight maps, saving, the title, seating, options, pause, audio samples and delivery by the pair and both solo characters. `just web-shots` launches a separate headless Chrome with a disposable profile and a private DevTools pipe. Set `CHROME` to the executable if needed. The test advances Blood at 60 display steps per second and submits only the frames selected by `sky-post/shots.blood`. Use the live game to measure performance.
 
 ## What crosses the boundary
 
@@ -99,15 +83,4 @@ just web-shots build/compare/chrome winter 100
 - `engine/web/tools/layout.mjs` reads the assertions in the Blood-generated `engine/mac/types.h` and the material numbers in `engine/render.blood`. Run `just types` after changing those structs. The browser copies geometry when the chapter changes and writes the frame constants and moving instances each frame.
 - The [Blood shader package](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/shader) starts with WGSL. The native shader is Metal source in a Blood string. `engine/web/tools/shader.mjs` extracts the shared arithmetic for noise, snow, ice, bare rock, woven bridges, underwater light and the aurora. It translates only the small subset used by those helpers. Bindings, entry points and effects specific to each API stay separate. Both the build and `just test-web` reject changes to the native shader until the WebGPU code has been compared and the leading digest in `engine/web/scene.wgsl` updated. The build checks material numbers against `engine/render.blood` as well. Desktop uses standard 4× MSAA, a 4096² shadow map and RGBA16Float glow buffers.
 - WebGPU's [core limits](https://www.w3.org/TR/webgpu/#limits) include 16 sampled textures per stage and 256 layers per array. Two mipmapped arrays hold the active map’s large and small paintings. Layer zero is transparent in each. Storm uses one additional 2D texture for its panoramic harbour. Canvas 2D loads visible page images on demand. Stamps serve both paths. A map change releases the previous meshes, arrays and page bitmaps. No optional adapter features are requested.
-- `pictures.mjs` assigns scene paintings per map. Keep the first seven slots together for the terrain and building shaders. `art.mjs` writes WebP copies only under `build/web/art`. It keeps the 4096 × 1365 harbour intact for the distant cranes and caps the longest side at 1024 for other world paintings and 1536 for pages, using quality 88 and 92 respectively, method 5, sharp YUV and alpha quality 100. Icons and keyboard diagrams use lossless WebP. The renderer resamples scene images into their square layers and uses the original normalised coordinates.
-
-## Type and symbols
-
-The two WOFF2 files are self-hosted Latin subsets, unchanged from the listed archives. Both carry the SIL Open Font License 1.1. No Apple font or SF Symbol files are included.
-
-| File | Source | Licence |
-| --- | --- | --- |
-| `fonts/nunito.woff2` | [@fontsource-variable/nunito 6.0.0](https://www.npmjs.com/package/@fontsource-variable/nunito/v/6.0.0), `nunito-latin-wght-normal.woff2` for the rounded interface | [Nunito OFL](fonts/nunito-OFL.txt) |
-| `fonts/kalam.woff2` | [@fontsource/kalam 6.0.0](https://www.npmjs.com/package/@fontsource/kalam/v/6.0.0), `kalam-latin-700-normal.woff2` for handwriting | [Kalam OFL](fonts/kalam-OFL.txt) |
-
-The host draws arrows, Shift, keycaps, controller symbols and volume dots with Canvas paths. It writes “Cmd” for the Command key. The logo, illustrations, menu icons and keyboard diagrams are the game's original artwork.
+- `pictures.mjs` assigns scene paintings per map. Keep the first seven slots together for the terrain and building shaders. `art.mjs` writes WebP copies in the output’s `art/` folder. It keeps the 4096 × 1365 harbour intact for the distant cranes and caps the longest side at 1024 for other world paintings and 1536 for pages, using quality 88 and 92 respectively, method 5, sharp YUV and alpha quality 100. Icons and keyboard diagrams use lossless WebP. The renderer resamples scene images into their square layers and uses the original normalised coordinates.

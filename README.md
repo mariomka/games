@@ -23,5 +23,5 @@ See the [controls and maps](sky-post/README.md) or the [browser build instructio
 
 - [engine/](engine/) handles rendering, input, sound, physics and cameras on Mac and the web.
 - [sandbox/](sandbox/) exercises the engine. Run `just sandbox --pads` to check a controller.
-- [tools/](tools/) holds workspace setup and site tooling.
+- [tools/](tools/) holds workspace setup and the [site builder](engine/web/README.md#games-site).
 - [.github/](.github/) contains the manual Pages workflow.

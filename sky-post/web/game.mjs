@@ -1,10 +1,12 @@
 import { fetchFile, pictures } from "./assets.mjs";
-import { load, save } from "./storage.mjs";
+import { saveSlots } from "./storage.mjs";
 import { renderer } from "./renderer.mjs";
 import { page } from "./page.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
 import { drawingSize, isPhone } from "./display.mjs";
+
+const {load, save} = saveSlots("correo-del-cielo.v1", 8);
 
 function start(wasm, mode, chapter, visit) {
     if (mode) return wasm.sky_start(mode, 0, 0, 0, 0, chapter, visit);

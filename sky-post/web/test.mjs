@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { catalogue, panoramaId, phoneLayer } from "./pictures.mjs";
-import { load, save } from "./storage.mjs";
+import { saveSlots } from "../../engine/web/storage.mjs";
 import { structs } from "../../engine/web/tools/layout.mjs";
 import { controllers } from "../../engine/web/controllers.mjs";
 import { Fingers } from "../../engine/web/touch.mjs";
@@ -26,17 +26,24 @@ for (const name of ["gathered", "snowy", "icy", "woven", "barren", "northern_lig
 const module = new WebAssembly.Module(readFileSync("build/game.wasm"));
 const decoder = new TextDecoder();
 const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+const {load, save} = saveSlots("correo-del-cielo.v1", maps.length);
 const memory = new Map();
 Object.defineProperty(globalThis, "localStorage", {value: {getItem: key => memory.get(key) ?? null,
     setItem: (key, value) => memory.set(key, value)}});
 const letter = "correo-del-cielo 1\nplace 4790\nletters 63\n";
 const tale = "correo-del-cielo 1\nmap islands\nbegun 1\nseen 1\n";
-memory.set("correo-del-cielo.islas.v1", JSON.stringify([letter, tale]));
-assert.deepEqual(load(), [letter, tale]);
+assert.deepEqual(load(), ["", ""]);
 const shelves = maps.map((_, n) => letter.replace("4790", String(n + 1))).join("|");
 save(shelves, tale);
 assert.deepEqual(load(), [shelves, tale]);
-assert.ok(memory.has("correo-del-cielo.islas.v1"));
+assert.deepEqual(JSON.parse(memory.get("correo-del-cielo.v1")), [...shelves.split("|"), tale]);
+const separate = saveSlots("second", 2);
+assert.deepEqual(separate.load(), ["", ""]);
+separate.save("one|two", "story");
+assert.deepEqual(separate.load(), ["one|two", "story"]);
+assert.deepEqual(load(), [shelves, tale]);
+memory.set("second", JSON.stringify(["one|two", "three", "story"]));
+assert.deepEqual(separate.load(), ["", ""]);
 
 const {Snapshot, Pad, Mouse, Label, Frame} = structs;
 

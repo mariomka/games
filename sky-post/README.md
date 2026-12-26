@@ -71,4 +71,4 @@ The first four maps have letters. The next four have delivery notes. Check **Ál
 
 ## Saves
 
-The Mac game keeps progress in `~/Library/Application Support/Correo del cielo`. The browser keeps it separately on the same site and profile, including when you move from `/games/` to `/games/sky-post/`. Reach a checkpoint before leaving. Clearing site data removes browser progress.
+The Mac game keeps progress in `~/Library/Application Support/Correo del cielo`. The browser keeps it separately in the current profile. Reach a checkpoint before leaving. Clearing site data removes browser progress.
