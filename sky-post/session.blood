@@ -25,6 +25,10 @@ const STRIP_REACH: f32 = 0.33
 const STRIP_ASIDE: f32 = 0.11
 /// Advice that hops up and down cannot be read.
 const RAISED_SECONDS: f32 = 2.0
+/// Leave the low strip down a little longer when a find is above, still clear of both pairs of boots.
+const LAST_CLEAR: f32 = 0.82
+/// Before making way for a find, let a passing foot settle.
+const SETTLE_SECONDS: f32 = 0.17
 /// How far a carrier reaches from the middle, with a parcel on the back or a bubble around.
 const CARRIER_REACH: f32 = 1.25
 /// How far the title view turns to look along the route, in radians.
@@ -80,7 +84,7 @@ pub struct Session {
     pub tip: sky_post.words.Hint = .None
     pub tip_seconds: f32 = 0.0
     shoulder_seconds: f32 = 0.0
-    /// Whether a carrier stands or hangs low in the picture.
+    /// Whether a carrier or a nearby find needs the lower part of the picture.
     pub is_someone_low: bool = false
     /// How long raised advice still stays up once nobody is low.
     raised_seconds: f32 = 0.0
@@ -587,10 +591,44 @@ priv fn clear_of_lane(view: math.Mat4, shown: [math.Vec3; 2], aspect: f32, top: 
     true
 }
 
+struct UnderAdvice {
+    above: Option<f32> = .None
+    below: bool = false
+}
+
+/// A stamp or an envelope only needs room until it has been picked up. Use its resting place
+/// so the advice does not follow it up and down as it bobs.
+priv fn behind_advice(world: sky_post.world.World, view: math.Mat4, strip: f32, scale: f32) -> UnderAdvice {
+    let finds = UnderAdvice {}
+    let upper = strip * scale
+    let lower = 1.0 - sky_post.words.LOW_STRIP * scale
+    let middle = (world.crew.bodies[0].center.x + world.crew.bodies[1].center.x) * 0.5
+    for stamps in [true, false] {
+        let count = if stamps { world.route.stamps.len() } else { world.route.letters.len() }
+        for i in 0..count {
+            let taken = if stamps { world.stamps[i] } else { world.letters[i] }
+            if taken { continue }
+            let center = if stamps { world.route.stamps[i] } else { world.route.letters[i] }
+            // From one running jump ahead to just behind the pair.
+            let ahead = center.x - middle
+            if ahead < -1.5 || ahead > 8.0 { continue }
+            let at = view.mul_vec4(center.extend(1.0))
+            if at.w <= 0.0 { continue }
+            let x = 0.5 * at.x / at.w
+            if x.abs() >= STRIP_REACH { continue }
+            let y = 0.5 - 0.5 * at.y / at.w
+            if y > upper - STRIP_ABOVE * scale && y < upper + STRIP_TALL * scale { finds.above = .Some(x) }
+            if y > lower - STRIP_ABOVE * scale && y < lower + STRIP_TALL * scale { finds.below = true }
+        }
+    }
+    finds
+}
+
 /// Advice makes room when someone is low in the picture, and comes back once they are well above.
 priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
     let view = session.rig.view_projection(session.shot, aspect)
     let lowest: f32 = 0.0
+    let highest: f32 = 1.0
     let is_blocked = false
     let across: f32 = 0.0
     let strip = sky_post.words.raised_top(session)
@@ -606,6 +644,7 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
         let height: f32 = if has_kite && i == kite.last { 3.0 } else { 0.9 }
         let head = view.mul_vec4(center.add(math.Vec3.new(0.0, height, 0.0)).extend(1.0))
         let crown = 0.5 - 0.5 * head.y / head.w
+        highest = highest.min(crown)
         let x = 0.5 * head.x / head.w
         if x.abs() < STRIP_REACH && crown < strip - STRIP_ABOVE + STRIP_TALL && sole > strip - STRIP_ABOVE {
             is_blocked = true
@@ -620,11 +659,27 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
     } else if session.tip is .Winter(.Bank(_)) && clear_of_lane(view, shown, aspect, strip) {
         .Right
     } else if !is_blocked { .Center } else if across > STRIP_ASIDE { .Left } else if across < -STRIP_ASIDE { .Right } else { .Hidden }
-    let is_low = lowest > if session.is_someone_low { HIGH_ENOUGH } else { TOO_LOW }
-    // Drop the strip early when someone rises into it and the bottom is clear.
-    let in_the_way = aside != .Center && !is_low
-    session.raised_seconds = if in_the_way { 0.0 } else if is_low { RAISED_SECONDS } else { (session.raised_seconds - dt).max(0.0) }
+    let scale = sky_post.title.scale(aspect)
+    let fixed = session.tip == .Well || session.tip == .LetGo
+    let can_move = aside == .Center && !fixed && !sky_post.maps.is_later(session.world.route.map)
+    let finds = if can_move { behind_advice(session.world, view, strip, scale) } else { UnderAdvice {} }
+    let over_find = finds.above.is_some() && !finds.below
+    let rise = if over_find { LAST_CLEAR } else { TOO_LOW }
+    let clear = if over_find { TOO_LOW } else { HIGH_ENOUGH }
+    let is_low = lowest > if session.is_someone_low { clear } else { rise }
+    // Both carriers take precedence. Only lift for a find when the top is free.
+    let just_shown = session.tip_seconds <= dt
+    let drop_early = over_find && (just_shown || session.raised_seconds < RAISED_SECONDS - SETTLE_SECONDS)
+    let in_the_way = (aside != .Center || drop_early) && !is_low
+    let lift = is_low || finds.below && finds.above.is_none()
+    session.raised_seconds = if in_the_way { 0.0 } else if lift { RAISED_SECONDS } else { (session.raised_seconds - dt).max(0.0) }
+    let rising = is_low && !session.is_someone_low
     session.is_someone_low = session.raised_seconds > 0.0
+    // Choose a side on the way up, never halfway through the instruction.
+    if rising && !has_letter && highest > strip + STRIP_TALL && finds.above is .Some(x) {
+        if x > STRIP_ASIDE { aside = .Left }
+        if x < -STRIP_ASIDE { aside = .Right }
+    }
     // It stays aside until it comes down, so it does not hop.
     if aside != .Center {
         session.dodge = aside
