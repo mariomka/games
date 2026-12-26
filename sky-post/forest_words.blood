@@ -24,12 +24,14 @@ pub enum Hint {
     /// Who is across and holds the rope.
     Hoist(u64)
     Beetle
-    Loose
+    /// The same rope across the return path of the beetle and the owl.
+    Trip
     Parcel
     Short
     Far
     Puff
-    Fern
+    /// Who has to stay on the root.
+    Fern(u64)
     Web
     Spider
     Tired
@@ -45,7 +47,6 @@ pub enum Hint {
     /// Who has to brace on the thread.
     Knock(u64)
     Owl
-    Drowsy
     Mount
     Bench(u64)
     Sign(u64)
@@ -160,10 +161,18 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     let ahead: u64 = if a.center.x > b.center.x { 0 } else { 1 }
     if world.seconds < 9.0 && last < 4.0 { return .Move }
     if hangs(world, 0) || hangs(world, 1) { return .PullUp }
-    if state.puff.age > 0.0 && !state.puff.is_away() { return .Forest(.Puff) }
     if world.machines.resting() is .Some(bench) { return .Forest(.Bench(bench)) }
     if state.sling.flight is .Some(_) { return .None }
-    if state.tired.sunk > 0.3 && last > CAPS[1].from - 0.4 { return .Forest(.Tired) }
+    if state.puff.age > 0.0 && !state.puff.is_away() {
+        let on_puff = stands_on(world, 0, PUFF) || stands_on(world, 1, PUFF)
+        if on_puff && a.grounded && b.grounded && last >= PUFF.from - 0.4 { return .Forest(.Puff) }
+    }
+    let is_at_fern = last > CAPS[1].from - 0.4 && last < EDGE.from - 0.4 && place_of(world.crew.bodies[ahead]) == EDGE_AT
+    if is_at_fern { return .Forest(.Fern(ahead)) }
+    if state.tired.sunk > 0.3 {
+        let cap = Perch { top: state.tired.top(), ..CAPS[1] }
+        if stands_on(world, 0, cap) && stands_on(world, 1, cap) { return .Forest(.Tired) }
+    }
     for n in 0..WEBS.len() {
         let caught = state.catches[n]
         let .Some(i) = caught.who else { continue }
@@ -179,7 +188,13 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
         let walker = world.crew.carriers[i]
         if thread.is_up && thread.crossed == 0.0 && !walker.climbing && !walker.hanging { return .Forest(.Knock(i)) }
     }
-    if state.owl.wing is .Lying(left) && last > BOUGH.from && left > 2.0 { return .Forest(.Mount) }
+    if state.owl.wing is .Lying(left) && last > BOUGH.from && left > 2.0 {
+        let above = state.is_above(world, FLIGHT_HOME, 0)
+        let other = state.is_above(world, FLIGHT_HOME, 1)
+        if above && other { return .None }
+        if above || other { return .Forest(.Hoist(if above { 0 } else { 1 })) }
+        return .Forest(.Mount)
+    }
     for n in 0..SIGNS.len() { if a.center.distance(SIGNS[n]) < SIGN_SEEN || b.center.distance(SIGNS[n]) < SIGN_SEEN { return .Forest(.Sign(n)) } }
     let is_patient = state.lingered > PATIENCE
     let are_split = place_of(a) != place_of(b) && a.grounded && b.grounded
@@ -194,9 +209,11 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     }
     let is_on_log = last > EDGE.from && last < YARD.from
     if is_on_log {
-        if state.opened >= 0.0 { return .None }
-        if state.knocks > 0 && state.lingered > SHORT_PATIENCE { return .Forest(.Loose) }
-        return if state.lingered > SHORT_PATIENCE { .Forest(.Beetle) } else { .None }
+        if state.opened >= 0.0 || !(state.beetle.pace is .Running | .Stamping(_)) { return .None }
+        if feet(a).y.min(feet(b).y) < LOG.top - 0.3 { return .None }
+        if crossing(world.crew, LOG.wide).is_some() { return .Forest(.Trip) }
+        let approaching = a.center.x.max(b.center.x) > LOG.from || state.lingered > SHORT_PATIENCE
+        return if approaching { .Forest(.Beetle) } else { .None }
     }
     if state.track_at(last) is .Some(t) {
         let parcel = state.parcels[t]
@@ -220,8 +237,12 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
         }
         return if is_lost && state.lingered > 1.5 { .Forest(.Parcel) } else { .None }
     }
-    let is_under_owl = last > BOUGH.from - 1.0 && last < BOUGH.to && state.owl.wing is .Perched(_) | .Sweeping
-    if is_under_owl && state.lingered > SHORT_PATIENCE { return .Forest(if state.knocks > 0 { .Drowsy } else { .Owl }) }
+    let is_under_owl = last > LEDGES[0].from && last < BOUGH.to && a.center.x.max(b.center.x) > BOUGH.from - 4.0
+    if is_under_owl && state.owl.wing is .Perched(_) | .Sweeping {
+        if feet(a).y.min(feet(b).y) < BOUGH.top - 0.3 { return .None }
+        let ready = crossing(world.crew, BOUGH.wide).is_some()
+        return .Forest(if ready { .Trip } else { .Owl })
+    }
     for n in 0..THREADS.len() {
         let is_there = last > THREADS[n].from - 5.0 && last < THREADS[n].to && state.lingered > SHORT_PATIENCE
         if !is_there || state.threads[n].is_up { continue }
@@ -231,13 +252,16 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     }
     if are_split && state.lingered > SHORT_PATIENCE {
         let place = if place_of(a) < place_of(b) { place_of(a) } else { place_of(b) }
-        return match way_of_second(world, place) { .Fern => .Forest(.Fern), .Fly | .Web => .Forest(.Follow), .Haul => .Forest(.Hoist(ahead)), _ => .None }
+        return match way_of_second(world, place) { .Fern => .Forest(.Fern(ahead)), .Fly | .Web => .Forest(.Follow), .Haul => .Forest(.Hoist(ahead)), _ => .None }
     }
     if is_patient && last < PORCH.from { .Forest(if state.sling.is_set { .Ring } else { .Load }) } else { .None }
 }
 
 /// A stale instruction can hide the target or ask a falling walker to plant their feet.
-pub fn Hint.ends_with_action(hint: Hint) -> bool { hint is .Knock(_) | .Parcel | .Latch | .Bell | .Lamps }
+pub fn Hint.ends_with_action(hint: Hint, next: sky_post.words.Hint) -> bool {
+    if hint is .Hoist(_) { return next != .PullUp }
+    hint is .Knock(_) | .Parcel | .Latch | .Bell | .Lamps | .Puff | .Beetle | .Trip | .Owl | .Mount
+}
 
 priv fn hangs(world: sky_post.world.World, i: u64) -> bool { world.crew.carriers[i].hanging && world.crew.bodies[i].velocity.length() < sky_post.tuning.DANGLE_SPEED }
 
@@ -271,16 +295,16 @@ pub fn Hint.text(hint: Hint, jump: str, climb: str, brace: str) -> str {
         .Follow => "Plantaos  $brace , tensad  $climb  y que se suelte quien falta"
         .Ditch => "Por la izquierda se sube"
         .Hoist(_) => "Arriba, mantén  $brace . Abajo, salta  $jump  y trepa  $climb"
-        .Beetle => "Cada uno a una repisa del tronco, con la cuerda tensa cuando vuelva el bicho"
-        .Loose => "Con poca tensión os lleva de paseo. Plantaos  $brace  y tensad  $climb  bien"
+        .Beetle => "Plantaos  $brace  en las repisas del tronco, uno a cada lado"
+        .Trip => "Plantaos  $brace . En cuanto pase a la izquierda, tensad  $climb  a tope"
         .Parcel => "Plantaos  $brace  uno a cada lado del camino, y tensad  $climb  antes de que llegue"
         .Short => "Devuelto al remitente. Le ha faltado tensión"
         .Far => "Devuelto al remitente. Os habéis pasado de tensión"
-        .Puff => "Es un pedo de lobo. Cuando reviente, quien siga encima sale por los aires"
-        .Fern => "El helecho se desenrolla si alguien se planta  $brace  en su raíz. Y no lo suelta"
+        .Puff => "Si sigues en la seta cuando reviente, ¡tira a la derecha!"
+        .Fern(_) => "Plántate  $brace  en la raíz y mantén el helecho abierto hasta que pase tu pareja"
         .Web => "Plantaos  $brace . Quien va detrás tensa  $climb  y se suelta"
         .Spider => "¡La araña! Plantaos  $brace , tensad  $climb  y que se suelte quien va detrás"
-        .Tired => "Con dos encima, esta seta se cansa. ¡Arriba!"
+        .Tired => "¡La seta se hunde! Lanzad a uno al otro lado"
         .Latch => "El puente cuelga de una diana. A por ella, con la bellota"
         .Bell => "Una bellota a la campanilla azul, y sale el barquero"
         .Lamps => "Dos farolillos a la cesta del caracol. Se mueve, pero sin exagerar"
@@ -289,9 +313,8 @@ pub fn Hint.text(hint: Hint, jump: str, climb: str, brace: str) -> str {
         .Ride => "Si viene un palo, saltad  $jump . Si viene un golpe, plantaos  $brace"
         .Thread => "Uno se planta  $brace  junto a las estacas y tira  $climb . El otro cruza"
         .Knock(_) => "Cuando el pájaro eche la cabeza atrás, plántate  $brace"
-        .Owl => "Uno a cada repisa, y la cuerda tensa cuando el búho vuelva hacia su nido"
-        .Drowsy => "Casi ni lo ha notado. Más tensión, y solo cuando vuelva hacia su nido"
-        .Mount => "Ve estrellas. ¡Arriba los dos, antes de que se le pase!"
+        .Owl => "Dejad pasar al búho y plantaos  $brace  uno en cada repisa"
+        .Mount => "¡Subid al lomo del búho antes de que se espabile!"
         .Bench(n) => BENCH_WORDS[n]
         .Sign(n) => SIGN_WORDS[n]
     }
@@ -307,14 +330,14 @@ pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str,
         .Ring => "El aro es donde caerás. Más tensión, más lejos"
         .Ditch => "Por la izquierda se sube"
         .Hoist(_) => if has_hold { "Mantén  $brace  y recoge cuerda  $climb  para subir a $other" } else { "Salta  $jump  hacia $other y mantén  $climb  para trepar" }
-        .Beetle => "Ponte en una repisa del tronco y $other irá a la otra. Cuerda tensa cuando vuelva el bicho"
-        .Loose => "Con poca tensión os lleva de paseo. Plántate  $brace  y tensa  $climb  bien"
+        .Beetle => "Plántate  $brace  en una repisa del tronco. $other irá a la otra"
+        .Trip => "Plántate  $brace . En cuanto pase a la izquierda, tensa  $climb  a tope"
         .Parcel => "Plántate  $brace  a un lado del camino y tensa  $climb  antes de que llegue"
         .Short => "Devuelto al remitente. Le ha faltado tensión"
         .Far => "Devuelto al remitente. Te has pasado de tensión"
-        .Puff => "Es un pedo de lobo. Cuando reviente, quien siga encima sale por los aires"
-        .Fern => "El helecho se desenrolla si alguien se planta  $brace  en su raíz. Y no lo suelta"
-        .Tired => "Con dos encima, esta seta se cansa. ¡Arriba!"
+        .Puff => if has_hold { "Espera a $other. La seta le dará impulso al reventar" } else { "Si sigues en la seta cuando reviente, ¡tira a la derecha!" }
+        .Fern(_) => if has_hold { "Plántate  $brace  en la raíz y aguanta hasta que pase $other" } else { "Cruza en cuanto $other abra el helecho" }
+        .Tired => "¡La seta se hunde! Usa la cuerda para cruzar"
         .Latch => "El puente cuelga de una diana. A por ella, con la bellota"
         .Bell => "Una bellota a la campanilla azul, y sale el barquero"
         .Lamps => "Dos farolillos a la cesta del caracol. Se mueve, pero sin exagerar"
@@ -323,9 +346,8 @@ pub fn Hint.solo_text(hint: Hint, jump: str, climb: str, brace: str, other: str,
         .Ride => "Si viene un palo, salta  $jump . Si viene un golpe, plántate  $brace"
         .Thread => "Plántate  $brace  junto a las estacas, tira  $climb  y cruzará $other. O cruza tú"
         .Knock(_) => if has_hold { "Mantén  $brace  y tensa  $climb  hasta que cruce $other" } else { "Cuando el pájaro eche la cabeza atrás, plántate  $brace" }
-        .Owl => "Ponte en una repisa y $other irá a la otra. Tensa la cuerda cuando el búho vuelva a su nido"
-        .Drowsy => "Casi ni lo ha notado. Más tensión, y solo cuando vuelva hacia su nido"
-        .Mount => "Ve estrellas. ¡Arriba, antes de que se le pase!"
+        .Owl => "Deja pasar al búho y plántate  $brace  en una repisa. $other irá a la otra"
+        .Mount => "¡Sube al lomo del búho antes de que se espabile!"
         .Bench(n) => BENCH_WORDS[n]
         .Sign(n) => SIGN_WORDS[n]
     }
