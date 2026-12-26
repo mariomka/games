@@ -153,7 +153,9 @@ priv fn Session.foot_of(session: Session, spot: sky_post.tale.Spot) -> math.Vec3
         .Islands(x, high) => math.Vec3.new(x, high, if high > 4.5 { -2.0 } else { 0.0 })
         .Bench(_, n) => if n < route.benches.len() { route.benches[n].add(math.Vec3.new(0.0, 0.5, 0.81)) } else { route.finish.place.add(ASIDE) }
     }
-    math.Vec3 { y: sky_post.aim.ground_below(session.world, above) ?? (above.y - sky_post.crew.TUNING.half_height()), ..above }
+    // On a replay the quay has yet to come alongside. Use the finish height without the search offset.
+    let level = if spot is .End(_) { route.finish.place.y } else { above.y }
+    math.Vec3 { y: sky_post.aim.ground_below(session.world, above) ?? (level - sky_post.crew.TUNING.half_height()), ..above }
 }
 
 /// Moves the tale on by one frame. `is_held` says whether anyone holds the button to leave.
@@ -272,13 +274,37 @@ fn Session.tale_dim(session: Session) -> f32 {
     }
 }
 
+/// A delivery can end anywhere around the mailbox. Look across the pair if one is behind the other.
+priv fn delivery(telling: Telling, centers: [math.Vec3; 2], eased: f32) -> sky_post.tale.View {
+    let middle = centers[0].lerp(centers[1], 0.5)
+    let apart = centers[0].sub(centers[1])
+    let abreast = apart.x.abs() < 0.9 && apart.z.abs() > 0.4
+    let yaw = 0.10f32.lerp(-0.12, eased)
+    if abreast {
+        let from_right = apart.x * apart.z < 0.0
+        // When either side works, stay on the one already looking past their shoulders.
+        let in_line = apart.x.abs() < 0.25 * apart.z.abs()
+        if in_line && telling.before is .Some(before) { from_right = before.1.eye(before.0).x > middle.x }
+        yaw = if from_right { 0.65 } else { -0.65 }
+    }
+    let at = math.Vec3 { y: 0.80f32.lerp(0.66, eased), ..middle.sub(telling.foot) }
+    sky_post.tale.View { at, distance: 7.0 - eased, yaw }
+}
+
 /// Where the camera stands in a scene.
 fn Session.tale_view(session: Session, telling: Telling, aspect: f32) -> (engine.camera.Shot, engine.camera.Rig) {
     let scene = telling.scene()
     let t = (telling.seconds / scene.seconds).clamp(0.0, 1.0)
     let eased = t * t * (3.0 - 2.0 * t)
+    let centers = session.shown_centers()
     let view = match scene.lens {
-        .Opening => return (opening_shot(session.stage_seconds, aspect), opening_rig(session.stage_seconds))
+        .Opening => {
+            let shot = opening_shot(session.stage_seconds, aspect)
+            // Leave room under their feet for the last line of the intro.
+            if scene.over == .Nothing { shot.target.y -= 1.0 }
+            return (shot, opening_rig(session.stage_seconds))
+        }
+        .Delivery => delivery(telling, centers, eased)
         .Arrival => {
             if sky_post.maps.arrival(session.world) is .Some(own) { return own }
             FIRST_SIGHT
@@ -290,7 +316,6 @@ fn Session.tale_view(session: Session, telling: Telling, aspect: f32) -> (engine
     }
     let rig = engine.camera.Rig { yaw: view.yaw, pitch: view.pitch, clearance: TALE_CLEARANCE, ..sky_post.film.RIG }
     let shot = engine.camera.Shot { target: telling.foot.add(view.at), distance: view.distance }
-    let centers = session.shown_centers()
     // At the bottom of the sea one floats a rope above the other, so the camera looks between them.
     let is_afloat = scene.spot.map() == .Sea
     if is_afloat {
