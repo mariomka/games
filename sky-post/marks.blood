@@ -1,0 +1,176 @@
+/// The marks on the ground that say "here you two can do this": an airmail border in the colours of
+/// both coats, with painted feet where one plants. The same shape in every map. It wakes up under
+/// whoever steps on it, and turns gold once both are in place. What it allows is up to the map.
+namespace sky_post.marks
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Where the painted feet are, and which way they point.
+@derive(Copy, Eq)
+pub enum Feet {
+    /// A pair at each end, one behind the other.
+    Two
+    /// One pair, that looks along x or towards the camera or away from it.
+    Ahead
+    Near
+    Away
+}
+
+/// A rectangle on flat ground.
+@derive(Copy)
+pub struct Mark {
+    pub from: f32
+    pub to: f32
+    pub top: f32
+    pub z: f32 = 0.0
+    pub wide: f32 = 1.6
+    pub feet: Feet = .Two
+}
+
+/// Standing this far outside still counts.
+pub const SLACK: f32 = 0.4
+const LEVEL: f32 = 0.3
+
+pub fn Mark.holds(mark: Mark, feet: math.Vec3) -> bool {
+    let is_along = feet.x > mark.from - SLACK && feet.x < mark.to + SLACK
+    is_along && (feet.z - mark.z).abs() < mark.wide + SLACK && (feet.y - mark.top).abs() < LEVEL
+}
+
+/// Whether something that grows at a place would come up through it.
+pub fn Mark.covers(mark: Mark, x: f32, z: f32) -> bool { x > mark.from - 0.5 && x < mark.to + 0.5 && (z - mark.z).abs() < mark.wide + 0.5 }
+
+/// How awake a mark is. It goes from one to the next without a jump.
+pub const GONE: f32 = -1.0
+pub const ASLEEP: f32 = 0.0
+pub const AWAKE: f32 = 1.0
+pub const READY: f32 = 2.0
+const WAKES: f32 = 6.0
+
+pub fn waken(lit: f32, goal: f32, dt: f32) -> f32 { lit + (goal - lit).clamp(-WAKES * dt, WAKES * dt) }
+
+// How it looks.
+
+const BAND: f32 = 0.30
+const ROUND: f32 = 0.55
+/// Above the ground: enough for the eye of the camera, and too little to see.
+const LIFT: f32 = 0.03
+const STRIPE: f32 = 0.30
+const LINE: f32 = 0.09
+const PAPER: math.Vec3 = math.Vec3 { x: 0.98, y: 0.92, z: 0.78 }
+const GOLD: math.Vec3 = math.Vec3 { x: 1.0, y: 0.80, z: 0.22 }
+
+/// The meshes of one mark, around its middle: the border, and what turns gold.
+@derive(Copy)
+pub struct Print {
+    border: u32
+    light: u32
+}
+
+pub fn load(mark: Mark) -> Print needs { engine.Host } fails { engine.HostError } {
+    let half = math.Vec2.new((mark.to - mark.from) * 0.5, mark.wide)
+    Print { border: engine.Host.upload(border(half))?, light: engine.Host.upload(light(half, mark.feet))? }
+}
+
+/// Paint has no outline and no shadow. `lit` runs from `GONE` to `READY`, and `turn` follows ground that
+/// tilts about the middle of the mark. `centers` are the carriers, who show through it from below.
+pub fn Print.draw(print: Print, mut scene: engine.render.Scene, mark: Mark, lit: f32, turn: math.Quat, centers: [math.Vec3; 2]) {
+    if lit <= GONE + 0.02 { return }
+    let size = (lit + 1.0).clamp(0.0, 1.0)
+    let awake = lit.clamp(0.0, 1.0)
+    let ready = (lit - 1.0).clamp(0.0, 1.0)
+    let at = engine.render.Instance.at(v((mark.from + mark.to) * 0.5, mark.top, mark.z), turn, v(size, 1.0, size), math.Vec3.splat(0.88 + 0.12 * awake), engine.render.NO_OUTLINE)
+    let half_height = sky_post.tuning.CARRIER.half_height()
+    let clears = centers.any(|p| p.y - half_height < mark.top - 0.05)
+    let shown = if clears { at.clearing_players(half_height) } else { at }
+    let tint = PAPER.scale(0.92 + 0.08 * awake).lerp(GOLD, ready)
+    let color = std.simd.f32x4.from_array([tint.x, tint.y, tint.z, 0.0])
+    scene.add_unshaded(print.border, shown.glowing(0.10 * awake + 0.12 * ready))
+    scene.add_unshaded(print.light, engine.render.Instance { color, ..shown }.glowing(0.10 * awake + 0.45 * ready))
+}
+
+/// A point so far round a rectangle with round corners, this far inside it and just above the ground.
+priv fn round(half: math.Vec2, along: f32, inside: f32) -> math.Vec3 {
+    let corner = ROUND.min(half.x * 0.9).min(half.y * 0.9)
+    let sides = [half.x - corner, half.y - corner]
+    let left = along
+    for c in 0..4u64 {
+        let side = sides[c % 2] * 2.0
+        let turn = c.to_f32() * std.f32.PI * 0.5
+        let ahead = v(turn.cos(), 0.0, turn.sin())
+        let out = v(turn.sin(), 0.0, -turn.cos())
+        let reach = if c % 2 == 0 { half.y } else { half.x }
+        if left < side { return ahead.scale(left - side * 0.5).add(out.scale(reach - inside)).add(v(0.0, LIFT, 0.0)) }
+        left -= side
+        let arc = corner * std.f32.PI * 0.5
+        if left < arc || c == 3 {
+            let angle = left / corner
+            let middle = ahead.scale(side * 0.5).add(out.scale(reach - corner))
+            return middle.add(out.scale(angle.cos()).add(ahead.scale(angle.sin())).scale(corner - inside)).add(v(0.0, LIFT, 0.0))
+        }
+        left -= arc
+    }
+    math.Vec3.ZERO
+}
+
+priv fn length_of(half: math.Vec2) -> f32 {
+    let corner = ROUND.min(half.x * 0.9).min(half.y * 0.9)
+    4.0 * (half.x + half.y - 2.0 * corner) + 2.0 * std.f32.PI * corner
+}
+
+/// A strip all the way round, between two distances from the edge.
+priv fn strip(mut pen: engine.shape.Pen, half: math.Vec2, from: f32, to: f32, outer: f32, inner: f32, slant: f32) {
+    let whole = length_of(half)
+    let steps = ((to - from) / 0.12).ceil().max(1.0).to_u64()
+    let long = (to - from) / steps.to_f32()
+    for n in 0..steps {
+        let a = from + n.to_f32() * long
+        let b = a + long
+        pen.quad(round(half, (a + slant) % whole, outer), round(half, (b + slant) % whole, outer), round(half, b % whole, inner), round(half, a % whole, inner), math.Vec3.Y)
+    }
+}
+
+/// Red, paper, teal, paper, all the way round, as on the letters.
+fn border(half: math.Vec2) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let whole = length_of(half)
+    let count = (whole / STRIPE / 4.0).round().max(1.0).to_u64() * 4
+    let long = whole / count.to_f32()
+    for n in 0..count {
+        pen.paint(match n % 4 { 0 => sky_post.actor.coat(0), 2 => sky_post.actor.coat(1), _ => PAPER })
+        strip(mut pen, half, n.to_f32() * long, (n + 1).to_f32() * long, 0.0, BAND, BAND)
+    }
+    pen.mesh
+}
+
+/// A line inside the border, and the feet.
+fn light(half: math.Vec2, feet: Feet) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    strip(mut pen, half, 0.0, length_of(half), BAND + 0.07, BAND + 0.07 + LINE, 0.0)
+    let quarter = std.f32.PI * 0.5
+    match feet {
+        .Two => for x in [-half.x + 1.15, half.x - 1.05] { soles(mut pen, v(x, 0.0, 0.0), 0.0) }
+        .Ahead => soles(mut pen, math.Vec3.ZERO, 0.0)
+        .Near => soles(mut pen, math.Vec3.ZERO, -quarter)
+        .Away => soles(mut pen, math.Vec3.ZERO, quarter)
+    }
+    pen.mesh
+}
+
+/// The prints of two boots, a little apart as when somebody plants them.
+priv fn soles(mut pen: engine.shape.Pen, at: math.Vec3, yaw: f32) {
+    let turn = math.Quat.from_rotation_y(yaw)
+    for side in [-1.0f32, 1.0] {
+        disc(mut pen, at.add(turn.mul_vec3(v(0.13, 0.0, side * 0.27))), turn, math.Vec2.new(0.25, 0.155))
+        disc(mut pen, at.add(turn.mul_vec3(v(-0.26, 0.0, side * 0.26))), turn, math.Vec2.new(0.115, 0.125))
+    }
+}
+
+priv fn disc(mut pen: engine.shape.Pen, at: math.Vec3, turn: math.Quat, half: math.Vec2) {
+    let sides: u64 = 16
+    for n in 0..sides { pen.flat(at.add(v(0.0, LIFT, 0.0)), on_rim(at, turn, half, n, sides), on_rim(at, turn, half, n + 1, sides), math.Vec3.Y) }
+}
+
+priv fn on_rim(at: math.Vec3, turn: math.Quat, half: math.Vec2, n: u64, sides: u64) -> math.Vec3 {
+    let angle = n.to_f32() / sides.to_f32() * std.f32.PI * 2.0
+    at.add(turn.mul_vec3(v(angle.cos() * half.x, LIFT, angle.sin() * half.y)))
+}

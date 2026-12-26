@@ -21,6 +21,8 @@ const APART: f32 = 5.4
 const SHELF_X: f32 = 78.8
 const SHELF_Z: f32 = 3.1
 const TRACK_Z: f32 = 2.3
+/// From here on a body clears the roll of a leaf.
+const CLEARS_ROLL: f32 = 1.7
 /// The companion lets go this long after the person has stopped pulling.
 const CUE: f32 = 0.35
 const EDGE_AT: u64 = 4
@@ -82,8 +84,11 @@ priv fn walks_round(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engi
     let to = you.x - me.x
     let is_in_way = to * (x - me.x) > 0.0 && to.abs() < 1.5 && (x - me.x).abs() > to.abs() && (you.z - me.z).abs() < 0.95 && (you.y - me.y).abs() < 1.0
     if !is_in_way { return run(world, i, x, z) }
+    // On the side they are bound for, or else where there is more room.
+    let aside = z - you.z
     let place = PLACES[place_of(world.crew.bodies[i])]
-    let side: f32 = if (you.z - place.z) > 0.0 { -1.0 } else { 1.0 }
+    let is_bound_aside = aside.abs() > 0.95
+    let side: f32 = if (if is_bound_aside { aside > 0.0 } else { you.z <= place.z }) { 1.0 } else { -1.0 }
     paces(world, i, you.x, you.z + side * 1.4)
 }
 
@@ -301,7 +306,8 @@ priv fn at_brink(world: sky_post.world.World, i: u64, mine: u64) -> engine.input
         let slope = (next.z - you.z) / (aim_on(next) - you.x)
         you.z - slope * (you.x - place.to + BRINK)
     } else { place.z + (PLACES[mine + 1].z - place.z) * 0.45 }
-    planted_at(world, i, place.to - BRINK, side.clamp(place.z - place.wide + 0.9, place.z + place.wide - 0.9))
+    let spot = if mark_at(mine) is .Some(mark) { within(mark, place.to - BRINK, side) } else { math.Vec2.new(place.to - BRINK, place.z) }
+    planted_at(world, i, spot.x, spot.y)
 }
 
 /// Over the edge once the partner holds the rope, and up it.
@@ -345,6 +351,7 @@ priv fn blown_up(world: sky_post.world.World, i: u64) -> engine.input.Intent {
 priv fn departs(world: sky_post.world.World, i: u64, part: Part, mine: u64) -> engine.input.Intent {
     // On the shoulders of whoever hangs in the web there is no staying.
     if is_hung(mine) { return if world.forest.is_webbed(i) { HOLDING } else { engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: world.crew.bodies[i].grounded } } }
+    if behind_leaf(world, i) is .Some(way) { return way }
     let place = PLACES[mine]
     let next = PLACES[mine + 1]
     let spots = stands_for(place, next)
@@ -395,13 +402,26 @@ priv fn range_wanted(world: sky_post.world.World, t: u64, x: f32) -> f32 {
     range_to(from, sight_at(world, t, from).0) - learnt
 }
 
+/// From here on whoever is behind the roll of a leaf is held there by the rope.
+const TIGHT_AT_ROLL: f32 = 6.0
+
+/// Each to the side they are already nearer to, so they never walk into each other. When both are on
+/// one side and the rope is too tight to go back round the roll, whoever is ahead changes.
+priv fn side_of(world: sky_post.world.World, i: u64, part: Part) -> f32 {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let is_shared = me.z * you.z > 0.0 && me.z.abs().min(you.z.abs()) > CLEARS_ROLL
+    let is_tight = me.distance(you) > TIGHT_AT_ROLL
+    if is_shared && is_tight { return if (me.x > you.x) == (me.z > 0.0) { -1.0 } else { 1.0 } }
+    let apart = me.z - you.z
+    if apart > 0.2 { 1.0 } else if apart < -0.2 { -1.0 } else if part == .First { 1.0 } else { -1.0 }
+}
+
 priv fn at_track(world: sky_post.world.World, i: u64, part: Part, t: u64) -> engine.input.Intent {
     let track = TRACKS[t]
     let me = world.crew.bodies[i]
-    // Each to the side they are already nearer to, so they never walk into each other.
-    let apart = me.center.z - world.crew.bodies[1 - i].center.z
-    let side: f32 = if apart > 0.2 { 1.0 } else if apart < -0.2 { -1.0 } else if part == .First { 1.0 } else { -1.0 }
-    let is_beside = me.center.z * side > TRACK_WIDE + 0.4
+    let side = side_of(world, i, part)
+    let is_beside = me.center.z * side > CLEARS_ROLL
     if !is_beside && me.center.x < track.leaf_end() {
         // The roll that holds the goods is solid: past its near end, and only then across.
         let roll = track.roll_box()
@@ -428,7 +448,7 @@ priv fn behind_leaf(world: sky_post.world.World, i: u64) -> Option<engine.input.
         let is_behind = me.x > track.leaf - 6.0 && me.x < track.leaf + 1.8
         if !is_behind { continue }
         let side = if me.z >= 0.0 { TRACK_Z } else { -TRACK_Z }
-        let is_beside = me.z.abs() > 1.7
+        let is_beside = me.z.abs() > CLEARS_ROLL
         return .Some(run(world, i, if is_beside { track.leaf + 3.0 } else { me.x.min(track.leaf - 2.0) }, side))
     }
     .None
@@ -644,23 +664,29 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     if is_hung(mine) { return .Some(departs(world, seat, .Second, mine)) }
     if !is_planted { return .None }
     if lane_of(world, mine) is .Some(t) {
-        let track = TRACKS[t]
-        let is_beside_track = you.center.x > track.from() && you.center.x < track.to && you.center.z.abs() > TRACK_WIDE
+        let under = mark_under(world, person)
+        let is_beside_track = under is .Some(n) && spot(n).use == .Lane(t)
         if !is_beside_track { return .None }
         let side: f32 = if you.center.z > 0.0 { -1.0 } else { 1.0 }
         let is_over = me.center.z * side > TRACK_WIDE
         // Not through whatever rolls there.
         let is_blocked = !is_over && world.forest.parcels[t].carriage is .Rolling(_)
-        return .Some(if is_blocked { RESTING } else { planted_at(world, seat, you.center.x, -you.center.z) })
+        let opposite = within(spot(FIRST_LANE + t * 2 + if side > 0.0 { 1 } else { 0 }).mark, you.center.x, -you.center.z)
+        return .Some(if is_blocked { RESTING } else { planted_at(world, seat, opposite.x, opposite.y) })
     }
-    if !is_slung_from(mine) { return .None }
+    // Off the marks a person who plants wants nothing but to stand.
+    if !is_slung_from(mine) || mark_under(world, person).is_none() { return .None }
+    let .Some(mark) = mark_at(mine) else { return .None }
     let place = PLACES[mine]
-    if you.center.x < place.to - 3.0 { return .Some(planted_at(world, seat, place.to - BRINK, you.center.z)) }
+    if you.center.x < place.to - 3.0 {
+        let front = within(mark, place.to - BRINK, you.center.z)
+        return .Some(planted_at(world, seat, front.x, front.y))
+    }
     // Near enough to clear the gap, and not too near to be thrown over them.
     let next = PLACES[mine + 1]
     let x = (aim_on(next) - FLIGHT).clamp(you.center.x - APART, you.center.x - CLOSEST).max(place.from + 0.6)
     let slope = (next.z - you.center.z) / (aim_on(next) - you.center.x)
-    let spot = math.Vec2.new(x, (you.center.z - slope * (you.center.x - x)).clamp(place.z - place.wide + 0.7, place.z + place.wide - 0.7))
+    let spot = within(mark, x, you.center.z - slope * (you.center.x - x))
     let intent = planted_at(world, seat, spot.x, spot.y)
     .Some(if intent.brace_held && is_cued(world, seat) { RESTING } else { intent })
 }
@@ -696,12 +722,13 @@ priv fn bough_with(world: sky_post.world.World, seat: u64) -> Option<engine.inpu
     if am_up && are_up { return .Some(rides_on(world, seat, FLIGHT_HOME, COMPANION_LEAPS)) }
     if am_up { return .Some(pulls_up(world, seat)) }
     if are_up { return .Some(climbs_up(world, seat)) }
-    let is_close = world.crew.carriers[person].bracing && you.center.x > MOUNT_BEHIND - 4.0 && you.center.x < owl_back().from
+    let is_close = world.crew.carriers[person].bracing && mark_under(world, person) == .Some(ON_ROOST)
     if !is_close { return .None }
     // The person is in front: the companion flies. Behind: it is in front, and they do.
     let is_person_behind = you.center.x < MOUNT_FRONT - CLOSEST + 0.5
     if is_person_behind { return .Some(planted_at(world, seat, (you.center.x + 3.2).min(owl_back().from - 0.9), you.center.z)) }
-    let intent = planted_at(world, seat, you.center.x - 3.2, you.center.z)
+    let behind = within(FLIGHTS[ON_ROOST], you.center.x - 3.2, you.center.z)
+    let intent = planted_at(world, seat, behind.x, behind.y)
     .Some(if intent.brace_held && is_cued(world, seat) { RESTING } else { intent })
 }
 

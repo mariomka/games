@@ -1,0 +1,117 @@
+namespace sky_post.forest
+
+const STILL: engine.input.Intent = engine.input.Intent {}
+
+priv fn stood(point: u64, a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Forest)
+    world.checkpoint = point
+    world.crew.place(0, a.add(v(0.0, HALF + 0.02, 0.0)))
+    world.crew.place(1, b.add(v(0.0, HALF + 0.02, 0.0)))
+    for _ in 0..12u64 { world.step([STILL, STILL]) }
+    world
+}
+
+priv fn press_for(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) { for _ in 0..(seconds / DT).to_u64() { world.step(intents) } }
+
+test "on a mark the rope loads and slings whoever lets go" {
+    let world = stood(0, v(9.6, MEADOW.top, 0.0), v(13.0, MEADOW.top, 0.0))
+    press_for(mut world, [PULLING, HOLDING], 1.0)
+    assert world.forest.sling.load > 0.5
+    press_for(mut world, [STILL, HOLDING], 0.1)
+    assert world.forest.sling.launches == 1
+}
+
+test "off the marks the same gesture only holds the rope, as in every other map" {
+    let world = stood(0, v(1.0, MEADOW.top, 0.0), v(4.5, MEADOW.top, 0.0))
+    press_for(mut world, [PULLING, HOLDING], 1.5)
+    assert world.forest.sling.load == 0.0
+    press_for(mut world, [STILL, HOLDING], 0.5)
+    assert world.forest.sling.launches == 0 && world.crew.bodies[0].grounded
+}
+
+test "one foot on a mark is not enough" {
+    let world = stood(0, v(7.0, MEADOW.top, 0.0), v(10.5, MEADOW.top, 0.0))
+    press_for(mut world, [HOLDING, HOLDING], 0.3)
+    assert slung_here(world).is_none()
+    assert world.forest.lit[0] == sky_post.marks.AWAKE
+}
+
+test "beside a lane the rope loads for the goods and throws no person" {
+    let x = TRACKS[0].stand()
+    let world = stood(4, v(x, YARD.top, LANE_Z), v(x, YARD.top, -LANE_Z))
+    assert slung_here(world) == .Some(.Lane(0))
+    press_for(mut world, [PULLING, HOLDING], 0.6)
+    assert world.forest.sling.load > 0.3
+    press_for(mut world, [STILL, HOLDING], 0.3)
+    assert world.forest.sling.launches == 0 && world.crew.bodies[0].grounded
+}
+
+test "a mark sleeps, wakes under one, and is ready under two in place" {
+    let world = stood(0, v(2.0, MEADOW.top, 0.0), v(4.0, MEADOW.top, 0.0))
+    assert world.forest.lit[0] == sky_post.marks.ASLEEP
+    world = stood(0, v(6.0, MEADOW.top, 0.0), v(10.0, MEADOW.top, 0.0))
+    press_for(mut world, [STILL, STILL], 0.5)
+    assert world.forest.lit[0] == sky_post.marks.AWAKE
+    world = stood(0, v(9.6, MEADOW.top, 0.0), v(13.0, MEADOW.top, 0.0))
+    press_for(mut world, [STILL, STILL], 0.5)
+    assert world.forest.lit[0] == sky_post.marks.READY
+}
+
+test "after somebody has been slung the rope loads again on the next mark" {
+    let world = stood(0, v(9.6, MEADOW.top, 0.0), v(13.0, MEADOW.top, 0.0))
+    press_for(mut world, [PULLING, HOLDING], 1.0)
+    press_for(mut world, [STILL, HOLDING], 0.1)
+    // Pulls on through the flight, off every mark.
+    press_for(mut world, [engine.input.Intent { reel_held: true }, HOLDING], 3.0)
+    press_for(mut world, [STILL, STILL], 0.3)
+    world.crew.place(0, v(27.5, BANK.top + HALF + 0.02, 0.0))
+    world.crew.place(1, v(31.0, BANK.top + HALF + 0.02, 0.0))
+    press_for(mut world, [STILL, STILL], 0.2)
+    press_for(mut world, [PULLING, HOLDING], 1.0)
+    assert world.forest.sling.load > 0.5
+}
+
+test "every mark lies whole on flat ground, clear of props and of the other marks" {
+    let world = sky_post.world.World.on(.Forest)
+    let grounds: Vec<math.Aabb> = [CAPS[1].box(), PUFF.box()]
+    for block in world.route.blocks { grounds.push(block.solid) }
+    for n in 0..SPOTS {
+        let mark = spot(n).mark
+        for corner in [(mark.from, mark.z - mark.wide), (mark.from, mark.z + mark.wide), (mark.to, mark.z - mark.wide), (mark.to, mark.z + mark.wide)] {
+            let is_borne = false
+            for box in grounds {
+                let is_over = corner.0 >= box.min.x && corner.0 <= box.max.x && corner.1 >= box.min.z && corner.1 <= box.max.z
+                if is_over && (box.max.y - mark.top).abs() < 0.01 { is_borne = true }
+            }
+            assert is_borne
+        }
+        for prop in world.route.props {
+            let is_level = prop.min.y < mark.top + 0.5 && prop.max.y > mark.top
+            assert !is_level || prop.max.x <= mark.from || prop.min.x >= mark.to || prop.max.z <= mark.z - mark.wide || prop.min.z >= mark.z + mark.wide
+        }
+        for m in 0..n {
+            // That one opens only once the lane under it has done its work.
+            if m == ON_YARD && spot(n).use == .Lane(BY_ANTS) { continue }
+            let other = spot(m).mark
+            assert other.top != mark.top || other.to <= mark.from || other.from >= mark.to || (other.z - mark.z).abs() >= other.wide + mark.wide
+        }
+    }
+}
+
+test "people who try to sling off the marks are shown the way to one" {
+    let world = stood(0, v(4.4, MEADOW.top, 0.0), v(7.8, MEADOW.top, 0.0))
+    press_for(mut world, [PULLING, HOLDING], 1.0)
+    assert hint(world) == .Forest(.Spot)
+}
+
+test "the companion lets go of whoever it cannot pull up from under a cap" {
+    let world = stood(11, v(298.6, POST.top - 3.0, 0.0), v(299.8, POST.top, 0.0))
+    world.crew.bodies[0].grounded = false
+    let companion = sky_post.companion.Companion { seat: 1 }
+    for _ in 0..(12.0 / DT).to_u64() {
+        let mine = STILL
+        world.step([mine, companion.play(mut world, mine)])
+        if world.falls > 0 || world.crew.bodies[0].grounded { break }
+    }
+    assert world.falls > 0 || world.crew.bodies[0].grounded
+}
