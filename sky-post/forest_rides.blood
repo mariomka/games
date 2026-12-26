@@ -59,6 +59,8 @@ pub struct Riding {
     left_alone: f32 = 0.0
     /// The last jolt, for the eyes.
     pub jolted: f32 = 10.0
+    /// Which obstacle last made a rider stumble. A single twig only hits once per crossing.
+    stumbled_at: [Option<f32>; 2] = [.None; 2]
 }
 
 pub fn Ride.top(ride: Ride, x: f32) -> f32 {
@@ -108,8 +110,6 @@ const SNAIL_HURRIES: f32 = 4.5
 const STARTS: f32 = 0.9
 /// And their ride goes this much slower.
 const EASES: f32 = 0.2
-/// From this many falls on a ride no longer throws anybody off.
-const WORN_OUT: u64 = 6
 const FORGETS: f32 = 1.5
 
 const STEPS_BACK: f32 = 3.0
@@ -147,6 +147,7 @@ priv fn drive(mut world: sky_post.world.World, mut state: State, r: u64) {
             let is_in_way = r != FLIGHT_HOME && (dangles(world, ride, 0) || dangles(world, ride, 1))
             riding.at = if is_in_way { (riding.at + STEPS_BACK * DT).min(ride.from + 3.2) } else { (riding.at - STEPS_BACK * DT).max(ride.from) }
             if are_on {
+                riding.stumbled_at = [.None; 2]
                 riding.stage = .Moving(0.0)
                 say(mut world, .Departed(r))
             }
@@ -155,10 +156,12 @@ priv fn drive(mut world: sky_post.world.World, mut state: State, r: u64) {
             let near = ((ride.to - riding.at) / 2.5).clamp(0.12, 1.0)
             let before = riding.at
             riding.at = (riding.at + ride.speed * (1.0 - EASES * state.mercy()) * (seconds / STARTS).clamp(0.05, 1.0) * near * DT).min(ride.to)
-            // A jump takes along the speed of the back it began on.
+            // A jump or a stumble takes along the speed of the back it began on.
+            // Otherwise a single twig can hit the same rider again before their feet touch down.
             for i in 0..2u64 {
                 let body = world.crew.bodies[i]
-                let leaps = !body.grounded && state.is_above(world, r, i) && !world.crew.carriers[i].hanging && state.dazed[i] <= 0.0
+                let stays = state.dazed[i] <= 0.0 || riding.stumbled_at[i].is_some()
+                let leaps = stays && !body.grounded && state.is_above(world, r, i) && !world.crew.carriers[i].hanging
                 if leaps { world.crew.bodies[i].center.x += riding.at - before }
             }
             riding.stage = if riding.at >= ride.to - 0.02 { .There(0.0) } else { .Moving(seconds + DT) }
@@ -192,21 +195,30 @@ priv fn drive(mut world: sky_post.world.World, mut state: State, r: u64) {
 /// Whoever has fallen here again and again may brush a twig this much lower down.
 const BRUSHES: f32 = 0.9
 
+priv fn unseat(mut world: sky_post.world.World, mut state: State, r: u64, i: u64, at: f32, is_held: bool, push: math.Vec3) {
+    state.rides[r].stumbled_at[i] = if is_held { .Some(at) } else { .None }
+    let place = feet(world.crew.bodies[i])
+    let stumble = v(state.rides[r].at - place.x, 3.0, -place.z)
+    strike(mut world, mut state, i, if is_held { stumble } else { push })
+}
+
 priv fn meet(mut world: sky_post.world.World, mut state: State, r: u64, hazard: (f32, Hazard), before: f32) {
     let ride = RIDES[r]
     let riding = state.rides[r]
     let top = ride.top(riding.at)
+    let mercy = state.mercy()
     match hazard.1 {
         .Low => {
+            let height = (ride.twig - BRUSHES * mercy).max(0.0)
             for i in 0..2u64 {
                 let place = feet(world.crew.bodies[i])
                 let is_at = (place.x - hazard.0).abs() < 0.42 && place.z.abs() < ride.half.y + 0.5
-                let is_hit = is_at && place.y < top + ride.twig + 0.2 - BRUSHES * state.mercy() && place.y > top - 1.0
-                if !is_hit || state.dazed[i] > 0.0 { continue }
-                // And a twig only makes them stumble while the other one stands there to hold them.
-                let is_held = state.slips >= WORN_OUT || state.mercy() > 0.0 && state.is_boarded(world, r, 1 - i)
+                let is_hit = is_at && place.y < top + height + 0.2 && place.y > top - 1.0
+                if !is_hit || state.dazed[i] > 0.0 || riding.stumbled_at[i] == .Some(hazard.0) { continue }
+                // After two falls the partner can catch a stumble, after three the ride itself can.
+                let is_held = mercy >= 1.0 || mercy > 0.0 && state.is_boarded(world, r, 1 - i)
                 let side: f32 = if place.z >= 0.0 { 1.0 } else { -1.0 }
-                strike(mut world, mut state, i, if is_held { v(riding.at - place.x, 3.0, -place.z) } else { v(-3.5, 5.0, 4.5 * side) })
+                unseat(mut world, mut state, r, i, hazard.0, is_held, v(-3.5, 5.0, 4.5 * side))
             }
         }
         .Jolt => {
@@ -215,10 +227,13 @@ priv fn meet(mut world: sky_post.world.World, mut state: State, r: u64, hazard: 
             state.rides[r].jolted = 0.0
             say(mut world, .Jolted(v(riding.at, top, 0.0)))
             // For them, one who stands planted is enough to hold the other.
-            let are_held = state.slips >= WORN_OUT || state.mercy() > 0.0 && (world.crew.carriers[0].bracing || world.crew.carriers[1].bracing)
+            let are_held = mercy > 0.0 && (world.crew.carriers[0].bracing || world.crew.carriers[1].bracing)
             for i in 0..2u64 {
                 let is_loose = state.is_boarded(world, r, i) && !world.crew.carriers[i].bracing && !are_held
-                if is_loose { strike(mut world, mut state, i, v(-1.0, 5.5, if world.crew.bodies[i].center.z >= 0.0 { 5.0 } else { -5.0 })) }
+                if !is_loose { continue }
+                let place = feet(world.crew.bodies[i])
+                let push = v(-1.0, 5.5, if place.z >= 0.0 { 5.0 } else { -5.0 })
+                unseat(mut world, mut state, r, i, hazard.0, mercy >= 1.0, push)
             }
         }
     }
