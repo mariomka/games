@@ -4,6 +4,15 @@ import { readFileSync } from "node:fs";
 import { catalogue } from "./pictures.mjs";
 import { load, save } from "./storage.mjs";
 import "./controllers.test.mjs";
+import { shader } from "./shader.mjs";
+
+const metal = readFileSync("engine/shader.blood", "utf8");
+assert.throws(() => shader(metal.replace("ICE = 17", "ICE = 23")), /Metal changed/);
+const wgsl = shader();
+for (const name of ["snowy", "icy", "woven", "barren", "northern_lights"]) {
+    assert.equal(wgsl.split("fn " + name + "(").length, 2, name + " must have one definition");
+    assert.ok(wgsl.split(name + "(").length >= 3, name + " must be called");
+}
 
 const module = new WebAssembly.Module(readFileSync("build/game.wasm"));
 const decoder = new TextDecoder();

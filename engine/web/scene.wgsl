@@ -1,4 +1,5 @@
-// The islands' Metal passes in WGSL. Frame and the material numbers come from Blood.
+// engine/shader.blood dbb58cbb1e50d6e19dd85fcfed85c65722169fe9bff0956e32ccdc1a9820bfdb
+// The build supplies Frame, material IDs and the shared Metal math.
 // All sample and derivative branches depend on flat, per-primitive material data.
 const FAR_AWAY = 5000.0;
 @group(0) @binding(1) var large: texture_2d_array<f32>;
@@ -56,32 +57,6 @@ fn tint_of(w: f32) -> vec3f {
     if w < 1.5 { return vec3f(1); }
     let bits = u32(w) - 2u;
     return vec3f(f32((bits >> 15u) & 255u), f32((bits >> 7u) & 255u), f32(bits & 127u) * 2.00787) / 255.0;
-}
-
-fn hash(p: vec2f) -> f32 {
-    var q = fract(p.xyx * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn noise(p: vec2f) -> f32 {
-    let cell = floor(p);
-    let uv = fract(p);
-    let f = uv * uv * (3.0 - 2.0 * uv);
-    return mix(mix(hash(cell), hash(cell + vec2f(1, 0)), f.x),
-               mix(hash(cell + vec2f(0, 1)), hash(cell + vec2f(1)), f.x), f.y);
-}
-
-fn layered(point: vec2f) -> f32 {
-    var p = point;
-    var sum = 0.0;
-    var size = 0.5;
-    for (var i = 0; i < 4; i++) {
-        sum += noise(p) * size;
-        p = p * 2.03 + 17.1;
-        size *= 0.5;
-    }
-    return sum;
 }
 
 fn standing(v: Mesh) -> vec3f {
@@ -322,7 +297,15 @@ fn shade(v: Varying, holes: bool) -> Painted {
     let is_water = holes && v.material == WATER;
     let is_card = holes && (v.material == CARD || v.material == BLADES || v.material == PUFF);
     var foamy = vec2f(0);
-    if is_water {
+    let is_woven = holes && v.material == WOVEN;
+    if is_woven || (holes && v.material == BARE) {
+        var surface: vec4f;
+        if is_woven { surface = woven(v.local, v.world, v.span, v.phase, time, albedo); }
+        else { surface = barren(v.local.xz, v.world.xz, albedo); }
+        albedo = surface.rgb;
+        kept = (1u << u32(saturate(surface.a) * 4.0 + scattered(v.clip.xy))) - 1u;
+        if kept == 0u { discard; }
+    } else if is_water {
         var water: Water;
         if v.glow > 0.0 { water = spray(v.local.xy, v.phase, time, albedo); }
         else { water = falls(v.local, v.phase, time, albedo); }
@@ -356,6 +339,10 @@ fn shade(v: Varying, holes: bool) -> Painted {
         albedo *= grain(v.local, normal, v.paint, true);
     } else if v.material == BUILT {
         albedo *= grain(v.world, normal, v.paint + built_of(albedo), true);
+    } else if v.material == SNOW {
+        albedo = snowy(mix(v.world, v.local, v.span), normal, albedo);
+    } else if v.material == ICE {
+        albedo = icy(v.world, normal, albedo, v.phase);
     } else if v.paint > 0u {
         albedo *= grain(v.world, normal, v.paint, false);
     }
@@ -395,7 +382,7 @@ fn shade(v: Varying, holes: bool) -> Painted {
     }
 
     // Cloud shadows drift over everything that stands on the ground.
-    let is_airborne = v.material == PUFF || v.material == CLOUD || v.material == GLOW || v.material == ROPE || is_water;
+    let is_airborne = v.material == PUFF || v.material == CLOUD || v.material == GLOW || v.material == ROPE || is_water || is_woven;
     let open_sky = select(overcast(v.world), 1.0, is_airborne);
     lit *= mix(select(0.40, 0.75, v.material == CAST), 1.0, open_sky);
 
@@ -435,12 +422,12 @@ fn shade(v: Varying, holes: bool) -> Painted {
     if is_water { color = mix(color, mix(frame.cloud_shade.rgb, frame.cloud.rgb, foamy.y), foamy.x); }
 
     let edge = 1.0 - max(dot(normal, view), 0.0);
-    let has_rim = (v.paint == 0 || v.material == WORN || v.material == BUILT) && !is_water && v.material != GRASS && v.material != FAR && normal.y < 0.8;
+    let has_rim = (v.paint == 0 || v.material == WORN || v.material == BUILT) && !is_water && !is_woven && v.material != GRASS && v.material != FAR && normal.y < 0.8;
     if has_rim {
         let rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + vec3f(0, 0.4, -0.7))));
         color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * select(0.35, 0.8, v.material == CAST) * (0.25 + albedo);
     }
-    let is_polished = v.material == GLOSS;
+    let is_polished = v.material == GLOSS || v.material == ICE;
     if is_polished {
         let shine = pow(max(dot(normal, normalize(sun + view)), 0.0), 60.0);
         color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
@@ -481,12 +468,12 @@ fn shade(v: Varying, holes: bool) -> Painted {
     let t = saturate((v.world.y - frame.fog.z) / (frame.fog.w - frame.fog.z));
     let mist = t * t * (3.0 - 2.0 * t);
     haze = 1.0 - (1.0 - min(haze, 0.93)) * (1.0 - mist);
-    if v.material == GLOW { haze *= 0.6; }
+    if v.material == GLOW || is_woven { haze *= 0.6; }
     if v.material == PUFF { haze *= 0.32; }
     if v.material == FAR { haze *= 0.80; }
     color = mix(color, air, haze);
 
-    let flat_normal = v.material == GRASS || v.material == ROPE || is_card || is_water;
+    let flat_normal = v.material == GRASS || v.material == ROPE || is_card || is_water || is_woven;
     let plain = select(normal, vec3f(0, 1, 0), flat_normal);
     let surface = select(f32(v.surface), -f32(v.surface), plain.z < 0.0);
     if holes {
@@ -534,5 +521,9 @@ fn ray_through(uv: vec2f) -> vec3f {
     let stroke = noise(vec2f(plane.x * 1.1, plane.y)) * 0.7 + noise(vec2f(plane.x * 2.6 + 9.0, plane.y * 1.9 + 4.0)) * 0.3;
     let veil = smoothstep(0.04, 0.24, lifted.y);
     color = mix(color, frame.cloud.rgb, smoothstep(0.52, 0.80, stroke) * 0.60 * veil);
+    if frame.forward.w > 0.0 {
+        let light = northern_lights(lifted) * frame.forward.w;
+        color = color * (1.0 - saturate(light.g) * 0.45) + light;
+    }
     return Solid(vec4f(color, 1), vec4f(0.0, 0.0, FAR_AWAY, 0.0));
 }
