@@ -21,7 +21,6 @@ enum {
     KEY_COUNT = 128,
     PAD_CAPACITY = 4,
     AUDIO_FRAMES = 3072,
-    PAINTS = 96,
     SHADE_TEXELS = 4096,
     GLOWS = 6,
     SAVES = 6
@@ -46,6 +45,7 @@ static id<MTLTexture> stage;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
 static NSMutableArray<id<MTLTexture>> *paints;
+static id<MTLBuffer> paintTable;
 static id<MTLBuffer> instanceRing[FRAMES_IN_FLIGHT];
 static NSUInteger ringIndex;
 static dispatch_semaphore_t freeFrames;
@@ -227,6 +227,21 @@ static BOOL makePipelines(id<MTLLibrary> library, NSError **error) {
 
 void engine_host_stay_behind(void) { staysBehind = YES; }
 
+// Image 0 is transparent. A missing image or an id belonging only to a page reads it too.
+static BOOL startPaints(void) {
+    MTLTextureDescriptor *wanted = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:1
+                                                                                     height:1
+                                                                                  mipmapped:NO];
+    id<MTLTexture> blank = [device newTextureWithDescriptor:wanted];
+    if (!blank) return NO;
+    uint32_t zero = 0;
+    [blank replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:sizeof zero];
+    paints = [NSMutableArray arrayWithObject:blank];
+    paintTable = nil;
+    return YES;
+}
+
 static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:staysBehind ? NSApplicationActivationPolicyAccessory
@@ -271,6 +286,10 @@ uint32_t engine_host_open(const uint8_t *title, size_t titleLength, const uint8_
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device) return failed(@"no Metal device", nil);
+        if (device.argumentBuffersSupport != MTLArgumentBuffersTier2)
+            return failed(@"need Tier 2 Metal argument buffers", nil);
+        if (!startPaints()) return failed(@"no memory for paintings", nil);
+        pictures = [NSMutableArray new];
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:text(shader, shaderLength) options:nil error:&error];
         if (!library) return failed(@"shader does not compile", error);
@@ -320,6 +339,8 @@ static id<MTLTexture> paintFrom(CGImageRef image) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGBitmapInfo layout = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
     CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, layout);
+    CGColorSpaceRelease(space);
+    if (!context) return nil;
     CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
     MTLTextureDescriptor *wanted = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                       width:width
@@ -330,29 +351,33 @@ static id<MTLTexture> paintFrom(CGImageRef image) {
              mipmapLevel:0
                withBytes:CGBitmapContextGetData(context)
              bytesPerRow:width * 4];
+    CGContextRelease(context);
+    if (!paint) return nil;
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit) return nil;
     [blit generateMipmapsForTexture:paint];
     [blit endEncoding];
     [commands commit];
-    CGContextRelease(context);
-    CGColorSpaceRelease(space);
     return paint;
 }
 
 // Image ids start at 1 too.
-uint32_t engine_host_load_image(const uint8_t *path, size_t length) {
+uint32_t engine_host_load_image(const uint8_t *path, size_t length, uint32_t forScene) {
     @autoreleasepool {
         NSString *name = text(path, length);
         NSImage *picture = [[NSImage alloc] initWithContentsOfFile:name];
-        CGImageRef pixels = [picture CGImageForProposedRect:NULL context:nil hints:nil];
-        if (!pixels) return failed([@"cannot read " stringByAppendingString:name], nil);
-        if (!pictures) {
-            pictures = [NSMutableArray new];
-            paints = [NSMutableArray new];
+        if (!picture.isValid) return failed([@"cannot read " stringByAppendingString:name], nil);
+        if (forScene) {
+            CGImageRef pixels = [picture CGImageForProposedRect:NULL context:nil hints:nil];
+            id<MTLTexture> paint = pixels ? paintFrom(pixels) : nil;
+            if (!paint) return failed([@"cannot upload " stringByAppendingString:name], nil);
+            while (paints.count <= pictures.count)
+                [paints addObject:paints[0]];
+            [paints addObject:paint];
+            paintTable = nil;
         }
         [pictures addObject:picture];
-        [paints addObject:paintFrom(pixels)];
         return (uint32_t)pictures.count;
     }
 }
@@ -550,9 +575,24 @@ static void encodeDraws(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> insta
     }
 }
 
+// Apple Silicon uses the same layout for a Tier 2 argument buffer as an array of MTLResourceID.
+// Replace the table when images arrive. A command in flight can still be reading its predecessor.
+static BOOL preparePaints(void) {
+    if (paintTable) return YES;
+    paintTable = [device newBufferWithLength:paints.count * sizeof(MTLResourceID) options:MTLResourceStorageModeShared];
+    if (!paintTable) return NO;
+    MTLResourceID *ids = paintTable.contents;
+    for (NSUInteger p = 0; p < paints.count; p++)
+        ids[p] = paints[p].gpuResourceID;
+    return YES;
+}
+
 static void givePaints(id<MTLRenderCommandEncoder> encoder) {
-    for (NSUInteger p = 0; p < MIN(paints.count, PAINTS); p++)
-        [encoder setFragmentTexture:paints[p] atIndex:p];
+    [encoder setFragmentBuffer:paintTable offset:0 atIndex:3];
+    uint32_t count = (uint32_t)paints.count;
+    [encoder setFragmentBytes:&count length:sizeof count atIndex:4];
+    for (id<MTLTexture> paint in paints)
+        [encoder useResource:paint usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
 }
 
 static void encodeShade(id<MTLCommandBuffer> commands, const Frame *frame, id<MTLBuffer> instances, const Draw *draws,
@@ -597,7 +637,7 @@ static void encodeScene(id<MTLCommandBuffer> commands, const Frame *frame, id<MT
     [encoder setVertexBytes:frame length:sizeof *frame atIndex:2];
     [encoder setFragmentBytes:frame length:sizeof *frame atIndex:2];
     givePaints(encoder);
-    [encoder setFragmentTexture:shadeMap atIndex:PAINTS];
+    [encoder setFragmentTexture:shadeMap atIndex:0];
     encodeDraws(encoder, instances, draws, count, SOLIDS);
     // Before the carriers themselves, which then cover every stripe that a wall does not.
     [encoder setRenderPipelineState:ghostPipeline];
@@ -1019,6 +1059,7 @@ uint32_t engine_host_draw(const Frame *frame, const Instance *instances, size_t 
         CGSize size = drawnSize();
         NSUInteger width = (NSUInteger)size.width, height = (NSUInteger)size.height;
         fitTargets(size);
+        if (!preparePaints()) return failed(@"no memory for the paint table", nil);
         takePage();
 
         uint64_t waitStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
