@@ -1,0 +1,117 @@
+/// When the stones, the cranes, the lanterns and the seesaws of the moon sound, and when the Earth rises.
+namespace sky_post.sounds
+
+/// Where the Earth stands clear of the plain, and the chord that says so, once.
+const EARTHRISE: f32 = sky_post.moon.X6 - 20.0
+const DARK_SIDE: f32 = sky_post.moon.X5 + 30.0
+const EARTH_KEYS: [u32; 5] = [50, 57, 62, 66, 74]
+
+struct LunarCues {
+    pebble: u64
+    conk: u64
+    tether: u64
+    hook: u64
+    lamp: u64
+    bloom: u64
+    closes: u64
+    anvil: u64
+    hoist: u64
+    breath: u64
+    sneeze: u64
+    /// Which half of its way each drifting stone was on.
+    halves: [u64; 2] = [0; 2]
+    /// Whole seconds left before each flower closes.
+    waning: [u64; 5] = [0; 5]
+    /// They have been where no Earth is seen, so it can rise again.
+    is_dark: bool = false
+}
+
+pub fn LunarCues.new(mut mixer: engine.mixer.Mixer) -> LunarCues {
+    LunarCues {
+        pebble: mixer.add(sky_post.foley.pebble()), conk: mixer.add(sky_post.foley.conk()), tether: mixer.add(sky_post.foley.tether()), hook: mixer.add(sky_post.foley.hook()),
+        lamp: mixer.add(sky_post.foley.lamp_catches()), bloom: mixer.add(sky_post.foley.bloom()), closes: mixer.add(sky_post.foley.petals_close()),
+        anvil: mixer.add(sky_post.foley.anvil()), hoist: mixer.add(sky_post.foley.hoist_up()), breath: mixer.add(sky_post.foley.breathes_in()), sneeze: mixer.add(sky_post.foley.sneeze()),
+    }
+}
+
+/// What the moon does by itself: a string that turns a stone round, petals that are about to close, and
+/// the Earth.
+fn Sounds.moonscape(mut sounds: Sounds, session: sky_post.session.Session, playing: bool) {
+    let is_here = playing && session.world.route.map == .Moon
+    if !is_here { return }
+    let world = session.world
+    let clips = sounds.cues.lunar
+    for n in 0..sky_post.moon.DRIFTS.len() {
+        let drift = sky_post.moon.DRIFTS[n]
+        let half = ((world.seconds / drift.seconds + drift.phase) * 2.0 + 0.5).to_u64()
+        let has_turned = moved_on(mut sounds.cues.lunar.halves[n], half)
+        if has_turned { sounds.near_by(session, clips.tether, 0.40, sky_post.moon.stone_at(n, world.seconds).center(), if half % 2 == 0 { 0.92 } else { 1.06 }) }
+    }
+    for n in 0..sky_post.moon.LANTERNS.len() {
+        let left = world.moon.lanterns[n]
+        let is_waning = left > 0.0 && left < sky_post.moon.WANING_SECONDS
+        let count = if is_waning { 1 + left.to_u64() } else { 0 }
+        let is_new = moved_on(mut sounds.cues.lunar.waning[n], count)
+        if is_new && is_waning { sounds.near_by(session, clips.closes, 0.24, petals(n), 1.5) }
+    }
+    let x = session.shot.target.x
+    if x > DARK_SIDE && x < EARTHRISE - 4.0 { sounds.cues.lunar.is_dark = true }
+    let rises = clips.is_dark && x > EARTHRISE
+    if !rises { return }
+    sounds.cues.lunar.is_dark = false
+    for n in 0..EARTH_KEYS.len() {
+        let side = -0.4 + 0.2 * n.to_f32()
+        sounds.chime(if n == 4 { .Bell } else { .Guitar }, EARTH_KEYS[n], if n == 4 { 0.13 } else { 0.20 }, side, 0.42 * n.to_f32())
+    }
+}
+
+/// The middle of the flowers that a lantern opens.
+priv fn petals(lantern: u64) -> math.Vec3 {
+    let light = sky_post.moon.LANTERNS[lantern]
+    let first = sky_post.moon.flower(light.first)
+    let last = sky_post.moon.flower(light.last)
+    math.Vec3.new((first.from + last.to) * 0.5, last.top, 0.0)
+}
+
+/// Whoever pulls near a hook throws the rope over it.
+fn Sounds.swung(mut sounds: Sounds, session: sky_post.session.Session) -> bool {
+    let is_hook = session.world.moon.since_hook < 0.05
+    if is_hook { sounds.effect(sounds.cues.lunar.hook, 0.66, pan(session, sky_post.moon.HOOKS[session.world.moon.hook]), 1.0) }
+    is_hook
+}
+
+fn Sounds.lunar(mut sounds: Sounds, session: sky_post.session.Session, news: sky_post.moon.News) {
+    let clips = sounds.cues.lunar
+    match news {
+        .Lit(place) => {
+            let position = pan(session, place)
+            sounds.effect(clips.lamp, 0.60, position, 1.0)
+            sounds.chime(.Mallet, 78, 0.16, position, 0.08)
+            for n in 0..sky_post.moon.LANTERNS.len() {
+                let light = sky_post.moon.LANTERNS[n]
+                if light.at != place { continue }
+                for flower in light.first..=light.last {
+                    let ground = sky_post.moon.flower(flower)
+                    let order = (flower - light.first).to_f32()
+                    let side = pan(session, math.Vec3.new((ground.from + ground.to) * 0.5, ground.top, 0.0))
+                    sounds.after(clips.bloom, 0.58, side, 0.94 + 0.12 * order, 0.16 + 0.24 * order)
+                }
+            }
+        }
+        .Hailed(place, hits_somebody) => {
+            if hits_somebody { sounds.effect(clips.conk, 0.68, pan(session, place), 1.0) } else { sounds.near_by(session, clips.pebble, 0.46, place, 0.92 + 0.2 * (place.x * 0.37).fract()) }
+        }
+        .Tipped(place, flies) => {
+            let position = pan(session, place)
+            sounds.effect(clips.anvil, 0.74, position, 1.0)
+            if flies { sounds.after(clips.hoist, 0.60, position, 1.0, 0.06) }
+        }
+        .Sneezed(place, is_out) => sounds.effect(if is_out { clips.sneeze } else { clips.breath }, if is_out { 0.78 } else { 0.50 }, pan(session, place), 1.0)
+        .Faded(place) => sounds.near_by(session, clips.closes, 0.52, place, 0.90)
+        .Chimed(place) => {
+            let position = pan(session, place)
+            sounds.effect(sounds.cues.plate, 0.12, position, 1.72)
+            sounds.chime(.Bell, 86, 0.34, position, 0.006)
+        }
+    }
+}
