@@ -66,6 +66,38 @@ function checkExtents(safe, full, left, top, width, height) {
     }
 }
 
+// Walls that people climb in the city of roofs: the face, the foot and the edge of each.
+const walls = [[76, 9, 12.4], [306, 12.6, 19], [395, 13, 17.8], [404, 17.8, 22.2], [474, 16.8, 23.2]];
+
+// The camera stands where the first, second and fourth rows of the projection are all zero.
+function eyeOf(matrix) {
+    const rows = [0, 1, 3].map(row => [0, 1, 2, 3].map(column => matrix[row + 4 * column]));
+    const det = (a, b, c) => a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    const all = det(...rows);
+    return [0, 1, 2].map(axis => det(...rows.map(row => row.map((value, column) => column === axis ? -row[3] : value))) / all);
+}
+
+// Returns how many carriers are on a wall now, after checking that the building hides none of them.
+function checkClimbers(data) {
+    const eye = eyeOf(data.subarray(Frame.view_projection / 4));
+    let climbers = 0;
+    for (const index of [0, 1]) {
+        const [x, y, z] = data.subarray(Frame.players / 4 + 4 * index);
+        const wall = walls.find(([face, foot, top]) => x > face - 2.6 && x < face && y > foot + 0.5 && y < top);
+        if (!wall) continue;
+        climbers++;
+        let hidden = 0;
+        for (const high of [0.3, 0.9, 1.5]) for (const side of [-0.25, 0.25]) {
+            // Where the line of sight goes through the face of the wall.
+            const from = [x + side, y + high, z], t = (wall[0] - from[0]) / (eye[0] - from[0]);
+            const isBehind = t > 0 && t < 1 && from[1] + t * (eye[1] - from[1]) < wall[2] && Math.abs(from[2] + t * (eye[2] - from[2])) < 4;
+            if (isBehind) hidden++;
+        }
+        assert.ok(hidden <= 2, `the building hides a climber at ${x} ${y} ${z}`);
+    }
+    return climbers;
+}
+
 function checkPhoneView(data) {
     const matrix = data.subarray(Frame.view_projection / 4);
     for (const index of [0, 1]) {
@@ -80,8 +112,8 @@ function checkPhoneView(data) {
     }
 }
 
-for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
-    const mode = typeof run === "number" ? run : 0;
+for (const run of ["climb", "tour", "tales", "touch", 0, 1, 2, 3]) {
+    const mode = run === "climb" ? 1 : typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
     const shots = new Set();
     const fingers = run === "touch" ? new Fingers() : null;
@@ -121,7 +153,7 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
         },
         engine_host_draw(frame, instances, count, draws, length) {
             assert.ok(count && length);
-            if (fingers) picture = new Float32Array(game.memory.buffer, frame, Frame.bytes / 4).slice();
+            if (fingers || run === "climb") picture = new Float32Array(game.memory.buffer, frame, Frame.bytes / 4).slice();
             frames++;
             return 1;
         },
@@ -156,8 +188,8 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
     const book = run === "tales" ? new TextEncoder().encode(tale.replace("seen 1", "seen 1023")) : null;
     const at = book ? game.blood_alloc(book.length, 16) : 0;
     if (book) new Uint8Array(game.memory.buffer, at, book.length).set(book);
-    const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, 0, -1);
-    if (fingers) game.sky_pixels(handle, 1278, 590, 0, 0, 1278, 590);
+    const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, run === "climb" ? maps.indexOf("roofs") : 0, -1);
+    if (fingers || run === "climb") game.sky_pixels(handle, 1278, 590, 0, 0, 1278, 590);
     if (book) game.blood_free(at, book.length);
     const step = () => game.sky_tick(handle, 1 / 60);
     assert.ok(handle);
@@ -291,6 +323,18 @@ for (const run of ["tour", "tales", "touch", 0, 1, 2, 3]) {
         assert.equal(step(), 1);
         press(53);
         assert.match(page, /Pausa/);
+    } else if (run === "climb") {
+        let climbing = 0;
+        for (let n = 0; n < 30000; n++) {
+            step();
+            climbing += checkClimbers(picture);
+            const last = Math.min(picture[Frame.players / 4], picture[Frame.players / 4 + 4]);
+            if (last > 476) break;
+        }
+        assert.ok(climbing > 200, "nobody climbed");
+        game.sky_close(handle);
+        console.log("Climbers in sight of the phone in", climbing, "frames");
+        continue;
     } else {
         const limit = 30000;
         while (frames < limit) {
