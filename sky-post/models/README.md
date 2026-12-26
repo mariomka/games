@@ -8,13 +8,13 @@ Run these recipes from the workspace root on macOS.
 
 ```sh
 just -f sky-post/models/justfile view
-just -f sky-post/models/justfile shots /private/tmp/sky-model-review 1 80
-just -f sky-post/models/justfile distant /private/tmp/sky-model-far 1 80
+just -f sky-post/models/justfile shots /private/tmp/sky-model-review 1 83
+just -f sky-post/models/justfile distant /private/tmp/sky-model-far 1 83
 just -f sky-post/models/justfile rehearse /private/tmp/sky-model-contacts
 just -f sky-post/models/justfile visits /private/tmp/sky-model-route 131 216 350 481
 ```
 
-Left and right arrows change sheets. A and D turn the model or orbit a scene. W and S tilt the camera. Space pauses the clock. Escape closes the viewer. The gallery recipes accept an inclusive range, print vertex counts and close after saving PNGs. The default range covers all 80 sheets. `rehearse` shows the ten stamp designs and nine interactions from three angles each. It uses the game's controls, physics and renderer without opening a save file. `visits` opens the game at the checkpoint before each X coordinate.
+Left and right arrows change sheets. A and D turn the model or orbit a scene. W and S tilt the camera. Space pauses the clock. Escape closes the viewer. The gallery recipes accept an inclusive range, print vertex counts and close after saving PNGs. The default range covers all 83 sheets. `rehearse` shows the ten stamp designs and nine interactions from three angles each. It uses the game's controls, physics and renderer without opening a save file. `visits` opens the game at the checkpoint before each X coordinate.
 
 | Sheets | What to inspect |
 |---|---|
@@ -29,6 +29,7 @@ Left and right arrows change sheets. A and D turn the model or orbit a scene. W 
 | 56–68 | Flowering trees, shrubs, rocks, flowers, fences and cloth |
 | 69–78 | Idles, turns, skids, gestures, ledges, loads and anticipation |
 | 79–80 | Shoulder lifts and crate contact |
+| 81–83 | The four cats, cats at rest and cats on the move |
 
 ## Draw a model
 
@@ -63,7 +64,7 @@ Pass continuous time in seconds to `Motion.seconds` for blinking, movement and c
 | `.Fall` | Arms out, scarf up and startled eyes |
 | `.Brace` | Wide planted stance with the hands in front, facing the pull |
 | `.Hang` | Paired overhead grip and swinging legs |
-| `.Climb` | Hands trade places on the rope as the opposite knee lifts |
+| `.Climb` | Hands trade places on the rope as the opposite knee lifts. `stride` gives the phase in radians |
 | `.Land` | Deepest compression at 0.085 seconds, recovered at 0.345 seconds |
 | `.Celebrate` | Repeated hops, raised arms and smiling closed eyes |
 | `.Tired`, `.Cheerful` | Catching breath after a run and a lighter idle |
@@ -75,6 +76,12 @@ Pass continuous time in seconds to `Motion.seconds` for blinking, movement and c
 | `.Support`, `.Balance` | Align the upper carrier's feet with `support_height(base)` |
 
 `hitch(pose.parts)`, `grip(pose.parts, 0)` and `grip(pose.parts, 1)` return the knot on the brass ring and two palm centres in model space. Apply the same root yaw and placement as the mesh. Use the ring and hands for the visible rope, retaining the game's existing physical anchors and bends. See `rescue` in the viewer.
+
+`hold_on(who, joints, hands, feet)` puts gloves and boots on given points over any pose. See [climbing.blood](../climbing.blood), which chooses the points.
+
+## Draw a cat
+
+Build `cat(coat)` once per coat and pass a `CatMotion` to `cat_pose`. `posture`, `from` and `shown` blend between any two of `POSTURES`. A full turn of `stride` covers four times `WALK_REACH` times the drawn size, so paws stay on the ground. `look` and `rise` aim the head, and `awake` lifts it from `.Curl`.
 
 ## Place scenery
 

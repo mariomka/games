@@ -1,0 +1,216 @@
+/// The cats of the roofs. Each keeps to its own stretch of a ridge, washes, stretches and dozes, looks
+/// at whoever comes by, goes to meet them and takes fright when somebody lands hard. They touch nothing
+/// and nothing touches them.
+namespace sky_post.roofs
+
+/// Where a cat lives: between `from` and `to`, sitting at `home`.
+struct Haunt {
+    home: math.Vec3
+    from: f32
+    to: f32
+    coat: sky_post.models.Coat
+}
+
+/// On the tram, and on the ridges behind the terraces.
+const HAUNTS: [Haunt; 7] = [
+    Haunt { home: math.Vec3 { x: -1.6, y: 15.62, z: -5.7 }, from: -1.7, to: 0.6, coat: .Ginger },
+    Haunt { home: math.Vec3 { x: 121.8, y: 12.28, z: -6.8 }, from: 119.4, to: 125.0, coat: .Smoke },
+    Haunt { home: math.Vec3 { x: 240.6, y: 20.48, z: -6.8 }, from: 236.8, to: 241.8, coat: .Tuxedo },
+    Haunt { home: math.Vec3 { x: 411.0, y: 24.48, z: -6.8 }, from: 407.8, to: 413.6, coat: .Calico },
+    Haunt { home: math.Vec3 { x: 582.0, y: 17.68, z: -6.8 }, from: 578.0, to: 586.0, coat: .Smoke },
+    Haunt { home: math.Vec3 { x: 819.0, y: 16.68, z: -6.8 }, from: 815.0, to: 822.0, coat: .Ginger },
+    Haunt { home: math.Vec3 { x: 947.4, y: 14.88, z: -6.8 }, from: 943.4, to: 948.6, coat: .Calico },
+]
+
+/// The model is a cat of 60 cm. From where the camera is, that is a crumb.
+const CAT_SIZE: f32 = 1.5
+/// A cat turns its head from this far, and comes from this far.
+const CAT_SEES: f32 = 11.0
+const CAT_COMES: f32 = 5.0
+/// Gone this far, they are strangers again.
+const CAT_FORGETS: f32 = 26.0
+const CAT_FEARS: f32 = 6.0
+/// Metres a second somebody lands with that no cat can stand.
+const CAT_THUD: f32 = 12.0
+const CAT_CHANGES: f32 = 0.34
+
+@derive(Copy, Eq, Show)
+enum Mood {
+    Calm
+    /// On its way to somebody, and then up with a paw in the air.
+    Meeting
+    Afraid
+}
+
+/// What it does when nobody is about, and for how long.
+const DAY: [(sky_post.models.Posture, f32); 9] = [(.Sit, 3.4), (.Wash, 6.4), (.Sit, 2.2), (.Stretch, 2.4), (.Walk, 12.0), (.Sit, 4.0), (.Loaf, 9.0), (.Stretch, 2.0), (.Walk, 12.0)]
+
+@derive(Copy)
+pub struct RoofCat {
+    x: f32 = 0.0
+    yaw: f32 = 0.0
+    mood: Mood = .Calm
+    /// Time in this mood, and since it got to where it was going.
+    felt: f32 = 0.0
+    met: f32 = 0.0
+    has_met: bool = false
+    act: u64 = 0
+    acted: f32 = 0.0
+    since: f32 = 10.0
+    motion: sky_post.models.CatMotion = sky_post.models.CatMotion {}
+}
+
+pub struct Cats {
+    cats: [RoofCat; 7] = [RoofCat {}; 7]
+    /// How fast each carrier was coming down one step ago.
+    falling: [f32; 2] = [0.0; 2]
+}
+
+priv fn start_cats(mut world: sky_post.world.World) {
+    for n in 0..HAUNTS.len() {
+        world.roofs.cats.cats[n].x = HAUNTS[n].home.x
+        world.roofs.cats.cats[n].act = n * 2 % DAY.len()
+        world.roofs.cats.cats[n].motion.seconds = n.to_f32() * 1.7
+    }
+}
+
+priv fn move_cats(mut world: sky_post.world.World) {
+    let bodies = world.crew.bodies
+    let thud: [f32; 2] = [0.0; 2]
+    for i in 0..2u64 {
+        if bodies[i].grounded { thud[i] = world.roofs.cats.falling[i] }
+        world.roofs.cats.falling[i] = if bodies[i].grounded { 0.0 } else { (-bodies[i].velocity.y).max(0.0) }
+    }
+    for n in 0..HAUNTS.len() { live(mut world.roofs.cats.cats[n], HAUNTS[n], bodies, thud) }
+}
+
+/// From one value towards another, no faster than `most`.
+priv fn towards(from: f32, to: f32, most: f32) -> f32 { from + (to - from).clamp(-most, most) }
+
+priv fn live(mut cat: RoofCat, haunt: Haunt, bodies: [engine.physics.Body; 2], thud: [f32; 2]) {
+    let first = (bodies[0].center.x - cat.x).abs()
+    let second = (bodies[1].center.x - cat.x).abs()
+    let nearest = if first <= second { bodies[0].center } else { bodies[1].center }
+    let gap = first.min(second)
+    // Nobody can see it from there.
+    if gap > SEEN_FAR + 10.0 { return }
+    let at = v(cat.x, haunt.home.y, haunt.home.z)
+    let is_near = gap < CAT_SEES && (nearest.y - at.y).abs() < 9.0
+    let is_startled = (thud[0] > CAT_THUD && first < CAT_FEARS) || (thud[1] > CAT_THUD && second < CAT_FEARS)
+    cat.motion.seconds += DT
+    cat.felt += DT
+    cat.acted += DT
+    cat.since += DT
+    if gap > CAT_FORGETS { cat.has_met = false }
+    if is_startled {
+        feel(mut cat, .Afraid)
+    } else if cat.mood == .Calm && is_near && gap < CAT_COMES && !cat.has_met {
+        feel(mut cat, .Meeting)
+    }
+
+    let want: sky_post.models.Posture = .Sit
+    let goal = cat.x
+    let pace: f32 = 0.75
+    match cat.mood {
+        .Calm => {
+            let act = DAY[cat.act]
+            want = act.0
+            // From one end of its stretch to home, and from there to the other.
+            if act.0 == .Walk { goal = if cat.act == 4 { if haunt.home.x - haunt.from > haunt.to - haunt.home.x { haunt.from } else { haunt.to } } else { haunt.home.x } }
+            let is_there = act.0 == .Walk && (goal - cat.x).abs() < 0.02
+            if cat.acted > act.1 || is_there {
+                cat.act = (cat.act + 1) % DAY.len()
+                cat.acted = 0.0
+                want = DAY[cat.act].0
+                goal = cat.x
+            }
+        }
+        .Meeting => {
+            let spot = nearest.x.clamp(haunt.from, haunt.to)
+            let is_there = cat.met > 0.0 || (spot - cat.x).abs() < 0.35 || cat.felt > 5.0
+            if is_there {
+                cat.met += DT
+                want = .Greet
+                if cat.met > 2.8 {
+                    cat.has_met = true
+                    cat.act = 5
+                    feel(mut cat, .Calm)
+                }
+            } else {
+                want = .Walk
+                goal = spot
+                pace = 1.5
+            }
+        }
+        .Afraid => {
+            want = .Arch
+            if cat.felt > 1.5 {
+                cat.act = 5
+                feel(mut cat, .Calm)
+            }
+        }
+    }
+    let is_settled = cat.since > CAT_CHANGES
+    if want != cat.motion.posture && is_settled {
+        cat.motion.from = cat.motion.posture
+        cat.motion.posture = want
+        cat.since = 0.0
+    }
+    cat.motion.shown = (cat.since / CAT_CHANGES).min(1.0)
+
+    let is_walking = cat.motion.posture == .Walk && is_settled
+    let side = (goal - cat.x).signum()
+    let is_going = is_walking && goal != cat.x
+    // It sits towards the terrace, a little to whoever is there, and arches with its side to them.
+    let faces = if is_going { side * 1.45 } else if cat.mood == .Afraid { 1.0 } else if is_near { (nearest.x - cat.x).clamp(-3.0, 3.0) * 0.16 } else { 0.25 }
+    let may_turn = is_going || cat.motion.posture != .Walk
+    if may_turn { cat.yaw = towards(cat.yaw, faces, 5.5 * DT) }
+    if is_going {
+        let step = towards(cat.x, goal, pace * (cat.yaw.sin() * side).max(0.0) * DT) - cat.x
+        cat.x += step
+        cat.motion.stride += step.abs() / (4.0 * sky_post.models.WALK_REACH * CAT_SIZE) * std.f32.TAU
+    }
+
+    let eye = at.add(v(0.0, 0.8, 0.0))
+    let way = nearest.add(v(0.0, 0.5, 0.0)).sub(eye)
+    let is_busy = cat.motion.posture == .Wash || cat.motion.posture == .Stretch
+    let watches = is_near && !is_busy
+    let glance = 0.45 * (cat.motion.seconds * 0.45).sin().clamp(-0.4, 0.4) / 0.4
+    let look = if watches { (way.x.atan2(way.z) - cat.yaw).clamp(-1.15, 1.15) } else if is_busy || is_walking { 0.0 } else { glance }
+    let rise = if watches { way.y.atan2(way.x.abs().max(way.z)).clamp(-0.5, 0.45) } else { 0.0 }
+    cat.motion.look = cat.motion.look + (look - cat.motion.look) * 7.0 * DT
+    cat.motion.rise = cat.motion.rise + (rise - cat.motion.rise) * 7.0 * DT
+    let is_calling = cat.mood == .Meeting && ((cat.met > 0.45 && cat.met < 0.95) || (cat.met > 1.45 && cat.met < 1.80))
+    let hisses = cat.mood == .Afraid && cat.felt > 0.15 && cat.felt < 0.9
+    cat.motion.meow = towards(cat.motion.meow, if is_calling || hisses { 1.0 } else { 0.0 }, 9.0 * DT)
+    cat.motion.puff = towards(cat.motion.puff, if cat.mood == .Afraid { 1.0 } else { 0.0 }, (if cat.mood == .Afraid { 9.0 } else { 0.9 }) * DT)
+}
+
+priv fn feel(mut cat: RoofCat, mood: Mood) {
+    cat.mood = mood
+    cat.felt = 0.0
+    cat.met = 0.0
+    cat.acted = 0.0
+}
+
+// How they look.
+
+priv fn load_cats() -> Vec<sky_post.cast.Figure> needs { engine.Host } fails { engine.HostError } {
+    let figures: Vec<sky_post.cast.Figure> = []
+    for coat in sky_post.models.COATS { figures.push(sky_post.cast.upload(sky_post.models.cat(coat))?) }
+    figures
+}
+
+priv fn draw_cats(figures: [sky_post.cast.Figure], mut scene: engine.render.Scene, cats: Cats, x: f32, group: u64) -> u64 {
+    let next = group
+    for n in 0..HAUNTS.len() {
+        let haunt = HAUNTS[n]
+        let cat = cats.cats[n]
+        let is_seen = (cat.x - x).abs() < SEEN_FAR
+        if !is_seen { continue }
+        let kind = for i in 0..sky_post.models.COATS.len() { if sky_post.models.COATS[i] == haunt.coat { break i } } else { 0 }
+        figures[kind].draw(mut scene, sky_post.models.cat_pose(cat.motion).parts, v(cat.x, haunt.home.y, haunt.home.z), math.Quat.from_rotation_y(cat.yaw), CAT_SIZE, engine.render.MATTE, next)
+        next += 1
+    }
+    next
+}

@@ -1,0 +1,492 @@
+/// The cats of the city and of the ship. One skeleton for all of them, in metres and facing +Z, with
+/// their coats painted into the mesh. Every posture is a list of places for the body and the paws, so
+/// any of them turns into any other.
+namespace sky_post.models
+
+@derive(Copy, Eq, Show)
+pub enum Coat {
+    /// Orange tabby with a white bib and a collar.
+    Ginger
+    /// Black and white, in evening dress.
+    Tuxedo
+    /// White with patches.
+    Calico
+    /// Grey tabby.
+    Smoke
+}
+
+pub const COATS: [Coat; 4] = [.Ginger, .Tuxedo, .Calico, .Smoke]
+
+@derive(Copy, Eq, Show)
+pub enum Posture {
+    Sit
+    Wash
+    Greet
+    Stand
+    Walk
+    Stretch
+    Loaf
+    Curl
+    Arch
+}
+
+pub const POSTURES: [Posture; 9] = [.Sit, .Wash, .Greet, .Stand, .Walk, .Stretch, .Loaf, .Curl, .Arch]
+
+@derive(Copy)
+pub struct CatMotion {
+    pub posture: Posture = .Sit
+    /// The one before, and how much of the new one shows, from 0 to 1.
+    pub from: Posture = .Sit
+    pub shown: f32 = 1.0
+    pub seconds: f32 = 0.0
+    /// Where in a walk they are, in radians.
+    pub stride: f32 = 0.0
+    /// Where they look, from straight ahead: to the left and up.
+    pub look: f32 = 0.0
+    pub rise: f32 = 0.0
+    /// From 0 to 1: how wide the mouth is open, how far the fur stands up, and how awake a sleeper is.
+    pub meow: f32 = 0.0
+    pub puff: f32 = 0.0
+    pub awake: f32 = 0.0
+}
+
+priv const CAT_RUMP: u64 = 0
+priv const CAT_BELLY: u64 = 1
+priv const CAT_CHEST: u64 = 2
+priv const CAT_HEAD: u64 = 3
+priv const CAT_EAR: u64 = 4
+priv const CAT_EYES: u64 = 6
+priv const CAT_LIDS: u64 = 7
+priv const CAT_JAW: u64 = 8
+priv const CAT_TAIL: u64 = 9
+priv const TAIL_LINKS: u64 = 5
+priv const CAT_ARM: u64 = 14
+priv const CAT_PAW: u64 = 16
+priv const CAT_THIGH: u64 = 18
+priv const CAT_FOOT: u64 = 20
+/// Under the fore legs, and then the hind ones.
+priv const CAT_TOES: u64 = 22
+priv const CAT_BONE: f32 = 0.165
+priv const TAIL_LINK: f32 = 0.105
+
+@derive(Copy)
+priv struct Fur {
+    base: u32
+    /// Stripes, or patches.
+    mark: u32
+    bib: u32
+    sock: u32
+    /// The end of the tail and the ears.
+    tip: u32
+    iris: u32
+    /// A closed eye, against the fur around it.
+    lid: u32
+    is_striped: bool
+    is_patched: bool
+    collar: Option<u32>
+}
+
+priv fn fur_of(coat: Coat) -> Fur {
+    match coat {
+        .Ginger => Fur { base: 0xf59a45, mark: 0xcf6426, bib: 0xfff0d8, sock: 0xfff0d8, tip: 0xfff0d8, iris: 0x8fce5a, lid: INK, is_striped: true, is_patched: false, collar: .Some(TEAL) }
+        .Tuxedo => Fur { base: 0x3f3a58, mark: 0x3f3a58, bib: 0xfff4e4, sock: 0xfff4e4, tip: 0x3f3a58, iris: 0xffcf3d, lid: PAPER, is_striped: false, is_patched: false, collar: .None }
+        .Calico => Fur { base: 0xfff1dc, mark: 0xec8a3e, bib: 0xfffaf0, sock: 0xfffaf0, tip: 0x4c4054, iris: 0x62c3d8, lid: INK, is_striped: false, is_patched: true, collar: .None }
+        .Smoke => Fur { base: 0x9aa4bd, mark: 0x5f6786, bib: 0xf1efee, sock: 0xf1efee, tip: 0x5f6786, iris: 0xffc14a, lid: INK, is_striped: true, is_patched: false, collar: .Some(CORAL) }
+    }
+}
+
+pub fn cat(coat: Coat) -> Model {
+    let model = Model {}
+    let fur = fur_of(coat)
+    trunk(mut model, fur)
+    cat_head(mut model, fur)
+    cat_tail(mut model, fur)
+    for i in 0..2u64 { cat_legs(mut model, fur, i, i.to_f32() * 2.0 - 1.0) }
+    model
+}
+
+/// A band of darker fur over the back of a round part, `z` ahead of its middle.
+priv fn stripe(mut model: Model, frame: Local, color: u32, radii: math.Vec3, z: f32, reach: f32, thick: f32) {
+    let slim = (1.0 - (z / radii.z) * (z / radii.z)).max(0.0).sqrt()
+    let rings: Vec<Ring> = []
+    for n in 0..7u64 {
+        let t = n.to_f32() / 3.0 - 1.0
+        let turn = t * reach
+        let fat = if n == 0 || n == 6 { 0.0 } else { thick * (1.0 - 0.55 * t.abs()) }
+        rings.push(Ring { at: v(turn.sin() * radii.x * slim, turn.cos() * radii.y * slim, z), width: fat, depth: 0.008 })
+    }
+    rings[0].depth = 0.0
+    rings[6].depth = 0.0
+    sweep(mut model, frame, color, rings, math.Vec3.Z, 6)
+}
+
+priv fn trunk(mut model: Model, fur: Fur) {
+    let rump = Local { part: CAT_RUMP, ink: 1 }
+    let belly = Local { part: CAT_BELLY, ink: 1 }
+    let chest = Local { part: CAT_CHEST, ink: 1 }
+    loft(mut model, place(rump, math.Vec3.ZERO, rx(std.f32.HALF_PI)), fur.base, [
+        ring(-0.180, 0.0, 0.0), ring(-0.165, 0.060, 0.066), ring(-0.115, 0.115, 0.122), ring(-0.025, 0.146, 0.148),
+        ring(0.065, 0.138, 0.140), ring(0.140, 0.094, 0.098), ring(0.178, 0.0, 0.0),
+    ], 14)
+    loft(mut model, place(belly, math.Vec3.ZERO, rx(std.f32.HALF_PI)), fur.base, [
+        ring(-0.170, 0.0, 0.0), ring(-0.140, 0.086, 0.090), ring(-0.05, 0.133, 0.136), ring(0.05, 0.130, 0.134),
+        ring(0.140, 0.084, 0.088), ring(0.170, 0.0, 0.0),
+    ], 14)
+    loft(mut model, place(chest, math.Vec3.ZERO, rx(std.f32.HALF_PI)), fur.base, [
+        ring(-0.165, 0.0, 0.0), ring(-0.135, 0.084, 0.090), ring(-0.045, 0.126, 0.138), ring(0.045, 0.120, 0.140),
+        ring(0.120, 0.082, 0.104), ring(0.160, 0.0, 0.0),
+    ], 14)
+    // The bib runs down the front and under the neck, with a tuft.
+    let bib = Local { part: CAT_CHEST, ink: 2 }
+    drop(mut model, place(bib, v(0.0, -0.022, 0.088), rx(-0.50)), fur.bib, math.Vec3.ZERO, v(0.086, 0.118, 0.074), 12)
+    for x in [-0.035f32, 0.0, 0.035] {
+        let tuft = place(bib, v(x, -0.085, 0.118), rz(x * 5.0))
+        loft(mut model, tuft, fur.bib, [ring(-0.066, 0.0, 0.0), ring(-0.022, 0.024, 0.020), ring(0.03, 0.026, 0.024), ring(0.05, 0.0, 0.0)], 7)
+    }
+    if fur.is_striped {
+        for z in [-0.085f32, -0.01, 0.065] { stripe(mut model, Local { part: CAT_RUMP, ink: 1 }, fur.mark, v(0.147, 0.150, 0.180), z, 1.15, 0.021) }
+        for z in [-0.045f32, 0.040] { stripe(mut model, Local { part: CAT_BELLY, ink: 1 }, fur.mark, v(0.136, 0.139, 0.170), z, 1.05, 0.020) }
+        stripe(mut model, Local { part: CAT_CHEST, ink: 1 }, fur.mark, v(0.126, 0.142, 0.165), -0.02, 0.95, 0.019)
+    }
+    if fur.is_patched {
+        drop(mut model, Local { part: CAT_RUMP, ink: 1 }, fur.mark, v(0.070, 0.060, -0.025), v(0.088, 0.098, 0.108), 10)
+        drop(mut model, Local { part: CAT_BELLY, ink: 1 }, fur.tip, v(-0.062, 0.052, 0.01), v(0.082, 0.092, 0.098), 10)
+        drop(mut model, Local { part: CAT_CHEST, ink: 1 }, fur.mark, v(0.060, 0.050, -0.03), v(0.074, 0.098, 0.085), 10)
+    }
+    if fur.collar is .Some(color) {
+        let band = Local { part: CAT_CHEST, ink: 3, at: v(0.0, 0.085, 0.112), turn: rx(0.72) }
+        trim(mut model, band, color, 0.093, 0.091, 0.034, 14)
+        drop(mut model, band, BRASS, v(0.0, -0.028, 0.100), math.Vec3.splat(0.029), 9)
+    }
+}
+
+/// Built about the middle of the skull. It is big, as children draw it.
+priv fn cat_head(mut model: Model, fur: Fur) {
+    let head = Local { part: CAT_HEAD, ink: 4 }
+    loft(mut model, head, fur.base, [
+        ring(-0.128, 0.0, 0.0), ring(-0.112, 0.085, 0.078), ring(-0.066, 0.150, 0.122), ring(-0.018, 0.172, 0.138),
+        ring(0.036, 0.158, 0.136), ring(0.086, 0.115, 0.106), ring(0.118, 0.055, 0.054), ring(0.128, 0.0, 0.0),
+    ], 18)
+    // Cheeks of longer fur make the face wider than tall.
+    for side in [-1.0f32, 1.0] {
+        for n in 0..2u64 {
+            let cheek = place(head, v(side * 0.128, -0.042 - n.to_f32() * 0.034, 0.018), rz(side * (1.75 - n.to_f32() * 0.35)))
+            loft(mut model, cheek, if fur.is_patched && side > 0.0 { fur.mark } else { fur.base }, [ring(-0.03, 0.0, 0.0), ring(0.0, 0.034, 0.048), ring(0.045, 0.021, 0.028), ring(0.082, 0.0, 0.0)], 8)
+        }
+    }
+    // Two pads and a chin for the muzzle, and a blaze up between the eyes.
+    let mask = Local { part: CAT_HEAD, ink: 5 }
+    for side in [-1.0f32, 1.0] { drop(mut model, mask, fur.bib, v(side * 0.034, -0.054, 0.122), v(0.046, 0.036, 0.038), 11) }
+    loft(mut model, place(mask, v(0.0, -0.012, 0.128), rx(-0.24)), fur.bib, [ring(-0.035, 0.0, 0.0), ring(-0.02, 0.027, 0.013), ring(0.03, 0.015, 0.013), ring(0.074, 0.0, 0.0)], 8)
+    let nose = Local { part: CAT_HEAD, ink: 6 }
+    drop(mut model, nose, 0xf0737a, v(0.0, -0.034, 0.158), v(0.020, 0.013, 0.011), 9)
+    for side in [-1.0f32, 1.0] {
+        tube(mut model, nose, INK, [v(0.0, -0.050, 0.1625), v(side * 0.013, -0.063, 0.161), v(side * 0.034, -0.060, 0.156)], 0.0045, 5)
+        for n in 0..2u64 {
+            let y = -0.050 - n.to_f32() * 0.016
+            tube(mut model, nose, PAPER, [v(side * 0.070, y, 0.140), v(side * 0.150, y + 0.004 - n.to_f32() * 0.012, 0.134), v(side * 0.215, y - 0.010 - n.to_f32() * 0.022, 0.110)], 0.0035, 4)
+        }
+    }
+    let jaw = Local { part: CAT_JAW, ink: 6 }
+    drop(mut model, jaw, fur.bib, v(0.0, -0.012, 0.0), v(0.037, 0.025, 0.033), 10)
+    drop(mut model, jaw, 0xb8404e, v(0.0, 0.004, 0.010), v(0.026, 0.017, 0.027), 9)
+    if fur.is_striped {
+        for x in [-0.045f32, 0.0, 0.045] {
+            let brow = place(head, v(x, 0.082 - x.abs() * 0.22, 0.106 - x.abs() * 0.12), rx(-0.72).mul(rz(-x * 4.0)))
+            loft(mut model, brow, fur.mark, [ring(-0.028, 0.0, 0.0), ring(-0.010, 0.010, 0.011), ring(0.032, 0.013, 0.012), ring(0.058, 0.0, 0.0)], 7)
+        }
+        for side in [-1.0f32, 1.0] {
+            for n in 0..2u64 {
+                let y = 0.004 - n.to_f32() * 0.036
+                tube(mut model, head, fur.mark, [v(side * 0.146, y, 0.080), v(side * 0.168, y + 0.004, 0.036), v(side * 0.170, y + 0.006, -0.014)], 0.0095, 5)
+            }
+        }
+    }
+    if fur.is_patched {
+        drop(mut model, head, fur.mark, v(0.074, 0.046, 0.030), v(0.092, 0.076, 0.106), 12)
+        drop(mut model, head, fur.tip, v(-0.086, 0.052, -0.018), v(0.076, 0.070, 0.098), 12)
+    }
+    for i in 0..2u64 {
+        let side = i.to_f32() * 2.0 - 1.0
+        let ear = Local { part: CAT_EAR + i, ink: 4 }
+        let color = if fur.is_patched { if i == 0 { fur.tip } else { fur.mark } } else if fur.is_striped { fur.mark } else { fur.base }
+        loft(mut model, ear, color, [ring(-0.040, 0.0, 0.0), ring(-0.026, 0.058, 0.034), ring(0.030, 0.045, 0.026), off(side * 0.006, 0.092, 0.0, 0.017, 0.012), off(side * 0.008, 0.116, 0.0, 0.0, 0.0)], 9)
+        loft(mut model, place(ear, v(0.0, 0.004, 0.019), rx(-0.10)), 0xf6a59a, [ring(-0.022, 0.0, 0.0), ring(-0.010, 0.036, 0.014), ring(0.030, 0.025, 0.011), off(side * 0.004, 0.076, 0.0, 0.0, 0.0)], 8)
+        // Almonds that tilt up at the outer corner, dark round the rim.
+        let eye = place(Local { part: CAT_EYES, ink: 7 }, v(side * 0.071, 0.004, 0.116), ry(side * 0.46).mul(rz(side * 0.20)))
+        drop(mut model, eye, INK, v(0.0, 0.0, -0.004), v(0.046, 0.042, 0.018), 12)
+        drop(mut model, eye, fur.iris, v(0.0, 0.0, 0.005), v(0.038, 0.035, 0.017), 12)
+        drop(mut model, eye, INK, v(-side * 0.003, 0.0, 0.012), v(0.016, 0.031, 0.013), 9)
+        drop(mut model, eye, PAPER, v(-0.012, 0.014, 0.021), math.Vec3.splat(0.0085), 6)
+        let lid = place(Local { part: CAT_LIDS, ink: 7 }, v(side * 0.071, 0.002, 0.125), ry(side * 0.46))
+        tube(mut model, lid, fur.lid, [v(-0.036, 0.008, -0.006), v(-0.018, -0.008, 0.003), v(0.0, -0.013, 0.005), v(0.018, -0.008, 0.003), v(0.036, 0.008, -0.006)], 0.0075, 6)
+    }
+}
+
+priv fn cat_tail(mut model: Model, fur: Fur) {
+    for n in 0..TAIL_LINKS {
+        let link = Local { part: CAT_TAIL + n, ink: 1 }
+        let is_tip = n + 1 == TAIL_LINKS
+        let color = if is_tip { fur.tip } else if fur.is_patched && n > 1 { fur.tip } else { fur.base }
+        let low = 0.047 - n.to_f32() * 0.002
+        let high = 0.045 - n.to_f32() * 0.002
+        loft(mut model, link, color, [ring(-0.036, 0.0, 0.0), ring(-0.018, low * 0.80, low * 0.80), ring(0.010, low, low), ring(TAIL_LINK * 0.75, high, high), ring(TAIL_LINK + 0.010, high * 0.80, high * 0.80), ring(TAIL_LINK + 0.036, 0.0, 0.0)], 9)
+        if fur.is_striped && !is_tip { loft(mut model, link, fur.mark, [ring(0.030, low * 0.95, low * 0.95), ring(0.038, low + 0.005, low + 0.005), ring(0.062, high + 0.006, high + 0.006), ring(0.070, high * 0.95, high * 0.95)], 9) }
+    }
+}
+
+priv fn cat_legs(mut model: Model, fur: Fur, i: u64, side: f32) {
+    let arm = Local { part: CAT_ARM + i, ink: 8 + i }
+    let paw = Local { part: CAT_PAW + i, ink: 8 + i }
+    let thigh = Local { part: CAT_THIGH + i, ink: 10 + i }
+    let foot = Local { part: CAT_FOOT + i, ink: 10 + i }
+    loft(mut model, arm, fur.base, [ring(-CAT_BONE - 0.03, 0.0, 0.0), ring(-CAT_BONE, 0.040, 0.042), ring(-0.06, 0.047, 0.052), ring(0.02, 0.048, 0.060), ring(0.065, 0.0, 0.0)], 10)
+    loft(mut model, paw, fur.base, [ring(-CAT_BONE + 0.045, 0.0, 0.0), ring(-CAT_BONE + 0.055, 0.037, 0.038), ring(-0.04, 0.039, 0.041), ring(0.0, 0.039, 0.041), ring(0.034, 0.0, 0.0)], 10)
+    toes(mut model, paw, fur.sock, CAT_TOES + i)
+    if fur.is_striped { loft(mut model, arm, fur.mark, [ring(-0.100, 0.044, 0.047), ring(-0.092, 0.051, 0.054), ring(-0.070, 0.053, 0.057), ring(-0.062, 0.046, 0.050)], 10) }
+    let patch = if fur.is_patched && i == 0 { fur.mark } else { fur.base }
+    loft(mut model, thigh, patch, [ring(-CAT_BONE - 0.034, 0.0, 0.0), ring(-CAT_BONE, 0.044, 0.050), ring(-0.085, 0.063, 0.086), ring(-0.01, 0.068, 0.098), ring(0.05, 0.050, 0.070), ring(0.082, 0.0, 0.0)], 12)
+    loft(mut model, foot, fur.base, [ring(-CAT_BONE + 0.045, 0.0, 0.0), ring(-CAT_BONE + 0.055, 0.036, 0.039), ring(-0.05, 0.036, 0.040), ring(0.0, 0.042, 0.048), ring(0.036, 0.0, 0.0)], 10)
+    toes(mut model, foot, fur.sock, CAT_TOES + 2 + i)
+    if fur.is_striped { for y in [-0.105f32, -0.045] { tube(mut model, thigh, fur.mark, [v(side * 0.030, y, 0.080), v(side * 0.064, y + 0.006, 0.030), v(side * 0.060, y + 0.010, -0.040)], 0.011, 5) } }
+}
+
+/// A sock, and a round paw of its own that lies flat wherever the shin comes from.
+priv fn toes(mut model: Model, limb: Local, color: u32, part: u64) {
+    let sock = shift(limb, v(0.0, -CAT_BONE, 0.0))
+    loft(mut model, sock, color, [ring(-0.004, 0.0, 0.0), ring(0.010, 0.037, 0.038), ring(0.060, 0.0395, 0.0405), ring(0.070, 0.034, 0.035), ring(0.071, 0.0, 0.0)], 10)
+    let paw = Local { part, ink: limb.ink }
+    drop(mut model, paw, color, v(0.0, 0.004, 0.022), v(0.048, 0.033, 0.060), 11)
+    for x in [-0.017f32, 0.017] { tube(mut model, Local { ink: 12, ..paw }, INK, [v(x, 0.018, 0.074), v(x, 0.000, 0.081)], 0.0032, 4) }
+}
+
+/// Where everything of a cat is in one posture.
+@derive(Copy)
+priv struct Shape {
+    rump: math.Vec3
+    rump_pitch: f32 = 0.0
+    chest: math.Vec3
+    chest_pitch: f32 = 0.0
+    head: math.Vec3
+    nod: f32 = 0.0
+    turn: f32 = 0.0
+    cock: f32 = 0.0
+    /// Fore paws, then hind ones.
+    paws: [math.Vec3; 4]
+    /// How a paw is turned up, for the fore ones.
+    curl: [f32; 2] = [0.0; 2]
+    /// The tail at its root, from flat behind to straight up, how it bends on to its end, and round to the side.
+    tail_lift: f32 = 0.0
+    tail_bend: f32 = 0.0
+    tail_wrap: f32 = 0.0
+    sway: f32 = 0.0
+    open: f32 = 1.0
+    ears: f32 = 0.0
+}
+
+priv fn seated(t: f32) -> Shape {
+    let breath = (t * 2.1).sin()
+    Shape {
+        rump: v(0.0, 0.145, -0.115), rump_pitch: -0.62, chest: v(0.0, 0.325 + 0.004 * breath, 0.018), chest_pitch: -0.98,
+        head: v(0.0, 0.535 + 0.006 * breath, 0.075), nod: 0.0,
+        paws: [v(-0.055, 0.0, 0.115), v(0.055, 0.0, 0.115), v(-0.135, 0.0, 0.050), v(0.135, 0.0, 0.050)],
+        tail_lift: -0.18, tail_bend: 0.05, tail_wrap: 0.42, sway: 0.10 * (t * 1.3).sin(),
+    }
+}
+
+priv fn standing_cat(t: f32) -> Shape {
+    let breath = (t * 2.4).sin()
+    Shape {
+        rump: v(0.0, 0.335, -0.165), chest: v(0.0, 0.335 + 0.003 * breath, 0.115), chest_pitch: -0.10, head: v(0.0, 0.475, 0.265), nod: 0.02,
+        paws: [v(-0.070, 0.0, 0.150), v(0.070, 0.0, 0.150), v(-0.080, 0.0, -0.200), v(0.080, 0.0, -0.200)],
+        tail_lift: 1.25, tail_bend: -0.16, sway: 0.16 * (t * 2.0).sin(),
+    }
+}
+
+priv fn shape_of(posture: Posture, motion: CatMotion) -> Shape {
+    let t = motion.seconds
+    match posture {
+        .Sit => seated(t)
+        .Wash => {
+            // Licks a paw, and then wipes an ear with it.
+            let round = (t / 3.2).fract()
+            let wipes = ease((round - 0.52) / 0.10) * (1.0 - ease((round - 0.90) / 0.10))
+            let lick = (t * 13.0).sin()
+            let rub = (t * 8.0).sin()
+            let shape = seated(t)
+            shape.paws[1] = v(0.052, 0.440 + 0.010 * lick, 0.205).lerp(v(0.115, 0.590 + 0.045 * rub, 0.165 - 0.025 * rub), wipes)
+            shape.curl[1] = 1.9 + 0.5 * wipes
+            shape.head = shape.head.add(v(0.012, -0.040 + 0.008 * lick * (1.0 - wipes), 0.020))
+            shape.nod = 0.42 + 0.10 * lick * (1.0 - wipes) + 0.14 * rub * wipes
+            shape.turn = 0.10 + 0.22 * wipes
+            shape.cock = -0.12 - 0.26 * wipes
+            shape.open = 0.0
+            shape
+        }
+        .Greet => {
+            // Up on the hind end, a paw in the air.
+            let wave = (t * 9.0).sin()
+            let shape = seated(t)
+            shape.chest = shape.chest.add(v(0.0, 0.020, -0.012))
+            shape.head = shape.head.add(v(0.0, 0.028, -0.004))
+            shape.paws[1] = v(0.140, 0.505 + 0.022 * wave, 0.170 + 0.030 * wave)
+            shape.curl[1] = 2.45 + 0.22 * wave
+            shape.cock = 0.16
+            shape.tail_lift = 0.35
+            shape.sway = 0.42 * (t * 5.0).sin()
+            shape
+        }
+        .Stand => standing_cat(t)
+        .Walk => {
+            let shape = standing_cat(t)
+            // Diagonal pairs. A paw on the ground goes back as far as the body goes on.
+            for n in 0..4u64 {
+                let phase = motion.stride + (if n == 1 || n == 2 { std.f32.PI } else { 0.0 }) + (if n > 1 { 0.5 } else { 0.0 })
+                let turn = phase.rem_euclid(std.f32.TAU)
+                let is_down = turn < std.f32.PI
+                shape.paws[n].z += WALK_REACH * (if is_down { 1.0 - 2.0 * turn / std.f32.PI } else { turn.cos() })
+                shape.paws[n].y += if is_down { 0.0 } else { -turn.sin() * 0.060 }
+                shape.paws[n].x *= 0.72
+            }
+            let bob = (motion.stride * 2.0).sin()
+            shape.rump = shape.rump.add(v(0.012 * motion.stride.sin(), 0.006 * bob, 0.0))
+            shape.chest = shape.chest.add(v(-0.010 * motion.stride.sin(), -0.006 * bob, 0.0))
+            shape.head = shape.head.add(v(0.0, 0.004 * bob, 0.012 * bob))
+            shape.sway = 0.30 * (motion.stride * 0.5).sin()
+            shape
+        }
+        .Stretch => {
+            let pull = 0.5 + 0.5 * (t * 2.6).sin()
+            Shape {
+                rump: v(0.0, 0.365, -0.155), rump_pitch: 0.42, chest: v(0.0, 0.165 - 0.010 * pull, 0.100 + 0.012 * pull), chest_pitch: 0.10, head: v(0.0, 0.275, 0.270), nod: -0.28,
+                paws: [v(-0.078, 0.032, 0.345 + 0.020 * pull), v(0.078, 0.032, 0.345 + 0.020 * pull), v(-0.085, 0.0, -0.170), v(0.085, 0.0, -0.170)],
+                tail_lift: 1.45, tail_bend: -0.30, sway: 0.10 * (t * 3.0).sin(), open: 0.0,
+            }
+        }
+        .Loaf => {
+            let breath = (t * 1.7).sin()
+            Shape {
+                rump: v(0.0, 0.138, -0.130), chest: v(0.0, 0.140 + 0.004 * breath, 0.095), chest_pitch: -0.22, head: v(0.0, 0.305 + 0.005 * breath, 0.200), nod: 0.10,
+                paws: [v(-0.055, 0.005, 0.205), v(0.055, 0.005, 0.205), v(-0.130, 0.0, -0.020), v(0.130, 0.0, -0.020)],
+                tail_lift: -0.12, tail_wrap: 0.42, sway: 0.08 * (t * 0.9).sin(), open: 0.42,
+            }
+        }
+        .Curl => {
+            // Round, the chin on the tail. Awake it lifts its head.
+            let breath = (t * 1.5).sin()
+            let up = motion.awake
+            Shape {
+                rump: v(-0.030, 0.140 + 0.004 * breath, -0.120), rump_pitch: 0.0, chest: v(0.055, 0.132 + 0.005 * breath, 0.055), chest_pitch: 0.05,
+                head: v(-0.100, 0.115 + 0.004 * breath, 0.175).lerp(v(-0.040, 0.275, 0.185), up), nod: 0.26 * (1.0 - up), turn: -0.55 * (1.0 - up), cock: 0.42 * (1.0 - up),
+                paws: [v(-0.060, 0.005, 0.180), v(0.085, 0.005, 0.190), v(-0.150, 0.0, 0.010), v(0.100, 0.0, 0.020)],
+                tail_lift: -0.10, tail_wrap: -0.46, sway: 0.05 * (t * 0.8).sin() + 0.16 * up * (t * 5.0).sin(), open: 0.85 * up,
+            }
+        }
+        .Arch => {
+            let shiver = (t * 46.0).sin() * 0.003
+            Shape {
+                rump: v(shiver, 0.385, -0.095), rump_pitch: -0.42, chest: v(-shiver, 0.375, 0.085), chest_pitch: 0.38, head: v(0.0, 0.430, 0.245), nod: 0.05,
+                paws: [v(-0.075, 0.0, 0.105), v(0.075, 0.0, 0.105), v(-0.085, 0.0, -0.095), v(0.085, 0.0, -0.095)],
+                tail_lift: 1.50, tail_bend: 0.0, sway: shiver * 20.0, open: 1.28, ears: 1.0,
+            }
+        }
+    }
+}
+
+/// How far a paw goes out ahead in a walk, so a whole turn of `stride` covers four of these.
+pub const WALK_REACH: f32 = 0.085
+
+priv fn mixed(a: Shape, b: Shape, t: f32) -> Shape {
+    let out = b
+    out.rump = a.rump.lerp(b.rump, t)
+    out.rump_pitch = a.rump_pitch + (b.rump_pitch - a.rump_pitch) * t
+    out.chest = a.chest.lerp(b.chest, t)
+    out.chest_pitch = a.chest_pitch + (b.chest_pitch - a.chest_pitch) * t
+    out.head = a.head.lerp(b.head, t)
+    out.nod = a.nod + (b.nod - a.nod) * t
+    out.turn = a.turn + (b.turn - a.turn) * t
+    out.cock = a.cock + (b.cock - a.cock) * t
+    // Paws take their steps while the body goes from one to the other.
+    let hop = (t * std.f32.PI).sin() * 0.030
+    for n in 0..4u64 {
+        let is_far = a.paws[n].distance(b.paws[n]) > 0.03
+        out.paws[n] = a.paws[n].lerp(b.paws[n], t).add(v(0.0, if is_far { hop } else { 0.0 }, 0.0))
+    }
+    for n in 0..2u64 { out.curl[n] = a.curl[n] + (b.curl[n] - a.curl[n]) * t }
+    out.tail_lift = a.tail_lift + (b.tail_lift - a.tail_lift) * t
+    out.tail_bend = a.tail_bend + (b.tail_bend - a.tail_bend) * t
+    out.tail_wrap = a.tail_wrap + (b.tail_wrap - a.tail_wrap) * t
+    out.sway = a.sway + (b.sway - a.sway) * t
+    out.open = a.open + (b.open - a.open) * t
+    out.ears = a.ears + (b.ears - a.ears) * t
+    out
+}
+
+pub fn cat_pose(motion: CatMotion) -> Pose {
+    let now = shape_of(motion.posture, motion)
+    let shape = if motion.shown >= 1.0 { now } else { mixed(shape_of(motion.from, motion), now, ease(motion.shown)) }
+    let t = motion.seconds
+    let out = Pose {}
+    let swell = 1.0 + 0.012 * (t * 2.1).sin()
+    let fluff = math.Vec3.splat(1.0 + 0.16 * motion.puff)
+    let rump = Transform { at: shape.rump, turn: rx(shape.rump_pitch), scale: fluff }
+    let chest = Transform { at: shape.chest, turn: rx(shape.chest_pitch), scale: fluff }
+    let along = chest.at.sub(rump.at)
+    let arch = 0.085 * shape.ears
+    let middle = rump.at.lerp(chest.at, 0.5).add(v(0.0, arch, 0.0))
+    let spine = along.normalize_or_zero()
+    out.parts[CAT_RUMP] = rump
+    out.parts[CAT_CHEST] = chest
+    out.parts[CAT_BELLY] = Transform { at: middle, turn: math.Quat.from_rotation_arc(math.Vec3.Z, spine), scale: v(swell, swell, (along.length() / 0.255).clamp(0.82, 1.35)).mul(fluff) }
+
+    let blink_at = (t + 0.9).rem_euclid(3.7)
+    let blink = ((blink_at - 0.10).abs() / 0.09).min(1.0)
+    let head = Transform { at: shape.head, turn: ry(shape.turn + motion.look).mul(rx(shape.nod - motion.rise - 0.16 * motion.meow)).mul(rz(shape.cock)) }
+    out.parts[CAT_HEAD] = head
+    let open = shape.open * blink
+    let is_open = open > 0.24
+    out.parts[CAT_EYES] = Transform { visible: is_open, scale: v(1.0 + 0.10 * shape.ears, open.max(0.1), 1.0), ..head }
+    out.parts[CAT_LIDS] = Transform { visible: !is_open, ..head }
+    out.parts[CAT_JAW] = Transform { visible: motion.meow > 0.04, scale: v(1.0, 0.45 + 0.75 * motion.meow, 1.0), ..child(head, v(0.0, -0.066 - 0.022 * motion.meow, 0.117), rx(0.42 * motion.meow)) }
+    for i in 0..2u64 {
+        let side = i.to_f32() * 2.0 - 1.0
+        // One ear or the other turns to something every few seconds. Frightened, both lie back.
+        let heard = ((t * 0.71 + i.to_f32() * 1.9).sin() - 0.90).max(0.0) * 10.0
+        let flick = heard * (t * 24.0).sin() * 0.16
+        out.parts[CAT_EAR + i] = child(head, v(side * 0.100, 0.092, 0.0), rz(-side * (0.27 + 0.62 * shape.ears + flick * side)).mul(rx(-0.05 - 0.50 * shape.ears)).mul(ry(side * (0.22 + 0.55 * heard))))
+    }
+
+    // Each link of the tail follows the one before it a little later.
+    let root = rump.point(v(0.0, 0.045, -0.140))
+    let lift = shape.tail_lift
+    let turn = rx(lift - std.f32.HALF_PI)
+    let at = root
+    for n in 0..TAIL_LINKS {
+        let k = n.to_f32()
+        let wave = shape.sway * (0.35 + 0.28 * k) * (1.0 - 0.10 * k)
+        let ripple = 0.10 * (t * 2.2 - k * 0.9).sin() * (0.3 + 0.2 * k)
+        if n > 0 { turn = turn.mul(rx(shape.tail_bend + ripple * 0.5)).mul(rz(-shape.tail_wrap - wave * 0.6 - ripple)) } else { turn = turn.mul(rz(-shape.tail_wrap * 3.0)) }
+        let link = Transform { at, turn, scale: v(1.0 + 0.75 * motion.puff, 1.0, 1.0 + 0.75 * motion.puff) }
+        out.parts[CAT_TAIL + n] = link
+        at = link.point(v(0.0, TAIL_LINK, 0.0))
+        // It never goes through what the cat sits on.
+        at.y = at.y.max(0.045)
+    }
+
+    for i in 0..2u64 {
+        let side = i.to_f32() * 2.0 - 1.0
+        cat_limb(mut out, chest.point(v(side * 0.086, -0.024, 0.030)), shape.paws[i], shape.curl[i], v(side * 0.25, 0.0, -1.0), CAT_ARM + i, CAT_PAW + i, CAT_TOES + i)
+        cat_limb(mut out, rump.point(v(side * 0.088, -0.022, 0.0)), shape.paws[2 + i], 0.0, v(side * 0.45, 0.25, 1.0), CAT_THIGH + i, CAT_FOOT + i, CAT_TOES + 2 + i)
+    }
+    out
+}
+
+/// `curl` says how much a raised paw follows its leg. At 0 it lies flat.
+priv fn cat_limb(mut out: Pose, root: math.Vec3, paw: math.Vec3, curl: f32, pole: math.Vec3, upper: u64, lower: u64, toes: u64) {
+    let end = within(root, paw, CAT_BONE * 1.98)
+    let knee = joint(root, end, pole, CAT_BONE, CAT_BONE)
+    out.parts[upper] = link(root, knee, CAT_BONE)
+    let shin = link(knee, end, CAT_BONE)
+    out.parts[lower] = shin
+    out.parts[toes] = Transform { at: end, turn: math.Quat.IDENTITY.slerp(shin.turn, curl.min(1.0)) }
+}
