@@ -1,0 +1,77 @@
+/// Puts gloves and boots on points of the world, over whatever pose the rest of the body is in.
+namespace sky_post.models
+
+/// Where a palm or an ankle goes in model space, how the glove or boot is turned, and how much of the
+/// limb the hold has, from 0 to 1.
+@derive(Copy)
+pub struct Hold {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub share: f32 = 0.0
+}
+
+/// How far a carrier reaches, in model metres above the soles. Legs are measured to the ankle.
+@derive(Copy)
+pub struct Reach {
+    pub shoulder: f32
+    pub arm: f32
+    pub hip: f32
+    pub leg: f32
+    /// From the ankle down to the sole.
+    pub sole: f32
+}
+
+/// A limb never locks quite straight.
+priv const BENT: f32 = 0.985
+
+pub fn reach_of(who: Carrier) -> Reach {
+    let p = pattern(who)
+    let drop: f32 = if p.pia { 18.0 } else { 6.0 }
+    Reach {
+        shoulder: (p.waist + p.shoulder - drop) * METRES,
+        arm: (p.upper_arm + p.forearm + PALM) * METRES,
+        hip: (p.waist - HIP_DROP) * METRES,
+        leg: leg_length(p) * 2.0 * METRES,
+        sole: ANKLE * METRES,
+    }
+}
+
+priv fn within(from: math.Vec3, to: math.Vec3, most: f32) -> math.Vec3 {
+    let way = to.sub(from)
+    from.add(way.scale((most / way.length().max(0.0001)).min(1.0)))
+}
+
+pub fn hold_on(who: Carrier, mut joints: [Transform; 28], hands: [Hold; 2], feet: [Hold; 2]) {
+    let p = pattern(who)
+    let upper = p.upper_arm * METRES
+    let lower = p.forearm * METRES
+    let leg = leg_length(p) * METRES
+    for i in 0..2u64 {
+        let side = i.to_f32() * 2.0 - 1.0
+        if hands[i].share > 0.0 { arm_to(mut joints, hands[i], i, side, upper, lower) }
+        if feet[i].share > 0.0 { leg_to(mut joints, feet[i], i, side, leg) }
+    }
+}
+
+priv fn arm_to(mut joints: [Transform; 28], hold: Hold, i: u64, side: f32, upper: f32, lower: f32) {
+    let shoulder = joints[SLEEVE + i].at
+    let wrist = within(shoulder, hold.at.add(hold.turn.mul_vec3(v(0.0, PALM * METRES, 0.0))), (upper + lower) * BENT)
+    let pole = joints[BODY].normal(v(side * 0.9, -0.75, -0.30))
+    let elbow = joint(shoulder, wrist, pole, upper, lower)
+    let t = hold.share
+    joints[SLEEVE + i] = joints[SLEEVE + i].towards(link(shoulder, elbow, upper), t)
+    joints[CUFF + i] = joints[CUFF + i].towards(link(elbow, wrist, lower), t)
+    joints[GLOVE + i] = joints[GLOVE + i].towards(Transform { at: wrist, turn: hold.turn }, t)
+    // Rotations lead and the wrist follows, as in a blend.
+    joints[CUFF + i].at = joints[SLEEVE + i].point(v(0.0, -upper, 0.0))
+    joints[GLOVE + i].at = joints[CUFF + i].point(v(0.0, -lower, 0.0))
+}
+
+priv fn leg_to(mut joints: [Transform; 28], hold: Hold, i: u64, side: f32, leg: f32) {
+    let hip = joints[THIGH + i].at
+    let ankle = joints[BOOT + i].at.lerp(within(hip, hold.at, leg * 2.0 * BENT), hold.share)
+    let knee = joint(hip, ankle, v(side * 0.55, 0.0, 1.0), leg, leg)
+    joints[THIGH + i] = link(hip, knee, leg)
+    joints[SHIN + i] = link(knee, ankle, leg)
+    joints[BOOT + i] = Transform { at: ankle, turn: joints[BOOT + i].turn.slerp(hold.turn, hold.share), ..joints[BOOT + i] }
+}

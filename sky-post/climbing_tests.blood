@@ -1,0 +1,79 @@
+namespace sky_post.climbing
+
+const FRAME: f32 = 1.0 / 60.0
+const SIZE: f32 = 0.94
+const HALF: f32 = 0.85
+
+/// Every limb in the world, for as long as it is not on its way to another hold.
+priv fn planted(grasp: Grasp, center: math.Vec3) -> [Option<math.Vec3>; 4] {
+    let out: [Option<math.Vec3>; 4] = [.None; 4]
+    for n in 0..4u64 { if grasp.limbs[n].left == 0.0 && grasp.changing == 0.0 { out[n] = .Some(center.add(grasp.points[n])) } }
+    out
+}
+
+/// Goes up at `speed` and returns how many holds the limbs took, having checked that none slid.
+priv fn climbs(way: Way, start: math.Vec3, speed: f32, seconds: f32) -> u64 {
+    let grasp = Grasp {}
+    let center = start
+    for _ in 0..12u64 { grasp.step(.Pia, SIZE, HALF, .Some(way), center, FRAME) }
+    let last = planted(grasp, center)
+    let steps: u64 = 0
+    for _ in 0..(seconds * 60.0).to_u64() {
+        center.y += speed * FRAME
+        grasp.step(.Pia, SIZE, HALF, .Some(way), center, FRAME)
+        let now = planted(grasp, center)
+        for n in 0..4u64 {
+            if last[n] is .Some(before) && now[n] is .Some(after) { assert before.distance(after) < 0.004 }
+            if last[n].is_some() && now[n].is_none() { steps += 1 }
+        }
+        last = now
+    }
+    steps
+}
+
+test "gloves and boots stay on the rope while the body goes up past them" {
+    let way = Way { track: .Rope, top: math.Vec3.new(0.0, 9.0, 0.0) }
+    assert climbs(way, math.Vec3.ZERO, 2.0, 2.0) >= 8
+}
+
+test "nobody who hangs still, or is only hauled, climbs" {
+    let top = math.Vec3.new(0.0, 9.0, 0.0)
+    assert climbs(Way { track: .Rope, top }, math.Vec3.ZERO, 0.0, 2.0) == 0
+    let grasp = Grasp {}
+    let center = math.Vec3.ZERO
+    let way = Way { track: .Rope, top, own: 0.0 }
+    for _ in 0..12u64 { grasp.step(.Olmo, SIZE, HALF, .Some(way), center, FRAME) }
+    let start = grasp.points
+    for _ in 0..90u64 {
+        center.y += 2.0 * FRAME
+        grasp.step(.Olmo, SIZE, HALF, .Some(way), center, FRAME)
+        for n in 0..4u64 { assert grasp.points[n].distance(start[n]) < 0.01 }
+    }
+}
+
+test "the further they climb the more holds they take, whatever the speed" {
+    let way = Way { track: .Rope, top: math.Vec3.new(0.0, 12.0, 0.0) }
+    let slow = climbs(way, math.Vec3.ZERO, 1.0, 4.0).to_f32()
+    let quick = climbs(way, math.Vec3.ZERO, 2.0, 2.0).to_f32()
+    assert (slow - quick).abs() <= slow * 0.35
+}
+
+test "on a ladder every limb is on a rung or on the edge" {
+    let face = Face { at: math.Vec3.new(0.5, 0.0, 0.0), out: math.Vec3.NEG_X, top: 6.0 }
+    let way = Way { track: .Rungs, face: .Some(face) }
+    assert climbs(way, math.Vec3.ZERO, 3.0, 1.5) >= 6
+    let grasp = Grasp {}
+    for step in 0..60u64 { grasp.step(.Pia, SIZE, HALF, .Some(way), math.Vec3.Y.scale(step.to_f32() * 0.05), FRAME) }
+    for limb in grasp.limbs {
+        let rungs = (face.top - limb.at) / RUNG
+        assert rungs > -0.01 && (rungs - rungs.round()).abs() < 0.01
+    }
+}
+
+test "the nearest wall in reach is found with its edge, and nothing out of reach" {
+    let wall = math.Aabb { min: math.Vec3.new(0.5, -5.0, -3.0), max: math.Vec3.new(4.0, 3.0, 3.0) }
+    let found = face_near(math.Vec3.ZERO, HALF, [wall])
+    assert found is .Some(face) && face.out == math.Vec3.NEG_X && face.top == 3.0
+    assert face_near(math.Vec3.new(-1.0, 0.0, 0.0), HALF, [wall]).is_none()
+    assert face_near(math.Vec3.new(0.0, 4.5, 0.0), HALF, [wall]).is_none()
+}

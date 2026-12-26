@@ -9,9 +9,17 @@ struct Lens {
     top: f32 = 0.0
     wide: f32 = 0.0
     high: f32 = 0.0
+    /// How far it stands aside for somebody who goes up a wall.
+    aside: f32 = 0.0
     last: f32 = 0.0
     lift: f32 = 0.0
     distance: f32 = 0.0
+    /// How fast it moves back and up now, aboard the ship.
+    zoom: f32 = 0.0
+    rise: f32 = 0.0
+    /// How far back the last view needs it, and how high.
+    view_distance: f32 = 0.0
+    view_lift: f32 = 0.0
 }
 
 /// Keep the same view in the safe rectangle and reveal more world around it.
@@ -33,6 +41,16 @@ priv fn extend_view(lens: Lens, mut frame: engine.render.Frame) {
     frame.right = frame.right * field
     frame.above = frame.above * field
     frame.forward = frame.forward - frame.right * std.simd.f32x4.splat(x) - frame.above * std.simd.f32x4.splat(y)
+}
+
+/// How far to stand aside, on the open side of a wall somebody goes up. It gets there gently.
+priv fn Lens.step_aside(mut lens: Lens, session: sky_post.session.Session, centers: [math.Vec3; 2], target: math.Vec3) -> f32 {
+    let is_new = lens.distance == 0.0
+    let shot = engine.camera.Shot { target, distance: if is_new { session.shot.distance } else { lens.distance } }
+    let past = sky_post.film.past_wall(session.rig, shot, session.world, centers)
+    let dt = (session.clock_seconds - lens.last).clamp(0.0, 0.1)
+    lens.aside = if is_new { past } else { lens.aside.lerp(past, 1.0 - (-6.5 * dt).exp()) }
+    lens.aside
 }
 
 /// Fit projected offsets against the clear rectangle between the thumbs and the two lines of type.
@@ -63,11 +81,13 @@ priv fn closer(mut lens: Lens, session: sky_post.session.Session, screen: engine
     let preferred = (source.distance * 0.64).clamp(8.7, 14.0)
     let aim = source.target.sub(middle)
     let lead = (aim.dot(right) * 0.49).clamp(-1.3, 2.2)
-    let target = middle.add(right.scale(lead))
+    let held = session.film.held()
+    let target = middle.add(right.scale(lead)).lerp(source.target, held)
     let shake = sky_post.storm.kick(session.world)
     let needed: f32 = 0.0
     let high: f32 = 0.0
     let low: f32 = 0.0
+    target.x -= lens.step_aside(session, centers, target)
     for i in 0..2u64 {
         let at = centers[i].sub(target).sub(shake)
         let x = at.dot(right)
@@ -102,11 +122,72 @@ priv fn closer(mut lens: Lens, session: sky_post.session.Session, screen: engine
         lens.distance = source.distance
         lens.lift = 0.0
     }
-    lens.distance = lens.distance.lerp(goal, ease).max(needed)
     let lift = (aim.dot(up) * 0.33).clamp(-0.4, 0.53) + (top - bottom) / height * preferred * tan
+    if session.world.route.map == .Storm {
+        lens.glide(session, target, goal, lift, screen, dt)
+        lens.last = session.clock_seconds
+        return engine.camera.Shot { target: target.add(up.scale(lens.lift)), distance: lens.distance }
+    }
+    lens.distance = lens.distance.lerp(goal, ease).max(needed)
     let lower = high - lens.distance * above
     let upper = lens.distance * below - low
     lens.lift = lens.lift.lerp(lift, ease).clamp(lower, upper.max(lower))
     lens.last = session.clock_seconds
     engine.camera.Shot { target: target.add(up.scale(lens.lift)), distance: lens.distance }
+}
+
+/// How stiffly the lens follows aboard the ship, and in a view, per second.
+const FOLLOWS: f32 = 6.0
+const SETTLES: f32 = 2.6
+/// Kept free over and under a view for the lines of type, whether or not there are any now, and the
+/// share of the width between the thumbs.
+const VIEW_TYPE: f32 = 58.0
+const VIEW_WIDE: f32 = 0.70
+
+/// Aboard the ship advice, bends of the rope and hops come and go all the time, so the lens only
+/// ever glides towards what they ask for. A view is shown whole, between the thumbs.
+priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, target: math.Vec3, distance: f32, lift: f32, screen: engine.input.Snapshot, dt: f32) {
+    let rig = session.rig
+    let back = rig.eye(session.shot).sub(session.shot.target).normalize_or_zero()
+    let right = math.Vec3.Y.cross(back).normalize_or_zero()
+    let up = back.cross(right)
+    let tan = (rig.fov_y * 0.5).tan()
+    let height = screen.height.to_f32().max(1.0)
+    let wide = tan * screen.width.to_f32().max(1.0) / height
+    let centers = session.shown_centers()
+    let held = session.film.held()
+    if session.film.view is .Some(view) {
+        let shown = view.around(centers)
+        let middle = shown.middle()
+        let tall = tan * (1.0 - 2.0 * VIEW_TYPE / height)
+        let needed: f32 = 0.0
+        let high: f32 = 0.0
+        let low: f32 = 0.0
+        for corner in shown.corners() {
+            let at = corner.sub(middle)
+            let z = at.dot(back)
+            needed = needed.max(z + at.dot(right).abs() / (wide * VIEW_WIDE))
+            high = high.max(at.dot(up) + z * tall)
+            low = low.max(z * tall - at.dot(up))
+        }
+        lens.view_distance = needed.max((high + low) / (2.0 * tall))
+        lens.view_lift = (high - low) * 0.5
+    }
+    let stiffness = FOLLOWS.lerp(SETTLES, held)
+    lens.distance = sky_post.film.spring(lens.distance, distance.lerp(lens.view_distance, held), mut lens.zoom, stiffness, dt)
+    lens.lift = sky_post.film.spring(lens.lift, lift.lerp(lens.view_lift, held), mut lens.rise, stiffness, dt)
+    // Nobody leaves the picture, however fast they go.
+    let high: f32 = 0.0
+    let low: f32 = 0.0
+    for center in centers {
+        let at = center.sub(target)
+        let z = at.dot(back)
+        lens.distance = lens.distance.max(z + (at.dot(right).abs() + 0.6) / wide)
+        high = high.max(at.dot(up) + 1.0 + z * tan)
+        low = low.max(1.0 - at.dot(up) + z * tan)
+    }
+    lens.distance = lens.distance.max((high + low) / (2.0 * tan))
+    let lower = high - lens.distance * tan
+    let upper = lens.distance * tan - low
+    lens.lift = lens.lift.clamp(lower, upper.max(lower))
 }

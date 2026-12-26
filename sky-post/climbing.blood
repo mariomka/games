@@ -1,0 +1,354 @@
+/// How somebody holds on to what they climb: which points of a rope, a wall, a rung or a ledge their
+/// gloves and boots are on. A limb stays where it is while the body goes past it, and then reaches for
+/// the next hold. For the eye only: the simulation never reads any of it.
+namespace sky_post.climbing
+
+/// Between two rungs, counted down from the top of a wall, and how far they stand out from it.
+pub const RUNG: f32 = 0.40
+pub const RUNG_OUT: f32 = 0.11
+/// How soon hands and boots take hold, and let go.
+const TAKES: f32 = 0.09
+const LETS_GO: f32 = 0.12
+/// How long a limb takes to the next hold, and to change from one kind of hold to another.
+const STEP_SECONDS: f32 = 0.15
+const QUICKEST: f32 = 0.055
+const CHANGES: f32 = 0.10
+/// How far a glove or a boot leaves what it held on the way to the next hold.
+const LIFTS: f32 = 0.07
+/// Half as thick as a glove, and from the ankle to the tip of a boot.
+const GLOVE: f32 = 0.045
+const TOE: f32 = 0.17
+/// How far behind the rope the body hangs, in the open and in front of a wall, and in front of rungs.
+const BEHIND_ROPE: f32 = 0.23
+const BEHIND_AT_WALL: f32 = 0.08
+const NEAR_RUNGS: f32 = 0.05
+/// Faster than this over the rope is a bend that came or went, and nobody's climb.
+const JUMPS: f32 = 0.4
+/// Boots find a wall no further from the middle of the body than this.
+pub const NEAR: f32 = 0.66
+/// Somebody the smoke lifts leans over to rungs as far away as this, until their middle is `ARM` from them.
+pub const LEANS: f32 = 1.2
+const ARM: f32 = 0.52
+/// This far below the waist a hand lets go of the edge it pushes on.
+const PUSHED: f32 = -0.42
+
+/// What the boots, and without a rope the gloves too, find in front: a point of the wall level with
+/// the middle of the body, the way out of it, and its upper edge.
+@derive(Copy, Eq)
+pub struct Face {
+    pub at: math.Vec3
+    pub out: math.Vec3
+    pub top: f32
+}
+
+@derive(Copy, Eq)
+pub enum Track {
+    /// Hands over hands up a rope, with its loose end between the boots.
+    Rope
+    /// The same with the soles on a wall.
+    Wall
+    /// Bars across a wall.
+    Rungs
+    /// Over the edge of anything.
+    Edge
+}
+
+/// What there is to hold on to now.
+@derive(Copy)
+pub struct Way {
+    pub track: Track
+    /// Where the rope bends or is tied, above.
+    pub top: math.Vec3 = math.Vec3.ZERO
+    pub face: Option<Face> = .None
+    /// How much of the way they go along the rope is their own work, and not the pull of a partner.
+    pub own: f32 = 1.0
+}
+
+@derive(Copy)
+struct Limb {
+    /// The hold it is on or goes to, up along what is climbed, and the one it left.
+    at: f32 = 0.0
+    from: f32 = 0.0
+    /// What is left of the way there, from 1 to 0, and how long all of it takes.
+    left: f32 = 0.0
+    seconds: f32 = STEP_SECONDS
+}
+
+@derive(Copy)
+pub struct Grasp {
+    pub way: Option<Way> = .None
+    /// How much of the limbs the holds have, from 0 to 1.
+    pub share: f32 = 0.0
+    /// Gloves, then boots.
+    limbs: [Limb; 4] = [Limb {}; 4]
+    /// How far up the body has got, for gloves and for boots.
+    marks: [f32; 2] = [0.0; 2]
+    /// The length of rope above them in the last frame.
+    above: f32 = 0.0
+    speed: f32 = 0.0
+    /// Where each limb is, from the middle of the body, and where it was when the kind of hold changed.
+    points: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    old: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    changing: f32 = 0.0
+}
+
+/// From where to where a limb holds, from the middle of the body.
+@derive(Copy)
+struct Band { low: f32, high: f32 }
+
+/// The nearest wall somebody in the air could set a boot on, or a hand on its edge.
+pub fn face_near(center: math.Vec3, half: f32, solids: [math.Aabb], reach: f32 = NEAR) -> Option<Face> {
+    let best: Option<Face> = .None
+    let nearest = reach
+    for solid in solids {
+        let is_level = solid.max.y > center.y - half + 0.1 && solid.min.y < center.y - half + 0.25
+        if !is_level { continue }
+        let is_beside_x = center.z > solid.min.z && center.z < solid.max.z
+        let is_beside_z = center.x > solid.min.x && center.x < solid.max.x
+        let sides: [(bool, f32, math.Vec3); 4] = [
+            (is_beside_x, solid.min.x - center.x, math.Vec3.NEG_X), (is_beside_x, center.x - solid.max.x, math.Vec3.X),
+            (is_beside_z, solid.min.z - center.z, math.Vec3.NEG_Z), (is_beside_z, center.z - solid.max.z, math.Vec3.Z),
+        ]
+        for side in sides {
+            let is_nearer = side.0 && side.1 > 0.0 && side.1 < nearest
+            if !is_nearer { continue }
+            nearest = side.1
+            best = .Some(Face { at: center.sub(side.2.scale(side.1)), out: side.2, top: solid.max.y })
+        }
+    }
+    best
+}
+
+/// The rung or the edge nearest to a height.
+fn rung_near(height: f32, top: f32) -> f32 { top - ((top - height) / RUNG).round().max(0.0) * RUNG }
+
+priv fn Way.is_roped(way: Way) -> bool { way.track == .Rope || way.track == .Wall }
+
+/// The hold nearest to a height for this limb.
+priv fn Way.hold_near(way: Way, height: f32, is_hand: bool) -> f32 {
+    let .Some(face) = way.face else { return height }
+    match way.track {
+        .Rope => height
+        .Wall => if is_hand { height } else { height.min(face.top - 0.1) }
+        .Rungs => rung_near(height, face.top)
+        .Edge => if is_hand { face.top } else { height.min(face.top) }
+    }
+}
+
+priv fn Limb.reach_for(mut limb: Limb, hold: f32, seconds: f32) {
+    if (hold - limb.at).abs() < 0.02 { return }
+    limb.from = limb.now()
+    limb.at = hold
+    limb.left = 1.0
+    limb.seconds = seconds
+}
+
+priv fn Limb.now(limb: Limb) -> f32 {
+    let t = 1.0 - limb.left
+    limb.from + (limb.at - limb.from) * t * t * (3.0 - 2.0 * t)
+}
+
+/// Bands for gloves and boots, in metres of the world from the middle of the body.
+priv fn bands(who: sky_post.models.Carrier, size: f32, half: f32) -> [Band; 2] {
+    let reach = sky_post.models.reach_of(who)
+    let shoulder = reach.shoulder * size - half
+    let arm = reach.arm * size
+    let hip = reach.hip * size - half
+    let leg = reach.leg * size
+    [Band { low: shoulder - arm * 0.10, high: shoulder + arm * 0.80 }, Band { low: hip - leg * 0.86, high: hip - leg * 0.26 }]
+}
+
+pub fn Grasp.step(mut grasp: Grasp, who: sky_post.models.Carrier, size: f32, half: f32, way: Option<Way>, center: math.Vec3, dt: f32) {
+    let .Some(now) = way else {
+        grasp.share = (grasp.share - dt / LETS_GO).max(0.0)
+        if grasp.share == 0.0 { grasp.way = .None }
+        return
+    }
+    let spans = bands(who, size, half)
+    if now.track == .Rungs {
+        // On a rung it is the sole that counts.
+        let sole = sky_post.models.reach_of(who).sole * size
+        spans[1] = Band { low: spans[1].low - sole, high: spans[1].high - sole }
+    }
+    let above = center.distance(now.top)
+    let is_new = grasp.way.is_none() || grasp.share == 0.0
+    let has_changed = if grasp.way is .Some(old) { old.track != now.track } else { false }
+    grasp.way = .Some(now)
+    let before = grasp.marks
+    if !is_new && !has_changed && now.is_roped() {
+        let gone = grasp.above - above
+        if gone.abs() < JUMPS { grasp.marks[0] += gone * now.own }
+    } else { grasp.marks[0] = if now.is_roped() { -above } else { center.y } }
+    if !now.is_roped() { grasp.marks[0] = center.y }
+    grasp.marks[1] = if now.track == .Rope { grasp.marks[0] } else { center.y }
+    grasp.above = above
+    if is_new || has_changed {
+        grasp.old = grasp.points
+        grasp.changing = if is_new { 0.0 } else { 1.0 }
+        grasp.speed = 0.0
+        // One hand high, and the other foot.
+        let starts: [f32; 4] = [0.85, 0.35, 0.25, 0.75]
+        for n in 0..4u64 {
+            let span = spans[n / 2]
+            let at = now.hold_near(grasp.marks[n / 2] + span.low + (span.high - span.low) * starts[n], n < 2)
+            grasp.limbs[n] = Limb { at, from: at }
+        }
+    } else {
+        let rate = (grasp.marks[0] - before[0]) / dt.max(0.0001)
+        grasp.speed += (rate - grasp.speed) * (dt * 14.0).min(1.0)
+    }
+    grasp.changing = (grasp.changing - dt / CHANGES).max(0.0)
+    grasp.share = (grasp.share + dt / TAKES).min(1.0)
+    for pair in 0..2u64 { grasp.go_on(now, pair, spans[pair], dt) }
+    for n in 0..4u64 { grasp.points[n] = grasp.spot(now, n, center) }
+}
+
+/// A limb left behind goes on to the next hold, one of each pair at a time unless both are lost. On a
+/// rope the boots go together.
+priv fn Grasp.go_on(mut grasp: Grasp, way: Way, pair: u64, span: Band, dt: f32) {
+    let mark = grasp.marks[pair]
+    let wide = span.high - span.low
+    let is_hand = pair == 0
+    let seconds = (wide * 0.42 / grasp.speed.abs().max(0.01)).clamp(QUICKEST, STEP_SECONDS)
+    let first = pair * 2
+    for n in first..first + 2 { grasp.limbs[n].left = (grasp.limbs[n].left - dt / grasp.limbs[n].seconds).max(0.0) }
+    let go_together = way.track == .Rope && !is_hand
+    for n in first..first + 2 {
+        let other = first + (1 - (n - first))
+        let off = grasp.limbs[n].at - mark
+        let is_low = off < span.low
+        let is_high = off > span.high
+        if grasp.limbs[n].left > 0.0 || (!is_low && !is_high) { continue }
+        let is_lost = off < span.low - wide * 0.5 || off > span.high + wide * 0.5
+        if grasp.limbs[other].left > 0.35 && !go_together && !is_lost { continue }
+        let lead = grasp.speed * seconds * 0.5
+        let next = mark + (if is_low { span.high - wide * 0.12 } else { span.low + wide * 0.12 }) + lead
+        grasp.limbs[n].reach_for(way.hold_near(next, is_hand), seconds)
+        if go_together { grasp.limbs[other] = grasp.limbs[n] }
+    }
+}
+
+/// Where a limb is, from the middle of the body.
+priv fn Grasp.spot(grasp: Grasp, way: Way, n: u64, center: math.Vec3) -> math.Vec3 {
+    let is_hand = n < 2
+    let limb = grasp.limbs[n]
+    let side = (n % 2).to_f32() * 2.0 - 1.0
+    let off = limb.now() - grasp.marks[n / 2]
+    let lift = (limb.left * std.f32.PI).sin() * LIFTS
+    let to = if way.is_roped() && (is_hand || way.track == .Rope) {
+        let up = way.top.sub(center).normalize_or_zero()
+        // Never past where the rope is tied.
+        up.scale(off.min(grasp.above - 0.08))
+    } else if way.face is .Some(face) {
+        let into = face.out.scale(-1.0)
+        let across = math.Vec3.Y.cross(into).scale(side)
+        let gap = face.at.sub(center).dot(into)
+        let is_on_top = limb.now() > face.top - 0.03 && way.track != .Wall
+        let deep = if is_on_top { if is_hand { 0.10 } else { 0.16 } } else if is_hand { -RUNG_OUT } else if way.track == .Rungs { -RUNG_OUT - 0.03 } else { -0.01 }
+        let high = if is_on_top && is_hand { GLOVE } else { 0.0 }
+        into.scale(gap + deep - lift).add(across.scale(if is_hand { 0.17 } else { 0.11 })).add(math.Vec3.Y.scale(off + high))
+    } else { math.Vec3.ZERO }
+    to.lerp(grasp.old[n], grasp.changing * grasp.changing)
+}
+
+/// How far the body stands off from where the simulation has it, given the way it faces.
+pub fn Grasp.stand_off(grasp: Grasp, center: math.Vec3, facing: math.Vec3) -> math.Vec3 {
+    let .Some(way) = grasp.way else { return math.Vec3.ZERO }
+    let back = match way.track {
+        .Rope => -BEHIND_ROPE
+        .Wall => -BEHIND_AT_WALL
+        .Rungs => if way.face is .Some(face) { return face.out.scale(-NEAR_RUNGS.max(center.sub(face.at).dot(face.out) - ARM)) } else { 0.0 }
+        .Edge => 0.0
+    }
+    facing.scale(back)
+}
+
+/// Which way is up for the body: along the rope, and a little away from a wall it walks up.
+pub fn Grasp.upright(grasp: Grasp, center: math.Vec3) -> math.Vec3 {
+    let .Some(way) = grasp.way else { return math.Vec3.Y }
+    let lean = match way.track {
+        .Rope => way.top.sub(center).normalize_or_zero().lerp(math.Vec3.Y, 0.35)
+        .Wall => if way.face is .Some(face) { math.Vec3.Y.add(face.out.scale(0.30)) } else { math.Vec3.Y }
+        .Rungs | .Edge => math.Vec3.Y
+    }
+    lean.normalize_or_zero()
+}
+
+/// Which hand is higher, from -1 for the first to 1 for the second.
+pub fn Grasp.sway(grasp: Grasp) -> f32 { ((grasp.points[1].y - grasp.points[0].y) / 0.42).clamp(-1.0, 1.0) * grasp.share }
+
+/// A hand that pushes on an edge far below the shoulders lets go of it.
+priv fn Grasp.has(grasp: Grasp, n: u64) -> bool {
+    let .Some(way) = grasp.way else { return false }
+    way.is_roped() || (if n < 2 { grasp.points[n].y > PUSHED } else { grasp.points[n].y > -1.0 })
+}
+
+/// How the gloves and boots are turned where they hold, in the space of a model that faces the hold.
+priv fn Grasp.turned(grasp: Grasp, way: Way, n: u64) -> math.Quat {
+    let side = (n % 2).to_f32() * 2.0 - 1.0
+    if n < 2 {
+        let fingers = if way.is_roped() { math.Vec3.new(-side * 0.42, 0.42, 1.0) } else if grasp.points[n].y > -0.05 { math.Vec3.new(-side * 0.10, 0.45, 1.0) } else { math.Vec3.new(-side * 0.35, -0.55, 1.0) }
+        return math.Quat.from_rotation_arc(math.Vec3.NEG_Y, fingers.normalize_or_zero())
+    }
+    let is_on_top = if way.face is .Some(face) { grasp.limbs[n].now() > face.top - 0.03 } else { false }
+    let toe: f32 = match way.track {
+        .Rope => 0.55
+        .Wall => -1.15
+        .Rungs => if is_on_top { 0.0 } else { 0.10 }
+        .Edge => if is_on_top { 0.0 } else { -0.55 }
+    }
+    math.Quat.from_rotation_y(if way.track == .Rope { -side * 0.30 } else { side * 0.12 }).mul(math.Quat.from_rotation_x(toe))
+}
+
+/// Puts the limbs of a posed model on their holds. `feet` and `turn` are where the model stands.
+pub fn Grasp.hold(grasp: Grasp, who: sky_post.models.Carrier, mut joints: [sky_post.models.Transform; 28], center: math.Vec3, feet: math.Vec3, turn: math.Quat, size: f32) {
+    let .Some(way) = grasp.way else { return }
+    if grasp.share <= 0.0 { return }
+    let holds: [sky_post.models.Hold; 4] = [sky_post.models.Hold {}; 4]
+    let back = turn.inverse()
+    let sole = sky_post.models.reach_of(who).sole
+    let share = grasp.share * grasp.share * (3.0 - 2.0 * grasp.share)
+    for n in 0..4u64 {
+        if !grasp.has(n) { continue }
+        let turned = grasp.turned(way, n)
+        let point = back.mul_vec3(center.add(grasp.points[n]).sub(feet)).scale(1.0 / size)
+        let side = (n % 2).to_f32() * 2.0 - 1.0
+        // A boot holds with its sole, or with the rope against its inner side.
+        let at = if n < 2 { point } else {
+            match way.track {
+                .Rope => point.add(math.Vec3.new(side * 0.088, 0.0, -0.055))
+                .Wall => point.sub(turned.mul_vec3(math.Vec3.new(0.0, -sole, 0.02)))
+                .Rungs => point.sub(turned.mul_vec3(math.Vec3.new(0.0, -sole, 0.03)))
+                .Edge => if point.z > 0.0 && way.face is .Some(face) && grasp.limbs[n].now() > face.top - 0.03 { point.add(math.Vec3.Y.scale(sole)) } else { point.add(math.Vec3.new(0.0, 0.05, -TOE)) }
+            }
+        }
+        holds[n] = sky_post.models.Hold { at, turn: turned, share }
+    }
+    sky_post.models.hold_on(who, mut joints, [holds[0], holds[1]], [holds[2], holds[3]])
+}
+
+pub fn Grasp.is_on_rope(grasp: Grasp) -> bool { if grasp.way is .Some(way) { grasp.share > 0.0 && way.is_roped() } else { false } }
+
+/// The rope below the upper hand, on to the belt: through the other hand, down between the boots and
+/// up again in a loose loop. In front of a wall it only hangs from the hands.
+pub fn Grasp.tail(grasp: Grasp, center: math.Vec3, belt: math.Vec3, tie: math.Vec3) -> Vec<math.Vec3> {
+    let .Some(way) = grasp.way else { return [] }
+    let low = if grasp.points[0].y < grasp.points[1].y { grasp.points[0] } else { grasp.points[1] }
+    let hand = center.add(low)
+    let marks: Vec<math.Vec3> = if way.track == .Rope {
+        let boots = center.add(grasp.points[2].lerp(grasp.points[3], 0.5))
+        let down = boots.sub(hand).normalize_or_zero()
+        let end = boots.add(down.scale(0.20))
+        let aside = belt.sub(boots)
+        let level = math.Vec3.new(aside.x, 0.0, aside.z)
+        [belt.lerp(end, 0.45).add(level.scale(0.35)), end.add(level.scale(0.45)), end.add(level.scale(0.12)).sub(math.Vec3.Y.scale(0.05)), boots, boots.lerp(hand, 0.5), hand]
+    } else {
+        let sag = belt.lerp(hand, 0.5).sub(math.Vec3.Y.scale(0.22))
+        [belt.lerp(sag, 0.6), sag.lerp(hand, 0.35), hand]
+    }
+    let count = marks.len().to_f32() + 1.0
+    [belt.lerp(tie, (n.to_f32() + 1.0) / count).lerp(marks[n], grasp.share) for n in 0..marks.len()]
+}
+
+/// Where the upper hand holds the rope.
+pub fn Grasp.upper(grasp: Grasp, center: math.Vec3) -> math.Vec3 { center.add(if grasp.points[0].y < grasp.points[1].y { grasp.points[1] } else { grasp.points[0] }) }
