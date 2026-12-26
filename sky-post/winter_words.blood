@@ -9,6 +9,9 @@ pub enum Hint {
     /// Two places to fly to, before the turn and once it is fast enough.
     Choose
     Pick
+    /// Once the stamp on the first islet is in the bag.
+    Across
+    RightRing
     /// From the islet back to the partner.
     Return
     /// Two roads.
@@ -26,6 +29,8 @@ pub enum Hint {
     Thaw
     /// The gate of ice is still shut.
     Wait
+    /// The first floe has gone under the lantern.
+    Refreeze
     /// The lantern stays at the post office.
     Rested
     /// The wood: what rolls by, how to stop it, the step it leaves, and the gully.
@@ -61,11 +66,12 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     for n in 0..sky_post.winter.SIGNS.len() { if a.center.distance(sky_post.winter.SIGNS[n]) < sky_post.winter.SIGN_SEEN || b.center.distance(sky_post.winter.SIGNS[n]) < sky_post.winter.SIGN_SEEN { return .Winter(.Sign(n)) } }
     if world.seconds < 9.0 && last < 4.0 { return .Move }
     if last >= 4.0 && last < 10.0 { return .Jump }
-    if sky_post.winter.islet_of(a).is_some() || sky_post.winter.islet_of(b).is_some() { return .Winter(.Return) }
+    let on_islet = (a.grounded && sky_post.winter.islet_of(a).is_some()) || (b.grounded && sky_post.winter.islet_of(b).is_some())
+    if on_islet { return .Winter(.Return) }
     if sky_post.winter.is_below_north(a, b) || sky_post.winter.is_below_north(b, a) { return .PullUp }
     if sky_post.winter.shared_rink(world) is .Some(n) {
         if sky_post.peaks.bridge_from(world, n).is_some() { return .Winter(.Cross) }
-        let hint: Hint = if n >= sky_post.winter.CROSSED { patch_hint(n) } else if n == sky_post.winter.CROSSROADS { .Choose } else if n == sky_post.winter.FORK { .Fork } else if n == sky_post.winter.THIN { .Thin } else { .Spin }
+        let hint: Hint = if n >= sky_post.winter.CROSSED { patch_hint(n) } else if n == sky_post.winter.CROSSROADS { crossroads(world, false) } else if n == sky_post.winter.FORK { .Fork } else if n == sky_post.winter.THIN { .Thin } else { .Spin }
         return .Winter(hint)
     }
     if beyond(world, a, b, last) is .Some(hint) { return .Winter(hint) }
@@ -77,9 +83,16 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     let ball = world.winter.ball
     if sky_post.winter.is_on_track(world, a) && sky_post.winter.is_on_track(world, b) { return .Winter(if ball.is_too_small() { .Small } else if ball.is_too_fat() { .Fat } else { .Roll }) }
     if world.winter.lit is .Some(since) && last < 268.0 && world.seconds - since < 6.0 { return .Winter(.Lantern) }
+    if sky_post.winter.waits_on_rock(world) { return .Winter(.Refreeze) }
     if sky_post.winter.is_at_gate(world, a) && sky_post.winter.is_at_gate(world, b) { return .Winter(.Wait) }
     if last > 269.0 && last < 279.0 { return .Winter(.Thaw) }
     .None
+}
+
+priv fn crossroads(world: sky_post.world.World, is_ready: bool) -> Hint {
+    let has_stamp = world.stamps[sky_post.winter.ISLETS[0].stamp]
+    if has_stamp { return if is_ready { .RightRing } else { .Across } }
+    if is_ready { .Pick } else { .Choose }
 }
 
 /// Before a turn on a patch of the second half.
@@ -121,9 +134,10 @@ priv fn turning_hint(world: sky_post.world.World, turn: sky_post.rink.Turn) -> H
         return if turn.rink == sky_post.peaks.FORKED { .Colours } else { .Wind }
     }
     if turn.rink == sky_post.winter.THIN { return if turn.speed >= sky_post.winter.FAR_SPEED { .Further } else if is_ready { .Near } else { .Thin } }
+    if turn.rink == sky_post.winter.CROSSROADS { return crossroads(world, is_ready) }
     let is_choice = sky_post.winter.RINKS[turn.rink].side.is_some()
     if is_ready { return if is_choice { .Pick } else { .Release } }
-    if turn.rink == sky_post.winter.CROSSROADS { .Choose } else if turn.rink == sky_post.winter.FORK { .Fork } else { .Spin }
+    if turn.rink == sky_post.winter.FORK { .Fork } else { .Spin }
 }
 
 pub fn Hint.text(hint: Hint, brace: str) -> str {
@@ -132,6 +146,8 @@ pub fn Hint.text(hint: Hint, brace: str) -> str {
         .Release => "¡Ya vais lanzados! Suelta  $brace  cuando brille el aro"
         .Choose => "Desde aquí se vuela a dos sitios: al sello o al otro lado"
         .Pick => "Suelta  $brace  cuando brille el aro que más os guste"
+        .Across => "¡Sello en la saca! Para cruzar, apuntad al aro de la derecha"
+        .RightRing => "Suelta  $brace  cuando brille el aro de la derecha"
         .Return => "¡Vaya vistas! De un salto se vuelve abajo"
         .Fork => "Dos caminos: por arriba hay vistas y sello; de frente, se ataja"
         .Thin => "Este hielo cruje. Girad lo justo... o un poco más"
@@ -143,6 +159,7 @@ pub fn Hint.text(hint: Hint, brace: str) -> str {
         .Lantern => "El farol se viene con vosotros. Da un calorcito..."
         .Thaw => "Con el farol encima, este hielo dura un suspiro. ¡No os paréis!"
         .Wait => "Que uno se quede en la roca y el otro vaya al fondo. El farol, en medio"
+        .Refreeze => "Quien esté en la roca, que espere a que vuelva el hielo"
         .Rested => "El farol se queda aquí, que también tiene derecho a descansar"
         .Lane => "¡Bola va! Esperad entre los abetos y cruzad cuando haya pasado"
         .Stop => "Uno a cada lado del surco, la cuerda en medio y los dos  $brace  bien plantados"
@@ -168,12 +185,15 @@ pub fn Hint.solo_text(hint: Hint, jump: str, brace: str, other: str, has_hold: b
         .Spin => "$other se planta en mitad del hielo. ¡Corre! O plántate tú  $brace  y correrá $other"
         .Release => if has_hold { "¡Ya vais lanzados! Suelta  $brace  cuando brille el aro y $other saldrá volando" } else { "¡Ya vais lanzados! Salta  $jump  cuando brille el aro" }
         .Pick => if has_hold { "Suelta  $brace  cuando brille el aro que más te guste" } else { "Salta  $jump  cuando brille el aro que más te guste" }
+        .Across => "¡Sello en la saca! Para cruzar, apunta al aro de la derecha"
+        .RightRing => if has_hold { hint.text(brace) } else { "Salta  $jump  cuando brille el aro de la derecha" }
         .Near => if has_hold { "Suelta  $brace  cuando brille el aro. Si aguantas, ¡más lejos!" } else { "Salta  $jump  cuando brille el aro. Si aguantas, ¡más lejos!" }
         .Further => if has_hold { "¡Que se rompe! Suelta  $brace  en cuanto brille el aro" } else { "¡Que se rompe! Salta  $jump  en cuanto brille el aro" }
         .Roll => "Empuja con $other. En la nieve engorda y en la roca adelgaza"
         .Fat => "Por ahí no cabe. Vuelve atrás y pásala por la roca, a ver si adelgaza"
         .Thaw => "Con el farol encima, este hielo dura un suspiro. ¡No te pares!"
         .Wait => "Ve al fondo y $other se queda en la roca. O quédate tú y va $other"
+        .Refreeze => if has_hold { "Espera en la roca hasta que vuelva el hielo" } else { "$other espera en la roca hasta que vuelva el hielo" }
         .Stop => "Ponte a un lado del surco y plántate  $brace . $other se planta enfrente"
         .Dodge => if has_hold { "Aro rojo, viene bola. Aguanta y suelta  $brace  cuando sea dorado" } else { "Aro rojo, viene bola. Aguanta y salta  $jump  cuando sea dorado" }
         .Together => "Hielo gordo: aquí hacen falta dos. Espera encima a $other"
