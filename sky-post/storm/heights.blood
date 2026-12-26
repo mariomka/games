@@ -16,8 +16,35 @@ const CAUGHT_SECONDS: f32 = 0.8
 
 /// Decks with machinery behind them, and those among the coils.
 const MACHINE_DECKS: [u64; 2] = [sky_post.storm.ship.CATWALK, sky_post.storm.ship.TURBINES]
-/// Cog wheels behind the pipes: where, how high over their deck, how big, and which way they turn.
-const COGS: [(f32, f32, f32, f32); 8] = [(343.6, 4.3, 1.0, 1.0), (345.7, 5.2, 0.62, -1.6), (350.2, 4.6, 1.0, -1.0), (353.2, 4.1, 0.62, 1.6), (361.2, 4.5, 0.62, 1.6), (363.3, 5.3, 1.0, -1.0), (367.6, 4.4, 1.0, 1.0), (369.7, 5.4, 0.62, -1.6)]
+const PIPES_Z: f32 = -5.0
+const BIG_TEETH: u64 = 16
+const SMALL_TEETH: u64 = 10
+const BIG_RADIUS: f32 = 1.35
+const SMALL_RADIUS: f32 = 0.82
+
+/// The axle of the large cog, the direction of the small one and radians per second.
+@derive(Copy)
+struct Drive { x: f32, high: f32, angle: f32, speed: f32 }
+const DRIVES: [Drive; 4] = [
+    Drive { x: 343.6, high: 4.3, angle: 0.405, speed: 0.7 },
+    Drive { x: 350.2, high: 4.6, angle: -0.18, speed: -0.7 },
+    Drive { x: 363.3, high: 5.3, angle: 3.54, speed: -0.7 },
+    Drive { x: 367.6, high: 4.4, angle: 0.455, speed: 0.7 },
+]
+
+fn Drive.axles(drive: Drive) -> [math.Vec2; 2] {
+    let large = math.Vec2.new(drive.x, drive.high)
+    let along = math.Vec2.new(drive.angle.cos(), drive.angle.sin())
+    [large, large.add(along.scale(2.41))]
+}
+
+fn Drive.angles(drive: Drive, time: f32) -> [f32; 2] {
+    // At rest the first tooth of the large wheel faces a gap in the small one.
+    let turn = drive.speed * time
+    let back = (std.f32.PI - turn * BIG_TEETH.to_f32()) / SMALL_TEETH.to_f32()
+    [drive.angle + turn, drive.angle + back]
+}
+
 /// Weathercocks on poles, and copper coils that spark, behind their decks.
 const VANES: [(f32, f32); 3] = [(380.95, 3.4), (383.4, 2.4), (385.8, 3.1)]
 const COILS: [f32; 7] = [419.0, 424.4, 429.8, 439.2, 443.0, 447.6, 453.0]
@@ -73,7 +100,12 @@ pub fn load_heights() -> Heights needs { engine.Host } fails { engine.HostError 
     let pipes: Vec<u32> = []
     for n in MACHINE_DECKS {
         let deck = sky_post.storm.ship.DECKS[n]
-        pipes.push(engine.Host.upload(sky_post.storm.heights_models.pipes(deck.to - deck.from, n * 50))?)
+        let shafts: Vec<math.Vec2> = []
+        for drive in DRIVES {
+            if drive.x < deck.from || drive.x > deck.to { continue }
+            for axle in drive.axles() { shafts.push(math.Vec2.new(axle.x - deck.middle(), axle.y)) }
+        }
+        pipes.push(engine.Host.upload(sky_post.storm.heights_models.pipes(deck.to - deck.from, n * 50, shafts))?)
     }
     let houses: Vec<(u32, u32)> = []
     for kind in 0..HOUSES {
@@ -95,7 +127,7 @@ pub fn load_heights() -> Heights needs { engine.Host } fails { engine.HostError 
         raft: engine.Host.upload(sky_post.storm.heights_models.raft(sky_post.storm.loads.LOADS[sky_post.storm.loads.RAFT].half))?,
         lamp: engine.Host.upload(sky_post.storm.heights_models.lamp())?,
         cleat: engine.Host.upload(sky_post.storm.heights_models.cleat())?,
-        cogs: [engine.Host.upload(sky_post.storm.heights_models.cog(1.35, 16, at_(0.86, 0.47, 0.31)))?, engine.Host.upload(sky_post.storm.heights_models.cog(0.82, 10, at_(0.95, 0.71, 0.30)))?],
+        cogs: [engine.Host.upload(sky_post.storm.heights_models.cog(BIG_RADIUS, BIG_TEETH, at_(0.86, 0.47, 0.31)))?, engine.Host.upload(sky_post.storm.heights_models.cog(SMALL_RADIUS, SMALL_TEETH, at_(0.95, 0.71, 0.30)))?],
         vane: engine.Host.upload(sky_post.storm.heights_models.vane())?,
         figurehead: engine.Host.upload(sky_post.storm.heights_models.figurehead())?,
         quay: engine.Host.upload(sky_post.storm.heights_models.quay(quay.max.sub(quay.min)))?,
@@ -195,13 +227,17 @@ priv fn Brush.behind(mut brush: Brush, mut scene: engine.render.Scene, kit: Kit,
         let deck = sky_post.storm.ship.DECKS[MACHINE_DECKS[m]]
         if !brush.sees(deck.middle()) { continue }
         let turn = leaning(deck, brush.seconds)
-        brush.piece(mut scene, kit.fittings, heights.pipes[m], brush.ground(deck.middle()).add(turn.mul_vec3(at_(0.0, 0.0, -5.0))), turn)
-    }
-    for cog in COGS {
-        if !brush.sees(cog.0) { continue }
-        let turn = brush.lean_at(cog.0)
-        let at = brush.ground(cog.0).add(turn.mul_vec3(at_(0.0, cog.1, -5.3)))
-        brush.piece(mut scene, kit.fittings, if cog.2 == 1.0 { heights.cogs[0] } else { heights.cogs[1] }, at, turn.mul(math.Quat.from_rotation_z(brush.time * 0.7 * cog.3)))
+        let origin = at_(deck.middle(), deck.top, PIPES_Z)
+        brush.piece(mut scene, kit.fittings, heights.pipes[m], origin, turn)
+        for drive in DRIVES {
+            if drive.x < deck.from || drive.x > deck.to { continue }
+            let axles = drive.axles()
+            let angles = drive.angles(brush.time)
+            for n in 0..axles.len() {
+                let at = deck.mounted(axles[n].x, PIPES_Z + sky_post.storm.heights_models.COG_Z, axles[n].y, brush.seconds)
+                brush.piece(mut scene, kit.fittings, heights.cogs[n], at, turn.mul(math.Quat.from_rotation_z(angles[n])))
+            }
+        }
     }
     for vane in VANES {
         let x = vane.0
