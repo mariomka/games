@@ -71,6 +71,7 @@ pub fn Track.stand(track: Track) -> f32 { track.leaf + 7.4 }
 /// The roll of the leaf, too steep to climb.
 pub fn Track.roll_box(track: Track) -> math.Aabb { math.Aabb.new(v(track.leaf - 1.4, track.floor, -1.0), v(track.leaf + 1.4, track.floor + 2.2, 1.0)) }
 
+const START_ROLL: f32 = 0.6
 const ROLLS: f32 = 3.2
 const PARCEL_ANGLE: f32 = 1.0
 /// It still tips onto its place when it comes down this far beyond the edge.
@@ -95,14 +96,18 @@ pub enum Carriage {
     Home(f32)
 }
 
+/// What to change on the next try.
+@derive(Copy, Eq)
+pub enum Miss { Dropped, Short, Far }
+
 @derive(Copy)
 pub struct Parcel {
     pub at: math.Vec3 = math.Vec3.ZERO
     pub carriage: Carriage = .Waiting
     pub turned: f32 = 0.0
-    /// How often it came back, and whether it had flown too short.
+    /// How often it came back, and why.
     pub returns: u64 = 0
-    pub fell_short: bool = false
+    pub miss: Option<Miss> = .None
     /// How many have arrived.
     pub arrived: u64 = 0
     has_bounced: bool = false
@@ -154,6 +159,20 @@ pub fn aimed_at(world: sky_post.world.World, t: u64) -> (math.Vec3, f32) {
     }
 }
 
+/// Where to aim now. The snail walks while the lamp rolls down the lane and while it flies.
+priv fn sight_at(world: sky_post.world.World, t: u64, from: math.Vec3) -> (math.Vec3, f32) {
+    let goal = aimed_at(world, t)
+    if t != TO_SNAIL { return goal }
+    let lamp = world.forest.parcels[t]
+    let speed = match lamp.carriage { .Rolling(speed) => speed, _ => START_ROLL }
+    let left = (from.x - lamp.at.x).max(0.0)
+    let roll = ((speed * speed + 2.0 * ROLLS * left).sqrt() - speed) / ROLLS
+    // Time for gravity to drop a throw from its initial slope to the basket.
+    let drop = (goal.0.x - from.x) * PARCEL_ANGLE.tan() - (goal.0.y - from.y)
+    let flight = (2.0 * drop.max(0.0) / sky_post.tuning.CARRIER.gravity).sqrt()
+    (basket_on(strolled(world.seconds + roll + flight)), goal.1)
+}
+
 /// The range that leads from `from` to `to`.
 pub fn range_to(from: math.Vec3, to: math.Vec3) -> f32 {
     let along = to.x - from.x
@@ -183,7 +202,7 @@ priv fn roll(mut world: sky_post.world.World, mut state: State, t: u64) {
     match parcel.carriage {
         .Waiting => {
             if is_held {
-                parcel.carriage = .Rolling(0.6)
+                parcel.carriage = .Rolling(START_ROLL)
                 say(mut world, .Unrolled(parcel.at))
             }
         }
@@ -195,10 +214,12 @@ priv fn roll(mut world: sky_post.world.World, mut state: State, t: u64) {
             parcel.at = v(x, if x < end { track.height(x) } else { parcel.at.y }, 0.0)
             let is_loaded = state.sling.is_set && state.sling.load >= sky_post.sling.LEAST
             if met.is_some() && is_loaded {
+                parcel.miss = .Some(.Short)
                 parcel.carriage = .Flying(track.throws(world.crew, state.sling.load))
                 state.sling.spend(mut world.crew)
                 say(mut world, .Thrown(parcel.at))
             } else if x > end {
+                parcel.miss = .Some(.Dropped)
                 parcel.carriage = .Flying(v(speed, 0.0, 0.0))
             } else {
                 parcel.carriage = .Rolling(speed + ROLLS * DT)
@@ -247,6 +268,7 @@ priv fn fly(mut world: sky_post.world.World, mut state: State, mut parcel: Parce
         _ => next.distance(goal.0) < goal.1
     }
     if is_met {
+        parcel.miss = .None
         parcel.arrived += 1
         state.lingered = 0.0
         say(mut world, .Arrived(next))
@@ -259,6 +281,10 @@ priv fn fly(mut world: sky_post.world.World, mut state: State, mut parcel: Parce
         }
         return
     }
+    // Judge it as it passes the target. An acorn can sail under the bell and still
+    // be metres beyond it by the time it disappears below the ground.
+    let went_over = next.x >= goal.0.x && next.y >= goal.0.y
+    if !parcel.has_bounced && went_over && parcel.miss == .Some(.Short) { parcel.miss = .Some(.Far) }
     // Anywhere else it hops off again.
     if !parcel.has_bounced {
         for place in PLACES {
@@ -270,7 +296,6 @@ priv fn fly(mut world: sky_post.world.World, mut state: State, mut parcel: Parce
         }
     }
     if next.y < track.floor - 13.0 {
-        parcel.fell_short = !parcel.has_bounced && next.x < goal.0.x || parcel.has_bounced && next.x < goal.0.x - goal.1
         parcel.carriage = .Lost(RETURNS)
         parcel.returns += 1
     }
