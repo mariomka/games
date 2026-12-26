@@ -48,9 +48,49 @@ priv fn outline(half: math.Vec2, step: f32) -> Vec<(math.Vec2, math.Vec2)> {
     out
 }
 
+/// What the rocks of an area are like below the rim, and what lies about on them.
+@derive(Copy)
+pub enum Make {
+    /// Worn, with craters.
+    Worn
+    /// In steps, with buds that wait for a lantern.
+    Stepped
+    /// Slabs piled up, each a little further out or in, with scraps of iron.
+    Slabs
+    /// It narrows like a wedge, with crystals.
+    Wedge
+    /// Eaten away under the rim by small stones, with ropes round it.
+    Eaten
+}
+
+/// How much further in than its rim a rock is at some depth, at point `k` of the rim.
+priv fn carved(make: Make, depth: f32, k: u64, seed: u64) -> f32 {
+    // Nobody hangs lower than this, so from here on it may leave its solid.
+    let low = ((depth - 1.0) / 3.0).clamp(0.0, 1.0)
+    let foot = ((depth - 13.0) / 9.0).clamp(0.0, 1.0)
+    match make {
+        .Worn => 0.0
+        .Stepped => ((depth / 2.4).floor() * 0.55).min(2.2) * low * (1.0 - foot)
+        .Slabs => engine.shape.chance((depth * 10.0).to_u64() * 7 + seed * 13) * 0.95 * (depth / 2.3).min(1.0) * (1.0 - foot)
+        .Wedge => (depth * 0.17).min(1.9) * low * (1.0 - foot) + engine.shape.chance(k * 5 + seed) * 0.45 * low
+        .Eaten => 1.5 * (((depth - 0.6) / 7.0).clamp(0.0, 1.0) * std.f32.PI).sin() * low
+    }
+}
+
+/// The colour of its sides.
+priv fn stained(make: Make, side: math.Vec3) -> math.Vec3 {
+    match make {
+        .Worn => side
+        .Stepped => side.lerp(v(0.86, 0.66, 0.62), 0.30)
+        .Slabs => side.lerp(v(0.50, 0.36, 0.42), 0.42)
+        .Wedge => side.lerp(v(0.46, 0.52, 0.80), 0.40)
+        .Eaten => side.lerp(v(0.52, 0.68, 0.66), 0.38)
+    }
+}
+
 /// A rock with a flat top at the origin, on a foot that widens far below. Down to where anybody can
 /// touch it, it keeps to its solid.
-pub fn pillar(size: math.Vec2, tall: f32, seed: u64) -> engine.mesh.Mesh {
+pub fn pillar(size: math.Vec2, tall: f32, seed: u64, make: Make) -> engine.mesh.Mesh {
     let pen = engine.shape.Pen.new()
     let half = size.scale(0.5)
     let rim = outline(half, 1.4)
@@ -71,7 +111,8 @@ pub fn pillar(size: math.Vec2, tall: f32, seed: u64) -> engine.mesh.Mesh {
                 2 => 0.02
                 _ => 0.06 + ledge + rough * 0.42 * (depth / 5.0).min(1.0) - flare * flare * 7.0
             }
-            let spot = at.sub(way.scale(inset))
+            let most = half.x.min(half.y) * 0.62
+            let spot = at.sub(way.scale((inset + carved(make, depth, k, seed)).min(most)))
             row.push(v(spot.x, -depth, spot.y))
         }
         rows.push(row)
@@ -86,7 +127,7 @@ pub fn pillar(size: math.Vec2, tall: f32, seed: u64) -> engine.mesh.Mesh {
             let layer = engine.shape.chance(seed * 31 + r * 7)
             let grain = engine.shape.chance(seed * 53 + k / 2 * 3 + r * 401)
             let side = v(0.68, 0.59, 0.70).lerp(PALE, (layer * 0.55 + grain * 0.45).clamp(0.0, 1.0))
-            pen.paint(if r < 2 { PALE } else { side.lerp(DEEP, fall.sqrt() * 0.95) })
+            pen.paint(if r < 2 { PALE } else { stained(make, side).lerp(DEEP, fall.sqrt() * 0.95) })
             let out = v(rim[k].1.x + rim[n].1.x, if r < 2 { 1.0 } else { 0.0 }, rim[k].1.y + rim[n].1.y)
             pen.quad(rows[r][k], rows[r][n], rows[r + 1][n], rows[r + 1][k], out)
         }
@@ -102,7 +143,8 @@ pub fn pillar(size: math.Vec2, tall: f32, seed: u64) -> engine.mesh.Mesh {
         pen.place(v(x, 0.0, z), math.Quat.IDENTITY, math.Vec3.ONE)
         dent(mut pen, reach, 0.045, 0.01)
     }
-    let in_front = (size.x / 2.7).to_u64()
+    // Only a worn front is even enough for them.
+    let in_front = if make is .Worn { (size.x / 2.7).to_u64() } else { 0 }
     for n in 0..in_front {
         let luck = engine.shape.chance(seed * 83 + n * 29)
         let reach = 0.35 + luck * 0.75
@@ -113,6 +155,72 @@ pub fn pillar(size: math.Vec2, tall: f32, seed: u64) -> engine.mesh.Mesh {
         dent(mut pen, reach, 0.10, 0.60)
     }
     pen.home()
+    pen.mesh
+}
+
+/// What lies along the back of a rock of this make, or hangs from its front. The middle of the top is
+/// the origin. All of it is low, small and out of the lanes.
+pub fn litter(make: Make, size: math.Vec2, seed: u64) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let half = size.scale(0.5)
+    let spots: u64 = 3
+    for n in 0..spots {
+        let luck = engine.shape.chance(seed * 61 + n * 23)
+        let other = engine.shape.chance(seed * 19 + n * 41 + 7)
+        let x = -half.x + (0.12 + (n.to_f32() + luck * 0.6) / spots.to_f32() * 0.72) * size.x
+        let back = v(x, 0.0, 0.42 + other * 0.2 - half.y)
+        pen.part(n + 1)
+        match make {
+            // Chips of stone.
+            .Worn => for k in 0..3u64 {
+                pen.paint(PALE.scale(0.80 + engine.shape.chance(seed + k * 3) * 0.16))
+                let small = 0.10 + engine.shape.chance(seed * 7 + n * 5 + k) * 0.13
+                pen.ball(back.add(v(k.to_f32() * 0.34 - 0.3, small * 0.4, (k % 2).to_f32() * 0.2)), v(small * 1.3, small, small), 6)
+            }
+            // Shut buds, two or three together.
+            .Stepped => for k in 0..(2 + (luck * 2.0).to_u64()) {
+                let tall = 0.28 + engine.shape.chance(seed * 3 + n * 11 + k) * 0.30
+                let foot = back.add(v(k.to_f32() * 0.24 - 0.2, 0.0, (k % 2).to_f32() * 0.14))
+                let head = foot.add(v(0.06 * (k.to_f32() - 1.0), tall, 0.04))
+                pen.paint(v(0.36, 0.56, 0.52))
+                pen.tube([foot.sub(v(0.0, 0.05, 0.0)), foot.lerp(head, 0.5), head], [0.030, 0.024, 0.020], 5)
+                pen.paint(v(0.62, 0.56, 0.92))
+                pen.ball(head.add(v(0.0, 0.07, 0.0)), v(0.075, 0.12, 0.075), 7)
+            }
+            // A bar, a ring and a wedge from the forge.
+            .Slabs => {
+                pen.paint(IRON.scale(1.2 + other * 0.5))
+                if (n + seed) % 3 == 0 {
+                    for k in 0..3u64 { pen.slab(back.add(v((k % 2).to_f32() * 0.12, 0.07 + k.to_f32() * 0.125, 0.0)), v(0.34 - k.to_f32() * 0.05, 0.06, 0.09), 0.02) }
+                } else if (n + seed) % 3 == 1 {
+                    let ring: Vec<math.Vec3> = [back.add(v((k.to_f32() * 0.62 - 2.2).sin() * 0.24, 0.05, (k.to_f32() * 0.62 - 2.2).cos() * 0.24)) for k in 0..8u64]
+                    pen.tube(ring, [0.05f32; 8], 5)
+                } else {
+                    pen.slab(back.add(v(0.0, 0.10, 0.0)), v(0.12, 0.13, 0.12), 0.03)
+                    pen.paint(BRASS)
+                    pen.slab(back.add(v(0.0, 0.27, 0.0)), v(0.17, 0.045, 0.15), 0.02)
+                }
+            }
+            // Crystals that lean every way.
+            .Wedge => for k in 0..3u64 {
+                let tall = 0.30 + engine.shape.chance(seed * 5 + n * 13 + k) * 0.42
+                let lean = (k.to_f32() - 1.0) * 0.34 + luck * 0.2
+                pen.paint(v(0.52, 0.66, 1.0).lerp(v(0.80, 0.70, 1.0), other))
+                let foot = back.add(v(k.to_f32() * 0.17 - 0.17, -0.05, 0.0))
+                let tip = foot.add(v(lean * tall, tall, 0.06))
+                pen.tube([foot, foot.lerp(tip, 0.72), tip], [0.085, 0.075, 0.004], 5)
+            }
+            // A stone the lamplighter tied down with a peg.
+            .Eaten => {
+                pen.paint(v(0.62, 0.66, 0.70))
+                pen.ball(back.add(v(0.0, 0.16, 0.0)), v(0.25, 0.20, 0.20), 8)
+                pen.paint(STRING)
+                pen.tube([back.add(v(-0.52, 0.02, 0.05)), back.add(v(-0.12, 0.37, 0.0)), back.add(v(0.12, 0.37, 0.0)), back.add(v(0.52, 0.02, 0.05))], [0.022f32; 4], 5)
+                pen.paint(BRASS)
+                for side in [-0.52f32, 0.52] { pen.slab(back.add(v(side, 0.05, 0.05)), v(0.035, 0.10, 0.035), 0.01) }
+            }
+        }
+    }
     pen.mesh
 }
 
@@ -255,8 +363,8 @@ pub fn flame() -> engine.mesh.Mesh {
     pen.mesh
 }
 
-/// Two on a rope in the air, pulled towards each other and up. The foot is the origin.
-pub fn board() -> engine.mesh.Mesh {
+/// A board of planks on two posts to draw on. Its foot is the origin.
+priv fn panel() -> engine.shape.Pen {
     let pen = engine.shape.Pen.new()
     pen.part(1)
     pen.paint(WOOD.scale(0.8))
@@ -267,14 +375,32 @@ pub fn board() -> engine.mesh.Mesh {
         pen.slab(v(0.0, 0.93 + n.to_f32() * 0.33, 0.03), v(1.32, 0.160, 0.04), 0.02)
     }
     pen.part(4)
+    pen
+}
+
+priv fn arrow(mut pen: engine.shape.Pen, from: math.Vec3, to: math.Vec3) {
+    pen.paint(BRASS.scale(0.92))
+    pen.tube([from, to], [0.026, 0.026], 6)
+    let way = to.sub(from).normalize_or_zero()
+    let across = v(-way.y, way.x, 0.0)
+    pen.flat(to.add(way.scale(0.13)), to.add(across.scale(0.085)), to.sub(across.scale(0.085)), math.Vec3.Z)
+}
+
+/// Somebody drawn on a board, `at` the middle of their coat.
+priv fn person(mut pen: engine.shape.Pen, at: math.Vec3, color: math.Vec3) {
+    pen.paint(color)
+    pen.ball(at.add(v(0.0, 0.24, 0.0)), v(0.085, 0.085, 0.03), 12)
+    coat(mut pen, at)
+}
+
+/// Two on a rope in the air, pulled towards each other and up. The foot is the origin.
+pub fn pull_board() -> engine.mesh.Mesh {
+    let pen = panel()
     // The ground they left, with its gap.
     pen.paint(IRON)
     for side in [-1.0f32, 1.0] { pen.slab(v(side * 1.0, 0.90, 0.075), v(0.24, 0.055, 0.012), 0.005) }
     for side in [-1.0f32, 1.0] {
-        let x = side * 0.72
-        pen.paint(if side < 0.0 { CORAL } else { TEAL })
-        pen.ball(v(x, 1.66, 0.085), v(0.085, 0.085, 0.03), 12)
-        coat(mut pen, v(x, 1.42, 0.085))
+        person(mut pen, v(side * 0.72, 1.42, 0.085), if side < 0.0 { CORAL } else { TEAL })
         // The way they flew.
         pen.paint(IRON)
         for k in 0..3u64 {
@@ -282,16 +408,36 @@ pub fn board() -> engine.mesh.Mesh {
             pen.ball(v(side * (0.98 - t * 0.12), 1.04 + t * 0.26, 0.08), v(0.022, 0.022, 0.012), 6)
         }
         // Where the pull takes them: together and up.
-        pen.paint(BRASS.scale(0.92))
-        let from = v(side * 0.50, 1.76, 0.085)
-        let to = v(side * 0.17, 1.99, 0.085)
-        pen.tube([from, to], [0.026, 0.026], 6)
-        let way = to.sub(from).normalize_or_zero()
-        let across = v(-way.y, way.x, 0.0)
-        pen.flat(to.add(way.scale(0.13)), to.add(across.scale(0.085)), to.sub(across.scale(0.085)), math.Vec3.Z)
+        arrow(mut pen, v(side * 0.50, 1.76, 0.085), v(side * 0.17, 1.99, 0.085))
     }
     pen.paint(v(0.98, 0.72, 0.28))
     pen.tube([v(-0.62, 1.48, 0.095), v(0.0, 1.45, 0.095), v(0.62, 1.48, 0.095)], [0.024, 0.024, 0.024], 6)
+    pen.mesh
+}
+
+/// The parcel comes down on one end of a seesaw, and whoever stands on the other flies up a wall.
+pub fn seesaw_board() -> engine.mesh.Mesh {
+    let pen = panel()
+    pen.paint(IRON)
+    pen.slab(v(-0.36, 0.84, 0.075), v(0.84, 0.030, 0.012), 0.005)
+    pen.flat(v(-0.32, 1.02, 0.085), v(-0.44, 0.86, 0.085), v(-0.20, 0.86, 0.085), math.Vec3.Z)
+    pen.paint(HOLLOW)
+    pen.slab(v(0.90, 1.16, 0.075), v(0.34, 0.35, 0.012), 0.005)
+    pen.paint(WOOD.scale(0.7))
+    pen.tube([v(-0.90, 0.93, 0.095), v(0.26, 1.13, 0.095)], [0.030, 0.030], 6)
+    // Whoever carries the parcel, over their head.
+    person(mut pen, v(-0.78, 1.17, 0.10), CORAL)
+    pen.paint(PAPER)
+    pen.slab(v(-0.78, 1.63, 0.09), v(0.17, 0.12, 0.02), 0.01)
+    pen.paint(STRING)
+    pen.slab(v(-0.78, 1.63, 0.105), v(0.022, 0.12, 0.012), 0.004)
+    pen.slab(v(-0.78, 1.63, 0.106), v(0.17, 0.020, 0.012), 0.004)
+    arrow(mut pen, v(-1.12, 1.78, 0.085), v(-1.12, 1.26, 0.085))
+    person(mut pen, v(0.20, 1.66, 0.085), TEAL)
+    arrow(mut pen, v(0.20, 1.20, 0.085), v(0.20, 1.34, 0.085))
+    pen.paint(BRASS.scale(0.92))
+    pen.tube([v(0.42, 1.90, 0.085), v(0.60, 1.96, 0.085), v(0.76, 1.88, 0.085)], [0.024, 0.024, 0.024], 6)
+    pen.flat(v(0.86, 1.70, 0.085), v(0.85, 1.90, 0.085), v(0.69, 1.82, 0.085), math.Vec3.Z)
     pen.mesh
 }
 

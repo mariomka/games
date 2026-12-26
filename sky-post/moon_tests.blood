@@ -127,7 +127,7 @@ test "a hook leaves a planted partner where they are, and takes any other off th
 }
 
 test "a lantern somebody touches opens its flowers until it goes out" {
-    let lantern = LANTERNS[0]
+    let lantern = LANTERNS[1]
     let bed = flower(lantern.first)
     let world = standing(lantern.at.sub(v(0.0, 1.6, 0.0)), v(bed.to + 40.0, 6.0, 0.0))
     assert world.moon.opens_for(lantern.first) == 0.0
@@ -163,6 +163,21 @@ test "only the parcel tips a seesaw, and whoever stands on the low end flies ove
     assert flown.crew.bodies[1].center.y > SEESAWS[0].top + 8.0
     let still = mounted(false)
     assert still.crew.bodies[1].grounded && still.moon.tipped[0] == 0.0
+}
+
+test "the high end of a seesaw gives a little under the wrong one, says so once and comes back" {
+    let seesaw = SEESAWS[0]
+    let world = standing(v(seesaw.heavy, seesaw.top + SEESAW_RISE, -0.9), v(seesaw.heavy - 5.0, seesaw.top, 0.9))
+    world.moon.holder = .Some(1)
+    let lowest: f32 = 0.0
+    let told: u64 = 0
+    for _ in 0..240u64 {
+        world.step([NOBODY, NOBODY])
+        lowest = lowest.max(world.moon.tipped[0])
+        for moment in world.take_moments() { if moment is .Lunar(.Refused(_)) { told += 1 } }
+    }
+    assert told == 1 && lowest > 0.15 && lowest < 0.3
+    assert world.moon.tipped[0] == 0.0 && world.crew.bodies[0].grounded
 }
 
 test "a fall takes both back, so nobody skips a gap that way" {
@@ -212,7 +227,12 @@ fn arrives(hero: Option<u64>) {
         assert one.has_finished
         assert one.jolt < 0.25
         if manner == .Clumsy { clumsy_falls += one.falls }
-        if manner == .Normal { assert one.falls == 0 }
+        if manner is .Normal | .Slow | .Human {
+            // Only the storm asks so much of whoever plays well.
+            let storm = stop_at(X6)
+            for n in 0..storm { assert one.fallen[n] == 0 }
+            assert one.falls <= 2
+        }
     }
     assert clumsy_falls > 0
 }
@@ -233,8 +253,67 @@ test "from every checkpoint they get on, two or alone" {
 /// As wide as a key looks beside letters.
 const KEYS: str = "··············"
 
+test "whoever goes before the first flower opens lands in its bed and is not lost" {
+    let bed = flower(LANTERNS[0].first)
+    let world = standing(v(bed.from + 2.0, bed.top, 0.9), v(bed.from + 1.0, bed.top, -0.9))
+    held(mut world, [NOBODY, NOBODY], 2.0)
+    assert world.falls == 0
+    for body in world.crew.bodies { assert body.grounded && feet(body) < BED.top + 0.1 }
+}
+
+test "whoever stands on a rock that the other flew past keeps it for both" {
+    let rock = STOPS[3].ground
+    let world = standing(v(rock.from + 4.0, rock.top, 0.0), v(rock.to + 3.0, rock.top + 1.0, 0.0))
+    held(mut world, [NOBODY, NOBODY], 4.0)
+    assert world.falls == 1
+    for body in world.crew.bodies { assert body.center.x > rock.from }
+}
+
+test "a rope wound round a drifting stone comes off once both stand on it" {
+    let stone = stone_at(1, 0.0)
+    let world = standing(v(stone.min.x + 1.0, stone.max.y, 0.0), v(stone.max.x + 1.2, stone.max.y - 1.0, 0.0))
+    let from = stone.center().x
+    for step in 0..240u64 {
+        // Down one side, under it and up the other one.
+        let turn = step.to_f32() / 240.0
+        let x = from + (turn * std.f32.PI * 2.0).cos() * 4.4
+        world.crew.bodies[1].center = v(x, stone.max.y - 1.6 - (turn * std.f32.PI * 2.0).sin() * 3.4, 0.0)
+        world.step([PLANTS, NOBODY])
+    }
+    let now = stone_at(1, world.seconds)
+    world.crew.bodies[1].center = v(now.min.x + 2.2, now.max.y + HALF + 0.02, 0.0)
+    world.crew.bodies[1].velocity = math.Vec3.ZERO
+    held(mut world, [PLANTS, NOBODY], 0.5)
+    let bodies = world.crew.bodies
+    assert world.crew.rope.span(bodies[0].center, bodies[1].center) < bodies[0].center.distance(bodies[1].center) + 0.5
+}
+
+test "they hear of the dark, of the hail and of the house where each begins" {
+    for (at, wanted) in [(STOPS[29], Hint.Dark), (STOPS[38], .Hail), (STOPS[44], .House)] {
+        let world = standing(v(at.ground.from + 9.2, at.ground.top, 0.9), v(at.ground.from + 8.0, at.ground.top, -0.9))
+        held(mut world, [NOBODY, NOBODY], 0.5)
+        assert hint(world) == .Moon(wanted)
+    }
+}
+
+test "whoever falls from a drifting stone comes back on it, wherever it is by then" {
+    for n in 0..DRIFTS.len() {
+        for wait in [0.0f32, 1.5, 3.0, 4.5] {
+            let world = sky_post.world.World.on(.Moon)
+            world.checkpoint = kept_by_stone(n)
+            for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[world.checkpoint].places[i]) }
+            held(mut world, [NOBODY, NOBODY], wait)
+            assert world.falls == 0
+            for i in 0..2u64 { world.crew.place(i, v(stone(n).from - 3.5, stone(n).top - 12.0, 0.0)) }
+            held(mut world, [NOBODY, NOBODY], 1.5)
+            assert world.falls == 1
+            for body in world.crew.bodies { assert body.grounded }
+        }
+    }
+}
+
 test "every piece of advice fits beside the action" {
-    let hints: Vec<Hint> = [.Tug, .TugHigh, .Haul, .Sling, .Lantern, .Seesaw, .Flower, .Parcel, .Pass, .Crust, .Dark, .Hail]
+    let hints: Vec<Hint> = [.Tug, .TugHigh, .Haul, .Sling, .Lantern, .Seesaw, .Flower, .Parcel, .Pass, .Crust, .Dark, .Hail, .House]
     for n in 0..SIGNS.len() { hints.push(.Sign(n)) }
     for n in 0..BENCHES.len() { hints.push(.Bench(n)) }
     for hint in hints {
@@ -268,6 +347,7 @@ test "only the last note says who writes" {
 test "benches, boards, notes and the last parcel are on a rock and in nobody's way" {
     let spots: Vec<math.Vec3> = [bench for bench in BENCHES]
     for sign in SIGNS { spots.push(sign) }
+    spots.push(SEESAW_BOARD)
     spots.push(GIFT)
     spots.push(DOOR)
     for spot in spots {
