@@ -1,0 +1,87 @@
+namespace sky_post.storm.views
+
+const FRAME: f32 = 1.0 / 60.0
+/// How long the camera has to settle on a view.
+const SETTLING: f32 = 2.0
+
+/// The stops right before each place with a circuit.
+const STOPS_BEFORE: [u64; 12] = [3, 4, 5, 6, 8, 9, 11, 17, 20, 21, 22, 23]
+
+priv fn shows(rig: engine.camera.Rig, shot: engine.camera.Shot, aspect: f32, point: math.Vec3) -> bool {
+    let at = rig.view_projection(shot, aspect).mul_vec4(point.extend(1.0))
+    at.w > 0.0 && at.x.abs() < at.w && at.y.abs() < at.w
+}
+
+/// Two who miss the spot, let go halfway and wander off play on from a stop for half a minute.
+/// Tells whether the camera settled on something meanwhile.
+priv fn watch(stop: u64, is_swapped: bool, manner: sky_post.storm.crowd.Manner, aspect: f32) -> bool {
+    let world = sky_post.world.World.on(.Storm)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    let ends: [sky_post.storm.hands.End; 2] = if is_swapped { [.Live, .Motor] } else { [.Motor, .Live] }
+    let people = [sky_post.storm.crowd.Person.new(0, ends[0], manner, false, 1), sky_post.storm.crowd.Person.new(1, ends[1], manner, false, 101)]
+    let film = sky_post.film.Film {}
+    let rig = sky_post.film.RIG
+    let take = sky_post.film.Take { centers: [world.crew.bodies[0].center, world.crew.bodies[1].center], aspect, dt: FRAME, vista: -1.0 }
+    let shot = film.cut(mut rig, world, take)
+    let held: f32 = 0.0
+    let unmoved: f32 = 0.0
+    let saw_view = false
+    for _ in 0..1800u64 {
+        for _ in 0..2u64 { world.step([people[0].play(world), people[1].play(world)]) }
+        let has_respawn = false
+        for moment in world.take_moments() { if moment is .Respawned(_) { has_respawn = true } }
+        film.has_respawn = has_respawn
+        take.centers = [world.crew.bodies[0].center, world.crew.bodies[1].center]
+        let before = rig.eye(shot)
+        let was = film.view
+        shot = film.follow(mut rig, shot, world, take)
+        for center in take.centers { assert shows(rig, shot, aspect, center) }
+        let is_falling = world.crew.bodies[0].velocity.y.min(world.crew.bodies[1].velocity.y) < -6.0
+        let (moves, are_inside) = if film.view is .Some(view) && was is .Some(old) { (view.low.distance(old.low), is_inside(view, world.crew)) } else { (100.0f32, false) }
+        // From one circuit to the next it has to settle again. A machine takes its view along slowly,
+        // and it grows for whoever strays.
+        held = if moves < 0.1 && !is_falling && !has_respawn { held + FRAME } else { 0.0 }
+        unmoved = if are_inside && moves == 0.0 { unmoved + FRAME } else { 0.0 }
+        if held < SETTLING { continue }
+        saw_view = true
+        let most: f32 = if unmoved < SETTLING { 12.0 } else { 0.6 }
+        assert rig.eye(shot).distance(before) / FRAME < most
+        if unmoved < SETTLING { continue }
+        let .Some(view) = film.view else { continue }
+        for corner in view.corners() { assert shows(rig, shot, aspect, corner) }
+    }
+    saw_view
+}
+
+/// Whether nobody is outside the view, or about to be.
+priv fn is_inside(view: sky_post.film.View, crew: sky_post.crew.Crew) -> bool {
+    let next = [crew.bodies[0].center.add(crew.bodies[0].velocity.scale(0.25)), crew.bodies[1].center.add(crew.bodies[1].velocity.scale(0.25))]
+    for i in 0..2u64 { next[i].y = next[i].y.min(crew.bodies[i].center.y) }
+    let grown = view.around([crew.bodies[0].center, crew.bodies[1].center]).around(next)
+    grown.low == view.low && grown.high == view.high
+}
+
+test "the camera holds one still picture of each circuit whatever they do in it" {
+    for stop in STOPS_BEFORE { for is_swapped in [false, true] { assert watch(stop, is_swapped, .Clumsy, 1.78) } }
+}
+
+test "it does so on the wide screen of a phone, with people who mash the buttons" {
+    // Two of these spend their half minute falling off.
+    let settled: u64 = 0
+    for stop in STOPS_BEFORE { if watch(stop, false, .Mashing, 2.16) { settled += 1 } }
+    assert settled >= STOPS_BEFORE.len() - 2
+}
+
+test "stepping on and off a plate changes nothing in the picture" {
+    let world = sky_post.world.World.on(.Storm)
+    let view: Option<sky_post.film.View> = .None
+    for x in [120.0f32, 123.2, 122.0, 127.2, 129.6] {
+        world.crew.place(0, math.Vec3.new(123.2, 13.9, -1.9))
+        world.crew.place(1, math.Vec3.new(x, 13.9, 1.9))
+        let now = at(world, view.is_some())
+        assert now.is_some()
+        if view is .Some(old) && now is .Some(new) { assert old.low == new.low && old.high == new.high && old.yaw == new.yaw }
+        view = now
+    }
+}
