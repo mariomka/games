@@ -170,6 +170,8 @@ pub struct Shown {
     pub stamps: u64
     /// Which device moves each carrier, also when a guest takes over.
     pub devices: [engine.input.Source; 2]
+    /// Whose end of the rope to hold when a lesson gives the pair different jobs.
+    pub anchor: Option<u64>
     pub voice: Option<Voice>
     pub can_restart: bool
     /// Whether the parcel arrived worse than it left.
@@ -260,7 +262,8 @@ pub fn raised_top(session: sky_post.session.Session) -> f32 {
 
 pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
-    Shown { main: main(session), map: world.route.map, letters_total: world.route.letters.len(), stamps_total: world.route.stamps.len(), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), devices: devices(session), voice: voice(session), can_restart: world.can_restart(), is_spoilt: world.desert.grains > 0.0, menu: session.menu.at_rest(), found: session.progress, shelf: session.shelf, sheet: if session.telling is .Some(telling) { .Some(telling.sheet()) } else { .None }, pointed: session.pointer.pointed }
+    let anchor = anchor_of(session)
+    Shown { main: main(session), map: world.route.map, letters_total: world.route.letters.len(), stamps_total: world.route.stamps.len(), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), devices: devices(session), anchor, voice: voice(session, anchor), can_restart: world.can_restart(), is_spoilt: world.desert.grains > 0.0, menu: session.menu.at_rest(), found: session.progress, shelf: session.shelf, sheet: if session.telling is .Some(telling) { .Some(telling.sheet()) } else { .None }, pointed: session.pointer.pointed }
 }
 
 /// How to speak to someone who plays alone.
@@ -285,24 +288,40 @@ priv fn devices(session: sky_post.session.Session) -> [engine.input.Source; 2] {
     both
 }
 
-priv fn voice(session: sky_post.session.Session) -> Option<Voice> {
+priv fn anchor_of(session: sky_post.session.Session) -> Option<u64> {
+    let a = session.world.crew.bodies[0].center
+    let b = session.world.crew.bodies[1].center
+    let first = session.world.crew.carriers[0]
+    let second = session.world.crew.carriers[1]
+    let first_holds = match session.tip {
+        .Launch => a.y > b.y
+        .LetGo => {
+            if first.bracing == second.bracing { return .None }
+            first.bracing
+        }
+        .Follow => a.x > b.x
+        .Higher => a.y < b.y
+        .PullUp => {
+            // The rope goes slack for a step as the climber clears the lip.
+            let is_level = (a.y - b.y).abs() < sky_post.tuning.CARRIER.half_height()
+            let on_rope = first.hanging || first.climbing || second.hanging || second.climbing
+            if first.bracing != second.bracing && (is_level || on_rope) {
+                first.bracing
+            } else if a.y == b.y { return .None } else { a.y > b.y }
+        }
+        _ => return .None
+    }
+    .Some(if first_holds { 0 } else { 1 })
+}
+
+priv fn voice(session: sky_post.session.Session, anchor: Option<u64>) -> Option<Voice> {
     let .Some(solo) = session.solo else { return .None }
     if solo.guest.is_some() { return .None }
     let me = session.world.crew.bodies[solo.hero]
     let you = session.world.crew.bodies[1 - solo.hero]
     let has_hold = match session.tip {
-        .LetGo => session.world.crew.carriers[solo.hero].bracing
-        .Launch => me.center.y > you.center.y
-        .PullUp => {
-            let mine = session.world.crew.carriers[solo.hero]
-            let other = session.world.crew.carriers[1 - solo.hero]
-            // The rope goes slack for a step as the climber clears the lip.
-            let is_level = (me.center.y - you.center.y).abs() < sky_post.tuning.CARRIER.half_height()
-            let on_rope = mine.hanging || mine.climbing || other.hanging || other.climbing
-            if mine.bracing != other.bracing && (is_level || on_rope) { mine.bracing } else { me.center.y > you.center.y }
-        }
-        .Higher => me.center.y < you.center.y
-        .Follow | .Forest(.Follow) | .Forest(.Web) | .Forest(.Spider) => me.center.x > you.center.x
+        .Launch | .LetGo | .Follow | .Higher | .PullUp => anchor == .Some(solo.hero)
+        .Forest(.Follow) | .Forest(.Web) | .Forest(.Spider) => me.center.x > you.center.x
         .Forest(.Hoist(i)) | .Forest(.Fern(i)) => i == solo.hero
         .Forest(.Puff) => sky_post.forest.stands_on(session.world, solo.hero, sky_post.forest.PORCH)
         .Forest(.Knock(i)) => i != solo.hero
@@ -512,8 +531,9 @@ priv fn key_on(hero: u64, device: engine.input.Source, left: str, right: str, bu
     "[$hero:$key]"
 }
 
-/// Both carriers' keys for one action, each in its owner's colour.
-priv fn keys(left: str, right: str, button: str, devices: [engine.input.Source; 2]) -> str {
+/// The keys for one action, each in its owner's colour.
+priv fn keys(left: str, right: str, button: str, devices: [engine.input.Source; 2], seat: Option<u64> = .None) -> str {
+    if seat is .Some(i) { return key_on(i, devices[i], left, right, button) }
     let first = key_on(0, devices[0], left, right, button)
     let second = key_on(1, devices[1], left, right, button)
     "$first $second"
@@ -585,11 +605,12 @@ pub fn Hint.solo_text(hint: Hint, voice: Voice) -> Option<str> {
     .Some(text)
 }
 
-pub fn Hint.text(hint: Hint, devices: [engine.input.Source; 2]) -> str {
-    let jump = keys("Espacio", "Intro", "@a", devices)
+pub fn Hint.text(hint: Hint, devices: [engine.input.Source; 2], anchor: Option<u64> = .None) -> str {
+    let other: Option<u64> = if anchor is .Some(i) { .Some(1 - i) } else { .None }
+    let jump = keys("Espacio", "Intro", "@a", devices, other)
     // Reels the rope in, or climbs it. On a controller it is not the jump.
-    let climb = keys("Espacio", "Intro", "@lb", devices)
-    let brace = keys("⇧ izq", "⇧ der", "@rb", devices)
+    let climb = keys("Espacio", "Intro", "@lb", devices, anchor)
+    let brace = keys("⇧ izq", "⇧ der", "@rb", devices, anchor)
     let run = keys("W A S D", "↑ ← ↓ →", "@stick", devices)
     match hint {
         .None => ""
@@ -598,12 +619,15 @@ pub fn Hint.text(hint: Hint, devices: [engine.input.Source; 2]) -> str {
         .Jump => "Vais atados. Saltad  $jump  sin alejaros mucho el uno del otro"
         .Plates => "Pisad a la vez las dos placas rojas. La cuerda llega por los pelos"
         .HoldPlate => "Que uno se quede en la placa naranja mientras el otro sube a la repisa"
-        .Launch => "Arriba, mantén  $brace  para plantarte.  Abajo, ¡salta al vacío!"
+        .Launch => "Arriba, plántate  $brace . Abajo, ¡salta  $jump  al vacío!"
         .LetGo => "¡Suelta  $brace  cuando el otro vaya hacia arriba!"
         .Follow => "Al otro lado, plántate  $brace  para que cruce quien falta"
         .Boost => "Que uno se quede quieto. El otro se sube a su cabeza y, de ahí, arriba"
-        .Higher => "Abajo, plántate  $brace  y aguanta. Arriba, salta y llegarás mucho más alto"
-        .PullUp => "Arriba, mantén  $brace  y  $climb  para recoger cuerda"
+        .Higher => "Abajo, plántate  $brace . Arriba, salta  $jump  para llegar más alto"
+        .PullUp => if anchor.is_some() {
+            let hand = keys("Espacio", "Intro", "@lb", devices, other)
+            "Arriba, tira con  $brace  y  $climb . Abajo, trepa con  $hand"
+        } else { "Arriba, mantén  $brace  y  $climb  para recoger cuerda" }
         .Again => "El tubo es para el correo urgente. Que suba uno y, hala, otra vez al columpio"
         .Crumble => "Estas losas no aguantan nada. ¡No os paréis!"
         .Belay => "Si el otro se cae, plántate  $brace  y lo salvas"
@@ -667,7 +691,7 @@ priv fn Shown.confirm(shown: Shown) -> str {
 
 pub fn Shown.advice_text(shown: Shown) -> str {
     if shown.voice is .Some(voice) && shown.advice.solo_text(voice) is .Some(text) { return text }
-    shown.advice.text(shown.devices)
+    shown.advice.text(shown.devices, shown.anchor)
 }
 
 pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut spots: Vec<sky_post.pointer.Spot>) -> engine.text.Page {
