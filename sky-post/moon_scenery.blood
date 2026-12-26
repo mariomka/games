@@ -196,8 +196,19 @@ struct Piece {
     at: math.Vec3
 }
 
+@derive(Copy)
+struct Ledge {
+    floor: u32
+    wall: u32
+}
+
+priv fn ledge(model: sky_post.moon_models.Ledge) -> Ledge needs { engine.Host } fails { engine.HostError } {
+    Ledge { floor: engine.Host.upload(model.floor)?, wall: engine.Host.upload(model.wall)? }
+}
+
 pub struct Kit {
-    rocks: Vec<Piece>
+    rocks: Vec<(Ledge, math.Vec3)>
+    quarry: Vec<Piece>
     litter: Vec<Piece>
     cranes: Vec<Piece>
     hook_light: u32
@@ -215,7 +226,7 @@ pub struct Kit {
     fire: u32
     observatory: u32
     observatory_lights: u32
-    drifting: Vec<u32>
+    drifting: Vec<Ledge>
     pebble: u32
     mark: u32
     sign: u32
@@ -266,11 +277,12 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     solids.push((sky_post.moon.RIM, RIM_TALL))
     for step in sky_post.moon.STEPS { solids.push((step.box(), 4.0)) }
     solids.push((sky_post.moon.BED.box(), TALL))
-    let rocks: Vec<Piece> = []
+    let rocks: Vec<(Ledge, math.Vec3)> = []
     for n in 0..solids.len() {
         let (solid, tall) = solids[n]
         let size = solid.extents()
-        rocks.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.pillar(math.Vec2.new(size.x, size.z), tall, 3 + n, make_at(solid.center().x)))?, at: top_of(solid) })
+        let model = sky_post.moon_models.pillar(math.Vec2.new(size.x, size.z), tall, 3 + n, make_at(solid.center().x))
+        rocks.push((ledge(model)?, top_of(solid)))
     }
     let litter: Vec<Piece> = []
     for n in 0..sky_post.moon.STOPS.len() {
@@ -279,14 +291,15 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         let solid = stop.ground.box()
         litter.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.litter(make_at(solid.center().x), math.Vec2.new(solid.extents().x, solid.extents().z), n))?, at: top_of(solid) })
     }
+    let quarry: Vec<Piece> = []
     for n in 0..sky_post.moon.STOPS.len() {
         let stop = sky_post.moon.STOPS[n]
         if stop.kind != .Cut { continue }
         let size = stop.ground.box().extents()
-        rocks.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.cut_pillar(math.Vec2.new(size.x, size.z), TALL + stop.ground.top, n))?, at: top_of(stop.ground.box()) })
+        quarry.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.cut_pillar(math.Vec2.new(size.x, size.z), TALL + stop.ground.top, n))?, at: top_of(stop.ground.box()) })
     }
     let terrace = sky_post.moon.TERRACE.box()
-    rocks.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.cut_pillar(math.Vec2.new(terrace.extents().x, terrace.extents().z), TALL + sky_post.moon.TERRACE.top, 61))?, at: top_of(terrace) })
+    quarry.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.cut_pillar(math.Vec2.new(terrace.extents().x, terrace.extents().z), TALL + sky_post.moon.TERRACE.top, 61))?, at: top_of(terrace) })
     let cranes: Vec<Piece> = [Piece { mesh: engine.Host.upload(sky_post.moon_models.crane(TALL + hook.y))?, at: hook } for hook in sky_post.moon.HOOKS]
     let lanterns: Vec<Piece> = [Piece { mesh: engine.Host.upload(sky_post.moon_models.lantern(foot_under(lantern.at)))?, at: lantern.at } for lantern in sky_post.moon.LANTERNS]
     let stems: Vec<Piece> = []
@@ -295,7 +308,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         stems.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.stem(TALL + at.y))?, at })
     }
     let planks: Vec<Piece> = [Piece { mesh: engine.Host.upload(sky_post.moon_models.plank((seesaw.light - seesaw.heavy) * 0.5))?, at: v((seesaw.light + seesaw.heavy) * 0.5, seesaw.top, 0.0) } for seesaw in sky_post.moon.SEESAWS]
-    let drifting: Vec<u32> = [engine.Host.upload(sky_post.moon_models.floating(sky_post.moon.stone(n).shell().extents(), n + 3))? for n in 0..sky_post.moon.DRIFTS.len()]
+    let drifting: Vec<Ledge> = [ledge(sky_post.moon_models.floating(sky_post.moon.stone(n).shell().extents(), n + 3))? for n in 0..sky_post.moon.DRIFTS.len()]
     let ground: Vec<Piece> = []
     let tile = sky_post.moon_models.TILE
     for n in 0..GROUND_TILES {
@@ -312,7 +325,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         stalks.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.stalk(STALK_TALL, 1.7))?, at: top_of(box).sub(v(0.0, 0.55, 0.0)) })
     }
     Kit {
-        rocks, litter, cranes, lanterns, stems, planks, drifting, ground, slabs, stalks, stones: boulders(), lamps: lamps(),
+        rocks, quarry, litter, cranes, lanterns, stems, planks, drifting, ground, slabs, stalks, stones: boulders(), lamps: lamps(),
         boulders: [engine.Host.upload(sky_post.moon_models.boulder(1))?, engine.Host.upload(sky_post.moon_models.boulder(2))?, engine.Host.upload(sky_post.moon_models.boulder(3))?],
         hook_light: engine.Host.upload(sky_post.moon_models.hook_light())?,
         glass: engine.Host.upload(sky_post.moon_models.glass())?,
@@ -363,12 +376,28 @@ priv fn thing(at: math.Vec3, group: u64) -> engine.render.Instance { engine.rend
 /// The same in the painted stone of the moon.
 priv fn stone(at: math.Vec3, group: u64) -> engine.render.Instance { thing(at, group).made_of(engine.render.SNOW, 0.0, 0.0) }
 
+/// A high lip can hide a climber too, but never cut into the ground under a partner.
+fn Ledge.draw(ledge: Ledge, mut scene: engine.render.Scene, at: math.Vec3, group: u64, centers: [math.Vec3; 2]) {
+    let half = sky_post.crew.TUNING.half_height()
+    let shown = stone(at, group)
+    let climbing = centers.any(|p| p.y - half < at.y - 0.05)
+    let near_floor = centers.any(|p| (p.y - half - at.y).abs() < 0.5)
+    let wall = if climbing { shown.clearing_players(half) } else { shown }
+    scene.add(ledge.floor, if near_floor { shown } else { wall })
+    scene.add(ledge.wall, wall)
+}
+
 pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, first: u64) -> u64 {
     let world = session.world
     let time = session.blend_seconds()
     let group = first
     kit.beyond(mut scene, session, x)
-    for rock in kit.rocks {
+    let centers = session.shown_centers()
+    for (rock, at) in kit.rocks {
+        rock.draw(mut scene, at, group, centers)
+        group += 1
+    }
+    for rock in kit.quarry {
         scene.add(rock.mesh, stone(rock.at, group))
         group += 1
     }
@@ -517,7 +546,7 @@ priv fn Kit.storm(kit: Kit, mut scene: engine.render.Scene, session: sky_post.se
     group += 1
     for n in 0..kit.drifting.len() {
         let at = top_of(sky_post.moon.stone_at(n, time))
-        scene.add(kit.drifting[n], stone(at, group))
+        kit.drifting[n].draw(mut scene, at, group, session.shown_centers())
         let home = top_of(sky_post.moon.stone(n).shell())
         kit.tie(mut scene, v(home.x, sky_post.moon_models.plain(home.x, home.z).0 - 0.5, home.z), at.sub(v(0.0, 3.5, 0.0)), group + 1)
         group += 2
