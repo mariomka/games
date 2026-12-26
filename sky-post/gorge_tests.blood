@@ -1,0 +1,111 @@
+/// What the canyon asks of the runner, the steps in the storm, and the finger that slips.
+namespace sky_post.gorge_tests
+
+const DT: f32 = sky_post.world.DT
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const ON: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+const GLIDE: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 }, jump_held: true }
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+const REEL: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+const HALF: f32 = 0.86
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn at(stop: u64, a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Desert)
+    world.checkpoint = stop
+    world.crew.place(0, a)
+    world.crew.place(1, b)
+    world
+}
+
+test "a ledge bears a runner who goes on, drops one who stays, and is back for the next try" {
+    let ledge = sky_post.gorge.LEDGES[0]
+    let ledges = sky_post.gorge.Ledges {}
+    let bodies = sky_post.world.World.on(.Desert).crew.bodies
+    bodies[0].center = v(ledge.center().x, ledge.max.y + 0.85, 0.0)
+    bodies[0].grounded = true
+    assert ledges.step(bodies, DT) == .Some(0)
+    assert ledges.bears(0, 0.5)
+    for _ in 0..60u64 { let _ = ledges.step(bodies, DT) }
+    assert ledges.at(0) == ledge
+    for _ in 0..90u64 { let _ = ledges.step(bodies, DT) }
+    assert ledges.at(0).max.y < ledge.max.y - 2.0
+    for body in 0..2u64 {
+        bodies[body].center = v(280.0, 4.9, body.to_f32())
+        bodies[body].grounded = true
+    }
+    for _ in 0..240u64 { let _ = ledges.step(bodies, DT) }
+    assert ledges.at(0) == ledge
+}
+
+test "a stone always leaves one side of the terrace free, and never reaches where they get ready" {
+    for n in 0..4000u64 {
+        let seconds = n.to_f32() * 0.05
+        assert sky_post.gorge.struck(v(316.4, 2.0 + HALF, 0.0), seconds).is_none()
+        let is_left_hit = sky_post.gorge.struck(v(328.0, 2.0 + HALF, -1.7), seconds).is_some()
+        let is_right_hit = sky_post.gorge.struck(v(328.0, 2.0 + HALF, 1.7), seconds).is_some()
+        assert !(is_left_hit && is_right_hit)
+    }
+}
+
+test "a stone bowls over whoever does not move, and sends them back a little" {
+    let world = at(12, v(330.0, 2.0 + HALF, 1.25), v(316.4, 2.0 + HALF, -0.8))
+    let furthest_back: f32 = 330.0
+    let is_hit = false
+    for _ in 0..1800u64 {
+        world.step([IDLE, IDLE])
+        furthest_back = furthest_back.min(world.crew.bodies[0].center.x)
+        for moment in world.take_moments() { if moment is .Blown(.Bumped(_)) { is_hit = true } }
+    }
+    assert is_hit
+    assert furthest_back < 328.5
+    assert world.falls == 0
+}
+
+/// Whether the one who flies loses the cloth under the arch when the runner does or does not take in the line.
+priv fn trips(takes_in: bool) -> bool {
+    let world = at(13, v(356.2, HALF, 0.0), v(355.2, HALF, -0.8))
+    let has_tripped = false
+    while world.crew.bodies[1].center.x < sky_post.gorge.ARCH.max.x + 1.0 && world.seconds < 8.0 && !has_tripped {
+        let me = world.crew.bodies[0]
+        let is_time = takes_in && me.center.x > sky_post.gorge.TAKES_IN.0 && me.center.x < sky_post.gorge.TAKES_IN.1 && world.crew.rope.length > sky_post.gorge.SHORT
+        world.step([if is_time { REEL } else { ON }, GLIDE])
+        for moment in world.take_moments() { if moment is .Blown(.Bumped(_)) { has_tripped = true } }
+    }
+    has_tripped
+}
+
+test "only a short line fits under the arch" {
+    assert trips(false)
+    assert !trips(true)
+}
+
+test "a finger that slips keeps the cloth, and one that lets go loses it" {
+    for case in [(12u64, true), (48, false)] {
+        let world = at(4, v(96.0, 1.9, 0.0), v(94.5, 1.9, 1.0))
+        for _ in 0..120u64 { world.step([GLIDE, ON]) }
+        assert world.desert.kite.is_flying(0)
+        for _ in 0..case.0 { world.step([ON, ON]) }
+        assert world.desert.kite.is_flying(0) == case.1
+    }
+}
+
+test "whoever drops to the foot of a wall climbs back up by the steps" {
+    for place in [(18u64, 554.0f32, -2.2f32, 548.0f32), (19, 578.0, 4.8, 572.0)] {
+        let world = at(place.0, v(place.1, place.2 + HALF, 0.0), v(place.3 - 1.5, sky_post.desert.path_height(place.3 - 1.5) + HALF, -1.0))
+        while world.crew.bodies[0].center.x > place.3 && world.seconds < 30.0 {
+            let me = sky_post.desert_hands.climb_back(world, 0) ?? engine.input.Intent { run: math.Vec2.new(-1.0, 0.0) }
+            world.step([me, PLANT])
+        }
+        assert world.crew.bodies[0].center.x <= place.3
+        assert world.falls == 0
+    }
+}
+
+test "the storm lulls for less than it blows" {
+    let calm: u64 = 0
+    let steps: u64 = 4800
+    for n in 0..steps { if sky_post.winds.strength(n.to_f32() * 0.01) == 0.0 { calm += 1 } }
+    assert calm * 2 < steps
+}
