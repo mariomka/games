@@ -768,29 +768,41 @@ static float3 normal_of(float4 shape) {
     return float3(shape.xy, shape.w < 0.0 ? -z : z);
 }
 
-static bool split_pixel(texture2d_ms<float> shapes, uint2 at) {
-    float4 a = shapes.read(at, 0), b = shapes.read(at, 1);
-    float4 c = shapes.read(at, 2), d = shapes.read(at, 3);
+static bool split_pixel(texture2d_ms<float> shapes, uint2 at, thread float4 &a) {
+    a = shapes.read(at, 0);
+    float4 b = shapes.read(at, 1), c = shapes.read(at, 2), d = shapes.read(at, 3);
     return any((a != b) | (a != c) | (a != d));
 }
 
-// Each contact texel covers two by two pixels. Mark it if any of them needs all four samples
-// for ink. Odd sizes do not line up exactly, so keep all the samples there.
-static float split_samples(texture2d_ms<float> shapes, uint2 at) {
-    if (((shapes.get_width() | shapes.get_height()) & 1u) != 0) return 1.0;
+// Green asks for all four samples, blue for an ink search at all. Odd sizes do not
+// line up with the two-by-two grid, so do both there.
+static float2 ink_checks(texture2d_ms<float> shapes, uint2 at) {
+    if (((shapes.get_width() | shapes.get_height()) & 1u) != 0) return float2(1.0);
     uint2 base = at * 2;
-    bool split = split_pixel(shapes, base) || split_pixel(shapes, base + uint2(1, 0)) ||
-                 split_pixel(shapes, base + uint2(0, 1)) || split_pixel(shapes, base + uint2(1, 1));
-    return split ? 1.0 : 0.0;
+    float4 a, b, c, d;
+    if (split_pixel(shapes, base, a) || split_pixel(shapes, base + uint2(1, 0), b) ||
+        split_pixel(shapes, base + uint2(0, 1), c) || split_pixel(shapes, base + uint2(1, 1), d))
+        return float2(1.0);
+    // Link each square to its right and lower neighbours. Even the third ring is at
+    // most four links away, from a pixel to its corner, across two squares and back.
+    // With these bounds the surface and sign agree, depth differs by at most 0.32
+    // and the normals have dot product above 0.83. None can draw a line in parted.
+    uint2 last = uint2(shapes.get_width(), shapes.get_height()) - 1;
+    float4 right = shapes.read(min(base + uint2(2, 0), last), 0);
+    float4 below = shapes.read(min(base + uint2(0, 2), last), 0);
+    float4 inside = max(abs(b - a), max(abs(c - a), abs(d - a)));
+    float4 spread = max(inside, max(abs(right - a), abs(below - a)));
+    bool smooth = all(spread <= float4(0.02, 0.02, 0.08, 0.0));
+    return float2(0.0, smooth ? 0.0 : 1.0);
 }
 
-fragment float2 contact_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
+fragment float4 contact_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
                                 texture2d_ms<float> shapes [[texture(0)]]) {
     float2 size = float2(shapes.get_width(), shapes.get_height());
     float4 here = shapes.read(uint2(in.uv * size), 0);
-    float split = split_samples(shapes, uint2(in.clip.xy));
+    float2 checks = ink_checks(shapes, uint2(in.clip.xy));
     // Cards and clouds have no shape to shade.
-    if (here.z >= FAR_AWAY * 0.5 || abs(here.w) < 1.5) return float2(1.0, split);
+    if (here.z >= FAR_AWAY * 0.5 || abs(here.w) < 1.5) return float4(1.0, checks, 0.0);
     float3 normal = normal_of(here);
     float3 place = ray_through(in.uv, frame) * here.z;
     float reach = 0.75;
@@ -808,7 +820,7 @@ fragment float2 contact_fragment(Screen in [[stage_in]], constant Frame &frame [
         float rise = dot(gap, normal) / max(distance, 0.001);
         hidden += smoothstep(0.12, 0.6, rise) * (1.0 - smoothstep(reach * 0.5, reach * 1.4, distance));
     }
-    return float2(1.0 - hidden / float(TAPS), split);
+    return float4(1.0 - hidden / float(TAPS), checks, 0.0);
 }
 
 fragment float4 bright_fragment(Screen in [[stage_in]], constant Frame &frame [[buffer(2)]],
@@ -867,9 +879,9 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
     float3 color = scene.read(uint2(at)).rgb;
 
     float2 soft = 1.0 / float2(contact.get_width(), contact.get_height());
-    float2 open = 0.0;
+    float3 open = 0.0;
     for (int n = 0; n < 4; n++)
-        open += contact.sample(smooth, in.uv + float2(n & 1 ? 1.0 : -1.0, n & 2 ? 1.0 : -1.0) * soft).rg;
+        open += contact.sample(smooth, in.uv + float2(n & 1 ? 1.0 : -1.0, n & 2 ? 1.0 : -1.0) * soft).rgb;
     float covered = smoothstep(0.08, 0.75, 1.0 - open.r * 0.25) * frame.finish.z;
     color *= mix(float3(1.0), frame.shade.rgb * 0.75, covered);
 
@@ -881,18 +893,27 @@ fragment float4 finish_fragment(Screen in [[stage_in]], constant Frame &frame [[
     float line = 0.0;
     float closest = FAR_AWAY;
     int2 source = at;
+    const float max_width = 1.35;
+    float reach = max_width * frame.viewport.y / 1080.0;
     for (uint s = 0; s < samples; s++) {
         float4 here = shapes.read(uint2(at), s);
         if (here.z < closest) closest = here.z;
+        if (open.b == 0.0) break;
         float strongest = 0.0;
         for (int ring = 1; ring <= 3; ring++) {
+            bool within = reach >= float(ring - 1);
             for (int n = 0; n < 4; n++) {
                 int2 place = clamp(at + around[n] * ring, int2(0), last);
                 float4 there = shapes.read(uint2(place), s);
+                // Beyond the widest line a nearer surface can still supply its colour.
+                if (!within) {
+                    if (there.z < closest - 0.05 && parted(here, there) > 0.0) { closest = there.z; source = place; }
+                    continue;
+                }
                 float apart = parted(here, there);
                 if (apart <= 0.0) continue;
                 float depth = min(here.z, there.z);
-                float wide = clamp(frame.viewport.z * 26.0 / depth, 0.55, 1.35) * frame.viewport.y / 1080.0 * (apart < 0.6 ? 0.7 : 1.0);
+                float wide = clamp(frame.viewport.z * 26.0 / depth, 0.55, max_width) * frame.viewport.y / 1080.0 * (apart < 0.6 ? 0.7 : 1.0);
                 float ink = apart * saturate(wide - float(ring) + 1.0);
                 if (ink > strongest) strongest = ink;
                 if (there.z < closest - 0.05) { closest = there.z; source = place; }

@@ -278,7 +278,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString 
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
         color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
-    if (purpose == INTO_CONTACT) color.pixelFormat = MTLPixelFormatRG8Unorm;
+    if (purpose == INTO_CONTACT) color.pixelFormat = MTLPixelFormatRGBA8Unorm;
     if (purpose == INTO_WINDOW) color.pixelFormat = MTLPixelFormatBGRA8Unorm;
     return [device newRenderPipelineStateWithDescriptor:wanted error:error];
 }
@@ -674,7 +674,7 @@ static BOOL fitTargets(CGSize size) {
     sceneColor = makeTarget(MTLPixelFormatRGBA16Float, size, 1, MTLStorageModePrivate);
     if (staysBehind) stage = makeTarget(MTLPixelFormatBGRA8Unorm, size, 1, MTLStorageModePrivate);
     CGSize half = CGSizeMake(MAX(1, floor(size.width / 2)), MAX(1, floor(size.height / 2)));
-    contactTarget = makeTarget(MTLPixelFormatRG8Unorm, half, 1, MTLStorageModePrivate);
+    contactTarget = makeTarget(MTLPixelFormatRGBA8Unorm, half, 1, MTLStorageModePrivate);
     for (int g = 0; g < GLOWS; g++) {
         glows[g] = makeTarget(MTLPixelFormatRG11B10Float, half, 1, MTLStorageModePrivate);
         if (!glows[g]) return NO;
