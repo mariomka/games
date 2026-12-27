@@ -40,7 +40,7 @@ export async function openGame(canvas, options) {
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
     const touch = mode === 0 && phone;
     const portrait = matchMedia("(orientation: portrait)");
-    let game, wasm, shot, device, gpu, coming, lost = false, sizeChanged = false, isSaved = true, losses = [], connection = 0;
+    let game, wasm, shot, device, gpu, coming, lost = false, sizeChanged = false, losses = [], connection = 0;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
@@ -137,10 +137,7 @@ export async function openGame(canvas, options) {
             else new Uint8Array(memory(), at, length).set(latest);
             return latest.length;
         },
-        sky_save(at, length, story, bytes) {
-            isSaved = save(read(at, length), read(story, bytes));
-            return Number(isSaved);
-        },
+        sky_save(at, length, story, bytes) { return Number(save(read(at, length), read(story, bytes))); },
     };
     function unexpected() { throw Error("The game cannot build a landscape"); }
     function adopt(words) {
@@ -251,7 +248,7 @@ export async function openGame(canvas, options) {
         get blocked() { if (blocked !== document.hidden) visibility(); return blocked; },
         // The GPU does not finish its frames. Start over with a new one.
         recover: () => { lost = true; },
-        get isWaiting() { return coming.isUrgent; }, get isSaved() { return isSaved; },
+        get isWaiting() { return coming.isUrgent; }, get isSaved() { return wasm.sky_saved(game) === 1; },
         get queue() { return device?.queue; }, get shot() { return shot; },
     };
 }

@@ -20,13 +20,14 @@ function failed(error) {
     if (!running) return;
     console.error(error);
     running = false;
+    const saved = isOpen && game.isSaved;
     lifetime.abort();
     document.body.classList.remove("playing-touch");
     cover.hidden = false;
     notice.hidden = true;
     const hint = unsupported || error.hint || "Comprueba la conexión e inténtalo de nuevo.";
     status.textContent = !isOpen ? "No se pudo abrir el correo. " + hint
-        : "El juego se ha parado." + (game.isSaved ? " Tu partida está guardada." : "");
+        : "El juego se ha parado." + (saved ? " Tu partida está guardada." : "");
     bar.hidden = true;
     const url = new URL(location.href);
     url.searchParams.set("refresh", Date.now());

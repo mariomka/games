@@ -93,6 +93,7 @@ const faults = {
     "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
     "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
+    "GPU lost before the first save": {atTitle: true},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
     "picture worker never answers": {during: () => { trouble.mute = "paint"; }},
@@ -179,6 +180,22 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         try {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
+            if (fault.atTitle) {
+                const script = await tab("Page.addScriptToEvaluateOnNewDocument", {source: "localStorage.clear()"});
+                await open(address);
+                await tab("Page.removeScriptToEvaluateOnNewDocument", script);
+                await until(seen => !seen.message && seen.draws, 40);
+                assert.equal(await evaluate(() => localStorage.length), 0);
+                for (let n = 0; n < 4; n++) {
+                    const before = (await see()).draws;
+                    await evaluate(() => probe.devices.at(-1).destroy());
+                    await until(seen => seen.button || seen.draws > before + 3, 10);
+                }
+                const seen = await until(seen => seen.button, 10);
+                assert.equal(seen.message, "El juego se ha parado.");
+                console.log("ok   " + name);
+                continue;
+            }
             if (fault.opening) {
                 await retryOpening(fault);
                 console.log("ok   " + name);
