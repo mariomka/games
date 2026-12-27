@@ -89,6 +89,7 @@ async function slowly(name) {
 
 const faults = {
     "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
+    "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
@@ -155,6 +156,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         if (script) await tab("Page.removeScriptToEvaluateOnNewDocument", script);
         const seen = await until(seen => seen.button, 35);
         assert.equal(seen.button, "Volver a intentar");
+        if (fault.serve) assert.equal(seen.message, "No se pudo abrir el correo. Comprueba la conexión e inténtalo de nuevo.");
         assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));
         serve = () => {};
         const loaded = once(events, "Page.loadEventFired", {signal: AbortSignal.timeout(6000)});

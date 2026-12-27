@@ -83,7 +83,8 @@ export async function openGame(canvas, options) {
         const mine = ++connection;
         const adapter = await navigator.gpu.requestAdapter();
         events.signal.throwIfAborted();
-        if (!adapter) throw Error("WebGPU no está disponible en este dispositivo. Comprueba la aceleración gráfica o prueba en otro dispositivo.");
+        if (!adapter) throw Object.assign(Error("No WebGPU adapter"),
+            {hint: "WebGPU no está disponible en este dispositivo. Comprueba la aceleración gráfica o prueba en otro dispositivo."});
         const next = await adapter.requestDevice();
         // Whoever asked gave up and asked again.
         if (mine !== connection) return next.destroy();

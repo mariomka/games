@@ -11,6 +11,8 @@ let running = true, last, playing = false, game, isOpen = false;
 let loading = false, still = 0, waited = 0, fence = {pending: 0, seconds: 0};
 const notice = document.querySelector("#wait");
 const lifetime = new AbortController();
+const unsupported = !isSecureContext ? "Abre el juego con HTTPS o en localhost para poder usar WebGPU."
+    : !navigator.gpu ? "Este navegador no tiene WebGPU. Prueba con Chrome actualizado o con Safari en iOS 26 o posterior." : "";
 
 function failed(error) {
     if (!running) return;
@@ -20,7 +22,8 @@ function failed(error) {
     document.body.classList.remove("playing-touch");
     cover.hidden = false;
     notice.hidden = true;
-    status.textContent = !isOpen ? "No se pudo abrir el correo. " + error.message
+    const hint = unsupported || error.hint || "Comprueba la conexión e inténtalo de nuevo.";
+    status.textContent = !isOpen ? "No se pudo abrir el correo. " + hint
         : "El juego se ha parado." + (game.isSaved ? " Tu partida está guardada." : "");
     bar.hidden = true;
     const retry = document.querySelector("a");
@@ -39,7 +42,8 @@ function progress(value) {
 
 function watch(seconds) {
     still += seconds;
-    if (still > STILL_SECONDS) throw Error("La carga tarda demasiado. Vuelve a intentarlo.");
+    if (still > STILL_SECONDS) throw Object.assign(Error("Nothing moved for " + STILL_SECONDS + " s"),
+        {hint: "La carga tarda demasiado. Vuelve a intentarlo."});
     if (!game) return;
     fence.seconds = fence.pending >= 2 ? fence.seconds + seconds : 0;
     if (fence.seconds > GPU_SECONDS) {
@@ -52,8 +56,7 @@ function watch(seconds) {
 }
 
 try {
-    if (!isSecureContext) throw Error("Abre el juego con HTTPS o en localhost para poder usar WebGPU.");
-    if (!navigator.gpu) throw Error("Este navegador no tiene WebGPU. Prueba con Chrome actualizado o con Safari en iOS 26 o posterior.");
+    if (unsupported) throw Error(unsupported);
     let lastFrame;
     async function frame(now) {
         if (!running) return;
