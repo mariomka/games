@@ -310,17 +310,49 @@ priv fn opens(mut world: sky_post.world.World, mut state: State, t: u64) {
 
 pub const BRIDGE: Perch = Perch { from: 183.9, to: 194.2, top: 8.2, wide: 1.4, deep: 0.35 }
 pub const BRIDGE_FALLS: f32 = 0.9
+const BRIDGE_HOP: f32 = 0.3
+const BRIDGE_HINGE: f32 = BRIDGE.to - 0.1
+
+fn bridge_angle(since: f32) -> f32 {
+    let t = (since / BRIDGE_FALLS).clamp(0.0, 1.0)
+    let after = since - BRIDGE_FALLS
+    let hop: f32 = if after > 0.0 && after < BRIDGE_HOP { 0.05 * (after / BRIDGE_HOP * std.f32.PI).sin() } else { 0.0 }
+    TURNED * (1.0 - t * t) + hop
+}
 
 priv fn bridge_box(since: f32) -> math.Aabb {
     let long = BRIDGE.to - BRIDGE.from
     if since < 0.0 { math.Aabb.new(v(BRIDGE.to - 0.4, BRIDGE.top, -BRIDGE.wide), v(BRIDGE.to, BRIDGE.top + long, BRIDGE.wide)) } else if since < BRIDGE_FALLS { sunk(BRIDGE.box()) } else { BRIDGE.box() }
 }
 
+/// Once a carrier is too low to step onto the bark, let their head clear its underside.
+priv fn can_lower_bridge(crew: sky_post.crew.Crew, next: f32) -> bool {
+    for body in crew.bodies {
+        let can_step = body.grounded || feet(body).y >= BRIDGE.top - sky_post.tuning.STEP_HEIGHT
+        if can_step || sky_post.crew.is_free(body.center, [BRIDGE.box()]) { continue }
+        let angle = bridge_angle(next.min(BRIDGE_FALLS))
+        let room = (BRIDGE_HINGE - body.center.x) * angle.sin() - (body.center.y + HALF - BRIDGE.top) * angle.cos()
+        if room < BRIDGE.deep { return false }
+    }
+    true
+}
+
 priv fn lower_bridge(mut world: sky_post.world.World, mut state: State) {
     if state.bridge < 0.0 { return }
     let before = state.bridge
+    if before < BRIDGE_FALLS && !can_lower_bridge(world.crew, before + DT) { return }
     state.bridge += DT
     let has_landed = before < BRIDGE_FALLS && state.bridge >= BRIDGE_FALLS
     if has_landed { say(mut world, .Unblocked(v(BRIDGE.from + 0.6, BRIDGE.top, 0.0))) }
+    let is_bouncing = state.bridge >= BRIDGE_FALLS && state.bridge < BRIDGE_FALLS + BRIDGE_HOP
+    if is_bouncing {
+        let tilt = bridge_angle(state.bridge).sin()
+        for body in world.crew.bodies {
+            let at = feet(body)
+            let rise = (BRIDGE_HINGE - at.x) * tilt
+            let touches = BRIDGE.holds(at) || BRIDGE.holds(at.sub(v(0.0, rise, 0.0)))
+            if touches { state.bridge = BRIDGE_FALLS + BRIDGE_HOP }
+        }
+    }
     world.solids[state.first + BRIDGE_SLOT] = bridge_box(state.bridge)
 }
