@@ -1,0 +1,226 @@
+/// The rule of falls at the obstacles for two, on every map that lists its own in `starts`.
+namespace sky_post.starts
+
+const NOTHING: engine.input.Intent = engine.input.Intent {}
+const HALF: f32 = 0.85
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The first place beyond an obstacle to stand on: the checkpoint there, or the start of the next one.
+priv fn beyond(map: sky_post.maps.Map, starts: [Start], n: u64) -> Option<[math.Vec3; 2]> {
+    let to = starts[n].to
+    for point in sky_post.world.World.on(map).route.checkpoints { if (point.from - to).abs() < 0.6 { return .Some(point.places) } }
+    let has_next = n + 1 < starts.len() && starts[n + 1].at.x > to && starts[n + 1].at.x < to + 3.0
+    if has_next { .Some(starts[n + 1].places()) } else { .None }
+}
+
+/// At obstacle `n` with everything before it done, both at these places.
+priv fn at(map: sky_post.maps.Map, starts: [Start], n: u64, places: [math.Vec3; 2]) -> sky_post.world.World {
+    let world = sky_post.world.World.on(map)
+    let points = world.route.checkpoints
+    for p in 0..points.len() { if points[p].from < starts[n].at.x { world.checkpoint = p } }
+    world.cleared = n
+    for i in 0..2u64 { world.crew.place(i, places[i]) }
+    world
+}
+
+/// Both across, while the obstacle still counts as ahead because one of them is in the air.
+priv fn across(map: sky_post.maps.Map, starts: [Start], n: u64) -> sky_post.world.World {
+    at(map, starts, n, beyond(map, starts, n) ?? starts[n].places())
+}
+
+/// Somebody already far down, on the way into the void.
+priv fn plunge(mut world: sky_post.world.World, i: u64) {
+    world.crew.place(i, world.crew.bodies[1 - i].center.add(v(-0.5, -5.5, 5.6)))
+    world.crew.bodies[i].velocity.y = -14.0
+    world.crew.bodies[i].grounded = false
+}
+
+priv fn rest(mut world: sky_post.world.World, seconds: f32) { for _ in 0..(seconds * 120.0).to_u64() { world.step([NOTHING, NOTHING]) } }
+
+priv fn are_at(world: sky_post.world.World, start: Start) -> bool {
+    for body in world.crew.bodies { if !body.grounded || (body.center.x - start.at.x).abs() > 2.6 { return false } }
+    true
+}
+
+priv fn follow_each_other(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    let last: f32 = -100.0
+    for n in 0..starts.len() {
+        let is_in_order = starts[n].from < starts[n].to && starts[n].at.x < starts[n].to && starts[n].at.x > last - 0.6
+        if !is_in_order || beyond(map, starts, n).is_none() { return false }
+        last = starts[n].to
+    }
+    true
+}
+
+/// The whole mark is on one level floor, and nobody who comes back there falls again.
+priv fn have_ground(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    for n in 0..starts.len() {
+        let mark = starts[n].mark()
+        let world = at(map, starts, n, starts[n].places())
+        for x in [mark.from, mark.to] {
+            for z in [mark.z - mark.wide, mark.z + mark.wide] {
+                let has_floor = for solid in world.solids { if x >= solid.min.x && x <= solid.max.x && z >= solid.min.z && z <= solid.max.z && (solid.max.y - mark.top).abs() < 0.02 { break true } } else { false }
+                if !has_floor { return false }
+            }
+        }
+        rest(mut world, 4.0)
+        if world.falls > 0 || !are_at(world, starts[n]) { return false }
+    }
+    true
+}
+
+priv fn cover_nothing(map: sky_post.maps.Map, starts: [Start], others: [math.Vec3]) -> bool {
+    let route = sky_post.world.World.on(map).route
+    let signs: Vec<math.Vec3> = []
+    for sign in route.letters { signs.push(sign) }
+    for sign in route.stamps { signs.push(sign) }
+    for sign in route.benches { signs.push(sign) }
+    for sign in others { signs.push(sign) }
+    for start in starts { for sign in signs { if (sign.y - start.at.y).abs() < 2.6 && start.mark().covers(sign.x, sign.z) { return false } } }
+    true
+}
+
+priv fn take_both_back(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    for n in 0..starts.len() {
+        for i in 0..2u64 {
+            let world = across(map, starts, n)
+            plunge(mut world, i)
+            rest(mut world, 3.0)
+            if world.falls != 1 || world.cleared != n || !are_at(world, starts[n]) { return false }
+        }
+    }
+    true
+}
+
+priv fn stay_behind(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    for n in 0..starts.len() {
+        for i in 0..2u64 {
+            let world = across(map, starts, n)
+            rest(mut world, 0.4)
+            if world.cleared != n + 1 { return false }
+            plunge(mut world, i)
+            rest(mut world, 2.0)
+            let to = starts[n].to
+            let has_stayed = world.crew.bodies.all(|body| body.center.x > to - 1.0)
+            if world.falls == 0 || !has_stayed { return false }
+        }
+    }
+    true
+}
+
+priv fn start_again_together(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    for n in 0..starts.len() {
+        let world = across(map, starts, n)
+        for i in 0..2u64 {
+            world.crew.place(i, v(starts[n].to - 0.5 + i.to_f32(), world.route.checkpoints[world.checkpoint].places[0].y - 9.0, 6.5))
+            world.crew.bodies[i].grounded = false
+        }
+        rest(mut world, 2.0)
+        if world.falls != 1 || !are_at(world, starts[n]) { return false }
+    }
+    true
+}
+
+/// The companion falls behind a person who stands beyond the obstacle, or is in the middle of a jump.
+priv fn spare_the_person(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    for n in 0..starts.len() {
+        for hero in 0..2u64 {
+            for is_jumping in [false, true] {
+                let world = across(map, starts, n)
+                let mate = sky_post.companion.Companion { seat: 1 - hero }
+                plunge(mut world, 1 - hero)
+                if is_jumping {
+                    world.crew.bodies[hero].velocity.y = 6.0
+                    world.crew.bodies[hero].grounded = false
+                }
+                for _ in 0..480u64 {
+                    let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
+                    intents[1 - hero] = mate.play(mut world, NOTHING)
+                    world.step(intents)
+                    if world.crew.bodies[hero].center.x < starts[n].to - 0.5 { return false }
+                }
+                if world.crew.bodies[0].center.distance(world.crew.bodies[1].center) > 7.0 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn cost_the_person_their_own(map: sky_post.maps.Map, starts: [Start]) -> bool {
+    for n in 0..starts.len() {
+        for hero in 0..2u64 {
+            let world = across(map, starts, n)
+            let mate = sky_post.companion.Companion { seat: 1 - hero }
+            // So deep that no companion can hold them.
+            world.crew.place(hero, world.crew.bodies[1 - hero].center.add(v(0.0, -40.0, 5.6)))
+            world.crew.bodies[hero].grounded = false
+            for _ in 0..240u64 {
+                let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
+                intents[1 - hero] = mate.play(mut world, NOTHING)
+                world.step(intents)
+            }
+            if world.falls != 1 || (world.crew.bodies[hero].center.x - starts[n].at.x).abs() > 3.0 { return false }
+        }
+    }
+    true
+}
+
+/// Asleep, awake under one, gold under both and gone once it is behind them.
+priv fn show_it(map: sky_post.maps.Map, starts: [Start], first: u64) -> bool {
+    for n in 0..starts.len() {
+        let places = starts[n].places()
+        let world = at(map, starts, n, places)
+        let seen: Vec<sky_post.marks.Stage> = []
+        rest(mut world, 0.2)
+        seen.push((sky_post.maps.mark_stages(world) ?? [.Gone; 30])[first + n])
+        world.crew.bodies[1].center.y += 1.5
+        seen.push((sky_post.maps.mark_stages(world) ?? [.Gone; 30])[first + n])
+        world.crew.bodies[0].center.y += 1.5
+        seen.push((sky_post.maps.mark_stages(world) ?? [.Gone; 30])[first + n])
+        world.cleared = n + 1
+        seen.push((sky_post.maps.mark_stages(world) ?? [.Gone; 30])[first + n])
+        if seen[0] != .Ready || seen[1] != .Awake || seen[2] != .Asleep || seen[3] != .Gone { return false }
+    }
+    true
+}
+
+// The islands.
+
+const ISLANDS: [Start; 8] = sky_post.level.STARTS
+
+test "islands: each obstacle ends at a checkpoint or at the next one" { assert follow_each_other(.Islands, ISLANDS) }
+
+test "islands: the marks lie on level ground where nobody falls again" { assert have_ground(.Islands, ISLANDS) }
+
+test "islands: the marks cover no letter, stamp, bench, plate or pipe" {
+    let others: Vec<math.Vec3> = []
+    for plate in sky_post.level.PLATES { others.push(plate) }
+    for pipe in sky_post.level.PIPES { others.push(pipe) }
+    assert cover_nothing(.Islands, ISLANDS, others)
+}
+
+test "islands: a fall with the other across takes both back, whoever falls" { assert take_both_back(.Islands, ISLANDS) }
+
+test "islands: once both are across a fall takes nobody back" { assert stay_behind(.Islands, ISLANDS) }
+
+test "islands: both falling at once start again together" { assert start_again_together(.Islands, ISLANDS) }
+
+test "islands: a fall of the companion never takes the person back" { assert spare_the_person(.Islands, ISLANDS) }
+
+test "islands: alone, the person's own fall does" { assert cost_the_person_their_own(.Islands, ISLANDS) }
+
+test "islands: the marks wake under one, turn gold under both and go afterwards" { assert show_it(.Islands, ISLANDS, 0) }
+
+test "islands: whoever comes back in a basket that is down starts on the tile before it" {
+    // The baskets level out by themselves, so nothing is left for the pair to set back.
+    let world = at(.Islands, ISLANDS, 3, ISLANDS[3].places())
+    world.crew.place(0, v(142.2, 5.2 + HALF, 0.0))
+    world.crew.place(1, v(139.2, 5.2 + HALF, 0.0))
+    for _ in 0..240u64 { world.step([NOTHING, engine.input.Intent { brace_held: true }]) }
+    assert world.crew.bodies[0].center.y > world.crew.bodies[1].center.y + 1.0
+    plunge(mut world, 0)
+    rest(mut world, 4.0)
+    assert are_at(world, ISLANDS[3])
+    for basket in sky_post.level.PULLEYS[0].baskets { assert world.solids.any(|solid| (solid.min.x - basket.min.x).abs() < 0.01 && (solid.max.y - basket.max.y).abs() < 0.1) }
+}
