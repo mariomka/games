@@ -8,9 +8,6 @@ const LAND_SECONDS: f32 = 0.30
 /// The models are a little taller than the simulation's capsule.
 const SIZE: f32 = 0.94
 const HURRY: f32 = 6.0
-/// Rising this fast before rungs somebody takes hold of them, and falling this fast they lose them.
-const TAKES_HOLD: f32 = 0.6
-const FALLS_OFF: f32 = -1.5
 /// Under a cable they look the way they go, a little towards the camera.
 const RIDING_YAW: f32 = 1.05
 /// On a hoist each looks at the rope of the other, Pía from the right, a little towards the camera.
@@ -240,7 +237,6 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     if state.mantling() { return .LedgeGrab }
     if sky_post.maps.is_aloft(world, player) { return .Hang }
     if state.hanging { return if state.climbing { .Climb } else { .Hang } }
-    if actor.is_on_rungs(world, player) { return .Climb }
     let partner = world.crew.bodies[1 - player]
     let can_carry = world.route.map != .Sea
     if can_carry && sky_post.partner.on_shoulders(partner, body) { return .Support }
@@ -277,33 +273,17 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     .Idle
 }
 
-/// Whether they go up a wall by its rungs: whoever rises right before them does, and holds on until
-/// they fall.
-priv fn Actor.is_on_rungs(actor: Actor, world: sky_post.world.World, player: u64) -> bool {
-    let body = world.crew.bodies[player]
-    if body.grounded { return false }
-    let was_on = if actor.grasp.way is .Some(way) { way.track == .Rungs } else { false }
-    let is_rising = body.velocity.y > (if was_on { FALLS_OFF } else { TAKES_HOLD })
-    is_rising && rungs_before(world, body.center, was_on).is_some()
-}
-
-priv fn rungs_before(world: sky_post.world.World, center: math.Vec3, leans: bool) -> Option<sky_post.climbing.Face> {
-    let .Some(face) = sky_post.climbing.face_near(center, HALF_HEIGHT, world.solids, if leans { sky_post.climbing.LEANS } else { sky_post.climbing.NEAR }) else { return .None }
-    if sky_post.maps.has_rungs(world, face.at) { .Some(face) } else { .None }
-}
-
 /// What their hands and feet can hold now.
 priv fn Actor.way(actor: Actor, world: sky_post.world.World, player: u64, center: math.Vec3) -> Option<sky_post.climbing.Way> {
     let state = world.crew.carriers[player]
     if actor.is_aloft { return .None }
-    let is_on_rungs = actor.action == .Climb && !state.hanging
-    let face = if is_on_rungs { rungs_before(world, center, true) } else { sky_post.climbing.face_near(center, HALF_HEIGHT, world.solids) }
-    if state.mantling() || is_on_rungs {
+    let face = sky_post.climbing.face_near(center, HALF_HEIGHT, world.solids)
+    if state.mantling() {
         // Over the edge nothing is in front any more, and the hands still push on it.
-        let old: Option<sky_post.climbing.Face> = if actor.grasp.way is .Some(way) { if way.track == .Rungs || way.track == .Edge { way.face } else { .None } } else { .None }
-        let .Some(before) = (if face.is_some() { face } else { old }) else { return .None }
-        let track = if sky_post.maps.has_rungs(world, before.at) { sky_post.climbing.Track.Rungs } else { sky_post.climbing.Track.Edge }
-        return .Some(sky_post.climbing.Way { track, face: .Some(before) })
+        let old: Option<sky_post.climbing.Face> = if actor.grasp.way is .Some(way) { if way.track == .Edge { way.face } else { .None } } else { .None }
+        let before = if face.is_some() { face } else { old }
+        if before.is_none() { return .None }
+        return .Some(sky_post.climbing.Way { track: .Edge, face: before })
     }
     if !state.hanging { return .None }
     if actor.is_on_hoist {
@@ -329,8 +309,7 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
     let toward = gap.x.atan2(gap.z)
     let wall: Option<sky_post.climbing.Face> = if actor.grasp.way is .Some(way) { way.face } else { .None }
     let is_on_wall = wall.is_some() && actor.grasp.share > 0.0
-    let is_roped = action == .Hang || (action == .Climb && !(is_on_wall && !actor.grasp.is_on_rope()))
-    let pulling = !actor.is_aloft && (action == .Brace || is_roped)
+    let pulling = !actor.is_aloft && (action == .Brace || action == .Hang || action == .Climb)
     let grasp: f32 = if pulling && !actor.is_on_hoist { 1.0 } else { 0.0 }
     let fast = action == .Hang || action == .Climb
     actor.hold = if actor.ready { chase(actor.hold, grasp, if fast { 33.0 } else { 20.0 }, dt) } else { grasp }
