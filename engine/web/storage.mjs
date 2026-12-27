@@ -2,12 +2,18 @@
 const valid = text => typeof text === "string" && text.length < 8192 && !text.includes("|");
 
 export function saveSlots(key, count) {
+    let read, written;
+    function slots(text) {
+        const row = JSON.parse(text);
+        if (Array.isArray(row) && row.length === count + 1 && row.every(valid)) {
+            return [row.slice(0, count).join("|"), row[count]];
+        }
+    }
+
     function load() {
         try {
-            const row = JSON.parse(localStorage.getItem(key));
-            if (Array.isArray(row) && row.length === count + 1 && row.every(valid)) {
-                return [row.slice(0, count).join("|"), row[count]];
-            }
+            read = localStorage.getItem(key);
+            return slots(read) ?? ["", ""];
         } catch (error) {
             console.warn("No se pudo leer la partida.", error);
         }
@@ -16,7 +22,9 @@ export function saveSlots(key, count) {
 
     function save(progress, story) {
         try {
-            localStorage.setItem(key, JSON.stringify([...progress.split("|"), story]));
+            const value = JSON.stringify([...progress.split("|"), story]);
+            localStorage.setItem(key, value);
+            written = {before: read, value};
             return true;
         } catch (error) {
             console.warn("No se pudo guardar la partida.", error);
@@ -24,5 +32,20 @@ export function saveSlots(key, count) {
         }
     }
 
-    return {load, save};
+    // Both tabs can read the same old value. If ours won, replay the change
+    // against the earlier write that was still on its way when we saved.
+    function conflict(event) {
+        const sameBase = written && event.key === key && event.oldValue === written.before;
+        if (!sameBase || !event.newValue || event.newValue === written.value) return;
+        try {
+            const stillOurs = event.storageArea === localStorage && localStorage.getItem(key) === written.value;
+            if (!stillOurs) return;
+            read = written.value;
+            return slots(event.newValue);
+        } catch (error) {
+            console.warn("No se pudo leer la partida.", error);
+        }
+    }
+
+    return {load, save, conflict};
 }

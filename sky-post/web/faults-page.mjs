@@ -94,6 +94,7 @@ const faults = {
     "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
+    "Another tab is saving": {saving: true},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
     "picture worker never answers": {during: () => { trouble.mute = "paint"; }},
@@ -131,7 +132,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + sabotage + ")(); if (!localStorage.length) localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(book) + ")"});
     const see = () => evaluate(() => ({state: probe.state, playing: history.state?.playing, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
         button: document.querySelector("a").hidden ? "" : document.querySelector("a").textContent, href: document.querySelector("a").href, notice: !document.querySelector("#wait").hidden}));
-    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyS: "s", KeyD: "d", KeyF: "f"};
+    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyA: "a", KeyS: "s", KeyD: "d", KeyF: "f"};
     async function press(code, held = 60) {
         await tab("Input.dispatchKeyEvent", {type: "rawKeyDown", code, key: keys[code]});
         await wait(held);
@@ -183,6 +184,27 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         try {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
+            if (fault.saving) {
+                await open(address);
+                await until(seen => !seen.message && seen.draws > 15, 40);
+                const key = "correo-del-cielo.v1";
+                const before = await evaluate(key => localStorage.getItem(key), key);
+                for (let n = 0; n < 5; n++) await press("KeyS");
+                await press("Space");
+                await press("KeyA");
+                // Chrome can deliver another window's earlier write just after ours.
+                const saved = await evaluate((key, oldValue, header) => {
+                    const row = JSON.parse(oldValue);
+                    row[0] = header + "place 4790\nletters 63\neffects 8\n";
+                    const newValue = JSON.stringify(row);
+                    window.dispatchEvent(new StorageEvent("storage", {key, oldValue, newValue, storageArea: localStorage}));
+                    return JSON.parse(localStorage.getItem(key))[0];
+                }, key, before, HEADER);
+                assert.match(saved, /\nplace 4790\n/);
+                assert.match(saved, /\nmusic 9\neffects 8\n/);
+                console.log("ok   " + name);
+                continue;
+            }
             if (fault.atTitle) {
                 const script = await tab("Page.addScriptToEvaluateOnNewDocument", {source: "localStorage.clear()"});
                 await open(address);

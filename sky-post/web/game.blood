@@ -25,6 +25,11 @@ struct Chapter {
     art: sky_post.pages.Art
 }
 
+struct Save {
+    shelf: [sky_post.save.Progress; 8]
+    story: sky_post.save.Story
+}
+
 struct Game {
     session: sky_post.session.Session
     chapter: Option<Chapter> = .None
@@ -44,6 +49,7 @@ struct Game {
     meter: engine.meter.Meter = engine.meter.Meter {}
     sounds: sky_post.sounds.Sounds
     writes: sky_post.save.Writes
+    before: Option<Save> = .None
     demo: bool
     visiting: bool
     shot: u64 = 0
@@ -176,25 +182,46 @@ priv fn Game.keep(mut game: Game) needs { Browser } {
     let shelf = game.session.kept()
     let changed = game.writes.begin(shelf, game.session.story)
     if !changed { return }
+    let before = Save { shelf: game.writes.kept, story: game.writes.story }
+    let now = Save { shelf, story: game.session.story }
+    let stored = now.write(before)
+    if stored {
+        game.before = .Some(before)
+        game.writes.kept = shelf
+        game.writes.story = now.story
+    }
+}
+
+priv fn Save.write(now: Save, before: Save) -> bool needs { Browser } {
     let empty: Vec<u8> = []
     let size = Browser.read(mut empty)
     let bytes = Vec.filled<u8>(size.to_u64(), 0)
     if size > 0 { let _ = Browser.read(mut bytes) }
     let slots = std.text.from_utf8_lossy(bytes).split("|")
-    let latest = shelf
-    let story = game.session.story
-    if slots.len() == shelf.len() + 1 {
-        for n in 0..shelf.len() {
+    let latest = now.shelf
+    let story = now.story
+    if slots.len() == now.shelf.len() + 1 {
+        for n in 0..now.shelf.len() {
             let saved = sky_post.save.parsed(slots[n], sky_post.maps.ALL[n])
-            latest[n] = shelf[n].merged(game.writes.kept[n], saved)
+            latest[n] = now.shelf[n].merged(before.shelf[n], saved)
         }
-        story = story.merged(game.writes.story, sky_post.save.parsed_story(slots[shelf.len()]))
+        story = story.merged(before.story, sky_post.save.parsed_story(slots[now.shelf.len()]))
     }
     let texts = [progress.text() for progress in latest]
-    let stored = Browser.save(std.text.join(texts, "|"), story.text())
-    if stored != 0 {
-        game.writes.kept = shelf
-        game.writes.story = game.session.story
+    Browser.save(std.text.join(texts, "|"), story.text()) != 0
+}
+
+/// Apply the same edit to the save from another tab that arrived too late.
+@export("sky_reconcile")
+pub fn reconcile(handle: u64) -> u32 {
+    provide { Browser } {
+        std.hot.with_box_mut<Game, u32>(handle) { game =>
+            if game.before is .Some(before) {
+                let now = Save { shelf: game.writes.kept, story: game.writes.story }
+                let _ = now.write(before)
+            }
+            0
+        }
     }
 }
 

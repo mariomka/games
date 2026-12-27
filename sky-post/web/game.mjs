@@ -6,7 +6,6 @@ import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
 import { drawingSize, isPhone } from "./display.mjs";
 
-const {load, save} = saveSlots("correo-del-cielo.v1", 8);
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 // How long the browser may take to give a GPU back, and how often it is asked in a row.
 const CONNECT_MS = 6000, TRIES = 3;
@@ -19,7 +18,7 @@ function within(promise, ms, what) {
     return Promise.race([promise, end]).finally(() => clearTimeout(timer));
 }
 
-function start(wasm, mode, chapter, visit) {
+function start(wasm, mode, chapter, visit, load) {
     if (mode) return wasm.sky_start(mode, 0, 0, 0, 0, chapter, visit);
     const encoder = new TextEncoder();
     const [progress, story] = load().map(text => encoder.encode(text));
@@ -52,6 +51,7 @@ export async function openGame(canvas, options) {
     const paint = painter(phone);
     const art = pictures(paint);
     const listen = {signal: events.signal};
+    const {load, save, conflict} = saveSlots("correo-del-cielo.v1", 8);
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     // The page can give up before there is a game, even while the GPU is still on its way.
     events.signal.addEventListener("abort", () => {
@@ -110,7 +110,7 @@ export async function openGame(canvas, options) {
     events.signal.throwIfAborted();
     const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
     coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
-    let latest;
+    let latest, missed;
     const env = {
         // Only a landscape under construction calls these. See chapter.mjs.
         sky_chapter: unexpected, sky_built: unexpected, engine_host_load_image: unexpected,
@@ -133,7 +133,7 @@ export async function openGame(canvas, options) {
         sky_error: (at, length) => { throw Error(read(at, length)); },
         sky_shot: (at, length) => { shot = read(at, length); },
         sky_read(at, length) {
-            if (!length) latest = new TextEncoder().encode(load().join("|"));
+            if (!length) latest = new TextEncoder().encode((missed ?? load()).join("|"));
             else new Uint8Array(memory(), at, length).set(latest);
             return latest.length;
         },
@@ -148,7 +148,12 @@ export async function openGame(canvas, options) {
     }
     wasm = new WebAssembly.Instance(module, {env}).exports;
     wasm.__wasm_call_ctors?.();
-    game = start(wasm, mode, chapter, visit);
+    game = start(wasm, mode, chapter, visit, load);
+    window.addEventListener("storage", event => {
+        missed = conflict(event);
+        if (!missed) return;
+        try { wasm.sky_reconcile(game); } finally { missed = undefined; }
+    }, listen);
     if (touch) measurePaper(canvas.width, canvas.height);
     await all(() => !coming.isComing);
     events.signal.throwIfAborted();
