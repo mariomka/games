@@ -137,7 +137,10 @@ export async function openGame(canvas, options) {
             else new Uint8Array(memory(), at, length).set(latest);
             return latest.length;
         },
-        sky_save(at, length, story, bytes) { isSaved = save(read(at, length), read(story, bytes)); },
+        sky_save(at, length, story, bytes) {
+            isSaved = save(read(at, length), read(story, bytes));
+            return Number(isSaved);
+        },
     };
     function unexpected() { throw Error("The game cannot build a landscape"); }
     function adopt(words) {

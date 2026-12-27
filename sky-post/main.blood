@@ -207,8 +207,7 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
         session.choose_map()
     }
     if options.checkpoints { session.test_places() }
-    let kept = session.shelf
-    let kept_story = session.story
+    let writes = sky_post.save.Writes.new(session.shelf, session.story)
     // Scripts and bots have nobody to ask.
     session.menu.asks = !is_scripted && !options.demo
     if options.meter { session.menu.settings.meter = true }
@@ -259,19 +258,7 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
         if wish == .Some(.FullScreen) { engine.Host.toggle_fullscreen() }
         if is_keeping {
             let shelf = session.kept()
-            // A full disk must not stop the game.
-            for n in 0..sky_post.maps.ALL.len() {
-                if shelf[n] == kept[n] { continue }
-                let map = sky_post.maps.ALL[n]
-                let progress = shelf[n].merged(kept[n], sky_post.save.load(home, map))
-                sky_post.save.store(home, map, progress) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
-            }
-            if session.story != kept_story {
-                let story = session.story.merged(kept_story, sky_post.save.load_story(home))
-                sky_post.save.store_story(home, story) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sky-post: cannot save $path") }
-            }
-            kept = shelf
-            kept_story = session.story
+            if writes.begin(shelf, session.story) { save_changes(home, mut writes, shelf, session.story) }
         }
 
         engine.Host.show_pointer(session.pointer.is_shown)
@@ -336,6 +323,31 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
         write_sound(std.path.join(options.film, "film.wav"), track) catch { std.sys.IoError { path, .. } => fail engine.HostError { message: "cannot write $path" } }
     }
     std.sys.Stdio.eprintln(report.summary())
+}
+
+/// A full disk must not stop the game. Each file can succeed or fail on its own.
+priv fn save_changes(home: str, mut writes: sky_post.save.Writes, shelf: [sky_post.save.Progress; 8], story: sky_post.save.Story) needs { std.sys.Fs, std.sys.Stdio } {
+    for n in 0..sky_post.maps.ALL.len() {
+        if shelf[n] == writes.kept[n] { continue }
+        let map = sky_post.maps.ALL[n]
+        let progress = shelf[n].merged(writes.kept[n], sky_post.save.load(home, map))
+        sky_post.save.store(home, map, progress) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("sky-post: cannot save $path")
+                continue
+            }
+        }
+        writes.kept[n] = shelf[n]
+    }
+    if story == writes.story { return }
+    let latest = story.merged(writes.story, sky_post.save.load_story(home))
+    sky_post.save.store_story(home, latest) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("sky-post: cannot save $path")
+            return
+        }
+    }
+    writes.story = story
 }
 
 priv fn write_sound(path: str, track: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {

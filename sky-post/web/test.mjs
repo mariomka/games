@@ -128,7 +128,7 @@ assert.equal(same.geometry.index.size, Math.ceil(landscape(4).geometry.index.siz
 for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
     const mode = run === "climb" ? 1 : typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
-    let other = new Uint8Array(), savedStory;
+    let other = new Uint8Array(), savedStory, full = false, attempts = 0;
     const shots = new Set();
     const fingers = run === "touch" ? new Fingers() : null;
     const pads = controllers(Pad, Snapshot);
@@ -205,8 +205,11 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         },
         sky_save(at, count, story, bytes) {
             assert.equal(mode, 0, "a demo tried to save");
+            attempts++;
+            if (full) return 0;
             saved = read(at, count);
             savedStory = read(story, bytes);
+            return 1;
         },
         sky_shot(at, count) { shots.add(read(at, count)); },
     };
@@ -377,6 +380,19 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         for (const file of saved.split("|")) assert.match(file, /\nmusic 9\n/);
         assert.match(saved, /\nplace 4790\n/);
         assert.equal(savedStory, tale);
+        // A failed change stays local until the next edit, without writing on every frame.
+        other = new TextEncoder().encode(saved + "|" + savedStory);
+        full = true;
+        const tried = attempts;
+        press(0);
+        step();
+        assert.equal(attempts, tried + 1);
+        assert.match(saved, /\nmusic 9\n/);
+        full = false;
+        press(1);
+        press(0);
+        assert.match(saved, /\nmusic 8\neffects 9\n/);
+        assert.match(saved, /\nplace 4790\n/);
         press(53);
         press(13); // W
         press(13);

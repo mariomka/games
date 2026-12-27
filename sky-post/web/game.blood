@@ -4,7 +4,7 @@ namespace web
 pub extern service Browser {
     /// Ask for the byte count first, then collect that same copy of all the slots.
     fn read(mut bytes: [u8]) -> u32 = "sky_read"
-    fn save(progress: [u8], story: [u8]) = "sky_save"
+    fn save(progress: [u8], story: [u8]) -> u32 = "sky_save"
     /// While a landscape is built: its map, and at the end `Chapter` as words.
     fn chapter(name: [u8]) = "sky_chapter"
     fn built(words: [u32]) = "sky_built"
@@ -43,8 +43,7 @@ struct Game {
     snapshot: engine.input.Snapshot = engine.input.Snapshot {}
     meter: engine.meter.Meter = engine.meter.Meter {}
     sounds: sky_post.sounds.Sounds
-    kept: [sky_post.save.Progress; 8]
-    story: sky_post.save.Story
+    writes: sky_post.save.Writes
     demo: bool
     visiting: bool
     shot: u64 = 0
@@ -159,9 +158,8 @@ priv fn open(mode: u32, progress: str, story: str, chapter: u32, visit: f32) -> 
         if visiting { session.visit(visit) }
         if solo { session.show_solo(mode.to_u64() - 2) }
     }
-    let kept = session.shelf
-    let remembered = session.story
-    let game = Game { session, scene: engine.render.Scene.new(), sounds: sky_post.sounds.load(), kept, story: remembered, demo, visiting }
+    let writes = sky_post.save.Writes.new(session.shelf, session.story)
+    let game = Game { session, scene: engine.render.Scene.new(), sounds: sky_post.sounds.load(), writes, demo, visiting }
     game.travel()
     game
 }
@@ -176,7 +174,7 @@ pub fn start(mode: u32, progress: [u8], story: [u8], chapter: u32, visit: f32) -
 /// The Mac's eight files and story go into one atomic storage write. No native save contains a pipe.
 priv fn Game.keep(mut game: Game) needs { Browser } {
     let shelf = game.session.kept()
-    let changed = shelf != game.kept || game.session.story != game.story
+    let changed = game.writes.begin(shelf, game.session.story)
     if !changed { return }
     let empty: Vec<u8> = []
     let size = Browser.read(mut empty)
@@ -186,13 +184,15 @@ priv fn Game.keep(mut game: Game) needs { Browser } {
     let latest = shelf
     let story = game.session.story
     if slots.len() == shelf.len() + 1 {
-        for n in 0..shelf.len() { latest[n] = shelf[n].merged(game.kept[n], sky_post.save.parsed(slots[n])) }
-        story = story.merged(game.story, sky_post.save.parsed_story(slots[shelf.len()]))
+        for n in 0..shelf.len() { latest[n] = shelf[n].merged(game.writes.kept[n], sky_post.save.parsed(slots[n])) }
+        story = story.merged(game.writes.story, sky_post.save.parsed_story(slots[shelf.len()]))
     }
-    game.kept = shelf
-    game.story = game.session.story
     let texts = [progress.text() for progress in latest]
-    Browser.save(std.text.join(texts, "|"), story.text())
+    let stored = Browser.save(std.text.join(texts, "|"), story.text())
+    if stored != 0 {
+        game.writes.kept = shelf
+        game.writes.story = game.session.story
+    }
 }
 
 /// The world they have left, still swaying, under the page of now. Only a change of map that nobody
