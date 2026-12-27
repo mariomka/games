@@ -128,7 +128,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + sabotage + ")(); if (!localStorage.length) localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(book) + ")"});
     const see = () => evaluate(() => ({state: probe.state, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
         button: document.querySelector("a").hidden ? "" : document.querySelector("a").textContent, href: document.querySelector("a").href, notice: !document.querySelector("#wait").hidden}));
-    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyS: "s", KeyD: "d"};
+    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyS: "s", KeyD: "d", KeyF: "f"};
     async function press(code, held = 60) {
         await tab("Input.dispatchKeyEvent", {type: "rawKeyDown", code, key: keys[code]});
         await wait(held);
@@ -184,8 +184,11 @@ await withChrome(async ({tab, evaluate, open, events}) => {
                 const script = await tab("Page.addScriptToEvaluateOnNewDocument", {source: "localStorage.clear()"});
                 await open(address);
                 await tab("Page.removeScriptToEvaluateOnNewDocument", script);
-                await until(seen => !seen.message && seen.draws, 40);
+                await tab("Page.bringToFront");
+                await until(seen => !seen.message && seen.draws > 15, 40);
                 assert.equal(await evaluate(() => localStorage.length), 0);
+                await press("KeyF", 150);
+                assert.ok(await evaluate(() => !!document.fullscreenElement), JSON.stringify(await see()));
                 for (let n = 0; n < 4; n++) {
                     const before = (await see()).draws;
                     await evaluate(() => probe.devices.at(-1).destroy());
@@ -193,6 +196,10 @@ await withChrome(async ({tab, evaluate, open, events}) => {
                 }
                 const seen = await until(seen => seen.button, 10);
                 assert.equal(seen.message, "El juego se ha parado.");
+                assert.ok(await evaluate(() => document.fullscreenElement.contains(document.querySelector("main"))),
+                    "the retry link is behind the full-screen canvas");
+                assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));
+                await evaluate(() => document.exitFullscreen());
                 console.log("ok   " + name);
                 continue;
             }

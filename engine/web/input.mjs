@@ -167,7 +167,8 @@ export function input(surface, memory, sound, signal, touch) {
 
     function toggleFullscreen() {
         pendingFullscreen = false;
-        const target = touch ? document.documentElement : surface;
+        // Loading notices and the retry link are siblings of the canvas.
+        const target = document.documentElement;
         const action = document.fullscreenElement ? document.exitFullscreen()
             : target.requestFullscreen?.(touch ? {navigationUI: "hide"} : undefined);
         if (!action || !touch) {
