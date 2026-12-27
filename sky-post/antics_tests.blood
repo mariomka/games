@@ -1,0 +1,299 @@
+namespace sky_post.antics
+
+const FRAME: f64 = 1.0 / 60.0
+const EMPTY: engine.input.Snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+const NOBODY: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+const GREETS: [u64; 2] = [engine.input.LEFT_HAND.greet, engine.input.RIGHT_HAND.greet]
+
+priv fn pressing(keys: [u64]) -> engine.input.Snapshot {
+    let snapshot = EMPTY
+    for key in keys { snapshot.keys[key / 64] |= 1 << (key % 64) }
+    snapshot
+}
+
+priv fn holding(mut session: sky_post.session.Session, snapshot: engine.input.Snapshot, seconds: f32) {
+    for _ in 0..(seconds * 60.0).to_u64() { session.advance(snapshot, FRAME) }
+}
+
+priv fn tap(mut session: sky_post.session.Session, keys: [u64]) {
+    session.advance(pressing(keys), FRAME)
+    session.advance(EMPTY, FRAME)
+}
+
+/// Both at rest on the first meadow, `apart` metres from each other.
+priv fn two(apart: f32) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.visit(0.0)
+    holding(mut session, EMPTY, 0.5)
+    let first = session.world.crew.bodies[0].center
+    session.world.crew.bodies[1].center = first.add(math.Vec3.new(apart, 0.0, 0.0))
+    holding(mut session, EMPTY, 0.5)
+    session
+}
+
+priv fn one(hero: u64) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.play_as(.Some(hero))
+    session.visit(0.0)
+    holding(mut session, EMPTY, 4.0)
+    session
+}
+
+priv fn playing(session: sky_post.session.Session, seat: u64) -> Option<sky_post.models.Antic> { if session.antics.of(seat) is .Some(now) { .Some(now.0) } else { .None } }
+
+test "each press plays the next of its carrier's round, never the same twice, and all of them come up" {
+    for seat in 0..2u64 {
+        let session = two(4.0)
+        let last: Option<sky_post.models.Antic> = .None
+        let seen: Vec<sky_post.models.Antic> = []
+        for n in 0..ROUNDS[seat].len() * 2 {
+            tap(mut session, [GREETS[seat]])
+            let now = playing(session, seat)
+            assert now == .Some(ROUNDS[seat][n % ROUNDS[seat].len()]) && now != last
+            assert playing(session, 1 - seat) == .None
+            last = now
+            if now is .Some(antic) { if !seen.contains(antic) { seen.push(antic) } }
+            holding(mut session, EMPTY, 0.5)
+        }
+        assert seen.len() == ROUNDS[seat].len()
+    }
+}
+
+test "an antic ends by itself and a button held down plays only one" {
+    let session = two(4.0)
+    let held = pressing([GREETS[0]])
+    session.advance(held, FRAME)
+    assert playing(session, 0) == .Some(.Hello)
+    holding(mut session, held, sky_post.models.Antic.Hello.seconds() - 0.1)
+    assert playing(session, 0) == .Some(.Hello)
+    holding(mut session, held, 4.0)
+    assert playing(session, 0) == .None
+}
+
+test "moving, jumping, planting the feet and taking the rope in end it at once" {
+    let hand = engine.input.LEFT_HAND
+    for key in [hand.left, hand.right, hand.up, hand.down, hand.jump, hand.brace] {
+        let session = two(4.0)
+        tap(mut session, [GREETS[0], GREETS[1]])
+        assert playing(session, 0) == .Some(.Hello) && playing(session, 1) == .Some(.Hello)
+        session.advance(pressing([key]), FRAME)
+        session.advance(pressing([key]), FRAME)
+        assert playing(session, 0) == .None && playing(session, 1) == .Some(.Hello)
+        // The button does nothing either while they are at it.
+        holding(mut session, pressing([key, GREETS[0]]), 0.1)
+        assert playing(session, 0) == .None
+    }
+    let session = two(4.0)
+    let pad = EMPTY
+    pad.pads[0] = engine.input.Pad { id: 7, buttons: engine.input.PAD_X }
+    pad.pad_count = 1
+    session.advance(pad, FRAME)
+    session.advance(pad, FRAME)
+    assert playing(session, 0) == .Some(.Hello)
+    pad.pads[0].buttons = engine.input.PAD_Y
+    session.advance(pad, FRAME)
+    session.advance(pad, FRAME)
+    assert playing(session, 0) == .None
+}
+
+test "whatever happens to them ends it, and there the button does nothing" {
+    for event in 0..11u64 {
+        let session = two(4.0)
+        tap(mut session, [GREETS[0]])
+        assert playing(session, 0) == .Some(.Hello)
+        let above = session.world.crew.bodies[1].center.add(math.Vec3.new(0.0, sky_post.tuning.CARRIER.half_height() * 2.0, 0.0))
+        match event {
+            0 => { session.world.crew.bodies[0].grounded = false }
+            1 => { session.world.crew.carriers[0].bracing = true }
+            2 => { session.world.crew.carriers[0].hanging = true }
+            3 => { session.world.crew.carriers[0].climbing = true }
+            4 => { session.world.crew.carriers[1].hanging = true }
+            5 => { session.world.crew.carriers[1].climbing = true }
+            6 => { session.world.crew.bodies[0].velocity = math.Vec3.new(2.0, 0.0, 0.0) }
+            // Put back at a landing place.
+            7 => { session.world.crew.bodies[0].center.x += 3.0 }
+            // Dragged along or lifted by something.
+            8 => { session.world.crew.is_carried = true }
+            9 => { session.world.delivered = true }
+            _ => { session.world.crew.bodies[0].center = above }
+        }
+        let moments: Vec<sky_post.crew.Moment> = []
+        session.antics.step(session.world, NOBODY, .None, mut moments)
+        assert playing(session, 0) == .None
+        if event == 7 { continue }
+        session.antics.observe([false, false])
+        session.antics.observe([true, false])
+        session.antics.step(session.world, NOBODY, .None, mut moments)
+        assert playing(session, 0) == .None && moments.is_empty()
+    }
+}
+
+test "a press in the air is not kept for the landing" {
+    let session = two(4.0)
+    holding(mut session, pressing([engine.input.LEFT_HAND.jump]), 0.2)
+    assert !session.world.crew.bodies[0].grounded
+    tap(mut session, [GREETS[0]])
+    holding(mut session, EMPTY, 1.5)
+    assert session.world.crew.bodies[0].grounded && playing(session, 0) == .None
+    assert !session.antics.is_known
+}
+
+test "two presses within a second play one for both, the hand first and then a hug" {
+    let session = two(1.8)
+    for antic in [sky_post.models.Antic.Five, .Hug, .Five] {
+        tap(mut session, [GREETS[1]])
+        holding(mut session, EMPTY, 0.5)
+        assert playing(session, 1) != .None && playing(session, 0) == .None
+        tap(mut session, [GREETS[0]])
+        assert playing(session, 0) == .Some(antic) && playing(session, 1) == .Some(antic)
+        holding(mut session, EMPTY, antic.seconds() + 1.2)
+        assert playing(session, 0) == .None && playing(session, 1) == .None
+    }
+    // Whoever leaves ends it for the other too.
+    tap(mut session, [GREETS[0], GREETS[1]])
+    assert playing(session, 0) == .Some(.Hug)
+    holding(mut session, pressing([engine.input.RIGHT_HAND.right]), 0.05)
+    assert playing(session, 0) == .None && playing(session, 1) == .None
+}
+
+test "two presses far apart in time or place, or with a gap between, stay with their own" {
+    let late = two(1.8)
+    tap(mut late, [GREETS[0]])
+    holding(mut late, EMPTY, TOGETHER_SECONDS + 0.1)
+    tap(mut late, [GREETS[1]])
+    assert playing(late, 0) == .Some(.Hello) && playing(late, 1) == .Some(.Hello)
+    let far = two(NEAR + 0.4)
+    tap(mut far, [GREETS[0], GREETS[1]])
+    assert playing(far, 0) == .Some(.Hello) && playing(far, 1) == .Some(.Hello)
+    let world = two(1.8).world
+    world.solids = []
+    assert shared(world, .Five) == .None && shared(world, .Hug) == .None
+    world.crew.bodies[1].center = world.crew.bodies[0].center.add(math.Vec3.new(1.2, 0.0, 0.0))
+    assert shared(world, .Hug) == .Some(.Five)
+}
+
+test "alone, the companion answers after a moment and on the second time goes for the hand" {
+    for hero in 0..2u64 {
+        let session = one(hero)
+        let other = 1 - hero
+        session.world.crew.bodies[other].center = session.world.crew.bodies[hero].center.add(math.Vec3.new(-1.8, 0.0, 0.0))
+        holding(mut session, EMPTY, 1.0)
+        tap(mut session, [GREETS[0]])
+        assert playing(session, hero) == .Some(.Hello) && playing(session, other) == .None
+        holding(mut session, EMPTY, ANSWERS - 0.2)
+        assert playing(session, other) == .None
+        holding(mut session, EMPTY, 0.4)
+        assert playing(session, other) == .Some(.Hello)
+        holding(mut session, EMPTY, 4.0)
+        assert playing(session, other) == .None
+        tap(mut session, [GREETS[1]])
+        holding(mut session, EMPTY, CLAPS + 0.1)
+        assert playing(session, hero) == .Some(.Five) && playing(session, other) == .Some(.Five)
+    }
+}
+
+test "alone, the top button of a sideways Joy-Con still changes carriers, and L or R greets" {
+    let id = 0x0100_0000_0000_0000u64 | 1
+    let session = one(0)
+    let top = EMPTY
+    top.pads[0] = engine.input.Pad { id }
+    top.pad_count = 1
+    session.advance(top, FRAME)
+    top.pads[0].buttons = engine.input.PAD_X
+    session.advance(top, FRAME)
+    session.advance(top, FRAME)
+    assert playing(session, 0) == .Some(.Hello)
+    top.pads[0].buttons = 0
+    holding(mut session, top, 6.0)
+    top.pads[0].buttons = engine.input.PAD_RIGHT_CLICK
+    session.advance(top, FRAME)
+    session.advance(top, FRAME)
+    assert playing(session, 0) == .None && playing(session, 1) == .None
+    let hero = if session.solo is .Some(solo) { solo.hero } else { 2u64 }
+    assert hero == 1
+}
+
+/// Runs, jumps, plants and stops, over and over.
+priv fn script(n: u64) -> engine.input.Snapshot {
+    let hands = [engine.input.LEFT_HAND, engine.input.RIGHT_HAND]
+    let at = n % 240
+    if at < 70 { return pressing([hands[0].right, hands[1].right]) }
+    if at < 80 { return pressing([hands[0].right, hands[1].right, hands[0].jump]) }
+    if at < 100 { return pressing([hands[1].right, hands[1].jump]) }
+    if at < 130 { return pressing([hands[0].brace, hands[1].left]) }
+    EMPTY
+}
+
+test "nobody moves a hair differently for all the pressing there is" {
+    for map in [sky_post.maps.Map.Islands, .Winter, .Roofs, .Moon] {
+        for party in 0..3u64 {
+            let plain = sky_post.session.Session.new(false)
+            plain.go_to(map)
+            if party > 0 { plain.play_as(.Some(party - 1)) }
+            plain.start_at(0)
+            let silly = sky_post.session.Session.new(false)
+            silly.go_to(map)
+            if party > 0 { silly.play_as(.Some(party - 1)) }
+            silly.start_at(0)
+            let played: u64 = 0
+            for n in 0..900u64 {
+                let snapshot = script(n)
+                plain.advance(snapshot, FRAME)
+                if n % 14 < 4 { for key in GREETS { snapshot.keys[key / 64] |= 1 << (key % 64) } }
+                silly.advance(snapshot, FRAME)
+                if playing(silly, 0) != .None || playing(silly, 1) != .None { played += 1 }
+                assert plain.world.crew.bodies == silly.world.crew.bodies
+                assert plain.world.crew.carriers == silly.world.crew.carriers
+                assert plain.world.crew.rope.length == silly.world.crew.rope.length
+                assert plain.world.checkpoint == silly.world.checkpoint
+            }
+            assert played > 20
+        }
+    }
+}
+
+/// How often the advice about the button comes up on the way through the first islands, and for how long.
+priv fn told(mut session: sky_post.session.Session) -> (u64, f32) {
+    let guide = sky_post.bot.Bot {}
+    let times: u64 = 0
+    let shown: f32 = 0.0
+    let was_shown = false
+    for _ in 0..3600u64 {
+        let snapshot = EMPTY
+        let wanted = guide.play(session.world)
+        for i in 0..2u64 {
+            snapshot.pads[i] = engine.input.Pad { id: 7 + i, stick_x: wanted[i].run.x, stick_y: -wanted[i].run.y }
+            if wanted[i].jump_held { snapshot.pads[i].buttons |= engine.input.PAD_A }
+            if wanted[i].brace_held { snapshot.pads[i].buttons |= engine.input.PAD_B }
+            if wanted[i].reel_held { snapshot.pads[i].buttons |= engine.input.PAD_Y }
+        }
+        snapshot.pad_count = 2
+        session.advance(snapshot, FRAME)
+        let is_shown = session.tip == .Antic
+        if is_shown { shown += 1.0 / 60.0 }
+        if is_shown && !was_shown { times += 1 }
+        was_shown = is_shown
+    }
+    (times, shown)
+}
+
+test "the button is told once in the first islands, long enough to read, and not to who has found it" {
+    let session = two(4.0)
+    let (times, shown) = told(mut session)
+    assert session.world.crew.bodies[0].center.x > 60.0
+    assert times == 1
+    assert shown > 3.0 && shown < 4.5
+    let knows = two(4.0)
+    tap(mut knows, [GREETS[0]])
+    assert told(mut knows).0 == 0
+}
+
+test "every beat falls inside its antic" {
+    for seat in 0..2u64 {
+        for antic in ROUNDS[seat] {
+            let marks = beats(antic, seat)
+            assert !marks.is_empty()
+            for mark in marks { assert mark > 0.0 && mark < antic.seconds() }
+        }
+    }
+}

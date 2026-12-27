@@ -1,0 +1,235 @@
+/// The button that only greets. Each press plays the next of a carrier's own round of antics, and two
+/// presses at once by two who stand together play one that takes both. It reads the world and never
+/// changes how anybody moves: whatever they do for real ends it at once.
+namespace sky_post.antics
+
+const DT: f32 = sky_post.world.DT
+/// Pressing again sooner than this does nothing, so nobody flickers from one to the next.
+const LEAST_SECONDS: f32 = 0.35
+/// Two presses no further apart than this are one for both.
+const TOGETHER_SECONDS: f32 = 1.0
+/// How far apart and how unlevel the two may stand for that.
+const NEAR: f32 = 2.4
+const LEVEL: f32 = 0.25
+/// From here their hands meet without a step.
+const WITHIN_REACH: f32 = 1.45
+/// Any faster than this they are going somewhere, in m/s.
+const STILL: f32 = 0.6
+/// A step that takes them further than this put them somewhere else.
+const JUMPED: f32 = 0.3
+/// How long the companion takes to answer, and how long when it goes for the hand.
+const ANSWERS: f32 = 1.25
+const CLAPS: f32 = 0.45
+/// It waits this much longer for a free moment, and then lets it be.
+const PATIENCE: f32 = 1.2
+/// The companion goes for the hand once in this many answers, and first on the second one.
+const CLAPS_EVERY: u64 = 3
+/// How long a find is held up.
+const FIND_SECONDS: f32 = 1.11
+
+/// What each goes through. Both start by waving.
+pub const ROUNDS: [[sky_post.models.Antic; 9]; 2] = [
+    [.Hello, .Dance, .Flex, .Karate, .Bow, .Juggle, .Trip, .Postmark, .Yawn],
+    [.Hello, .Bow, .Yawn, .Moonwalk, .Juggle, .Flex, .Postmark, .Dance, .Trip],
+]
+const BOTH: [sky_post.models.Antic; 2] = [.Five, .Hug]
+
+/// When something in it can be heard, in seconds from its start.
+pub fn beats(antic: sky_post.models.Antic, seat: u64) -> Vec<f32> {
+    let marks = sky_post.models.POSTMARKS
+    let strikes = sky_post.models.STRIKES
+    match antic {
+        .Hello => [0.10, 0.34]
+        .Bow => [0.12, 0.46, 1.62]
+        .Dance => if seat == 0 { [0.10, 0.44, 0.77, 1.10, 1.44, 1.77, 2.10, 2.44] } else { [0.20, 0.70, 1.20, 1.70, 2.20] }
+        .Postmark => [marks[0], marks[1], marks[2]]
+        .Flex => if seat == 0 { [0.16, 1.12] } else { [0.16, 0.92] }
+        .Yawn => [0.25]
+        .Juggle => if seat == 0 { [0.55, 1.45, 2.70] } else { [0.20, 0.60, 1.00, 1.40, 1.80, 2.20, 2.60] }
+        .Trip => if seat == 0 { [0.10, 1.32] } else { [0.08, 1.30] }
+        .Karate => [strikes[0], strikes[1], strikes[2]]
+        .Moonwalk => [0.20, 1.04, 1.88, 2.24]
+        .Five => if seat == 0 { [sky_post.models.FIVE_MEETS] } else { [] }
+        .Hug => if seat == 0 { [0.42, 0.72] } else { [] }
+    }
+}
+
+@derive(Copy)
+struct Player {
+    antic: Option<sky_post.models.Antic> = .None
+    age: f32 = 0.0
+    /// How many of their own they have played.
+    played: u64 = 0
+    since_press: f32 = 100.0
+    is_held: bool = false
+    is_pending: bool = false
+    center: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct Antics {
+    players: [Player; 2] = [Player {}; 2]
+    /// How many they have played together.
+    shared: u64 = 0
+    /// Time left until the companion answers. Below 0 it still looks for a free moment.
+    reply: Option<f32> = .None
+    replies: u64 = 0
+    /// Whether anybody knows of the button already.
+    pub is_known: bool = false
+}
+
+/// What a carrier plays now, and since when.
+pub fn Antics.of(antics: Antics, seat: u64) -> Option<(sky_post.models.Antic, f32)> {
+    let player = antics.players[seat]
+    if player.antic is .Some(antic) { .Some((antic, player.age)) } else { .None }
+}
+
+/// Notes who holds the button in this frame. Only a new press counts.
+pub fn Antics.observe(mut antics: Antics, held: [bool; 2]) {
+    for i in 0..2u64 {
+        let is_new = held[i] && !antics.players[i].is_held
+        antics.players[i].is_pending = antics.players[i].is_pending || is_new
+        antics.players[i].is_held = held[i]
+    }
+}
+
+/// Nobody plays the fool in a scene or before a menu. A button still down there says nothing later.
+pub fn Antics.rest(mut antics: Antics, held: [bool; 2]) {
+    for i in 0..2u64 { antics.players[i] = Player { played: antics.players[i].played, is_held: held[i] } }
+    antics.reply = .None
+}
+
+/// One step after the world's own, with what everybody pressed in it. `companion` is the seat of the
+/// one who answers by itself.
+pub fn Antics.step(mut antics: Antics, world: sky_post.world.World, intents: [engine.input.Intent; 2], companion: Option<u64>, mut moments: Vec<sky_post.crew.Moment>) {
+    let free: [bool; 2] = [false; 2]
+    for i in 0..2u64 {
+        let center = world.crew.bodies[i].center
+        let has_jumped = antics.players[i].center.distance(center) > JUMPED
+        free[i] = !has_jumped && is_free(world, i, intents[i])
+        antics.players[i].center = center
+        antics.players[i].age += DT
+        antics.players[i].since_press += DT
+        if !free[i] { antics.stop(i) }
+        let is_over = antics.players[i].antic is .Some(antic) && antics.players[i].age >= antic.seconds()
+        if is_over { antics.players[i].antic = .None }
+    }
+    for i in 0..2u64 {
+        let is_pressed = antics.players[i].is_pending
+        antics.players[i].is_pending = false
+        if !is_pressed || !free[i] { continue }
+        let has_played = antics.press(world, i, free[1 - i], mut moments)
+        if has_played && companion == .Some(1 - i) { antics.expect_reply(world) }
+    }
+    if companion is .Some(seat) { antics.answer(world, seat, free, mut moments) } else { antics.reply = .None }
+    for i in 0..2u64 {
+        let player = antics.players[i]
+        let .Some(antic) = player.antic else { continue }
+        let marks = beats(antic, i)
+        for n in 0..marks.len() { if marks[n] > player.age - DT && marks[n] <= player.age { moments.push(.Played(i, antic, n)) } }
+    }
+}
+
+/// Whether they stand on their own feet with nothing to do.
+fn is_free(world: sky_post.world.World, i: u64, intent: engine.input.Intent) -> bool {
+    let body = world.crew.bodies[i]
+    let mine = world.crew.carriers[i]
+    let partner = world.crew.bodies[1 - i]
+    let other = world.crew.carriers[1 - i]
+    let is_asked = intent != engine.input.Intent {}
+    if is_asked || !body.grounded { return false }
+    if math.Vec2.new(body.velocity.x, body.velocity.z).length() > STILL { return false }
+    let is_busy = mine.bracing || mine.hanging || mine.climbing || mine.mantling()
+    let is_led = world.crew.is_carried || world.crew.is_guided(i) || sky_post.maps.is_aloft(world, i) || sky_post.maps.is_blown(world, i)
+    let is_pulled = other.hanging || other.climbing || (other.bracing && other.holds_reel())
+    let jolt = sky_post.maps.jolt(world, i)
+    let is_struck = jolt.is_flying || jolt.dazed > 0.0
+    let is_stacked = sky_post.partner.on_shoulders(body, partner) || sky_post.partner.on_shoulders(partner, body) || sky_post.aim.is_coming(world.crew, 1 - i)
+    let is_seated = if world.route.map == .Sea { world.sea.resting().is_some() } else { world.machines.resting().is_some() }
+    let has_found = world.letters_found() > 0 && world.seconds - world.letter_seconds < FIND_SECONDS
+    !is_busy && !is_led && !is_pulled && !is_struck && !is_stacked && !is_seated && !has_found && !world.delivered
+}
+
+/// Ends what someone plays, and with it what they play together.
+priv fn Antics.stop(mut antics: Antics, i: u64) {
+    let is_shared = if antics.players[i].antic is .Some(antic) { antic.takes_both() } else { false }
+    antics.players[i].antic = .None
+    antics.players[i].since_press = 100.0
+    if is_shared { antics.players[1 - i].antic = .None }
+}
+
+/// Starts what this press asks for. Returns whether it did.
+priv fn Antics.press(mut antics: Antics, world: sky_post.world.World, i: u64, is_other_free: bool, mut moments: Vec<sky_post.crew.Moment>) -> bool {
+    let player = antics.players[i]
+    let is_too_soon = if player.antic is .Some(antic) { antic.takes_both() || player.age < LEAST_SECONDS } else { false }
+    if is_too_soon { return false }
+    antics.is_known = true
+    let is_together = is_other_free && antics.players[1 - i].since_press < TOGETHER_SECONDS
+    if is_together && shared(world, BOTH[antics.shared % BOTH.len()]) is .Some(antic) {
+        antics.shared += 1
+        antics.start(i, antic)
+        antics.start(1 - i, antic)
+        for seat in 0..2u64 { antics.players[seat].since_press = 100.0 }
+        moments.push(.Greeted(i))
+        return true
+    }
+    antics.start(i, ROUNDS[i][player.played % ROUNDS[i].len()])
+    antics.players[i].played += 1
+    antics.players[i].since_press = 0.0
+    moments.push(.Greeted(i))
+    true
+}
+
+priv fn Antics.start(mut antics: Antics, i: u64, antic: sky_post.models.Antic) {
+    antics.players[i].antic = .Some(antic)
+    antics.players[i].age = 0.0
+}
+
+/// What the two can play from where they stand. Coming closer takes ground between them.
+priv fn shared(world: sky_post.world.World, wanted: sky_post.models.Antic) -> Option<sky_post.models.Antic> {
+    let a = world.crew.bodies[0].center
+    let b = world.crew.bodies[1].center
+    let apart = math.Vec2.new(b.x - a.x, b.z - a.z).length()
+    if apart > NEAR || (a.y - b.y).abs() > LEVEL { return .None }
+    let has_ground = has_ground_between(world, a, b)
+    if has_ground { return .Some(wanted) }
+    if apart <= WITHIN_REACH { .Some(.Five) } else { .None }
+}
+
+priv fn has_ground_between(world: sky_post.world.World, a: math.Vec3, b: math.Vec3) -> bool {
+    let sole = a.y.min(b.y) - sky_post.tuning.CARRIER.half_height()
+    for part in [0.25f32, 0.5, 0.75] {
+        let at = a.lerp(b, part)
+        let is_held = false
+        for solid in world.solids {
+            let is_under = at.x > solid.min.x && at.x < solid.max.x && at.z > solid.min.z && at.z < solid.max.z
+            if is_under && (solid.max.y - sole).abs() < LEVEL { is_held = true }
+        }
+        if !is_held { return false }
+    }
+    true
+}
+
+/// Most times it answers with one of its own, and now and then it goes for the person's hand.
+priv fn Antics.expect_reply(mut antics: Antics, world: sky_post.world.World) {
+    let is_playing_together = if antics.players[0].antic is .Some(antic) { antic.takes_both() } else { false }
+    if is_playing_together {
+        antics.reply = .None
+        return
+    }
+    antics.replies += 1
+    let claps = antics.replies % CLAPS_EVERY == 2 && shared(world, .Five).is_some()
+    antics.reply = .Some(if claps { CLAPS } else { ANSWERS })
+}
+
+priv fn Antics.answer(mut antics: Antics, world: sky_post.world.World, seat: u64, free: [bool; 2], mut moments: Vec<sky_post.crew.Moment>) {
+    let .Some(left) = antics.reply else { return }
+    antics.reply = .Some(left - DT)
+    if left > 0.0 { return }
+    if left < -PATIENCE {
+        antics.reply = .None
+        return
+    }
+    if !free[seat] { return }
+    antics.reply = .None
+    let _ = antics.press(world, seat, free[1 - seat], mut moments)
+}

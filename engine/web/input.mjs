@@ -3,8 +3,8 @@ import { Mouse, Pad, Snapshot } from "./layout.mjs";
 import { controls, localPoint } from "./touch.mjs";
 
 const codes = {
-    KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyQ: 12, KeyW: 13, KeyE: 14, KeyP: 35,
-    Enter: 36, Space: 49, Escape: 53, ShiftLeft: 56, ShiftRight: 60,
+    KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyQ: 12, KeyW: 13, KeyE: 14, KeyP: 35, KeyR: 15,
+    Enter: 36, Backspace: 51, Space: 49, Escape: 53, ShiftLeft: 56, ShiftRight: 60,
     ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
 };
 
