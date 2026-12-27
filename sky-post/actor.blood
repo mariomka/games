@@ -18,6 +18,14 @@ const LYING_LOW: f32 = 0.52
 /// How far the smoke tips somebody over, chest on it, and how much they rock there.
 const TIPPED: f32 = 0.95
 const ROCKS: f32 = 0.30
+/// The moonwalk shows its side.
+const MOONWALK_YAW: f32 = 1.25
+/// Where the palms meet: over Olmo's soles, out to the side of the camera, and nearer to Pía, whose
+/// arms are shorter. The last one is from the middle of a glove to its palm.
+const CLAP_HIGH: f32 = 1.53
+const CLAP_OUT: f32 = 0.14
+const CLAP_NEARER: f32 = 0.02
+const GLOVE_THICK: f32 = 0.045
 pub const ANSWER_SECONDS: f32 = 0.7
 
 pub struct Actor {
@@ -43,6 +51,11 @@ pub struct Actor {
     cloth: f32 = 0.0
     /// Time left of showing that they heard a call.
     pub answering: f32 = 0.0
+    /// The antic they play and how far it has got, and whether the partner plays one.
+    pub antic: Option<(sky_post.models.Antic, f32)> = .None
+    pub is_watching: bool = false
+    /// How long ago an antic last moved them from where they stand.
+    since_antic: f32 = 10.0
     /// Fall height comes from the actual apex, including steps off a ledge.
     peak: f32 = 0.0
     impact: f32 = 0.0
@@ -252,6 +265,7 @@ priv fn Actor.choose(actor: Actor, world: sky_post.world.World, player: u64, gap
     if parcel || (actor.blocked > 0.0 && speed < 1.4) { return .Push }
     if actor.skid > 0.0 { return .Skid }
     if actor.pivot > 0.0 { return .Turn }
+    if actor.antic is .Some(playing) { return .Antic(playing.0) }
     let letter = world.letters_found() > 0 && age >= 0.0 && age < 1.11
     if letter && player == 0 { return .Carry }
     if speed > 0.45 { return .Run }
@@ -323,6 +337,10 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
     let goal = match action {
         .HighFive => (-gap.z * side).atan2(gap.x * side)
         .Sit | .Support | .Balance => 0.0
+        // To the camera, except for the moonwalk, which takes a side, and those for two.
+        .Antic(.Five | .Hug) => gap.x.atan2(gap.z)
+        .Antic(.Moonwalk) => MOONWALK_YAW * front.signum()
+        .Antic(_) => front.clamp(-0.4, 0.4) * 0.4
         .Idle | .Tired | .Cheerful | .Wave => front * 0.52
         .Carry => front * (0.32 + actor.pace * 0.51)
         .Celebrate => front * 0.15
@@ -335,14 +353,15 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
     let turn = if action == .Turn || action == .Run || action == .Skid { change.clamp(-1.0, 1.0) } else { 0.0 }
     actor.turn = chase(actor.turn, turn, 11.0, dt)
     let phase = actor.clock * 1.56 + player.to_f32() * 2.27
-    let attentive = action == .HighFive || action == .Sit || pulling || actor.tension > 0.345
+    let attentive = action == .HighFive || action == .Sit || pulling || actor.tension > 0.345 || actor.is_watching
     let at_rest = actor.waiting > 0.541 && phase.sin() > 0.246
     let near = beside && distance < 8.0
-    let faces_partner = near && (attentive || at_rest)
+    let is_playing = action is .Antic(_)
+    let faces_partner = near && !is_playing && (attentive || at_rest)
     let relaxed = (phase * 0.31).sin() * 0.17 * (1.0 - actor.pace)
     let camera = if actor.yaw.abs() > 2.2 { 0.0 } else { -actor.yaw * 0.521 + relaxed }
     let follow = wrap(toward - actor.yaw).clamp(-0.959, 0.959)
-    let view = if faces_partner { camera * 0.26 + follow * 0.74 } else { camera }
+    let view = if is_playing { 0.0 } else if faces_partner { camera * 0.26 + follow * 0.74 } else { camera }
     let pitch = if faces_partner { -gap.y.atan2(distance).clamp(-0.38, 0.38) } else { 0.0 }
     actor.glance = chase(actor.glance, view, 9.8, dt)
     actor.pitch = chase(actor.pitch, pitch, 8.4, dt)
@@ -379,12 +398,18 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
         let high = sky_post.models.support_height(base)
         correction = partner.add(math.Vec3.Y.scale(high * SIZE)).sub(center)
     }
+    let coming = if actor.antic is .Some(playing) { closer(playing.0, gap) } else { 0.0 }
+    if action is .Antic(_) {
+        correction = math.Vec3.new(gap.x, 0.0, gap.z).normalize_or_zero().scale(coming)
+        actor.since_antic = 0.0
+    } else { actor.since_antic += dt }
     actor.grasp.step(if player == 0 { .Pia } else { .Olmo }, SIZE, HALF_HEIGHT, actor.way(world, player, center), center, dt)
     let is_holding = actor.grasp.way.is_some() && actor.grasp.share > 0.0
     if is_holding { correction = correction.add(actor.grasp.stand_off(center, math.Vec3.new(actor.yaw.sin(), 0.0, actor.yaw.cos()))) }
     let upright = if is_holding { math.Quat.from_rotation_arc(math.Vec3.Y, actor.grasp.upright(center)) } else if action == .Blown { actor.tipped(player) } else { math.Quat.IDENTITY }
     actor.lean = actor.lean.slerp(upright, 1.0 - (-12.0 * dt).exp())
-    let rate: f32 = if action == .Sit { 10.0 } else { 23.0 }
+    let is_strolling = actor.since_antic < 0.5
+    let rate: f32 = if is_strolling { 9.0 } else if action == .Sit { 10.0 } else { 23.0 }
     actor.placement = actor.placement.lerp(correction, 1.0 - (-rate * dt).exp())
     actor.tumble(sky_post.maps.jolt(world, player), body.grounded, dt)
     let steps: f32 = if player == 0 { 2.95 } else { 2.45 }
@@ -400,16 +425,19 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
 
     let who = if player == 0 { sky_post.models.Carrier.Pia } else { sky_post.models.Carrier.Olmo }
     let letter = player == 0 && world.letters_found() > 0 && (!world.delivered || action == .Wave) && !world.is_calm
+    let is_five = action == .Antic(.Five)
     let clap = action == .HighFive
     let up = (body.velocity.y + world.crew.bodies[1 - player].velocity.y) * 0.5
-    let elapsed = if clap { (0.413 - up / sky_post.crew.TUNING.gravity).clamp(0.0, 0.81) } else { actor.elapsed }
+    let elapsed = if action is .Antic(_) { if actor.antic is .Some(playing) { playing.1 } else { 0.0 } } else if clap { (0.413 - up / sky_post.crew.TUNING.gravity).clamp(0.0, 0.81) } else { actor.elapsed }
     let side = inside_hand(player, gap)
     let pose = sky_post.models.pose(who, sky_post.models.Motion {
         action, seconds: actor.clock + player.to_f32() * 1.7, elapsed, stride: if action == .Climb { actor.grasp.sway() * std.f32.HALF_PI } else { actor.stride },
         speed: actor.pace, look: actor.glance, pitch: actor.pitch, letter, parcel,
         impact: actor.impact, tension: actor.tension, cloth: actor.cloth, turn: actor.turn,
-        side: if clap { side } else { -side }, span: math.Vec2.new(gap.x, gap.z).length() * 0.5 / SIZE,
+        side: if clap { side } else { -side }, span: (math.Vec2.new(gap.x, gap.z).length() * 0.5 - coming) / SIZE,
         meet_height: 1.315 + gap.y * 0.5 / SIZE,
+        palm: if is_five { actor.palm(player, center, partner) } else { math.Vec3.ZERO },
+        rise: if is_five { gap.y / SIZE } else { 0.0 },
     })
     let duration: f32 = match action {
         .Land => 0.06
@@ -417,6 +445,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
         .Hang | .Climb => 0.085
         .Support | .Balance | .Push => 0.084
         .Carry => 0.212
+        .Antic(_) => 0.17
         .Sit | .Tired | .Cheerful => 0.24
         _ => BLEND_SECONDS
     }
@@ -428,6 +457,36 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
         actor.from = actor.joints
         actor.elapsed = duration
         actor.ready = true
+    }
+}
+
+/// Where the palms meet in a high five, from the carriers in order: on the side of the camera, at a
+/// height for Olmo with his knees bent. Pía jumps up to it.
+pub fn clap_at(centers: [math.Vec3; 2]) -> math.Vec3 {
+    let gap = centers[1].sub(centers[0])
+    let along = math.Vec3.new(gap.x, 0.0, gap.z).normalize_or_zero()
+    let side = inside_hand(0, gap)
+    let out = math.Vec3.new(-along.z, 0.0, along.x).scale(side * CLAP_OUT)
+    let middle = centers[0].lerp(centers[1], 0.5).sub(along.scale(CLAP_NEARER))
+    math.Vec3.new(middle.x + out.x, centers[1].y - HALF_HEIGHT + CLAP_HIGH, middle.z + out.z)
+}
+
+/// The same for one of the two, from their own feet and before their size.
+priv fn Actor.palm(actor: Actor, player: u64, center: math.Vec3, partner: math.Vec3) -> math.Vec3 {
+    let along = partner.sub(center)
+    let back = math.Vec3.new(along.x, 0.0, along.z).normalize_or_zero().scale(-GLOVE_THICK)
+    let at = clap_at(if player == 0 { [center, partner] } else { [partner, center] }).add(back)
+    let (feet, turn) = actor.stance(center)
+    turn.inverse().mul_vec3(at.sub(feet)).scale(1.0 / SIZE)
+}
+
+/// How far each walks towards the other for what takes both, in metres.
+priv fn closer(antic: sky_post.models.Antic, gap: math.Vec3) -> f32 {
+    let apart = math.Vec2.new(gap.x, gap.z).length()
+    match antic {
+        .Five => (apart - sky_post.models.FIVE_APART) * 0.5
+        .Hug => ((apart - sky_post.models.HUG_APART) * 0.5).max(0.0)
+        _ => 0.0
     }
 }
 
@@ -448,7 +507,7 @@ priv fn Actor.tumble(mut actor: Actor, jolt: sky_post.storm.jolt.Jolt, is_ground
 }
 
 /// Where the feet are drawn, and which way the figure is turned. It turns over around its middle.
-priv fn Actor.stance(actor: Actor, center: math.Vec3) -> (math.Vec3, math.Quat) {
+fn Actor.stance(actor: Actor, center: math.Vec3) -> (math.Vec3, math.Quat) {
     let turn = math.Quat.from_rotation_z(actor.roll).mul(actor.lean).mul(math.Quat.from_rotation_y(actor.yaw))
     let middle = center.add(actor.placement).sub(math.Vec3.new(0.0, actor.lying * LYING_LOW, 0.0))
     (middle.sub(turn.mul_vec3(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))), turn)
@@ -481,6 +540,21 @@ priv fn seat_of(world: sky_post.world.World, player: u64) -> Option<u64> {
 pub fn Actor.hands(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
     let (feet, turn) = actor.stance(center)
     [feet.add(turn.mul_vec3(sky_post.models.grip(actor.joints, 0).scale(SIZE))), feet.add(turn.mul_vec3(sky_post.models.grip(actor.joints, 1).scale(SIZE)))]
+}
+
+/// What they hold or throw in an antic, in the world.
+pub fn Actor.tokens(actor: Actor, player: u64, center: math.Vec3) -> Vec<sky_post.models.Held> {
+    let is_playing = actor.action is .Antic(_)
+    let .Some(playing) = actor.antic else { return [] }
+    if !is_playing { return [] }
+    let (feet, turn) = actor.stance(center)
+    let who = if player == 0 { sky_post.models.Carrier.Pia } else { sky_post.models.Carrier.Olmo }
+    let tokens = sky_post.models.held(who, playing.0, playing.1, actor.joints)
+    for held in mut tokens {
+        held.at = feet.add(turn.mul_vec3(held.at.scale(SIZE)))
+        held.turn = turn.mul(held.turn)
+    }
+    tokens
 }
 
 /// Where one joint is drawn and how it is turned, for what a map puts on somebody.

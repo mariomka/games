@@ -996,8 +996,8 @@ static NSFont *fontFor(uint32_t face, CGFloat size) {
     return [NSFont fontWithDescriptor:round size:size] ?: plain;
 }
 
-// The symbol of "@a", "@b", "@y", "@lb", "@rb", "@stick", "@menu", "@left" or "@right" on the controller in use, so a
-// cross shows as a cross and a shoulder as L1. "@:" comes before a symbol that is already chosen.
+// The symbol of "@a", "@b", "@x", "@y", "@lb", "@rb", "@stick", "@menu", "@left" or "@right" on the controller in use,
+// so a cross shows as a cross and a shoulder as L1. "@:" comes before a symbol that is already chosen.
 static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
     GCController *controller = GCController.current;
     if (!controller.extendedGamepad || isReadAsJoyCon(controller)) controller = nil;
@@ -1007,6 +1007,7 @@ static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
     NSDictionary<NSString *, NSString *> *plain = @{
         @"@a" : @"a.circle.fill",
         @"@b" : @"b.circle.fill",
+        @"@x" : @"x.circle.fill",
         @"@y" : @"y.circle.fill",
         @"@lb" : @"lb.button.roundedbottom.horizontal.fill",
         @"@rb" : @"rb.button.roundedbottom.horizontal.fill",
@@ -1017,6 +1018,7 @@ static NSImage *padSymbol(NSString *name, CGFloat size, NSColor *ink) {
     };
     GCControllerElement *element = [name isEqualToString:@"@a"]       ? pad.buttonA
                                    : [name isEqualToString:@"@b"]     ? pad.buttonB
+                                   : [name isEqualToString:@"@x"]     ? pad.buttonX
                                    : [name isEqualToString:@"@y"]     ? pad.buttonY
                                    : [name isEqualToString:@"@lb"]    ? pad.leftShoulder
                                    : [name isEqualToString:@"@rb"]    ? pad.rightShoulder

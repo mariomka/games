@@ -13,6 +13,11 @@ const SHOULDER_SECONDS: f32 = 0.12
 /// The companion keys get one quiet spell near the start of play.
 const COMPANY_SECONDS: f32 = 6.0
 const COMPANY_WINDOW: f32 = 18.0
+/// The button that greets gets one spell too, on the first islands once they are over the first gap.
+/// It starts in a quiet moment and only a swing cuts it short.
+const ANTIC_SECONDS: f32 = 4.0
+const ANTIC_FROM_X: f32 = 24.0
+const ANTIC_UNTIL_X: f32 = 130.0
 const NOTICE_SECONDS: f32 = 8.0
 /// How far down the picture feet are when advice makes room, and when it comes back, from 0 to 1.
 const TOO_LOW: f32 = 0.77
@@ -67,6 +72,8 @@ pub struct Session {
     walker: Option<sky_post.walker.Walker> = .None
     /// How long the two keys of a game alone have been on show.
     introduced: f32 = 0.0
+    /// How long the button that greets has been on show.
+    antic_shown: f32 = 0.0
     /// Where this game began. It replaces the saved one only beyond.
     started: u64 = 0
     pub stage: Stage
@@ -133,6 +140,9 @@ pub struct Session {
     previous: [math.Vec3; 2]
     latches: [engine.input.JumpLatch; 2]
     seats: engine.input.Seats
+    pub antics: sky_post.antics.Antics = sky_post.antics.Antics {}
+    /// What the antics of the last steps gave to see and hear.
+    antic_news: Vec<sky_post.crew.Moment> = []
     clock: engine.clock.FixedClock
 }
 
@@ -547,6 +557,15 @@ fn Session.advise(mut session: Session, dt: f32) {
     } else if session.tip == .Company {
         session.introduced = COMPANY_SECONDS
     }
+    // Not to who has pressed it already, nor to a bot.
+    let is_told = session.antics.is_known || session.antic_shown >= ANTIC_SECONDS || session.bot.is_some() || session.walker.is_some()
+    let first_x = session.world.crew.bodies[0].center.x
+    let is_near_start = session.world.route.map == .Islands && first_x > ANTIC_FROM_X && first_x < ANTIC_UNTIL_X
+    let is_unhurried = if session.tip == .Antic { !swing_action(wanted) } else { wanted == .None && session.tip == .None && session.tip_seconds > TIP_SECONDS * 0.5 }
+    if is_near_start && is_unhurried && !is_told {
+        wanted = .Antic
+        if session.tip == .Antic { session.antic_shown += dt }
+    }
     let is_takeoff = session.tip == .Move && (wanted == .Roofs(.Throw) || wanted == .Forest(.Spot) || wanted == .Forest(.Load) || wanted == .Moon(.Tug) || wanted == .Jump && !is_lawn)
     let is_hooked = session.tip == .Roofs(.Throw) && session.world.roofs.ride.is_some()
     let is_swing = session.world.route.map == .Islands && (swing_action(wanted) || swing_action(session.tip))
@@ -554,11 +573,13 @@ fn Session.advise(mut session: Session, dt: f32) {
     let has_let_go = session.tip == .PullUp && !session.world.crew.carriers[0].bracing && !session.world.crew.carriers[1].bracing
     let has_swung = session.tip == .Moon(.Sling) && session.world.moon.since_hook < TIP_SECONDS
     let has_acted = session.tip is .Forest(tip) && (is_flying || tip.ends_with_action(wanted))
-    let finished = session.tip == .Company || session.tip == .Apart || session.tip == .Boost || session.tip == .Higher || has_let_go || has_swung || has_acted
+    let finished = session.tip == .Company || session.tip == .Antic || session.tip == .Apart || session.tip == .Boost || session.tip == .Higher || has_let_go || has_swung || has_acted
     let is_sea_action = session.world.route.map == .Sea && sky_post.sea.words.is_urgent(session.tip, wanted)
     let is_urgent = is_swing || is_ice || is_takeoff || is_hooked || is_sea_action || finished
     let is_due = wanted != session.tip && (is_urgent || session.tip == .None || session.tip_seconds > TIP_SECONDS)
     if is_due {
+        // Seen for a moment is seen: it does not come back.
+        if session.tip == .Antic && session.antic_shown > TIP_SECONDS { session.antic_shown = ANTIC_SECONDS }
         session.tip = wanted
         session.tip_seconds = 0.0
     }
@@ -755,6 +776,8 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         if session.is_muted[i] { held[i].jump_held = false }
     }
     let is_playing = session.stage == .Playing && !is_paused
+    let greets = session.greets(snapshot)
+    if session.stage != .Playing || was_open || is_paused { session.antics.rest(greets) } else { session.antics.observe(greets) }
     if is_playing {
         for i in 0..engine.input.PLAYERS {
             session.latches[i] = session.latches[i].observe(held[i].jump_held)
@@ -780,6 +803,8 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
     let shown = session.shown_centers()
     let news = session.world.take_moments()
+    for moment in session.antic_news { news.push(moment) }
+    session.antic_news = []
     for moment in news { if moment is .Respawned(_) { session.film.has_respawn = true } }
     session.shoot(aspect, moving_dt)
     if session.stage == .Playing { session.name_area(shown, aspect, moving_dt) }
@@ -787,12 +812,37 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     session.effects.answer(session.world, news)
     for moment in news { session.moments.push(moment) }
     session.effects.update(session.world, session.shot.target, moving_dt)
+    for i in 0..2u64 {
+        session.actors[i].antic = session.antics.of(i)
+        session.actors[i].is_watching = session.antics.of(1 - i).is_some()
+    }
     for i in 0..2u64 { session.actors[i].update(i, session.world, shown[i], shown[1 - i], moving_dt) }
     let closed = session.curtain.closed
     session.curtain.closed = (closed - dt * 0.9).max(0.0)
     let dim = session.curtain.dim
     session.curtain.dim = dim.lerp(sky_post.pages.dim(session.menu.place).max(session.tale_dim()), 1.0 - (-9.0 * dt).exp())
     session.curtain.text = (session.curtain.text + dt * 4.0).min(1.0)
+}
+
+/// Who holds the button that greets. Alone, any device does it for the person, as with a call.
+priv fn Session.greets(session: Session, snapshot: engine.input.Snapshot) -> [bool; 2] {
+    let held: [bool; 2] = [false, false]
+    if session.bot.is_some() || session.walker.is_some() { return held }
+    if session.solo is .Some(solo) {
+        for source in engine.input.sources(snapshot) {
+            let seat = if solo.guest == .Some(source) { 1 - solo.hero } else { solo.hero }
+            held[seat] = held[seat] || engine.input.greets(snapshot, source, false)
+        }
+        return held
+    }
+    for i in 0..2u64 {
+        held[i] = match session.party {
+            .Pair(both) => engine.input.greets(snapshot, both[i], true)
+            .Alone(source) => i == 0 && engine.input.greets(snapshot, source, true)
+            .Unasked => engine.input.player_greets(snapshot, session.seats, i, true)
+        }
+    }
+    held
 }
 
 /// What the devices report, without the B that has just gone back in a menu.
@@ -927,8 +977,23 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
     }
     session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
     session.world.step(intents)
+    if session.stage == .Playing { session.play_antics(intents) }
     for i in 0..2u64 {
         let center = session.world.crew.bodies[i].center
         if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }
+    }
+}
+
+/// Nothing in here reaches the crew, the rope or the machines. Only the cats of the roofs look up.
+priv fn Session.play_antics(mut session: Session, intents: [engine.input.Intent; 2]) {
+    let companion: Option<u64> = if session.solo is .Some(solo) && solo.guest.is_none() { .Some(solo.companion.seat) } else { .None }
+    let first = session.antic_news.len()
+    session.antics.step(session.world, intents, companion, mut session.antic_news)
+    for n in first..session.antic_news.len() {
+        let is_seen = session.world.route.map == .Roofs
+        if is_seen && session.antic_news[n] is .Greeted(i) {
+            let center = session.world.crew.bodies[i].center
+            sky_post.roofs.call_cats(mut session.world, center)
+        }
     }
 }

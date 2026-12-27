@@ -30,10 +30,11 @@ const joySymbols = {
 // Chromium's NintendoController rotates a single half. A wireless pair instead exposes
 // both upright sticks, Capture at 17 and left SL/SR then right SL/SR at 18–21.
 export const left = 1n << 56n, right = 2n << 56n;
-const single = [0, 1, -1, 2, 5, 9, 10, 3, 4];
+// Chromium moves L of the left one and R of the right one to 8.
+const single = [0, 1, 8, 2, 5, 9, 10, 3, 4];
 const pair = [
-    {side: left, keys: [14, 13, -1, 12, 19, 8, 10, 15, 18]},
-    {side: right, keys: [1, 3, -1, 0, 21, 9, 11, 2, 20]},
+    {side: left, keys: [14, 13, 4, 12, 19, 8, 10, 15, 18]},
+    {side: right, keys: [1, 3, 5, 0, 21, 9, 11, 2, 20]},
 ];
 const soloLeft = [{side: left, keys: single}], soloRight = [{side: right, keys: single}];
 function halves(pad) {

@@ -27,6 +27,8 @@ pub enum Action {
     Carry
     Support
     Balance
+    /// Only for fun, on the ground.
+    Antic(Antic)
 }
 
 pub struct Motion {
@@ -56,6 +58,9 @@ pub struct Motion {
     /// Half the distance between partners, in local metres.
     pub span: f32 = 0.54
     pub meet_height: f32 = 1.315
+    /// Where the palm goes in an antic for two, and how much higher the partner stands.
+    pub palm: math.Vec3 = math.Vec3.ZERO
+    pub rise: f32 = 0.0
     /// Target between two palms on the near face of a moving parcel.
     pub parcel: Option<math.Vec3> = .None
 }
@@ -114,6 +119,8 @@ pub fn pose(who: Carrier, motion: Motion) -> Pose {
     let stopped = motion.action == .Run && motion.speed <= 0.0
     let state = if stopped { Motion { action: .Idle, ..motion } } else { motion }
     let p = pattern(who)
+    let own = if state.action is .Antic(antic) { routine(p, antic, state.elapsed, state.rise) } else { Routine {} }
+    state.look += own.look
     let g = gesture(p, state)
     let out = Pose {}
     let width = 1.0 / g.stretch.sqrt()
@@ -134,6 +141,7 @@ pub fn pose(who: Carrier, motion: Motion) -> Pose {
         .Sit => 0.66
         .LedgeGrab | .Push | .Carry | .Skid => 0.29
         .Turn | .HighFive | .Tired | .Support | .Balance => 0.13
+        .Antic(antic) => if antic == .Hug { 0.20 } else { 0.06 }
         .Idle | .Wave | .Cheerful => 0.0
     }
     out.parts[TAILS] = Transform {
@@ -149,9 +157,10 @@ pub fn pose(who: Carrier, motion: Motion) -> Pose {
     accessories(mut out, p, state, g, body)
     for i in 0..2u64 {
         let side = i.to_f32() * 2.0 - 1.0
-        step(mut out, p, state.action, g, i, side)
-        reach(mut out, p, state, g, i, side)
+        step(mut out, p, state.action, g, own, i, side)
+        reach(mut out, p, state, g, own, i, side)
     }
+    if state.action is .Antic(_) { play_props(mut out, own) }
     if state.letter && (state.action == .Carry || state.action == .Wave) {
         let high = signing_side(p, state) > 0.0
         let hand = out.parts[GLOVE + (if high { 1u64 } else { 0u64 })]
@@ -224,6 +233,7 @@ priv fn accessories(mut out: Pose, p: Pattern, state: Motion, g: Gesture, body: 
             .Sit => 0.77
             .Turn | .Skid | .LedgeGrab | .Push => 0.42
             .HighFive | .Wave | .Carry | .Cheerful => 0.21
+            .Antic(antic) => if antic == .Hello || antic == .Yawn || antic == .Hug { 0.50 } else { 0.30 }
             .Idle | .Tired => 0.0
         }
         let cape = child(body, v(0.0, 118.0, 0.0), ry(-g.sway * 0.29).mul(rx(-g.breeze * 0.21)))
@@ -270,7 +280,7 @@ priv fn link(a: math.Vec3, b: math.Vec3, length: f32) -> Transform {
     Transform { at: a, turn, scale: v(1.0, span.length() / length, 1.0) }
 }
 
-priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side: f32) {
+priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, own: Routine, i: u64, side: f32) {
     let hip = v(side * 37.0, p.waist + g.lift - HIP_DROP, 0.0)
     let length = leg_length(p)
     let ankle = v(side * 46.0, ANKLE, 0.0)
@@ -371,6 +381,11 @@ priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side
             ankle.z = -g.lift.max(0.0) * (0.85 + side * 0.5)
             toe = g.beat.max(0.0) * 0.61
         }
+        .Antic(_) => {
+            ankle.z = side * 6.0
+            ankle = ankle.add(own.feet[i].scale(length)).add(v(0.0, own.hop, 0.0))
+            toe = own.toes[i] + own.hop * 0.004
+        }
     }
     let pole = v(side * 0.25, 0.0, 1.0)
     let knee = joint(hip, ankle, pole, length, length)
@@ -379,7 +394,7 @@ priv fn step(mut out: Pose, p: Pattern, action: Action, g: Gesture, i: u64, side
     out.parts[BOOT + i] = Transform { at: ankle, turn: ry(side * 0.18).mul(rx(toe)) }
 }
 
-priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, i: u64, side: f32) {
+priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, own: Routine, i: u64, side: f32) {
     let action = state.action
     let body = out.parts[BODY]
     let shoulder = if p.pia {
@@ -393,7 +408,7 @@ priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, i: u64, side
     let elbow: f32 = 0.19
     let target = math.Vec3.ZERO
     let greeting = signing_side(p, state) == side
-    let aiming = action == .Brace || action == .Hang || action == .Climb || action == .Sit
+    let aiming = action is .Antic(_) || action == .Brace || action == .Hang || action == .Climb || action == .Sit
         || action == .Support || action == .LedgeGrab || action == .Carry || action == .Push || action == .Tired
         || (greeting && (action == .HighFive || action == .Wave))
     match action {
@@ -487,11 +502,18 @@ priv fn reach(mut out: Pose, p: Pattern, state: Motion, g: Gesture, i: u64, side
             spread = 2.24 + g.beat * 0.32
             elbow = 0.39 + side * 0.21 * g.beat
         }
+        .Antic(antic) => {
+            let is_five = antic == .Five
+            let hand = own.hands[if is_five { if greeting { 1u64 } else { 0u64 } } else { i }]
+            target = shoulder.add(v(side * hand.x, hand.y, hand.z).scale(reach))
+            if is_five && greeting { target = target.lerp(state.palm.scale(1.0 / METRES), g.beat) }
+        }
     }
     if aiming {
         // Solve for the glove centre so both hands can share a single rope.
         let facing = match action {
             .HighFive => v(side * 0.31, 1.0, 0.02)
+            .Antic(.Five) if greeting => target.sub(shoulder).normalize_or_zero().lerp(v(0.0, 1.0, 0.06), g.beat)
             .Wave => v(side * (0.21 + 0.446 * g.beat), 1.0, 0.01)
             .Push => v(0.0, 0.919, 0.124)
             .Support => v(side * 0.22, 0.884, 0.376)

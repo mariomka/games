@@ -22,6 +22,7 @@ Choose **Quién juega** from the pause menu to change devices. If a controller d
 | Reel or climb | Hold Space | Hold Return | Hold the top button or left shoulder |
 | Call the companion | E | E | Click the left stick |
 | Swap carriers | Q | Q | Click the right stick |
+| Gesture | R | Backspace | Left button (X on Xbox, □ on PlayStation, Y on Switch Pro) |
 | Pause | Esc | Esc | Menu |
 
 Hold jump to skip a scene. F toggles full screen. On Mac, Cmd+P toggles the frame counter. In the browser, use **Opciones**. The browser may reserve Esc and some keyboard shortcuts in full screen. On numbered controllers, the filled dot in a prompt shows which button to press.
@@ -29,6 +30,7 @@ Hold jump to skip a scene. F toggles full screen. On Mac, Cmd+P toggles the fram
 - Brace to anchor the rope. Hold brace and reel together to pull your partner up.
 - When hanging from a braced partner, hold reel to climb. Hold a direction to swing further.
 - Let go as your partner swings upwards to launch them.
+- Each press of the gesture button plays the next wave, bow or bit of nonsense. Stand close and press within a second of each other for a high five or a hug. Alone, the companion answers. Moving or jumping ends it.
 
 ### Joy-Con
 
@@ -39,6 +41,7 @@ Hold each half sideways with SL and SR on top. macOS presents a pair as one cont
 | Jump | Bottom button (◀, which points down in this grip) | Bottom button (A) |
 | Brace (hold) | Right button (▼) or SR | Right button (X) or SR |
 | Reel or climb (hold) | Left button (▲) or SL | Left button (B) or SL |
+| Gesture | L, or the top button with two players | R, or the top button with two players |
 | Pause | − | + |
 | Call, swap carriers | Press the stick, top button (▶) | Press the stick, top button (Y) |
 
@@ -47,7 +50,7 @@ Hold each half sideways with SL and SR on top. macOS presents a pair as one cont
 Hold the phone sideways. If the screen stays in portrait, keep the top of the phone on your left. On Android, choose **Opciones → Pantalla completa** to request full screen and landscape lock. Tap **Jugar solo**, then **Con Pía** or **Con Olmo**. At **¿Quién juega?**, tap the carrier or **Pantalla** to join. For two players you can share with someone using a controller. Only one seat can own the screen.
 
 - Drag the left stick to move. The arrow jumps, the anchor braces and the coil reels. Keep one thumb on the stick. With the other, slide from the anchor to jump or reel without letting go. Separate fingers work too.
-- The loudspeaker calls the companion and the two arrows swap carriers. Tap pause to open the menu. Tap menu items and page arrows directly, including **Saltar la escena**. The first tap unlocks audio.
+- The loudspeaker calls the companion and the two arrows swap carriers. The small hand under pause makes a gesture. Tap pause to open the menu. Tap menu items and page arrows directly, including **Saltar la escena**. The first tap unlocks audio.
 - Moving or using an action on a physical controller or keyboard during solo play takes over the seat. A partner’s controller leaves the touch controls in place. To choose another device, use **¿Quién juega?** from the pause menu.
 - Swipe up or down on taller pages.
 - Android Back opens pause during play and goes back one menu level. At the title it leaves the game. Switching tabs suspends sound and pauses play. Tap **Seguir jugando** on return. If the browser evicts the tab, reload from the last saved checkpoint.

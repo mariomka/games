@@ -64,17 +64,17 @@ try {
     assert.equal(check(), 2);
     assert.deepEqual(read(0), {id: left | 1n, x: 0.75, y: 0.25, buttons: 0});
     assert.deepEqual(read(1), {id: right | 1n, x: -1, y: 0.5, buttons: 0});
-    const actions = [1, 2, 8, 128, 256, 16, 32, 64]; // Bottom, right, left, top, SL, SR, menu, stick.
+    const actions = [1, 2, 8, 128, 256, 16, 32, 64, 4]; // Bottom, right, left, top, SL, SR, menu, stick, L or R.
     for (const [i, expected] of actions.entries()) {
-        const leftKey = [14, 13, 12, 15, 18, 19, 8, 10][i];
-        const rightKey = [1, 3, 0, 2, 20, 21, 9, 11][i];
+        const leftKey = [14, 13, 12, 15, 18, 19, 8, 10, 4][i];
+        const rightKey = [1, 3, 0, 2, 20, 21, 9, 11, 5][i];
         for (const [side, key] of [leftKey, rightKey].entries()) {
             devices = [joined([key])];
             assert.equal(check(), 2);
             assert.equal(read(side).buttons, expected);
             assert.equal(read(1 - side).buttons, 0);
         }
-        const single = [0, 1, 2, 3, 4, 5, 9, 10][i];
+        const single = [0, 1, 2, 3, 4, 5, 9, 10, 8][i];
         devices = [pad(0, joy("2006"), [single]), pad(1, joy("2007"), [single])];
         assert.equal(check(), 2);
         assert.equal(read(0).buttons, expected);

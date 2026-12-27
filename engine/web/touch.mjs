@@ -1,8 +1,8 @@
 import { icons } from "./touch-icons.mjs";
 
 // Bits of engine.input.Pad, including both stick clicks.
-const bits = {jump: 1, brace: 2, reel: 8, pause: 32, call: 64, swap: 128};
-const names = {move: "Moverse", jump: "Saltar", brace: "Plantarse", reel: "Recoger cuerda", pause: "Pausa", call: "Llamar", swap: "Cambiar de cartero"};
+const bits = {jump: 1, brace: 2, greet: 4, reel: 8, pause: 32, call: 64, swap: 128};
+const names = {move: "Moverse", jump: "Saltar", brace: "Plantarse", reel: "Recoger cuerda", pause: "Pausa", greet: "Hacer un gesto", call: "Llamar", swap: "Cambiar de cartero"};
 
 // Invert the quarter turn applied when the browser stays in portrait.
 export function localPoint(rect, x, y, turned) {

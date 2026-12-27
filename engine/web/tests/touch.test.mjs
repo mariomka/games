@@ -39,7 +39,7 @@ assert.equal(fingers.read(), 2);
 assert.equal(fingers.x, 0);
 assert.equal(fingers.y, 0);
 fingers.clear();
-for (const [action, mask] of Object.entries({jump: 1, brace: 2, reel: 8, pause: 32, call: 64, swap: 128})) {
+for (const [action, mask] of Object.entries({jump: 1, brace: 2, greet: 4, reel: 8, pause: 32, call: 64, swap: 128})) {
     assert.ok(icons[action]);
     fingers.start(1, action);
     fingers.end(1);

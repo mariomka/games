@@ -1,0 +1,198 @@
+/// What takes both, measured on the figures as they are drawn.
+namespace sky_post.actor
+
+const STEP: f32 = 1.0 / 120.0
+const BODY_PART: u64 = 0
+const HEAD_PART: u64 = 1
+const SLEEVE_PART: u64 = 11
+const GLOVE_PART: u64 = 15
+/// The side of a cell in which the fronts of the two are compared.
+const CELL: f32 = 0.04
+const CELLS: u64 = 50
+
+struct Couple {
+    actors: [Actor; 2]
+    centers: [math.Vec3; 2]
+}
+
+/// Both `age` seconds into what they play, `apart` from each other in the direction of `angle`, with
+/// Olmo `higher` than Pía.
+priv fn playing(mut world: sky_post.world.World, antic: sky_post.models.Antic, apart: f32, angle: f32, higher: f32, age: f32) -> Couple {
+    let from = math.Vec3.new(3.0, 5.0, 0.0)
+    let centers: [math.Vec3; 2] = [from, from.add(math.Vec3.new(apart * angle.cos(), higher, apart * angle.sin()))]
+    for i in 0..2u64 {
+        world.crew.bodies[i].center = centers[i]
+        world.crew.bodies[i].velocity = math.Vec3.ZERO
+        world.crew.bodies[i].grounded = true
+    }
+    let couple = Couple { actors: [Actor {}, Actor {}], centers }
+    let steps = (age / STEP + 0.5).to_u64()
+    for n in 0..steps + 61 {
+        for i in 0..2u64 {
+            couple.actors[i].antic = if n >= 60 { .Some((antic, (n - 60).to_f32() * STEP)) } else { .None }
+            couple.actors[i].update(i, world, centers[i], centers[1 - i], STEP)
+        }
+    }
+    couple
+}
+
+priv fn along(couple: Couple) -> math.Vec3 {
+    let gap = couple.centers[1].sub(couple.centers[0])
+    math.Vec3.new(gap.x, 0.0, gap.z).normalize_or_zero()
+}
+
+/// How far a part of somebody reaches in a direction.
+priv fn reaches(couple: Couple, models: [sky_post.models.Model; 2], i: u64, part: u64, way: math.Vec3) -> f32 {
+    let (feet, turn) = couple.actors[i].stance(couple.centers[i])
+    let most: f32 = -1000.0
+    for surface in models[i].surfaces {
+        if surface.part != part { continue }
+        for vertex in surface.vertices {
+            let at = feet.add(turn.mul_vec3(couple.actors[i].joints[part].point(vertex.position).scale(SIZE)))
+            most = most.max(at.dot(way))
+        }
+    }
+    most
+}
+
+/// How far the bodies and heads go into each other, looking along the line between the two.
+priv fn overlap(couple: Couple, models: [sky_post.models.Model; 2]) -> f32 {
+    let way = along(couple)
+    let across = math.Vec3.new(-way.z, 0.0, way.x)
+    let fronts: [Vec<f32>; 2] = [Vec.filled<f32>(CELLS * CELLS, -1000.0), Vec.filled<f32>(CELLS * CELLS, -1000.0)]
+    for i in 0..2u64 {
+        let (feet, turn) = couple.actors[i].stance(couple.centers[i])
+        let toward = if i == 0 { way } else { way.scale(-1.0) }
+        for surface in models[i].surfaces {
+            if surface.part != BODY_PART && surface.part != HEAD_PART { continue }
+            for vertex in surface.vertices {
+                let at = feet.add(turn.mul_vec3(couple.actors[i].joints[surface.part].point(vertex.position).scale(SIZE))).sub(couple.centers[0])
+                let column = ((at.dot(across) + 1.0) / CELL).to_u64()
+                let row = ((at.y + 1.0) / CELL).to_u64()
+                if column >= CELLS || row >= CELLS { continue }
+                fronts[i][row * CELLS + column] = fronts[i][row * CELLS + column].max(at.dot(toward))
+            }
+        }
+    }
+    let most: f32 = -1000.0
+    for n in 0..CELLS * CELLS { most = most.max(fronts[0][n] + fronts[1][n]) }
+    most
+}
+
+const HEIGHTS: [f32; 3] = [-0.25, 0.0, 0.25]
+const DISTANCES: [f32; 5] = [0.8, 1.0, 1.4, 1.9, 2.4]
+/// An odd number of directions all around, so that few of them follow an axis, and those that do.
+const ANGLES: [f32; 11] = [0.0, 0.57, 1.14, 1.5708, 1.71, 2.28, 3.1416, 3.43, 4.0, 4.7124, 5.71]
+/// Coats and caps are soft: this much of one in the other does not show.
+const SOFT: f32 = 0.02
+
+/// The hand each of them claps with, the one on the side of the camera.
+priv fn clapping_hands(couple: Couple) -> [u64; 2] {
+    let gap = couple.centers[1].sub(couple.centers[0])
+    if inside_hand(0, gap) > 0.0 { [0, 1] } else { [1, 0] }
+}
+
+/// The air between the two gloves along the line between them, below 0 if they press, and how far one
+/// palm is off the other to a side or in height.
+priv fn miss(couple: Couple, models: [sky_post.models.Model; 2]) -> (f32, f32) {
+    let way = along(couple)
+    let hands = clapping_hands(couple)
+    let air = -reaches(couple, models, 0, GLOVE_PART + hands[0], way) - reaches(couple, models, 1, GLOVE_PART + hands[1], way.scale(-1.0))
+    let a = couple.actors[0].hands(couple.centers[0])[hands[0]]
+    let b = couple.actors[1].hands(couple.centers[1])[hands[1]]
+    let between = b.sub(a)
+    (air, between.sub(way.scale(between.dot(way))).length())
+}
+
+priv fn figures() -> [sky_post.models.Model; 2] { [sky_post.models.carrier(.Pia), sky_post.models.carrier(.Olmo)] }
+
+test "the palms touch at the clap from every distance, direction and height it can start at" {
+    let world = sky_post.world.World.on(.Islands)
+    let models = figures()
+    for apart in DISTANCES {
+        for angle in ANGLES {
+            for higher in HEIGHTS {
+                let couple = playing(mut world, .Five, apart, angle, higher, sky_post.models.FIVE_MEETS)
+                let (air, off) = miss(couple, models)
+                assert air < 0.05 && air > -0.03
+                assert off < 0.05
+                // Nobody grows an arm for it.
+                for i in 0..2u64 { for side in 0..2u64 { assert couple.actors[i].joints[SLEEVE_PART + side].scale.y < 1.12 } }
+                // They look at each other.
+                let way = along(couple)
+                for i in 0..2u64 {
+                    let toward = if i == 0 { way } else { way.scale(-1.0) }
+                    let (_, turn) = couple.actors[i].joint(couple.centers[i], HEAD_PART)
+                    let face = turn.mul_vec3(math.Vec3.new(0.0, 0.0, 1.0))
+                    assert face.dot(toward) > 0.85
+                }
+            }
+        }
+    }
+}
+
+test "the palms come together at the clap, stay a moment and part" {
+    let world = sky_post.world.World.on(.Islands)
+    let models = figures()
+    let meets = sky_post.models.FIVE_MEETS
+    let holds = sky_post.models.FIVE_HOLDS
+    for angle in [0.0f32, 3.1416] {
+        for age in [meets, meets + holds * 0.5, meets + holds] {
+            let (air, off) = miss(playing(mut world, .Five, 1.4, angle, 0.0, age), models)
+            assert air < 0.02 && off < 0.02
+        }
+        for age in [meets - 0.07, meets + holds + 0.12] {
+            let (air, off) = miss(playing(mut world, .Five, 1.4, angle, 0.0, age), models)
+            assert air > 0.05 || off > 0.05
+        }
+    }
+    assert sky_post.antics.beats(.Five, 0) == [meets]
+}
+
+test "the sparks of the clap fly from the palms, in the step in which they touch" {
+    let session = sky_post.session.Session.new(false)
+    session.visit(0.0)
+    let still = engine.input.Snapshot { width: 1280, height: 720 }
+    for _ in 0..30u64 { session.advance(still, 1.0 / 60.0) }
+    let both = still
+    for key in [engine.input.LEFT_HAND.greet, engine.input.RIGHT_HAND.greet] { both.keys[key / 64] |= 1 << (key % 64) }
+    session.advance(both, 1.0 / 60.0)
+    let is_seen = false
+    for _ in 0..60u64 {
+        session.advance(still, 1.0 / 60.0)
+        let has_clapped = session.take_moments().contains(.Played(0, .Five, 0))
+        if !has_clapped { continue }
+        is_seen = true
+        let centers = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+        let near: u64 = 0
+        for speck in session.effects.specks { if speck.kind == .Spark && speck.at.distance(clap_at(centers)) < 0.2 { near += 1 } }
+        assert near >= 14
+        let couple = Couple { actors: session.actors, centers }
+        let (air, off) = miss(couple, figures())
+        assert air < 0.02 && off < 0.02
+        break
+    }
+    assert is_seen
+}
+
+/// A joint antic from beginning to end, in every direction and height.
+priv fn keeps_apart(antic: sky_post.models.Antic) -> bool {
+    let world = sky_post.world.World.on(.Islands)
+    let models = figures()
+    let frames = (antic.seconds() * 10.0).to_u64()
+    for apart in [0.8f32, 2.4] {
+        for angle in [0.0f32, 1.14, 3.43] {
+            for higher in HEIGHTS {
+                for n in 0..frames + 1 {
+                    let couple = playing(mut world, antic, apart, angle, higher, n.to_f32() * 0.1)
+                    if overlap(couple, models) > SOFT { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+test "nobody's body goes into the other's in a hug" { assert keeps_apart(.Hug) }
+
+test "nobody's body goes into the other's in a high five" { assert keeps_apart(.Five) }
