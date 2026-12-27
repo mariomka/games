@@ -97,6 +97,7 @@ export async function openGame(canvas, options) {
     ]);
     const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
     const coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
+    let latest;
     const env = {
         // Only a landscape under construction calls these. See chapter.mjs.
         sky_chapter: unexpected, sky_built: unexpected, engine_host_load_image: unexpected,
@@ -118,6 +119,11 @@ export async function openGame(canvas, options) {
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
         sky_shot: (at, length) => { shot = read(at, length); },
+        sky_read(at, length) {
+            if (!length) latest = new TextEncoder().encode(load().join("|"));
+            else new Uint8Array(memory(), at, length).set(latest);
+            return latest.length;
+        },
         sky_save(at, length, story, bytes) { isSaved = save(read(at, length), read(story, bytes)); },
     };
     function unexpected() { throw Error("The game cannot build a landscape"); }

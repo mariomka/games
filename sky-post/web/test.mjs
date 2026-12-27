@@ -128,6 +128,7 @@ assert.equal(same.geometry.index.size, Math.ceil(landscape(4).geometry.index.siz
 for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
     const mode = run === "climb" ? 1 : typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
+    let other = new Uint8Array(), savedStory;
     const shots = new Set();
     const fingers = run === "touch" ? new Fingers() : null;
     const pads = controllers(Pad, Snapshot);
@@ -198,9 +199,14 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         },
         engine_host_error() { assert.fail("host error"); },
         sky_error(at, count) { assert.fail(read(at, count)); },
-        sky_save(at, count) {
+        sky_read(at, count) {
+            if (count) new Uint8Array(game.memory.buffer, at, count).set(other);
+            return other.length;
+        },
+        sky_save(at, count, story, bytes) {
             assert.equal(mode, 0, "a demo tried to save");
             saved = read(at, count);
+            savedStory = read(story, bytes);
         },
         sky_shot(at, count) { shots.add(read(at, count)); },
     };
@@ -364,9 +370,13 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         press(1);
         press(49); // Space
         assert.match(page, /Música/);
+        // A second tab reached the last checkpoint while this one was on the title.
+        other = new TextEncoder().encode([letter, ...maps.slice(1).map(() => ""), tale].join("|"));
         press(0); // A turns music down.
         assert.equal(saved.split("|").length, 8);
         for (const file of saved.split("|")) assert.match(file, /\nmusic 9\n/);
+        assert.match(saved, /\nplace 4790\n/);
+        assert.equal(savedStory, tale);
         press(53);
         press(13); // W
         press(13);
