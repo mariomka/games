@@ -1140,17 +1140,20 @@ static void drawLabel(const Label *label, NSString *words) {
     } mutableCopy];
     NSStringDrawingOptions wrap = NSStringDrawingUsesLineFragmentOrigin;
     NSAttributedString *text = styled(label, words, style);
-    NSSize size = [text boundingRectWithSize:box.size options:wrap].size;
+    // A hugging panel keeps paper on both sides of the words, so they wrap before its edge.
+    CGFloat paper = label->align == 2 ? label->size * 2.2 : 0;
+    CGFloat room = box.size.width - paper;
+    NSSize size = [text boundingRectWithSize:NSMakeSize(room, box.size.height) options:wrap].size;
     if (label->panel[3] > 0) {
         NSRect panel = box;
         if (label->align == 2) {
-            CGFloat wide = MIN(box.size.width, ceil(size.width) + label->size * 2.2);
+            CGFloat wide = MIN(box.size.width, ceil(size.width) + paper);
             panel = NSMakeRect(NSMidX(box) - wide / 2, box.origin.y, wide, box.size.height);
         }
         drawPanel(label, panel);
     }
     CGFloat height = ceil(size.height);
-    NSRect place = NSMakeRect(box.origin.x, box.origin.y + (box.size.height - height) / 2, box.size.width, height);
+    NSRect place = NSMakeRect(box.origin.x + paper / 2, box.origin.y + (box.size.height - height) / 2, room, height);
     // Letters without a panel get a drawn outline and a drop, so they read over any picture.
     if (label->panel[3] == 0 && label->shape[1] > 0) {
         style[NSForegroundColorAttributeName] = colorFrom(&label->border);

@@ -10,6 +10,7 @@ import { controllers } from "../../engine/web/controllers.mjs";
 import { Fingers } from "../../engine/web/touch.mjs";
 import "../../engine/web/tests/controllers.test.mjs";
 import "../../engine/web/tests/display.test.mjs";
+import "../../engine/web/tests/page.test.mjs";
 import "../../engine/web/tests/touch.test.mjs";
 import { shader } from "../../engine/web/tools/shader.mjs";
 

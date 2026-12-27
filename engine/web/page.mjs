@@ -181,7 +181,9 @@ function label(ctx, data, words, pictures, button, phone) {
     const start = u(Label.start), text = decoder.decode(words.subarray(start, start + u(Label.length)));
     // The local fonts have different advances and baselines from the two native faces.
     const advance = face === 2 ? 0.96 : 0.95;
-    const lines = linesOf(ctx, text, size, face, w / advance, button, phone);
+    // A hugging panel keeps paper on both sides of the words, so they wrap before its edge.
+    const paper = align === 2 ? size * 2.2 : 0, room = w - paper;
+    const lines = linesOf(ctx, text, size, face, room / advance, button, phone);
     if (phone && face === 2) {
         // A fifth line can fit in a narrow letter with tighter leading at the same type size.
         const leading = Math.max(size * 1.08, h / lines.length);
@@ -191,7 +193,7 @@ function label(ctx, data, words, pictures, button, phone) {
     const width = Math.max(...lines.map(line => line.width)) * advance;
     const panel = f(Label.panel + 12) > 0;
     if (panel) {
-        const wide = align === 2 ? Math.min(w, Math.ceil(width) + size * 2.2) : w;
+        const wide = align === 2 ? Math.min(w, Math.ceil(width) + paper) : w;
         const outer = (ink, dy) => box(ctx, ink, -wide / 2 - border, -h / 2 - border + dy,
             wide + 2 * border, h + 2 * border, radius + border);
         if (drop > 0) outer("rgba(26,18,51,0.35)", drop);
@@ -199,7 +201,7 @@ function label(ctx, data, words, pictures, button, phone) {
         box(ctx, color(Label.panel), -wide / 2, -h / 2, wide, h, radius);
     }
     if (!text) return;
-    const fit = phone ? 1 : Math.min(1, w / width, h / height);
+    const fit = phone ? 1 : Math.min(1, room / width, h / height);
     ctx.scale(fit * advance, fit);
     ctx.textBaseline = "middle";
     ctx.lineJoin = "round";
