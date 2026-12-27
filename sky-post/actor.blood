@@ -18,9 +18,14 @@ const LYING_LOW: f32 = 0.52
 /// How far the smoke tips somebody over, chest on it, and how much they rock there.
 const TIPPED: f32 = 0.95
 const ROCKS: f32 = 0.30
-/// The moonwalk shows its side, and hands meet this high over the ground, in the measures of the models.
+/// The moonwalk shows its side.
 const MOONWALK_YAW: f32 = 1.25
-const FIVE_HIGH: f32 = 1.62
+/// Where the palms meet: over Olmo's soles, out to the side of the camera, and nearer to Pía, whose
+/// arms are shorter. The last one is from the middle of a glove to its palm.
+const CLAP_HIGH: f32 = 1.53
+const CLAP_OUT: f32 = 0.14
+const CLAP_NEARER: f32 = 0.02
+const GLOVE_THICK: f32 = 0.045
 pub const ANSWER_SECONDS: f32 = 0.7
 
 pub struct Actor {
@@ -333,8 +338,7 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
         .HighFive => (-gap.z * side).atan2(gap.x * side)
         .Sit | .Support | .Balance => 0.0
         // To the camera, except for the moonwalk, which takes a side, and those for two.
-        .Antic(.Five) => (-gap.z * side).atan2(gap.x * side)
-        .Antic(.Hug) => gap.x.atan2(gap.z)
+        .Antic(.Five | .Hug) => gap.x.atan2(gap.z)
         .Antic(.Moonwalk) => MOONWALK_YAW * front.signum()
         .Antic(_) => front.clamp(-0.4, 0.4) * 0.4
         .Idle | .Tired | .Cheerful | .Wave => front * 0.52
@@ -421,7 +425,8 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
 
     let who = if player == 0 { sky_post.models.Carrier.Pia } else { sky_post.models.Carrier.Olmo }
     let letter = player == 0 && world.letters_found() > 0 && (!world.delivered || action == .Wave) && !world.is_calm
-    let clap = action == .HighFive || action == .Antic(.Five)
+    let is_five = action == .Antic(.Five)
+    let clap = action == .HighFive
     let up = (body.velocity.y + world.crew.bodies[1 - player].velocity.y) * 0.5
     let elapsed = if action is .Antic(_) { if actor.antic is .Some(playing) { playing.1 } else { 0.0 } } else if clap { (0.413 - up / sky_post.crew.TUNING.gravity).clamp(0.0, 0.81) } else { actor.elapsed }
     let side = inside_hand(player, gap)
@@ -430,7 +435,9 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
         speed: actor.pace, look: actor.glance, pitch: actor.pitch, letter, parcel,
         impact: actor.impact, tension: actor.tension, cloth: actor.cloth, turn: actor.turn,
         side: if clap { side } else { -side }, span: (math.Vec2.new(gap.x, gap.z).length() * 0.5 - coming) / SIZE,
-        meet_height: (if clap && action != .HighFive { FIVE_HIGH } else { 1.315 }) + gap.y * 0.5 / SIZE,
+        meet_height: 1.315 + gap.y * 0.5 / SIZE,
+        palm: if is_five { actor.palm(player, center, partner) } else { math.Vec3.ZERO },
+        rise: if is_five { gap.y / SIZE } else { 0.0 },
     })
     let duration: f32 = match action {
         .Land => 0.06
@@ -453,11 +460,31 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     }
 }
 
+/// Where the palms meet in a high five, from the carriers in order: on the side of the camera, at a
+/// height for Olmo with his knees bent. Pía jumps up to it.
+pub fn clap_at(centers: [math.Vec3; 2]) -> math.Vec3 {
+    let gap = centers[1].sub(centers[0])
+    let along = math.Vec3.new(gap.x, 0.0, gap.z).normalize_or_zero()
+    let side = inside_hand(0, gap)
+    let out = math.Vec3.new(-along.z, 0.0, along.x).scale(side * CLAP_OUT)
+    let middle = centers[0].lerp(centers[1], 0.5).sub(along.scale(CLAP_NEARER))
+    math.Vec3.new(middle.x + out.x, centers[1].y - HALF_HEIGHT + CLAP_HIGH, middle.z + out.z)
+}
+
+/// The same for one of the two, from their own feet and before their size.
+priv fn Actor.palm(actor: Actor, player: u64, center: math.Vec3, partner: math.Vec3) -> math.Vec3 {
+    let along = partner.sub(center)
+    let back = math.Vec3.new(along.x, 0.0, along.z).normalize_or_zero().scale(-GLOVE_THICK)
+    let at = clap_at(if player == 0 { [center, partner] } else { [partner, center] }).add(back)
+    let (feet, turn) = actor.stance(center)
+    turn.inverse().mul_vec3(at.sub(feet)).scale(1.0 / SIZE)
+}
+
 /// How far each walks towards the other for what takes both, in metres.
 priv fn closer(antic: sky_post.models.Antic, gap: math.Vec3) -> f32 {
     let apart = math.Vec2.new(gap.x, gap.z).length()
     match antic {
-        .Five => ((apart - sky_post.models.FIVE_APART) * 0.5).max(0.0)
+        .Five => (apart - sky_post.models.FIVE_APART) * 0.5
         .Hug => ((apart - sky_post.models.HUG_APART) * 0.5).max(0.0)
         _ => 0.0
     }
@@ -480,7 +507,7 @@ priv fn Actor.tumble(mut actor: Actor, jolt: sky_post.storm.jolt.Jolt, is_ground
 }
 
 /// Where the feet are drawn, and which way the figure is turned. It turns over around its middle.
-priv fn Actor.stance(actor: Actor, center: math.Vec3) -> (math.Vec3, math.Quat) {
+fn Actor.stance(actor: Actor, center: math.Vec3) -> (math.Vec3, math.Quat) {
     let turn = math.Quat.from_rotation_z(actor.roll).mul(actor.lean).mul(math.Quat.from_rotation_y(actor.yaw))
     let middle = center.add(actor.placement).sub(math.Vec3.new(0.0, actor.lying * LYING_LOW, 0.0))
     (middle.sub(turn.mul_vec3(math.Vec3.new(0.0, HALF_HEIGHT, 0.0))), turn)
