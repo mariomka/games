@@ -96,6 +96,8 @@ pub struct Service {
 
 pub struct Trams {
     pub services: [Service; 2] = [Service {}; 2]
+    /// Time the oncoming line has spent waiting for the mouth of the station to clear.
+    held: f32 = 0.0
     /// How long ago something caught each of them.
     pub knocked: [f32; 2] = [100.0; 2]
     /// The speed of the carriage each of them stands on or has just jumped from.
@@ -167,6 +169,19 @@ priv fn home_speed(world: sky_post.world.World, t: u64) -> f32 {
     if are_waiting { HOME_SPEED * HURRY } else { HOME_SPEED }
 }
 
+/// Leave a body-width open while someone is below the lip between carriage and station.
+priv fn would_pin(world: sky_post.world.World, edge: f32, from: f32, to: f32, top: f32) -> bool {
+    let radius = sky_post.crew.TUNING.radius
+    let gap = (to - edge).abs()
+    if gap >= 2.0 * radius || gap >= (from - edge).abs() { return false }
+    for body in world.crew.bodies {
+        let between = body.center.x > edge.min(from) && body.center.x < edge.max(from)
+        let beside = body.center.z.abs() < CAR_WIDE + radius && feet(body) < top - 0.15 && body.center.y + HALF > top - CAR_TALL
+        if between && beside { return true }
+    }
+    false
+}
+
 priv fn run_service(mut world: sky_post.world.World, t: u64) {
     let train = TRAINS[t]
     let service = world.roofs.trams.services[t]
@@ -209,9 +224,13 @@ priv fn run_service(mut world: sky_post.world.World, t: u64) {
         // A loose carriage rolls home by itself, with whoever stayed on it.
         let goes_home = car.speed <= 0.0 && ((car.is_loose && car.still > LOOSE_SECONDS) || service.stage == .Back)
         let step = if goes_home { -home_speed(world, t) * (car.still * 0.8).min(1.0) * DT } else { car.speed.max(0.0) * DT }
-        car.out = (car.out + step).clamp(0.0, train.travel)
+        let out = (car.out + step).clamp(0.0, train.travel)
+        let next = train.box(k, out)
+        let pins_at_home = k == 0 && step < 0.0 && would_pin(world, ROOFS[STOPS[t].0].to, old.min.x, next.min.x, next.max.y)
+        let pins_at_end = k == last && step > 0.0 && would_pin(world, ROOFS[STOPS[t].1].from, old.max.x, next.max.x, next.max.y)
+        if pins_at_home || pins_at_end { continue }
+        car.out = out
         service.cars[k] = car
-        let next = train.box(k, car.out)
         if next != old { roll(mut world, world.roofs.trams.first_solid + first_car(t) + k, old, next.min.sub(old.min)) }
     }
     world.roofs.trams.services[t] = service
@@ -282,12 +301,24 @@ priv fn clipped(x: f32) -> math.Aabb {
     math.Aabb.new(v(from, box.min.y, box.min.z), v(to, box.max.y, box.max.z))
 }
 
+pub fn oncoming_time(world: sky_post.world.World) -> f32 { world.seconds - world.roofs.trams.held }
+
 priv fn come_towards(mut world: sky_post.world.World) {
     let first = world.roofs.trams.first_solid + TRAIN_CARS
+    let seconds = oncoming_time(world)
+    let station = ROOFS[NEAR_STOP]
+    for n in 0..ONCOMING {
+        let from = world.solids[first + n].min.x
+        let to = oncoming_x(n, seconds) - CAR_HALF
+        if would_pin(world, station.to, from, to, station.top) {
+            world.roofs.trams.held += DT
+            return
+        }
+    }
     for n in 0..ONCOMING {
         let was = world.solids[first + n]
-        let now = oncoming_x(n, world.seconds)
-        let before = oncoming_x(n, world.seconds - DT)
+        let now = oncoming_x(n, seconds)
+        let before = oncoming_x(n, seconds - DT)
         let is_going_on = now < before
         if is_going_on { roll(mut world, first + n, was, v(now - before, track_top(now) - track_top(before), 0.0)) }
         world.solids[first + n] = clipped(now)
@@ -296,7 +327,7 @@ priv fn come_towards(mut world: sky_post.world.World) {
     // Drivers who have hit them before pull their pole aside a little.
     let misses: u64 = 0
     for n in 0..ONCOMING { misses += world.roofs.obstacles[start + n].misses }
-    for n in 0..ONCOMING { world.roofs.obstacles[start + n] = sky_post.cable.Obstacle { misses: world.roofs.obstacles[start + n].misses, draft: MERCY * misses.to_f32(), ..pole(n, world.seconds) } }
+    for n in 0..ONCOMING { world.roofs.obstacles[start + n] = sky_post.cable.Obstacle { misses: world.roofs.obstacles[start + n].misses, draft: MERCY * misses.to_f32(), ..pole(n, seconds) } }
 }
 
 /// The pole on the nose of a tram that comes.
