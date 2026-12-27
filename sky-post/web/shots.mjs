@@ -22,7 +22,7 @@ async function prepare(chapter, visit) {
     document.body.replaceChildren(page.querySelector("canvas"));
     const {openGame} = await import("./game.mjs");
     window.game = await openGame(document.querySelector("canvas"), {
-        mode: 1, onlyShots: true, chapter, visit, failed: error => { window.problem = error.message; },
+        mode: 1, onlyShots: true, chapter, visit,
     });
     window.frames = 0;
 }
@@ -30,14 +30,12 @@ async function prepare(chapter, visit) {
 async function nextShot() {
     let status;
     do {
-        if (window.problem) throw Error(window.problem);
         if (++window.frames > 30000) throw Error("No delivery in 30000 frames");
         status = await window.game.tick(1 / 60);
         if (window.frames % 100 === 0) await window.game.queue.onSubmittedWorkDone();
     } while (!window.game.shot);
     await window.game.queue.onSubmittedWorkDone();
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    if (window.problem) throw Error(window.problem);
     return {name: window.game.shot, number: window.frames, delivered: status === 2};
 }
 

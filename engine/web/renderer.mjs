@@ -206,6 +206,13 @@ export async function renderer(canvas, device, memory, source, phone) {
         waiting = undefined;
     }
 
+    // For when two landscapes do not fit. The last picture stays on the canvas.
+    function release() {
+        shown?.destroy();
+        shown = undefined;
+        for (const each of leaving.splice(0)) each.destroy();
+    }
+
     function resize() {
         target?.destroy();
         target = targets(device, pipe, canvas.width, canvas.height, uniform, filter, samples);
@@ -251,5 +258,5 @@ export async function renderer(canvas, device, memory, source, phone) {
         return 1;
     }
 
-    return {landscape, show, draw, resize, write};
+    return {landscape, show, release, draw, resize, write};
 }

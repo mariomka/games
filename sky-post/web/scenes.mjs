@@ -22,8 +22,15 @@ if (pictures) mkdirSync(pictures, {recursive: true});
 
 // Runs before the page's own code. It counts what the game asks for and changes none of it.
 function watch(traced, maps) {
-    const probe = window.probe = {draws: [], done: [], state: 0, chapter: "", chapters: [], ticks: [], late: [], bytes: 0, peak: 0, gaps: [], errors: []};
+    const probe = window.probe = {draws: [], done: [], state: 0, chapter: "", chapters: [], ticks: [], played: 0, late: [], bytes: 0, peak: 0, gaps: [], errors: [], warnings: []};
     window.addEventListener("error", event => probe.errors.push(event.message));
+    for (const kind of ["warn", "error"]) {
+        const real = console[kind];
+        console[kind] = (...words) => {
+            probe[kind === "warn" ? "warnings" : "errors"].push(words.map(word => word?.message ?? String(word)).join(" "));
+            real(...words);
+        };
+    }
     const add = bytes => { probe.bytes += bytes; probe.peak = Math.max(probe.peak, probe.bytes); };
     const sizes = new WeakMap();
     function owned(prototype, make, size, free) {
@@ -101,6 +108,7 @@ function watch(traced, maps) {
         exports.sky_start = (...args) => probe.handle = instance.exports.sky_start(...args);
         exports.sky_tick = (...args) => {
             const from = performance.now();
+            probe.played += Math.min(0.05, args[1]);
             probe.state = instance.exports.sky_tick(...args);
             probe.ticks.push([from, performance.now() - from]);
             return probe.state;
@@ -110,7 +118,7 @@ function watch(traced, maps) {
     }});
 }
 
-await withChrome(async ({send, tab, evaluate, open, events}) => {
+try { await withChrome(async ({send, tab, evaluate, open, events}) => {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     const [width, height, deviceScaleFactor] = phone ? [915, 412, 3.5] : [1920, 1080, 1];
     await tab("Emulation.setDeviceMetricsOverride", {width, height, deviceScaleFactor, mobile: phone, screenWidth: width, screenHeight: height});
@@ -144,9 +152,9 @@ await withChrome(async ({send, tab, evaluate, open, events}) => {
     }
     const now = () => evaluate(() => performance.now());
     const state = () => evaluate(() => {
-        const cover = document.querySelector("main"), {state, chapter, draws, errors} = window.probe;
+        const cover = document.querySelector("main"), {state, chapter, draws, errors, played} = window.probe;
         if (errors.length || document.querySelector("a:not([hidden])")) throw Error("The game failed: " + errors + cover.textContent);
-        return {state, chapter, ready: cover.hidden, draws: draws.length};
+        return {state, chapter, played, ready: cover.hidden, draws: draws.length};
     });
     async function until(test, seconds = 60) {
         for (const end = Date.now() + seconds * 1000; Date.now() < end;) {
@@ -154,7 +162,7 @@ await withChrome(async ({send, tab, evaluate, open, events}) => {
             if (test(seen)) return seen;
             await wait(50);
         }
-        throw Error("Nothing happened in " + seconds + " s: " + JSON.stringify(await state()));
+        throw Error("Nothing happened in " + seconds + " s: " + JSON.stringify({...await state(), warnings: await evaluate(() => window.probe.warnings)}));
     }
     let taken = 0;
     // Looks at what was measured. It disturbs the frames, so it is for a run of its own.
@@ -205,7 +213,9 @@ await withChrome(async ({send, tab, evaluate, open, events}) => {
             await wait(1500);
             await phase("round " + round + ": " + maps[n] + " to " + (maps[n + 1] ?? "title"), async chapter => {
                 await evaluate(() => window.probe.finish());
-                await wait(2200);
+                // The end page takes no press for a while of game time, and a stall counts little there.
+                const played = await evaluate(() => window.probe.played);
+                await until(seen => seen.played > played + 2.2);
                 await press("Space");
                 if (maps[n + 1]) await until(seen => seen.state === 1 && seen.chapter === maps[n + 1], 120);
                 else await until(seen => seen.chapter !== chapter, 120);
@@ -281,3 +291,8 @@ await withChrome(async ({send, tab, evaluate, open, events}) => {
     }
     writeFileSync(output, JSON.stringify({phone, phases, chapters, footprints}, null, 1));
 });
+} catch (error) {
+    console.log("FAILED " + error.message);
+    writeFileSync(output, JSON.stringify({phone, failure: error.message}, null, 1));
+    process.exitCode = 1;
+}

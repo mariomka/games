@@ -1,21 +1,18 @@
-// The worker of assets.mjs. Whatever takes long happens here, away from the frames of the game.
-import { painting } from "./assets.mjs";
-import { buildChapter } from "./chapter.mjs";
-import * as structs from "./layout.mjs";
-import { packer } from "./packed.mjs";
+// The workers of assets.mjs. Whatever takes long happens here, away from the frames of the game.
+import { build, painting } from "./assets.mjs";
 
-self.onmessage = async ({data: {id, build, paint}}) => {
+self.onmessage = async ({data: {id, build: order, paint}}) => {
     try {
-        if (build) {
-            const made = buildChapter(build.module, build.map, memory => packer(memory, build.phone, structs));
+        if (order) {
+            const made = build(order);
             const {vertex, index, kept} = made.geometry;
             const chunks = [vertex, index, kept].flatMap(({chunks}) => chunks.map(chunk => chunk.buffer));
             self.postMessage({id, made}, [made.words.buffer, ...chunks]);
         } else {
-            const made = await painting(paint.name, paint.size, paint.phone);
+            const made = await painting(paint);
             self.postMessage({id, made}, [made]);
         }
     } catch (error) {
-        self.postMessage({id, error: error.message});
+        self.postMessage({id, error: String(error?.message ?? error)});
     }
 };

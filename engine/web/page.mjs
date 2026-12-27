@@ -174,8 +174,7 @@ function label(ctx, data, words, pictures, button, phone) {
     ctx.rotate(tilt * Math.PI / 180);
     if (picture) {
         const image = pictures.get(picture);
-        if (!image) throw Error("Missing page image " + picture);
-        ctx.drawImage(image, -w / 2, -h / 2, w, h);
+        if (image) ctx.drawImage(image, -w / 2, -h / 2, w, h);
         return;
     }
     const size = phone ? Math.max(16, f(Label.size)) : f(Label.size), face = u(Label.face), align = u(Label.align);
@@ -241,13 +240,17 @@ function label(ctx, data, words, pictures, button, phone) {
 export function page(canvas, memory, pictures, upload, button, view) {
     const sheet = new OffscreenCanvas(1, 1);
     const ctx = sheet.getContext("2d");
-    let waiting;
+    // The page to put on the screen, and one that went there without all its pictures.
+    let waiting, unfinished;
     // A page stays off the screen until its pictures are decoded. The last one stays and the game goes on.
     function refresh() {
-        if (!waiting) return;
-        const {labels, words, count, visible} = waiting;
+        const hasMore = unfinished && pictures.missing < unfinished.missing;
+        const next = waiting ?? (hasMore ? unfinished : undefined);
+        if (!next) return;
+        const {labels, words, count, visible} = next;
         if (!pictures.prepare(visible)) return;
         waiting = undefined;
+        unfinished = pictures.missing ? {...next, missing: pictures.missing} : undefined;
         if (sheet.width !== canvas.width || sheet.height !== canvas.height) {
             sheet.width = canvas.width;
             sheet.height = canvas.height;

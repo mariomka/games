@@ -1,57 +1,119 @@
+import { buildChapter } from "./chapter.mjs";
+import * as structs from "./layout.mjs";
+import { packer } from "./packed.mjs";
 import { isWorld } from "./pictures.mjs";
 
-export async function fetchFile(name) {
-    const response = await fetch(new URL(name, import.meta.url));
+// Nothing in here waits without an end. Frames look at how far each thing has got and push it on, so
+// no wake-up can be lost. Ages count seconds of running game: a hidden tab does not grow old.
+
+// How long a worker may take before the page does the work itself. It costs a long frame.
+const PATIENCE = 4;
+// How long the game may stand still for a map, with nothing new arriving, before it says so.
+const LAST = 20;
+const RETRY = 1;
+// A page of text goes on the screen without a picture that takes longer than this.
+const LATE = 2;
+const FETCH_MS = 30000;
+
+export async function fetchFile(name, options) {
+    const response = await fetch(new URL(name, import.meta.url), options);
     if (!response.ok) throw Error(name + " (" + response.status + ")");
     return response;
 }
 
-export async function painting(name, size, phone) {
+export async function painting({name, size, phone, isAgain}) {
     const small = phone && isWorld(name);
-    const file = await fetchFile((small ? "art/phone/" : "art/") + name + ".webp");
+    // A second try takes any copy the browser kept, even one the server dropped with a new release.
+    const file = await fetchFile((small ? "art/phone/" : "art/") + name + ".webp",
+        {signal: AbortSignal.timeout(FETCH_MS), cache: isAgain ? "force-cache" : "default"});
     const options = {premultiplyAlpha: "premultiply"};
     if (size && !small) Object.assign(options, {resizeWidth: size, resizeHeight: size, resizeQuality: "high"});
     return createImageBitmap(await file.blob(), options);
 }
 
-// One worker decodes every painting. Each landscape gets a worker of its own, which ends with it and
-// so gives back the memory the building took.
-export function workshop(phone) {
-    function hire() {
-        const worker = new Worker(new URL("./workshop.mjs", import.meta.url), {type: "module"});
-        const jobs = new Map();
-        let serial = 0;
-        worker.onmessage = ({data: {id, made, error}}) => {
-            const {resolve, reject} = jobs.get(id);
-            jobs.delete(id);
-            if (error) reject(Error(error));
-            else resolve(made);
-        };
-        worker.onerror = event => {
-            for (const {reject} of jobs.values()) reject(Error(event.message ?? "No se pudo cargar una parte del juego."));
-            jobs.clear();
-        };
-        const ask = job => new Promise((resolve, reject) => {
-            const id = ++serial;
-            jobs.set(id, {resolve, reject});
-            worker.postMessage({id, ...job});
+export const build = ({module, map, phone}) => buildChapter(module, map, memory => packer(memory, phone, structs));
+
+function hire() {
+    const worker = new Worker(new URL("./workshop.mjs", import.meta.url), {type: "module"});
+    const jobs = new Map();
+    let serial = 0, broken;
+    worker.onmessage = ({data: {id, made, error}}) => {
+        const job = jobs.get(id);
+        if (!job) return;
+        jobs.delete(id);
+        if (error) job.reject(Error(error));
+        else job.resolve(made);
+    };
+    worker.onerror = worker.onmessageerror = event => {
+        broken = Error(event.message ?? "Worker failed to load");
+        for (const {reject} of jobs.values()) reject(broken);
+        jobs.clear();
+    };
+    const ask = job => new Promise((resolve, reject) => {
+        if (broken) throw broken;
+        const id = ++serial;
+        jobs.set(id, {resolve, reject});
+        worker.postMessage({id, ...job});
+    });
+    return {ask, dismiss: () => worker.terminate()};
+}
+
+// Decodes paintings in one worker, or here while that worker does not answer. The first answer
+// counts. Whoever asks holds a card and looks at `image`.
+export function painter(phone) {
+    const open = new Set();
+    let worker, isTrusted = true;
+    try { worker = hire(); } catch { isTrusted = false; }
+
+    function attempt(card, byWorker) {
+        const job = {name: card.name, size: card.size, phone, isAgain: card.tries > 0};
+        card.tries++;
+        card.age = 0;
+        card.running++;
+        card.byWorker = byWorker;
+        (byWorker ? worker.ask({paint: job}) : painting(job)).then(image => {
+            card.running--;
+            if (byWorker) isTrusted = true;
+            if (card.image || !open.has(card)) return image.close();
+            card.image = image;
+            open.delete(card);
+        }, error => {
+            card.running--;
+            card.error = error;
+            if (byWorker) isTrusted = false;
         });
-        return {ask, dismiss: () => worker.terminate()};
     }
-    const painter = hire();
-    const paint = (name, size) => painter.ask({paint: {name, size, phone}});
-    // Without an answer when `signal` aborts: whoever asked has gone.
-    function build(module, map, signal) {
-        const builder = hire();
-        signal.addEventListener("abort", builder.dismiss, {once: true});
-        return builder.ask({build: {module, map, phone}}).finally(builder.dismiss);
+    function ask(name, size) {
+        const card = {name, size, image: undefined, error: undefined, tries: 0, age: 0, waited: 0, running: 0, byWorker: false};
+        open.add(card);
+        attempt(card, isTrusted);
+        return card;
     }
-    return {paint, build, close: painter.dismiss};
+    function drop(card) {
+        open.delete(card);
+        card.image?.close();
+        card.image = undefined;
+    }
+    function tend(seconds) {
+        for (const card of open) {
+            card.age += seconds;
+            card.waited += seconds;
+            const isOverdue = card.age > PATIENCE;
+            const hasFailed = card.running === 0 && (card.byWorker || card.age > RETRY);
+            if (isOverdue && card.byWorker) isTrusted = false;
+            if (isOverdue || hasFailed) attempt(card, false);
+        }
+    }
+    function close() {
+        for (const card of open) drop(card);
+        worker?.dismiss();
+    }
+    return {ask, drop, tend, close};
 }
 
 // The pictures on the page, by what they are, so they outlive a change of map. Whatever is neither
 // on the page nor expected on the next one is closed.
-export function pictures(paint, failed) {
+export function pictures(paint) {
     const cards = new Map();
     let plan, visible = new Set(), expected = new Set();
     // A stamp of this map is also a layer of its landscape, at the size it has there.
@@ -59,28 +121,23 @@ export function pictures(paint, failed) {
         const page = plan.pages.get(id);
         return page ? page + " 0" : [...plan.large, ...plan.small][id - 1] + " 512";
     }
-    const isWanted = name => visible.has(name) || expected.has(name);
     function request() {
         for (const [name, card] of cards) {
-            if (isWanted(name) || !card.image) continue;
-            card.image.close();
+            if (visible.has(name) || expected.has(name)) continue;
+            paint.drop(card);
             cards.delete(name);
         }
         for (const name of [...visible, ...expected]) {
             if (cards.has(name)) continue;
-            const card = {};
-            cards.set(name, card);
             const [file, size] = name.split(" ");
-            card.arrival = paint(file, Number(size)).then(image => {
-                card.image = image;
-                if (!isWanted(name)) request();
-            }).catch(failed);
+            cards.set(name, paint.ask(file, Number(size)));
         }
     }
+    const missing = () => [...visible].filter(name => !cards.get(name).image);
     function prepare(ids) {
         visible = new Set([...ids].map(key));
         request();
-        return [...visible].every(name => cards.get(name).image);
+        return missing().every(name => cards.get(name).waited > LATE);
     }
     function expect(ids) {
         expected = new Set([...ids].map(key));
@@ -93,100 +150,129 @@ export function pictures(paint, failed) {
     }
     return {
         prepare, expect, close, begin: next => { plan = next; }, get: id => cards.get(key(id)).image,
-        idle: () => Promise.all([...visible].map(name => cards.get(name).arrival)),
+        get missing() { return missing().length; },
     };
 }
 
-// The landscape on its way. Building and decoding happen in the workshop. What only this thread can
-// do, handing it to the GPU, goes in small pieces: one a frame, or a few milliseconds of them when
-// the game already waits for it.
+// The landscape on its way. Building and decoding happen in workers. What only this thread can do,
+// handing it to the GPU, goes in small pieces: one a frame, or a few milliseconds of them when the
+// game already waits for it.
 const HASTE = 5;
 // How many paintings are decoded ahead, which is also how many wait in memory.
 const AHEAD = 2, HURRIED_AHEAD = 8;
 
-export function chapters({module, workshop, gpu, adopt, progress, failed}) {
-    let coming, isUrgent = false, isHurried = false, deadline = 0, proceed;
+export function chapters({module, phone, paint, gpu, adopt, progress}) {
+    let job, isUrgent = false, isTight = false, failures = 0, parked;
 
-    function turn() {
-        if (isHurried || performance.now() < deadline) return;
-        return new Promise(resolve => { proceed = resolve; });
-    }
-    function step() {
-        deadline = isUrgent ? performance.now() + HASTE : 0;
-        const next = proceed;
-        proceed = undefined;
-        next?.();
-    }
-
-    async function bring(job) {
-        const {signal} = job.leaving;
-        const {geometry, plan, words} = await workshop.build(module, job.map, signal);
-        await turn();
-        if (signal.aborted) return;
-        const {large, small, panorama} = plan;
-        const land = gpu().landscape(geometry, [large.length, small.length]);
-        signal.addEventListener("abort", land.destroy, {once: true});
-        const paintings = [
-            ...large.map((name, n) => ["large", n, name, 1024]), ...small.map((name, n) => ["small", n, name, 512]),
-            ...(panorama ? [["panorama", 0, panorama, 0]] : []),
-        ];
-        const total = land.writes.length + paintings.length;
-        let done = 0;
-        while (land.writes.length) {
-            await turn();
-            if (signal.aborted) return;
-            land.writes.shift()();
-            progress(++done / total);
+    function begin(map) {
+        const next = {map, age: 0, still: 0, made: undefined, error: undefined, builder: undefined, land: undefined, plan: undefined,
+            paintings: undefined, cards: [], placed: 0, done: 0, isReady: false};
+        try {
+            next.builder = hire();
+            next.builder.ask({build: {module, map, phone}}).then(made => { next.made ??= made; }, error => { next.error ??= error; });
+        } catch (error) {
+            next.error = error;
         }
-        const decoded = [];
-        for (let n = 0; n < paintings.length; n++) {
-            const last = Math.min(paintings.length, n + (isHurried || isUrgent ? HURRIED_AHEAD : AHEAD));
-            for (let i = n + decoded.length; i < last; i++) decoded.push(workshop.paint(paintings[i][2], paintings[i][3]));
-            const image = await decoded.shift();
-            await turn();
-            if (signal.aborted) {
-                image.close();
-                for (const rest of decoded) rest.then(image => image.close());
-                return;
+        return next;
+    }
+    function drop() {
+        if (!job) return;
+        job.builder?.dismiss();
+        for (const card of job.cards) paint.drop(card);
+        job.land?.destroy();
+        job = undefined;
+    }
+
+    // Whether there was anything to do.
+    function advance() {
+        if (!job.made) {
+            if (!job.error && job.age <= PATIENCE) return false;
+            if (job.error) console.warn("A map is built in the page.", job.error.message);
+            job.made = build({module, map: job.map, phone});
+        }
+        if (!job.land) {
+            job.builder?.dismiss();
+            const {geometry, plan} = job.made;
+            const {large, small, panorama} = plan;
+            if (isTight) gpu().release();
+            job.plan = plan;
+            job.land = gpu().landscape(geometry, [large.length, small.length]);
+            job.paintings = [
+                ...large.map((name, n) => ["large", n, name, 1024]), ...small.map((name, n) => ["small", n, name, 512]),
+                ...(panorama ? [["panorama", 0, panorama, 0]] : []),
+            ];
+            job.total = job.land.writes.length + job.paintings.length;
+            return true;
+        }
+        if (job.land.writes.length) {
+            job.land.writes.shift()();
+            return true;
+        }
+        if (job.placed < job.paintings.length) {
+            const last = Math.min(job.paintings.length, job.placed + (isUrgent ? HURRIED_AHEAD : AHEAD));
+            for (let n = job.placed + job.cards.length; n < last; n++) job.cards.push(paint.ask(job.paintings[n][2], job.paintings[n][3]));
+            const card = job.cards[0];
+            if (!card.image) return false;
+            job.cards.shift();
+            const [array, n] = job.paintings[job.placed++];
+            job.land.place(array, n, card.image);
+            paint.drop(card);
+            return true;
+        }
+        job.land.finish();
+        job.isReady = true;
+        adopt(job.made.words);
+        return true;
+    }
+
+    function step(seconds, haste = isUrgent ? HASTE : 0) {
+        if (!job || job.isReady) return;
+        job.age += seconds;
+        const end = performance.now() + haste;
+        let hasMoved = false;
+        try {
+            while (!job.isReady && advance()) {
+                hasMoved = true;
+                progress(++job.done / (job.total + 2));
+                if (performance.now() >= end) break;
             }
-            land.place(paintings[n][0], paintings[n][1], image);
-            image.close();
-            progress(++done / total);
+        } catch (error) {
+            return stumble(error);
         }
-        land.finish();
-        Object.assign(job, {land, plan});
-        adopt(words);
+        job.still = hasMoved || !isUrgent ? 0 : job.still + seconds;
+        if (job.still > LAST) throw Error("Map " + job.map + " did not arrive. " + (job.cards[0]?.error?.message ?? "No answer"));
     }
 
-    // The game says which map it needs, and whether it already waits for it.
-    function want(map, isNow) {
-        isUrgent = isNow;
-        if (coming?.map === map) return;
-        cancel();
-        if (map < 0) return;
-        const job = {map, leaving: new AbortController()};
-        coming = job;
-        job.arrival = bring(job).catch(error => { if (!job.leaving.signal.aborted) failed(error); });
+    // Nobody needs this map yet, so the game they are in goes on. It gets another chance on arrival.
+    function stumble(error) {
+        const {map} = job;
+        console.warn("A map failed.", error);
+        drop();
+        if (isUrgent && ++failures > 2) throw error;
+        if (isUrgent) job = begin(map);
+        else parked = map;
     }
-    function cancel() {
-        coming?.leaving.abort();
-        coming = undefined;
-        proceed = undefined;
+
+    // The game says in every frame which map it needs, and whether it already waits for it.
+    function want(map, isNow) {
+        const isAllowed = map >= 0 && (isNow || !isTight && map !== parked);
+        if (isNow || map !== parked) parked = undefined;
+        isUrgent = isNow;
+        if (isAllowed && job?.map === map) return;
+        drop();
+        if (isAllowed) job = begin(map);
     }
     function take() {
-        const {land, plan} = coming;
-        coming = undefined;
+        const {land, plan} = job;
+        job = undefined;
         isUrgent = false;
+        failures = 0;
         return {land, plan};
     }
-    // Without a picture to keep smooth, such as before the title.
-    async function hurry() {
-        isHurried = true;
-        const next = proceed;
-        proceed = undefined;
-        next?.();
-        await coming?.arrival;
-        isHurried = false;
+    // The GPU was lost. If a second map was on its way there may be no room for two.
+    function restart() {
+        if (job && !isUrgent) isTight = true;
+        drop();
     }
-    return {want, take, step, hurry, cancel, get isUrgent() { return isUrgent; }};
+    return {want, take, step, drop, restart, get isUrgent() { return isUrgent; }, get isComing() { return job !== undefined && !job.isReady; }};
 }

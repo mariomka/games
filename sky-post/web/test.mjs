@@ -139,11 +139,14 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         ...Object.fromEntries(["sky_chapter", "sky_built", "engine_host_load_image", "engine_host_upload", "engine_host_keep"]
             .map(name => [name, () => assert.fail(name + " would stop the game to build a landscape")])),
         sky_want(map, isNow) {
-            wanted = map < 0 ? undefined : map;
-            wants.push([maps[map], isNow]);
+            // It asks in every frame, and delivering twice does no harm.
+            wanted = map < 0 || map === adopted ? undefined : map;
+            const last = wants.at(-1);
+            if (map >= 0 && (last?.[0] !== maps[map] || last[1] !== isNow)) wants.push([maps[map], isNow]);
         },
         sky_show() {
             const {geometry, plan} = landscape(shown = adopted);
+            adopted = undefined;
             meshes = geometry.meshes.length - 1;
             batches = geometry.batches.length - 1;
             art = plan;
@@ -349,6 +352,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             assert.equal(game.memory.buffer.byteLength, warm, "a third tour grew Wasm memory");
             const before = page;
             assert.equal(game.sky_present(handle, 1), 1);
+            assert.equal(step(), 0, "a menu goes on without a landscape");
             deliver();
             assert.equal(game.sky_present(handle, 0), 1);
             assert.equal(page, before, "rebuilding the GPU changed the page");

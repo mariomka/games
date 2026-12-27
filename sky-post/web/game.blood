@@ -28,7 +28,8 @@ struct Game {
     chapter: Option<Chapter> = .None
     /// Built beside the game and already on the GPU.
     next: Option<Chapter> = .None
-    asked: Option<(sky_post.maps.Map, bool)> = .None
+    /// The GPU is a new one, which has nothing of `chapter`.
+    is_bare: bool = false
     /// The last picture of `chapter`. It stays while the landscape of another map is on its way.
     last: Option<engine.render.Frame> = .None
     /// How closed the curtain was when the game got to a map ahead of its landscape.
@@ -84,17 +85,19 @@ pub fn adopt(handle: u64, words: [u32]) -> u32 {
 
 /// Whether the game stands in a map whose landscape has yet to come.
 priv fn Game.is_early(game: Game) -> bool {
+    if game.is_bare { return true }
     if game.chapter is .Some(chapter) { chapter.map != game.session.world.route.map } else { true }
 }
 
 /// Changes the landscape once the next one is ready, and asks for the one to come. The story tells
-/// which that is from the delivery on, so it has all the closing scenes to get ready.
+/// which that is from the delivery on, so it has all the closing scenes to get ready. It asks in
+/// every frame, so the host never has to remember.
 priv fn Game.travel(mut game: Game) needs { Browser } {
     let map = game.session.world.route.map
     let has_arrived = game.next is .Some(next) && next.map == map
     if has_arrived {
         game.chapter = std.mem.take(mut game.next)
-        game.asked = .None
+        game.is_bare = false
         game.overlay = sky_post.pages.Overlay {}
         game.expected = []
         if game.closed is .Some(closed) { game.session.curtain.closed = closed }
@@ -104,14 +107,12 @@ priv fn Game.travel(mut game: Game) needs { Browser } {
     let is_early = game.is_early()
     if is_early && game.closed.is_none() { game.closed = .Some(game.session.curtain.closed) }
     if !is_early { game.closed = .None }
-    let wanted: Option<(sky_post.maps.Map, bool)> = if is_early { .Some((map, true)) } else {
-        if game.session.map_ahead() is .Some(ahead) && ahead != map { .Some((ahead, false)) } else { .None }
+    let wanted: Option<sky_post.maps.Map> = if is_early { .Some(map) } else {
+        if game.session.map_ahead() is .Some(ahead) && ahead != map { .Some(ahead) } else { .None }
     }
-    if wanted == game.asked { return }
-    let is_same = game.asked is .Some(old) && wanted is .Some(new) && old.0 == new.0
-    if !is_same { game.next = .None }
-    game.asked = wanted
-    if wanted is .Some(new) { Browser.want(sky_post.maps.chapter(new.0).to_i32(), if new.1 { 1 } else { 0 }) } else { Browser.want(-1, 0) }
+    let is_kept = game.next is .Some(next) && wanted == .Some(next.map)
+    if !is_kept { game.next = .None }
+    if wanted is .Some(new) { Browser.want(sky_post.maps.chapter(new).to_i32(), if is_early { 1 } else { 0 }) } else { Browser.want(-1, 0) }
 }
 
 /// Has the postcards of the story decoded before their turn.
@@ -370,9 +371,8 @@ pub fn present(handle: u64, reload: u32) -> u32 {
             try {
                 if reload != 0 {
                     game.next = .None
-                    game.asked = .Some((game.session.world.route.map, true))
-                    game.closed = .None
-                    Browser.want(sky_post.maps.chapter(game.session.world.route.map).to_i32(), 1)
+                    game.is_bare = true
+                    game.travel()
                     return 1
                 }
                 game.travel()

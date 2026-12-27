@@ -1,4 +1,4 @@
-import { chapters, fetchFile, pictures, workshop } from "./assets.mjs";
+import { chapters, fetchFile, painter, pictures } from "./assets.mjs";
 import { saveSlots } from "./storage.mjs";
 import { renderer } from "./renderer.mjs";
 import { page } from "./page.mjs";
@@ -7,6 +7,17 @@ import { input } from "./input.mjs";
 import { drawingSize, isPhone } from "./display.mjs";
 
 const {load, save} = saveSlots("correo-del-cielo.v1", 8);
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+// How long the browser may take to give a GPU back, and how often it is asked in a row.
+const CONNECT_MS = 6000, TRIES = 3;
+// More losses than this within a minute and it will not get better.
+const LOSSES = 3;
+
+function within(promise, ms, what) {
+    let timer;
+    const end = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(what + " did not answer")), ms); });
+    return Promise.race([promise, end]).finally(() => clearTimeout(timer));
+}
 
 function start(wasm, mode, chapter, visit) {
     if (mode) return wasm.sky_start(mode, 0, 0, 0, 0, chapter, visit);
@@ -23,13 +34,13 @@ function start(wasm, mode, chapter, visit) {
 }
 
 export async function openGame(canvas, options) {
-    const {mode = 0, progress = () => {}, failed, onlyShots = false, chapter = 0, visit = -1} = options;
+    const {mode = 0, progress = () => {}, onlyShots = false, chapter = 0, visit = -1} = options;
     if (!navigator.gpu) throw Error("Este navegador necesita WebGPU y aceleración por hardware.");
     const events = new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
     const touch = mode === 0 && phone;
     const portrait = matchMedia("(orientation: portrait)");
-    let game, wasm, shot, device, gpu, lost = false, sizeChanged = false;
+    let game, wasm, shot, device, gpu, lost = false, sizeChanged = false, isSaved = true, losses = [], connection = 0;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
@@ -38,8 +49,8 @@ export async function openGame(canvas, options) {
     const paper = touch ? document.querySelector("#paper") : null;
     const view = paper?.parentElement;
     const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
-    const work = workshop(phone);
-    const art = pictures(work.paint, failed);
+    const paint = painter(phone);
+    const art = pictures(paint);
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl").then(response => response.text());
 
     function measurePaper(wide, high) {
@@ -59,18 +70,24 @@ export async function openGame(canvas, options) {
         gpu.resize();
     }
     async function connect() {
+        const mine = ++connection;
         const adapter = await navigator.gpu.requestAdapter();
         if (!adapter) throw Error("WebGPU no está disponible en este dispositivo. Comprueba la aceleración gráfica o prueba en otro dispositivo.");
         const next = await adapter.requestDevice();
+        // Whoever asked gave up and asked again.
+        if (mine !== connection) return next.destroy();
         device = next;
-        lost = false;
-        next.lost.then(() => {
-            if (!events.signal.aborted && device === next) lost = true;
-        });
+        next.lost.then(() => { if (device === next) lost = true; });
+        // Out of memory, or anything else it refuses. A new one starts with only the map on show.
         next.addEventListener("uncapturederror", event => {
-            if (device === next && !lost) failed(Error(event.error.message));
+            if (device !== next || lost) return;
+            console.warn("The GPU refused.", event.error.message);
+            lost = true;
         }, {signal: events.signal});
-        gpu = await renderer(canvas, next, memory, code, phone);
+        const made = await renderer(canvas, next, memory, code, phone);
+        if (mine !== connection) return;
+        gpu = made;
+        lost = false;
         resize(true);
     }
 
@@ -79,7 +96,7 @@ export async function openGame(canvas, options) {
         document.fonts.load("900 24px Nunito"), document.fonts.load("700 24px Kalam"),
     ]);
     const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
-    const coming = chapters({module, workshop: work, gpu: () => gpu, adopt, progress, failed});
+    const coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
     const env = {
         // Only a landscape under construction calls these. See chapter.mjs.
         sky_chapter: unexpected, sky_built: unexpected, engine_host_load_image: unexpected,
@@ -101,7 +118,7 @@ export async function openGame(canvas, options) {
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
         sky_shot: (at, length) => { shot = read(at, length); },
-        sky_save: (at, length, story, bytes) => save(read(at, length), read(story, bytes)),
+        sky_save(at, length, story, bytes) { isSaved = save(read(at, length), read(story, bytes)); },
     };
     function unexpected() { throw Error("The game cannot build a landscape"); }
     function adopt(words) {
@@ -114,7 +131,7 @@ export async function openGame(canvas, options) {
     wasm.__wasm_call_ctors?.();
     game = start(wasm, mode, chapter, visit);
     if (touch) measurePaper(canvas.width, canvas.height);
-    await coming.hurry();
+    await all(() => !coming.isComing);
     const listen = {signal: events.signal};
     const changed = () => { sizeChanged = true; };
     window.addEventListener("resize", changed, listen);
@@ -144,19 +161,52 @@ export async function openGame(canvas, options) {
     portrait.addEventListener("change", () => { keys.clear(); changed(); }, listen);
     visibility();
 
+    // Without a picture to keep smooth: before the title, or for scripted pictures.
+    async function all(isDone) {
+        for (let last = performance.now(); !isDone() && !events.signal.aborted;) {
+            const now = performance.now();
+            tend(Math.min(0.25, (now - last) / 1000), Infinity);
+            last = now;
+            if (!isDone()) await pause(4);
+        }
+    }
+    function tend(seconds, haste) {
+        paint.tend(seconds);
+        coming.step(seconds, haste);
+    }
+    // The session, controller seats, mixer and saves belong to Blood, outside the device. The game
+    // goes on without a landscape and gets it back like any other map that is late.
     async function reconnect() {
-        // The session, controller seats, mixer and saves belong to Blood, outside the device.
-        coming.cancel();
-        await connect();
+        const now = performance.now();
+        losses = [...losses.filter(at => now - at < 60000), now];
+        if (losses.length > LOSSES) throw Error("The GPU was lost " + losses.length + " times");
+        coming.restart();
+        const old = device;
+        device = undefined;
+        old?.destroy();
+        for (let n = 1; ; n++) {
+            try {
+                await within(connect(), CONNECT_MS, "The GPU");
+                break;
+            } catch (error) {
+                console.warn(error);
+                connection++;
+                device?.destroy();
+                device = undefined;
+                if (n === TRIES) throw error;
+                await pause(1000);
+            }
+            if (events.signal.aborted) return 0;
+        }
         if (events.signal.aborted) return 0;
         wasm.sky_present(game, 1);
-        return settle(0);
+        return 0;
     }
-    // Scripted pictures and a new device wait for all of it.
+    // Scripted pictures wait for all of it.
     async function settle(state) {
-        await coming.hurry();
+        await all(() => !coming.isComing);
         if (!events.signal.aborted && !lost) wasm.sky_present(game, 0);
-        await art.idle();
+        await all(() => art.missing === 0);
         if (!events.signal.aborted && !lost) wasm.sky_present(game, 0);
         return state;
     }
@@ -164,7 +214,7 @@ export async function openGame(canvas, options) {
         if (lost) return reconnect();
         if (sizeChanged) resize();
         shot = undefined;
-        coming.step();
+        tend(Math.min(0.1, seconds));
         const state = wasm.sky_tick(game, seconds);
         if (touch) {
             keys.panel.show(wasm.sky_touch(game));
@@ -175,11 +225,19 @@ export async function openGame(canvas, options) {
     }
     function close() {
         events.abort();
-        coming.cancel();
-        work.close();
-        wasm.sky_close(game);
+        coming.drop();
         art.close();
-        device.destroy();
+        paint.close();
+        wasm.sky_close(game);
+        device?.destroy();
     }
-    return {tick, close, resize, get blocked() { return blocked; }, get queue() { return device.queue; }, memory, get shot() { return shot; }};
+    return {
+        tick, close, resize, memory,
+        // The page may miss the event that says it is on show again.
+        get blocked() { if (blocked !== document.hidden) visibility(); return blocked; },
+        // The GPU does not finish its frames. Start over with a new one.
+        recover: () => { lost = true; },
+        get isWaiting() { return coming.isUrgent; }, get isSaved() { return isSaved; },
+        get queue() { return device?.queue; }, get shot() { return shot; },
+    };
 }

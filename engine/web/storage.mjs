@@ -17,8 +17,10 @@ export function saveSlots(key, count) {
     function save(progress, story) {
         try {
             localStorage.setItem(key, JSON.stringify([...progress.split("|"), story]));
+            return true;
         } catch (error) {
             console.warn("No se pudo guardar la partida.", error);
+            return false;
         }
     }
 

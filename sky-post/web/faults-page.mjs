@@ -1,0 +1,222 @@
+// Breaks the real page in Chrome while a map ends and checks that the next one still starts, or that
+// the player gets a message and keeps the game. It serves WEB_ROOT itself, so it can fail on demand.
+// node sky-post/web/faults-page.mjs [PICTURES_DIR] [name of one fault]
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { extname, join } from "node:path";
+import { withChrome } from "../../engine/web/tools/chrome.mjs";
+
+const root = process.env.WEB_ROOT ?? "build/web";
+const [pictures, only] = process.argv.slice(2);
+if (pictures) mkdirSync(pictures, {recursive: true});
+const types = {".html": "text/html", ".css": "text/css", ".mjs": "text/javascript", ".wasm": "application/wasm",
+    ".wgsl": "text/plain", ".woff2": "font/woff2", ".webp": "image/webp", ".jpg": "image/jpeg"};
+let serve = () => {};
+const server = createServer(async (request, response) => {
+    const path = request.url.split("?")[0], name = path === "/" ? "index.html" : path.slice(1);
+    const verdict = await serve(name);
+    if (verdict === "drop") return response.destroy();
+    if (verdict === "gone" || !/^[\w./-]+$/.test(name) || name.includes("..")) return response.writeHead(404).end();
+    try {
+        const data = readFileSync(join(root, name));
+        response.writeHead(200, {"Content-Type": types[extname(name)] ?? "application/octet-stream", "Cache-Control": "no-store"}).end(data);
+    } catch { response.writeHead(404).end(); }
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+const address = "http://localhost:" + server.address().port + "/";
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const MAPS = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+
+// Runs before the page. `trouble` turns the faults on.
+function sabotage() {
+    const probe = window.probe = {state: 0, shown: -1, draws: 0, log: [], devices: [], workers: []};
+    const trouble = window.trouble = {};
+    for (const kind of ["warn", "error"]) {
+        const real = console[kind];
+        console[kind] = (...words) => { probe.log.push(words.map(word => word?.message ?? String(word)).join(" ")); real(...words); };
+    }
+    window.Worker = class extends Worker {
+        constructor(url, options) {
+            super(trouble.noScript ? "/missing.mjs" : url, options);
+            probe.workers.push(this);
+        }
+        postMessage(job, ...rest) {
+            if (trouble.mute === "all" || trouble.mute === "build" && job.build || trouble.mute === "paint" && job.paint) return;
+            super.postMessage(job, ...rest);
+        }
+    };
+    const request = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (...args) {
+        if (trouble.hangs) {
+            trouble.hangs--;
+            return new Promise(() => {});
+        }
+        const device = await request.apply(this, args);
+        probe.devices.push(device);
+        return device;
+    };
+    const finished = GPUQueue.prototype.onSubmittedWorkDone;
+    GPUQueue.prototype.onSubmittedWorkDone = function () {
+        return trouble.stuckQueue === this || trouble.stuckQueues ? new Promise(() => {}) : finished.call(this);
+    };
+    let hidden = false;
+    Object.defineProperty(document, "hidden", {get: () => hidden});
+    probe.hide = value => { hidden = value; document.dispatchEvent(new Event("visibilitychange")); };
+    WebAssembly.Instance = new Proxy(WebAssembly.Instance, {construct(Real, [module, {env}]) {
+        const {sky_want: want, sky_show: show, engine_host_draw: draw} = env;
+        let wanted;
+        const instance = new Real(module, {env: {...env,
+            sky_want(map, isNow) { if (map >= 0) wanted = map; probe.wanted = [map, isNow]; want(map, isNow); },
+            sky_show() { probe.shown = wanted; show(); },
+            engine_host_draw(...args) { probe.draws++; return draw(...args); },
+        }});
+        const exports = {...instance.exports};
+        exports.sky_start = (...args) => probe.handle = instance.exports.sky_start(...args);
+        exports.sky_tick = (...args) => probe.state = instance.exports.sky_tick(...args);
+        probe.finish = () => instance.exports.sky_finish(probe.handle);
+        return {exports};
+    }});
+}
+
+let served = 0;
+async function slowly(name) {
+    if (!name.endsWith(".webp")) return;
+    served++;
+    await wait(1500);
+}
+
+const faults = {
+    "nothing": {},
+    "build worker never answers": {during: () => { trouble.mute = "build"; }},
+    "picture worker never answers": {during: () => { trouble.mute = "paint"; }},
+    "neither worker answers": {during: () => { trouble.mute = "all"; }},
+    "worker script gone": {during: () => { trouble.noScript = true; }},
+    "workers killed by the browser": {during: () => { setTimeout(() => probe.workers.forEach(worker => worker.terminate()), 60); }},
+    "slow network": {serve: slowly, limit: 90, waits: true},
+    "downloads fail for 5 s": {serve: (() => { let from; return name => {
+        if (!name.endsWith(".webp")) return;
+        from ??= Date.now();
+        return Date.now() - from < 5000 ? "drop" : undefined;
+    }; })()},
+    "GPU lost at the delivery": {during: () => { probe.devices.at(-1).destroy(); }},
+    "GPU lost while the game waits": {serve: slowly, limit: 90, waits: true, waiting: () => { probe.devices.at(-1).destroy(); }},
+    "picture worker killed while the game waits": {serve: slowly, limit: 90, waits: true, waiting: () => { probe.workers.forEach(worker => worker.terminate()); }},
+    "tab hidden while the game waits": {serve: slowly, limit: 90, waits: true, waiting: () => { probe.hide(true); setTimeout(() => probe.hide(false), 5000); }},
+    "GPU lost and slow to come back": {during: () => { trouble.hangs = 1; probe.devices.at(-1).destroy(); }},
+    "GPU out of memory with two maps": {during: () => { setTimeout(() => probe.devices.at(-1).dispatchEvent(
+        new GPUUncapturedErrorEvent("uncapturederror", {error: new GPUOutOfMemoryError("not enough memory")})), 300); }},
+    "GPU never finishes a frame": {during: () => { trouble.stuckQueue = probe.devices.at(-1).queue; }},
+    "tab hidden in the middle": {during: () => { setTimeout(() => probe.hide(true), 200); setTimeout(() => probe.hide(false), 7000); }},
+    "pictures gone for good": {serve: name => name.endsWith(".webp") ? "gone" : undefined, ends: true, limit: 60},
+    "GPU gone for good": {during: () => { trouble.hangs = 100; probe.devices.at(-1).destroy(); }, ends: true, limit: 60},
+    "every GPU gets stuck": {during: () => { trouble.stuckQueues = true; }, ends: true, limit: 60},
+};
+if (only) assert.ok(faults[only] || only.startsWith("six maps"), "Choose one of: " + Object.keys(faults).join(", "));
+
+await withChrome(async ({tab, evaluate, open}) => {
+    await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
+    const HEADER = "correo-del-cielo 1\n";
+    const book = JSON.stringify([...MAPS.map((_, n) => HEADER + (n ? "" : "letters 5\n")), HEADER + "map islands\nbegun 1\nseen 1\n"]);
+    await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + sabotage + ")(); if (!localStorage.length) localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(book) + ")"});
+    const see = () => evaluate(() => ({state: probe.state, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
+        button: document.querySelector("a").hidden ? "" : document.querySelector("a").textContent, href: document.querySelector("a").href, notice: !document.querySelector("#wait").hidden}));
+    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyS: "s", KeyD: "d"};
+    async function press(code, held = 60) {
+        await tab("Input.dispatchKeyEvent", {type: "rawKeyDown", code, key: keys[code]});
+        await wait(held);
+        await tab("Input.dispatchKeyEvent", {type: "keyUp", code, key: keys[code]});
+        await wait(80);
+    }
+    async function until(test, seconds, act = () => wait(50)) {
+        for (const end = Date.now() + seconds * 1000; Date.now() < end;) {
+            const seen = await see();
+            if (test(seen)) return seen;
+            await act();
+        }
+        const {data} = await tab("Page.captureScreenshot", {format: "png"});
+        if (pictures) writeFileSync(join(pictures, "stuck.png"), Buffer.from(data, "base64"));
+        throw Error("Stuck: " + JSON.stringify(await see()));
+    }
+    async function start(url) {
+        await open(url);
+        await until(({message}) => !message, 40);
+        let n = 0;
+        return until(({state}) => state === 1, 40, () => press(n++ % 2 ? "Enter" : "Space"));
+    }
+
+    let failures = 0;
+    for (const [name, fault] of Object.entries(faults)) {
+        if (only && only !== name) continue;
+        try {
+            serve = () => {};
+            await evaluate(() => localStorage.clear()).catch(() => {});
+            await start(address);
+            const kept = await evaluate(() => localStorage.getItem("correo-del-cielo.v1"));
+            await wait(1000);
+            serve = fault.serve ?? serve;
+            if (fault.during) await evaluate(fault.during);
+            await evaluate(() => probe.finish());
+            const from = Date.now();
+            const limit = fault.limit ?? 45;
+            // People press until something happens, and hold the button to skip the scenes.
+            let isTold = false, sawNotice = false, hasWaited = false;
+            served = 0;
+            const seen = await until(seen => {
+                sawNotice ||= seen.notice;
+                hasWaited ||= seen.wanted[1] === 1;
+                return seen.button || seen.shown === 1 && seen.state === 1;
+            }, limit, async () => {
+                await press("Space", 1600);
+                if (fault.waiting && !isTold && (await see()).wanted[1] === 1) { isTold = true; await evaluate(fault.waiting); }
+            });
+            const seconds = ((Date.now() - from) / 1000).toFixed(1);
+            if (fault.waiting) assert.ok(isTold, "the fault never happened");
+            if (fault.waits) assert.ok(hasWaited && served > 10, "nothing was slow: " + served);
+            if (fault.ends) {
+                assert.equal(seen.button, "Volver a cargar", JSON.stringify(seen));
+                assert.match(seen.message, /Tu partida está guardada/);
+                if (pictures) {
+                    const {data} = await tab("Page.captureScreenshot", {format: "png"});
+                    writeFileSync(join(pictures, name.replaceAll(" ", "-") + ".png"), Buffer.from(data, "base64"));
+                }
+                const now = JSON.parse(await evaluate(() => localStorage.getItem("correo-del-cielo.v1")));
+                assert.match(now[0], /letters (5|7|13|15|21|29|31|37|39|45|47|53|55|61|63)\n/, "letters were lost: " + now[0]);
+                serve = () => {};
+                const again = await start(seen.href);
+                assert.ok(again.shown === 0 || again.shown === 1, "the button does not lead back to the game");
+            } else {
+                assert.equal(seen.message, "");
+                const later = (await wait(1000), await see());
+                assert.ok(later.draws > seen.draws + 10, "the new map does not move");
+                assert.ok(!later.notice, "the notice stayed");
+            }
+            assert.ok(kept);
+            console.log("ok   " + name.padEnd(44) + seconds.padStart(5) + " s" + (sawNotice ? "  notice" : "") + (seen.log.length ? "  | " + [...new Set(seen.log)].slice(-2).join(" / ").slice(0, 110) : ""));
+        } catch (error) {
+            failures++;
+            console.log("FAIL " + name + "\n     " + error.message.slice(0, 700));
+        }
+    }
+    const switching = "six maps in a row on a slow network";
+    if (!only || only === switching) {
+        await start(address);
+        await tab("Page.reload");
+        await wait(500);
+        await until(({message}) => !message, 40);
+        await press("Escape");
+        await wait(1200);
+        for (let n = 0; n < 3; n++) await press("KeyS");
+        await press("Space");
+        await wait(800);
+        serve = async name => { if (name.endsWith(".webp")) await wait(300); };
+        for (let n = 0; n < 6; n++) { await press("KeyD"); await wait(250 + n * 130); }
+        const {wanted} = await see();
+        const at = wanted[0] >= 0 ? wanted[0] : (await see()).shown;
+        const from = Date.now();
+        const seen = await until(seen => seen.shown === at && seen.wanted[1] === 0, 60).catch(error => { failures++; console.log("FAIL " + switching + error.message); });
+        if (seen) console.log("ok   " + switching.padEnd(44) + ((Date.now() - from) / 1000).toFixed(1).padStart(5) + " s  arrived at " + MAPS[at]);
+    }
+    if (failures) throw Error(failures + " faults leave the game stuck");
+});
+server.close();

@@ -33,6 +33,7 @@ Follow the [workspace rules](../AGENTS.md). Run commands from the repository roo
 | `just web` | Build the browser game in `build/web/`. Use `WEB_ROOT` to stage it elsewhere |
 | `just test-web` | Test the browser host and the game compiled to Wasm |
 | `just web-shots DIR` | Capture the same fourteen frames in Chrome. See [the web notes](web/README.md) |
+| `just web-faults` | Break workers, network and GPU in Chrome while a map ends. The next map has to start anyway. Run it after touching `web/assets.mjs`, `web/game.mjs` or `web/main.mjs` |
 | `just web-scenes FILE.json` | Slowest frames of the end of every map and of the menu pages in Chrome. Whatever blocks the page while a map is built or a picture decoded shows up here |
 
 ## Rules
