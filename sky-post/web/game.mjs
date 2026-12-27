@@ -82,6 +82,7 @@ export async function openGame(canvas, options) {
     async function connect() {
         const mine = ++connection;
         const adapter = await navigator.gpu.requestAdapter();
+        events.signal.throwIfAborted();
         if (!adapter) throw Error("WebGPU no está disponible en este dispositivo. Comprueba la aceleración gráfica o prueba en otro dispositivo.");
         const next = await adapter.requestDevice();
         // Whoever asked gave up and asked again.
@@ -105,6 +106,7 @@ export async function openGame(canvas, options) {
         WebAssembly.compileStreaming(fetchFile("game.wasm", listen)), connect(), code,
         document.fonts.load("900 24px Nunito"), document.fonts.load("700 24px Kalam"),
     ]);
+    events.signal.throwIfAborted();
     const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
     coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
     let latest;

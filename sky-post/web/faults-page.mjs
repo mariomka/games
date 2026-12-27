@@ -89,6 +89,7 @@ async function slowly(name) {
 
 const faults = {
     "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
+    "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
     "picture worker never answers": {during: () => { trouble.mute = "paint"; }},
@@ -148,8 +149,10 @@ await withChrome(async ({tab, evaluate, open, events}) => {
     }
 
     async function retryOpening(fault) {
-        serve = fault.serve;
+        if (fault.serve) serve = fault.serve;
+        const script = fault.before && await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + fault.before + ")()"});
         await open(address);
+        if (script) await tab("Page.removeScriptToEvaluateOnNewDocument", script);
         const seen = await until(seen => seen.button, 35);
         assert.equal(seen.button, "Volver a intentar");
         assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));

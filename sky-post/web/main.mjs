@@ -1,6 +1,3 @@
-import { isPhone } from "./display.mjs";
-
-document.body.classList.toggle("phone", isPhone(navigator.maxTouchPoints, screen.width, screen.height));
 const canvas = document.querySelector("canvas");
 const cover = document.querySelector("main");
 const status = document.querySelector("p");
@@ -42,7 +39,8 @@ function progress(value) {
 
 function watch(seconds) {
     still += seconds;
-    if (still > STILL_SECONDS) throw Error("Nothing moved for " + STILL_SECONDS + " s");
+    if (still > STILL_SECONDS) throw Error("La carga tarda demasiado. Vuelve a intentarlo.");
+    if (!game) return;
     fence.seconds = fence.pending >= 2 ? fence.seconds + seconds : 0;
     if (fence.seconds > GPU_SECONDS) {
         console.warn("The GPU does not finish its frames.");
@@ -56,8 +54,6 @@ function watch(seconds) {
 try {
     if (!isSecureContext) throw Error("Abre el juego con HTTPS o en localhost para poder usar WebGPU.");
     if (!navigator.gpu) throw Error("Este navegador no tiene WebGPU. Prueba con Chrome actualizado o con Safari en iOS 26 o posterior.");
-    const {openGame} = await import("./game.mjs");
-    game = await openGame(canvas, {mode, progress, lifetime});
     let lastFrame;
     async function frame(now) {
         if (!running) return;
@@ -65,9 +61,9 @@ try {
         try {
             const passed = lastFrame === undefined ? 0 : Math.min(0.1, (now - lastFrame) / 1000);
             lastFrame = now;
-            if (game.blocked) { last = undefined; return; }
+            if (game ? game.blocked : document.hidden) { last = undefined; return; }
             watch(passed);
-            if (loading || fence.pending >= 2) return;
+            if (!game || loading || fence.pending >= 2) return;
             const seconds = last === undefined ? 1 / 60 : (now - last) / 1000;
             last = now;
             let state = game.tick(seconds);
@@ -98,14 +94,19 @@ try {
             failed(error);
         }
     }
-    document.addEventListener("visibilitychange", () => { last = undefined; });
+    document.addEventListener("visibilitychange", () => { last = lastFrame = undefined; });
     window.addEventListener("pagehide", event => {
         if (!event.persisted) {
             running = false;
-            game.close();
+            lifetime.abort();
         }
     });
     requestAnimationFrame(frame);
+    // Watch even the first requests for the modules, fonts, Wasm and GPU.
+    const [{isPhone}, {openGame}] = await Promise.all([import("./display.mjs"), import("./game.mjs")]);
+    lifetime.signal.throwIfAborted();
+    document.body.classList.toggle("phone", isPhone(navigator.maxTouchPoints, screen.width, screen.height));
+    game = await openGame(canvas, {mode, progress, lifetime});
 } catch (error) {
     failed(error);
 }
