@@ -92,6 +92,7 @@ const faults = {
     "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
     "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
     "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
+    "Retry script stalls": {retry: true, serve: name => name === "retry.js" ? "stall" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
     "Another tab is saving": {saving: true},
@@ -184,6 +185,13 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         try {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
+            if (fault.retry) {
+                serve = fault.serve;
+                await open(address);
+                await until(seen => !seen.message && seen.draws > 15, 15);
+                console.log("ok   " + name);
+                continue;
+            }
             if (fault.saving) {
                 await open(address);
                 await until(seen => !seen.message && seen.draws > 15, 40);

@@ -29,16 +29,14 @@ export function bundle(folder, files, panoramaId) {
     }
     // A missing stylesheet can leave the canvas on top of every touch target.
     const index = join(out, "index.html");
-    const html = readFileSync(index, "utf8").replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,
-        (_, name) => "<style>\n" + readFileSync(join(folder, name), "utf8") + "</style>");
-    if (process.env.WEB_PAGES) {
-        writeFileSync(index, html);
-        return;
-    }
-    // Pages inlines this before the entry module. The local server only runs separate scripts.
-    copyFileSync(new URL("./retry.js", import.meta.url), join(out, "retry.js"));
-    writeFileSync(index, html
-        .replace('<script type="module"', '<script src="retry.js"></script>\n<script type="module"'));
+    // The retry code itself must not have to wait for a download.
+    const retry = readFileSync(new URL("./retry.js", import.meta.url), "utf8");
+    const html = readFileSync(index, "utf8")
+        .replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,
+            (_, name) => "<style>\n" + readFileSync(join(folder, name), "utf8") + "</style>")
+        .replace('<script type="module"', () => "<script>" + retry + '</script>\n<script type="module"');
+    writeFileSync(index, html);
+    if (process.env.WEB_PAGES) return;
     for (const file of readdirSync(out).filter(name => /\.(mjs|wasm|html|wgsl)$/.test(name))) {
         const bytes = readFileSync(join(out, file));
         const packed = brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 9}});

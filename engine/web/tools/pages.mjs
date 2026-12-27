@@ -9,8 +9,6 @@ export function buildGame(recipe, directory, base) {
     const env = {...process.env, WEB_ROOT: content, WEB_PAGES: "1"};
     execFileSync("just", [recipe], {env, stdio: "inherit"});
     const hash = createHash("sha256");
-    const retry = readFileSync(new URL("./retry.js", import.meta.url), "utf8");
-    hash.update(retry);
     const index = join(content, "index.html");
     const files = readdirSync(content, {recursive: true, withFileTypes: true})
         .filter(file => file.isFile()).map(file => join(file.parentPath, file.name)).sort();
@@ -22,7 +20,6 @@ export function buildGame(recipe, directory, base) {
     // One release prefix for all imports, fonts, textures, shaders and Wasm.
     const release = "v-" + hash.digest("hex").slice(0, 16);
     const html = readFileSync(index, "utf8")
-        .replace('<script type="module"', '<script>\n' + retry + '</script>\n<script type="module"')
         .replace('property="og:url" content="./"', 'property="og:url" content="' + base.href + '"')
         .replace('content="share.jpg"', 'content="' + new URL(release + "/share.jpg", base) + '"')
         .replaceAll("url(fonts/", "url(" + release + "/fonts/")
