@@ -28,6 +28,11 @@ export function bundle(folder, files, panoramaId) {
         if (name.endsWith(".mjs")) copyFileSync(join("engine/web", name), join(out, name));
     }
     if (process.env.WEB_PAGES) return;
+    // Pages inlines this before the entry module. The local server only runs separate scripts.
+    copyFileSync(new URL("./retry.js", import.meta.url), join(out, "retry.js"));
+    const index = join(out, "index.html");
+    writeFileSync(index, readFileSync(index, "utf8")
+        .replace('<script type="module"', '<script src="retry.js"></script>\n<script type="module"'));
     for (const file of readdirSync(out).filter(name => /\.(mjs|wasm|html|wgsl)$/.test(name))) {
         const bytes = readFileSync(join(out, file));
         const packed = brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 9}});

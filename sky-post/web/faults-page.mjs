@@ -11,12 +11,13 @@ import { withChrome } from "../../engine/web/tools/chrome.mjs";
 const root = process.env.WEB_ROOT ?? "build/web";
 const [pictures, only] = process.argv.slice(2);
 if (pictures) mkdirSync(pictures, {recursive: true});
-const types = {".html": "text/html", ".css": "text/css", ".mjs": "text/javascript", ".wasm": "application/wasm",
+const types = {".html": "text/html", ".css": "text/css", ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm",
     ".wgsl": "text/plain", ".woff2": "font/woff2", ".webp": "image/webp", ".jpg": "image/jpeg"};
 let serve = () => {};
 const server = createServer(async (request, response) => {
     const path = request.url.split("?")[0], name = path === "/" ? "index.html" : path.slice(1);
     const verdict = await serve(name);
+    if (verdict === "stall") { server.emit("stalled"); return; }
     if (verdict === "drop") return response.destroy();
     if (verdict === "gone" || !/^[\w./-]+$/.test(name) || name.includes("..")) return response.writeHead(404).end();
     try {
@@ -90,6 +91,7 @@ async function slowly(name) {
 const faults = {
     "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
     "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
+    "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
@@ -152,11 +154,16 @@ await withChrome(async ({tab, evaluate, open, events}) => {
     async function retryOpening(fault) {
         if (fault.serve) serve = fault.serve;
         const script = fault.before && await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + fault.before + ")()"});
-        await open(address);
+        if (fault.stalled) {
+            const stalled = once(server, "stalled", {signal: AbortSignal.timeout(6000)});
+            await tab("Page.enable");
+            await tab("Page.navigate", {url: address});
+            await stalled;
+        } else await open(address);
         if (script) await tab("Page.removeScriptToEvaluateOnNewDocument", script);
         const seen = await until(seen => seen.button, 35);
         assert.equal(seen.button, "Volver a intentar");
-        if (fault.serve) assert.equal(seen.message, "No se pudo abrir el correo. Comprueba la conexión e inténtalo de nuevo.");
+        if (fault.serve && !fault.stalled) assert.equal(seen.message, "No se pudo abrir el correo. Comprueba la conexión e inténtalo de nuevo.");
         assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));
         serve = () => {};
         const loaded = once(events, "Page.loadEventFired", {signal: AbortSignal.timeout(6000)});

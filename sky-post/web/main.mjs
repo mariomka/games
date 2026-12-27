@@ -2,6 +2,8 @@ const canvas = document.querySelector("canvas");
 const cover = document.querySelector("main");
 const status = document.querySelector("p");
 const bar = document.querySelector("progress");
+const retry = document.querySelector("a");
+retry.hidden = true;
 const demo = new URLSearchParams(location.search).get("demo");
 const mode = demo === null ? 0 : demo === "pia" ? 2 : demo === "olmo" ? 3 : 1;
 // Seconds of animation frames, so a hidden tab never counts. A GPU that does not finish two frames
@@ -26,7 +28,6 @@ function failed(error) {
     status.textContent = !isOpen ? "No se pudo abrir el correo. " + hint
         : "El juego se ha parado." + (game.isSaved ? " Tu partida está guardada." : "");
     bar.hidden = true;
-    const retry = document.querySelector("a");
     const url = new URL(location.href);
     url.searchParams.set("refresh", Date.now());
     retry.href = url.href;
