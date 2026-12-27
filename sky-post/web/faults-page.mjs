@@ -120,7 +120,9 @@ const faults = {
     "every GPU gets stuck": {during: () => { trouble.stuckQueues = true; }, ends: true, limit: 60},
 };
 const back = "Back after reloading from pause";
-if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === back, "Choose one of: " + [...Object.keys(faults), back].join(", "));
+const styles = "Phone stylesheet missing";
+if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === back || only === styles,
+    "Choose one of: " + [...Object.keys(faults), back, styles].join(", "));
 
 await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
@@ -275,11 +277,21 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         const seen = await until(seen => seen.shown === at && seen.wanted[1] === 0, 60).catch(error => { failures++; console.log("FAIL " + switching + error.message); });
         if (seen) console.log("ok   " + switching.padEnd(44) + ((Date.now() - from) / 1000).toFixed(1).padStart(5) + " s  arrived at " + MAPS[at]);
     }
-    if (!only || only === back) {
-        serve = () => {};
+    if (!only || only === back || only === styles) {
         await tab("Emulation.setDeviceMetricsOverride", {width: 667, height: 375, screenWidth: 667, screenHeight: 375,
             deviceScaleFactor: 1, mobile: true});
         await tab("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 5});
+    }
+    if (!only || only === styles) {
+        serve = name => name.endsWith(".css") ? "gone" : undefined;
+        await open(address);
+        await until(seen => !seen.message && seen.draws > 10, 40);
+        assert.equal(await evaluate(() => document.elementFromPoint(333, 108).id), "paper",
+            "taps on a carrier must reach the menu");
+        console.log("ok   " + styles);
+    }
+    if (!only || only === back) {
+        serve = () => {};
         await open(address + "?previous");
         await start(address);
         await press("Escape");

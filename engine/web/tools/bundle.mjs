@@ -27,11 +27,17 @@ export function bundle(folder, files, panoramaId) {
     for (const name of readdirSync("engine/web")) {
         if (name.endsWith(".mjs")) copyFileSync(join("engine/web", name), join(out, name));
     }
-    if (process.env.WEB_PAGES) return;
+    // A missing stylesheet can leave the canvas on top of every touch target.
+    const index = join(out, "index.html");
+    const html = readFileSync(index, "utf8").replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,
+        (_, name) => "<style>\n" + readFileSync(join(folder, name), "utf8") + "</style>");
+    if (process.env.WEB_PAGES) {
+        writeFileSync(index, html);
+        return;
+    }
     // Pages inlines this before the entry module. The local server only runs separate scripts.
     copyFileSync(new URL("./retry.js", import.meta.url), join(out, "retry.js"));
-    const index = join(out, "index.html");
-    writeFileSync(index, readFileSync(index, "utf8")
+    writeFileSync(index, html
         .replace('<script type="module"', '<script src="retry.js"></script>\n<script type="module"'));
     for (const file of readdirSync(out).filter(name => /\.(mjs|wasm|html|wgsl)$/.test(name))) {
         const bytes = readFileSync(join(out, file));
