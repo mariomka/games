@@ -1,0 +1,162 @@
+/// Looks for obstacles that a fall gets somebody past. The bot plays a map, and at every moment one of
+/// them stays behind until the other stands beyond a gap or a wall. Then that one lets go of
+/// everything and whoever stayed behind walks into the void.
+namespace sky_post.skip_sweep
+
+const DT: f32 = sky_post.world.DT
+const IDLE: engine.input.Intent = engine.input.Intent {}
+/// Between two tries, how long one waits for the other to get across, and how long a fall may take.
+const EVERY: u64 = 60
+const WAITS: f32 = 8.0
+const TRIES: f32 = 5.0
+/// Nobody jumps over more than this alone, nor up more than this.
+const HOP: f32 = 0.8
+const CLIMB: f32 = 2.2
+const DEEP: f32 = 4.0
+const LIMIT: f32 = 900.0
+/// Off the front, off the back, straight on, and straight on with a jump.
+const WAYS: [(f32, f32, bool); 4] = [(0.0, 1.0, false), (0.0, -1.0, false), (1.0, 0.0, false), (1.0, 0.0, true)]
+
+/// What lies between two people: the widest hole, and the highest wall in the way.
+@derive(Copy)
+struct Bar { from: f32, to: f32, wall: f32, wall_at: f32 }
+
+priv fn top_at(world: sky_post.world.World, x: f32, z: f32, under: f32) -> f32 {
+    let top: f32 = -1000.0
+    for solid in world.solids {
+        let is_there = x >= solid.min.x && x <= solid.max.x && z >= solid.min.z && z <= solid.max.z
+        if is_there && solid.max.y < under { top = top.max(solid.max.y) }
+    }
+    if world.route.map == .Desert { if sky_post.dunes.reach_at(x, z) is .Some(reach) { top = top.max(reach.height(x)) } }
+    top
+}
+
+priv fn bar(world: sky_post.world.World, back: math.Vec3, front: math.Vec3) -> Option<Bar> {
+    let low = back.y.min(front.y) - DEEP
+    let best = Bar { from: 0.0, to: 0.0, wall: 0.0, wall_at: 0.0 }
+    let hole: f32 = back.x
+    let last = back.y - 0.85
+    let x = back.x
+    while x < front.x {
+        let t = (x - back.x) / (front.x - back.x)
+        let top = top_at(world, x, back.z + (front.z - back.z) * t, front.y + 3.0)
+        if top > low {
+            if x - hole > best.to - best.from { best.from = hole; best.to = x }
+            if top - last > best.wall { best.wall = top - last; best.wall_at = x }
+            hole = x
+            last = top
+        }
+        x += 0.1
+    }
+    let is_bar = best.to - best.from > HOP || best.wall > CLIMB
+    if is_bar { .Some(best) } else { .None }
+}
+
+/// A place that one got past while the other has it still ahead.
+@derive(Copy)
+struct Open { behind: u64, to: f32, since: f32, skip: f32, goes_on: bool, checkpoint: u64 }
+
+/// Whether the one who stayed behind ends up beside the other after walking off this way.
+priv fn skips(start: sky_post.world.World, i: u64, way: (f32, f32, bool)) -> Option<sky_post.world.World> {
+    let world = start.clone()
+    let _ = world.take_moments()
+    let from = world.crew.bodies[i].center.x
+    let goal = world.crew.bodies[1 - i].center.x
+    let until = world.seconds + TRIES
+    while world.seconds < until {
+        let intents: [engine.input.Intent; 2] = [IDLE, IDLE]
+        intents[i] = engine.input.Intent { run: math.Vec2.new(way.0, way.1), jump_held: way.2 && world.crew.bodies[i].grounded }
+        world.step(intents)
+        let has_fallen = for moment in world.take_moments() { if moment is .Respawned(_) { break true } } else { false }
+        if !has_fallen { continue }
+        for _ in 0..30u64 { world.step([IDLE, IDLE]) }
+        let is_beside = world.crew.bodies[i].center.x > from + HOP && world.crew.bodies[1 - i].center.x > goal - 2.5 && world.crew.bodies[i].center.distance(world.crew.bodies[1 - i].center) < 2.6
+        return if is_beside { .Some(world) } else { .None }
+    }
+    .None
+}
+
+priv fn tenths(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+/// Whether the bot gets both of them to the next checkpoint from here.
+priv fn goes_on(after: sky_post.world.World, player: sky_post.bot.Bot) -> bool {
+    let world = after.clone()
+    let bot = player
+    let next = world.checkpoint + 1
+    let until = world.seconds + 45.0
+    while world.seconds < until && world.checkpoint < next && !world.delivered { world.step(bot.play(world)) }
+    world.checkpoint >= next || world.delivered
+}
+
+/// Every try prints a line, and `PAIR` how long both take over a place where one waits for the other,
+/// done well and with a fall.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let map = if args.len() > 0 { sky_post.maps.named(args[0]) ?? sky_post.maps.Map.Islands } else { sky_post.maps.Map.Islands }
+    let world = sky_post.world.World.on(map)
+    let bot = sky_post.bot.Bot {}
+    let n: u64 = 0
+    let open: Option<Open> = .None
+    while !world.delivered && world.seconds < LIMIT {
+        if n % EVERY == 0 { for i in 0..2u64 { for holds in [false, true] { look(world, bot, i, holds) } } }
+        if open.is_none() && n % 12 == 0 { open = opened(world, bot) }
+        if open is .Some(one) {
+            let me = world.crew.bodies[one.behind]
+            if me.grounded && me.center.x > one.to {
+                std.sys.Stdio.eprintln("PAIR ${sky_post.maps.name(map)} at ${tenths(one.to)} behind ${one.behind} done well ${tenths(world.seconds - one.since)} s, with a fall ${tenths(one.skip)} s, goes on ${one.goes_on} checkpoint ${one.checkpoint}")
+                open = .None
+            }
+        }
+        world.step(bot.play(world))
+        n += 1
+    }
+    std.sys.Stdio.eprintln("${sky_post.maps.name(map)}: delivered ${world.delivered} after ${tenths(world.seconds)} s, falls ${world.falls}")
+    0
+}
+
+/// The place that the pair has reached now, if one of them could fall past it.
+priv fn opened(world: sky_post.world.World, bot: sky_post.bot.Bot) -> Option<Open> {
+    for i in 0..2u64 {
+        let me = world.crew.bodies[i]
+        let you = world.crew.bodies[1 - i]
+        let are_standing = me.grounded && you.grounded && you.center.x > me.center.x + HOP
+        if !are_standing { continue }
+        let .Some(between) = bar(world, me.center, you.center) else { continue }
+        for way in WAYS {
+            let .Some(after) = skips(world, i, way) else { continue }
+            let to = if between.to - between.from > HOP { between.to } else { between.wall_at }
+            return .Some(Open { behind: i, to, since: world.seconds, skip: after.seconds - world.seconds, goes_on: goes_on(after, bot), checkpoint: world.checkpoint })
+        }
+    }
+    .None
+}
+
+/// One try from this moment. With `holds` the one behind stays where they are while the other goes on.
+priv fn look(start: sky_post.world.World, player: sky_post.bot.Bot, i: u64, holds: bool) needs { std.sys.Stdio } {
+    let world = start.clone()
+    let bot = player
+    let until = if holds { world.seconds + WAITS } else { world.seconds }
+    let since: f32 = 0.0
+    loop {
+        let me = world.crew.bodies[i]
+        let you = world.crew.bodies[1 - i]
+        let are_standing = me.grounded && you.grounded && you.center.x > me.center.x + HOP
+        if are_standing && bar(world, me.center, you.center) is .Some(between) {
+            for w in 0..WAYS.len() {
+                if skips(world, i, WAYS[w]) is .Some(_) {
+                    let gap = if between.to - between.from > HOP { "gap ${tenths(between.from)}..${tenths(between.to)}" } else { "gap -" }
+                    let wall = if between.wall > 0.4 { "up ${tenths(between.wall)} at ${tenths(between.wall_at)}" } else { "up -" }
+                    std.sys.Stdio.eprintln("SKIP ${sky_post.maps.name(world.route.map)} t ${tenths(world.seconds)} who $i way $w holds $holds from ${tenths(me.center.x)} to ${tenths(you.center.x)} $gap $wall checkpoint ${world.checkpoint} at ${tenths(world.route.checkpoints[world.checkpoint].places[0].x)}")
+                    return
+                }
+            }
+            std.sys.Stdio.eprintln("held ${sky_post.maps.name(world.route.map)} who $i holds $holds from ${tenths(me.center.x)} to ${tenths(you.center.x)} gap ${tenths(between.from)}..${tenths(between.to)} up ${tenths(between.wall)} checkpoint ${world.checkpoint}")
+            return
+        }
+        if world.seconds >= until || world.delivered { return }
+        let intents = bot.play(world)
+        intents[i] = IDLE
+        world.step(intents)
+        since += DT
+    }
+}

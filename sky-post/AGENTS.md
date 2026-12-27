@@ -19,6 +19,7 @@ Follow the [workspace rules](../AGENTS.md). Run commands from the repository roo
 | `just sweep-winter` | Scripted people of every kind through the winter, two or alone, from the start and from every checkpoint. About a minute |
 | `just sweep-desert` | Scripted people of every kind through the desert, two or alone, from the start and from every checkpoint. Some seconds |
 | `just sweep-storm` | Plays the airship 1200 times with scripted people of every kind, prints how they got on and names whoever got `LOST`. About three minutes |
+| `just sweep-skips storm` | Looks for places on one map that somebody gets past by falling once the other is across, and prints each as `SKIP`, or `held` if the fall gains nothing. About ten seconds |
 | `just sweep-sea` | Scripted people of every kind at the bottom of the sea, two or alone, from the start and from every checkpoint. Two or three minutes |
 | `just play --visit X --solo pia` | Alone with that carrier from there, or `olmo`. `--demo` lets a scripted person play it |
 | `just rehearse pia upper normal` | A scripted person next to the companion, without a window. Then `lower`, and `slow`, `clumsy`, `dawdling`, `backwards` or `falling`. Two more numbers print what happens between them, and one last number starts at that checkpoint |
