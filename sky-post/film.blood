@@ -12,15 +12,19 @@ const CUT_BACK: f32 = 6.0
 /// right, so it shows a little more of that side unless a wall would hide someone.
 const SIDESTEPS: [f32; 8] = [1.5, 0.0, -2.0, -4.0, -6.0, 4.0, 6.0, -8.0]
 /// It tries a better place only after this long in the last one, so it never dithers.
-const SETTLE_SECONDS: f32 = 1.0
+const SETTLE_SECONDS: f32 = 2.5
 /// Posts, trees and pillars pass before people all the time. It moves aside only for what hides
 /// one of them whole this long, or a part of them for longer, and this stiffly.
-const PASSING_SECONDS: f32 = 0.1
-const ASIDE: f32 = 6.0
+const PASSING_SECONDS: f32 = 0.07
+const ASIDE: f32 = 30.0
 /// Six of each of the two, now and later.
 const ALL_PARTS: u64 = 24
+/// Another place has to show this many parts more to be worth the trip, unless it shows all.
+const WORTH: u64 = 5
 /// Moving aside takes this long, so it judges by where their motion takes them.
-const COMING_SECONDS: f32 = 0.6
+const COMING_SECONDS: f32 = 0.4
+/// A hop comes down again, so it counts on no more height than this, per second.
+const COMING_LIFT: f32 = 3.0
 /// How far ahead it looks, as seconds of their motion, and at most how many metres.
 const LEAD_SECONDS: f32 = 0.42
 const LEAD_MOST: f32 = 3.4
@@ -44,9 +48,14 @@ const NEARS: f32 = 3.5
 const SLACK: f32 = 0.35
 const SLACK_ROOM: f32 = 0.5
 const SLACK_TURN: f32 = 0.02
-/// How quickly it turns to something they decide about, per second, and how long it takes to make room for it.
+/// How quickly it turns to something they decide about, per second, and how much more of the way there
+/// it makes room for, in metres per second.
 const NOTICES: f32 = 3.0
-const NOTICING_SECONDS: f32 = 0.5
+const REACHES: f32 = 40.0
+/// It makes room for what they need next this many seconds before they get there.
+const EARLY_SECONDS: f32 = 0.9
+/// How quickly it believes that somebody runs or stops, per second.
+const PACES: f32 = 6.0
 /// This near it goes with somebody, as the cloth of a kite does, and there is always room for it.
 const BESIDE: f32 = 4.0
 /// How quickly it starts to hurry, per second. At once would be a jolt.
@@ -132,6 +141,8 @@ pub struct Film {
     pitch_speed: f32 = 0.0
     /// Their speed together, smoothed.
     drift: math.Vec3 = math.Vec3.ZERO
+    /// How fast each goes along the way, smoothed.
+    paces: [f32; 2] = [0.0, 0.0]
     sidestep: u64 = 0
     /// How far aside it stands on its way there.
     aside: f32 = 0.0
@@ -142,10 +153,9 @@ pub struct Film {
     /// Where it means to look, and which way.
     aim: math.Vec3 = math.Vec3.ZERO
     heading: f32 = 0.0
-    /// How far ahead it looks for what they decide about, and how much of the room for that it makes
-    /// already, from 0 to 1.
+    /// How far ahead it looks for what they decide about, and how far from them it makes room for already.
     ahead: f32 = 0.0
-    noticed: f32 = 0.0
+    reach: f32 = 0.0
     /// How long no place has shown both in full.
     blind: f32 = 0.0
     /// How much it hurries now, from 0 to 1.
@@ -169,6 +179,7 @@ pub struct Take {
 /// Starts over at the best shot, without travelling there.
 pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
     film.drift = math.Vec3.ZERO
+    film.paces = [world.crew.bodies[0].velocity.x, world.crew.bodies[1].velocity.x]
     film.speed = math.Vec3.ZERO
     film.zoom = 0.0
     film.yaw_speed = 0.0
@@ -185,8 +196,8 @@ pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.worl
     film.aside = SIDESTEPS[film.sidestep]
     film.aside_speed = 0.0
     film.cuts += 1
-    film.ahead = sight_ahead(world, take)
-    film.noticed = 1.0
+    film.ahead = film.sight_ahead(world, take)
+    film.reach = std.f32.INFINITY
     let shot = film.goal(rig, world, take)
     film.room = shot.distance
     film.aim = shot.target
@@ -205,6 +216,7 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     let bodies = world.crew.bodies
     let speed = bodies[0].velocity.add(bodies[1].velocity).scale(0.5)
     film.drift = film.drift.lerp(speed, 1.0 - (-2.6 * take.dt).exp())
+    for i in 0..2u64 { film.paces[i] += (bodies[i].velocity.x - film.paces[i]) * (1.0 - (-PACES * take.dt).exp()) }
     film.settled += take.dt
     let before = film.view
     film.view = sky_post.maps.view(world, before.is_some())
@@ -213,9 +225,11 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     if is_other(before, film.view) { film.urgency = 0.0 }
     film.hold = held_after(film.hold, is_held, take.dt)
     film.turn(mut rig, shot, world, take)
-    let has_sights = !sky_post.maps.sights(world).is_empty()
-    film.noticed = (film.noticed + (if has_sights { take.dt } else { -take.dt }) / NOTICING_SECONDS).clamp(0.0, 1.0)
-    film.ahead = film.ahead.lerp(sight_ahead(world, take) * smooth(0.0, 1.0, film.noticed), 1.0 - (-NOTICES * take.dt).exp())
+    let middle = take.centers[0].lerp(take.centers[1], 0.5)
+    let farthest: f32 = 0.0
+    for sight in film.sights(world, take) { farthest = farthest.max(sight.distance(middle)) }
+    film.reach = farthest.min(film.reach + REACHES * take.dt)
+    film.ahead = film.ahead.lerp(film.sight_ahead(world, take).min(film.reach * SIGHT_SHARE), 1.0 - (-NOTICES * take.dt).exp())
 
     let goal = film.goal(rig, world, take)
     // A view shows the checkpoint before it too, so it glides back there with them.
@@ -300,19 +314,30 @@ priv fn Film.choose(mut film: Film, rig: engine.camera.Rig, world: sky_post.worl
     if may_stay { return }
     let may_pass = !is_good && film.blind < PASSING_SECONDS
     if may_pass {
-        film.blind += take.dt * (ALL_PARTS - most).to_f32() / (ALL_PARTS / 2).to_f32()
+        let covered = film.covered(rig, world, takes)
+        film.blind += take.dt * covered * covered * covered * covered
         return
     }
     film.settled = 0.0
     film.blind = 0.0
     for n in 0..SIDESTEPS.len() {
         let parts = film.parts_from(rig, world, takes, SIDESTEPS[n])
-        if parts > most || parts == ALL_PARTS {
+        if parts > most + WORTH || parts == ALL_PARTS {
             film.sidestep = n
             most = parts
         }
         if parts == ALL_PARTS { return }
     }
+}
+
+/// How much of whoever shows least is covered, now and when the camera could be elsewhere, from 0 to 1.
+priv fn Film.covered(film: Film, rig: engine.camera.Rig, world: sky_post.world.World, takes: [Take; 2]) -> f32 {
+    let seen: [u64; 2] = [0, 0]
+    for take in takes {
+        let eye = rig.eye(film.shot_from(rig, world, take, SIDESTEPS[film.sidestep]))
+        for i in 0..2u64 { seen[i] += engine.camera.parts_seen(eye, take.centers[i], sky_post.crew.TUNING, world.solids) }
+    }
+    1.0 - std.num.min(seen[0], seen[1]).to_f32() / (ALL_PARTS / 2).to_f32()
 }
 
 /// How many parts of both show from a place, now and when the camera gets there.
@@ -360,7 +385,7 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
     let aside: f32 = if is_reading { -2.6 } else { 0.0 }
     let panorama = vista * 6.0
     let target = close.target.add(math.Vec3.new(sidestep + lead + aside + panorama - farewell * 1.2, 0.55 + plunge + vista * 0.8 + farewell * lifts, 0.0))
-    let sights = sky_post.maps.sights(world)
+    let sights = film.sights(world, take)
     // The first bridge of light already has a pan as the area opens.
     target.x += if world.route.map == .Winter { (film.ahead - panorama).max(0.0) } else { film.ahead }
     let distance = close.distance - aside * 0.5 + vista * 10.0 + farewell * pulls_back
@@ -378,7 +403,7 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
     let near = take.centers[0].lerp(take.centers[1], 0.5)
     for sight in sights {
         let is_beside = sight.distance(take.centers[0]).min(sight.distance(take.centers[1])) < BESIDE
-        let shown = if is_beside { sight } else { near.lerp(sight, smooth(0.0, 1.0, film.noticed)) }
+        let shown = if is_beside { sight } else { near.lerp(sight, (film.reach / sight.distance(near).max(0.1)).min(1.0)) }
         ready = rig.holding(ready, shown, shown, take.aspect)
     }
     if parting is .Some(ends) { ready = rig.holding(ready, ends[0], ends[1], take.aspect) }
@@ -397,12 +422,21 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
     rig.holding(ready, take.centers[0], take.centers[1], take.aspect)
 }
 
+/// What they decide about, now and where they will be when it has made room for it.
+priv fn Film.sights(film: Film, world: sky_post.world.World, take: Take) -> Vec<math.Vec3> {
+    let out = sky_post.maps.sights(world)
+    let next = take.centers
+    for i in 0..2u64 { next[i].x += film.paces[i].max(0.0) * EARLY_SECONDS }
+    for sight in sky_post.maps.sights_from(world, next, true) { out.push(sight) }
+    out
+}
+
 /// How far towards what they decide about the picture moves. Two choices on the same bank should draw
 /// the eye no farther than one.
-priv fn sight_ahead(world: sky_post.world.World, take: Take) -> f32 {
+priv fn Film.sight_ahead(film: Film, world: sky_post.world.World, take: Take) -> f32 {
     let middle = (take.centers[0].x + take.centers[1].x) * 0.5
     let far = middle
-    for sight in sky_post.maps.sights(world) { far = far.max(sight.x) }
+    for sight in film.sights(world, take) { far = far.max(sight.x) }
     (far - middle) * SIGHT_SHARE
 }
 
@@ -411,7 +445,7 @@ priv fn coming(world: sky_post.world.World, take: Take) -> Take {
     let centers = take.centers
     for i in 0..2u64 {
         let speed = world.crew.bodies[i].velocity
-        centers[i] = centers[i].add(math.Vec3.new(speed.x, 0.0, speed.z).scale(COMING_SECONDS))
+        centers[i] = centers[i].add(math.Vec3.new(speed.x, speed.y.clamp(-COMING_LIFT, COMING_LIFT), speed.z).scale(COMING_SECONDS))
     }
     Take { centers, ..take }
 }
