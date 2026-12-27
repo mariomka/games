@@ -17,7 +17,8 @@ export function input(surface, memory, sound, signal, touch) {
     let x = 0, y = 0, downX = 0, downY = 0, wheel = 0;
     let inside = false, moved = false, clicked = false, down = false;
     let pointerId, pendingFullscreen = false, drag;
-    let active = false;
+    // Reloading during play returns to the title but keeps the same history entry.
+    let active = touch && !!history.state?.playing;
     function page(height, canGoBack) {
         const value = height + "px";
         const changed = surface.style.minHeight !== value;
