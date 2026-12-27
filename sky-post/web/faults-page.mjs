@@ -2,6 +2,7 @@
 // the player gets a message and keeps the game. It serves WEB_ROOT itself, so it can fail on demand.
 // node sky-post/web/faults-page.mjs [PICTURES_DIR] [name of one fault]
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
@@ -87,6 +88,7 @@ async function slowly(name) {
 }
 
 const faults = {
+    "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
     "picture worker never answers": {during: () => { trouble.mute = "paint"; }},
@@ -114,7 +116,7 @@ const faults = {
 };
 if (only) assert.ok(faults[only] || only.startsWith("six maps"), "Choose one of: " + Object.keys(faults).join(", "));
 
-await withChrome(async ({tab, evaluate, open}) => {
+await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
     const HEADER = "correo-del-cielo 1\n";
     const book = JSON.stringify([...MAPS.map((_, n) => HEADER + (n ? "" : "letters 5\n")), HEADER + "map islands\nbegun 1\nseen 1\n"]);
@@ -145,12 +147,31 @@ await withChrome(async ({tab, evaluate, open}) => {
         return until(({state}) => state === 1, 40, () => press(n++ % 2 ? "Enter" : "Space"));
     }
 
+    async function retryOpening(fault) {
+        serve = fault.serve;
+        await open(address);
+        const seen = await until(seen => seen.button, 35);
+        assert.equal(seen.button, "Volver a intentar");
+        assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));
+        serve = () => {};
+        const loaded = once(events, "Page.loadEventFired", {signal: AbortSignal.timeout(6000)});
+        await tab("Input.dispatchKeyEvent", {type: "keyDown", code: "Enter", key: "Enter", windowsVirtualKeyCode: 13, text: "\r"});
+        await tab("Input.dispatchKeyEvent", {type: "keyUp", code: "Enter", key: "Enter"});
+        await loaded;
+        await until(seen => seen.draws && !seen.message, 40);
+    }
+
     let failures = 0;
     for (const [name, fault] of Object.entries(faults)) {
         if (only && only !== name) continue;
         try {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
+            if (fault.opening) {
+                await retryOpening(fault);
+                console.log("ok   " + name);
+                continue;
+            }
             await start(address);
             const kept = await evaluate(() => localStorage.getItem("correo-del-cielo.v1"));
             await wait(1000);

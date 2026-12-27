@@ -36,11 +36,11 @@ function start(wasm, mode, chapter, visit) {
 export async function openGame(canvas, options) {
     const {mode = 0, progress = () => {}, onlyShots = false, chapter = 0, visit = -1} = options;
     if (!navigator.gpu) throw Error("Este navegador necesita WebGPU y aceleración por hardware.");
-    const events = new AbortController();
+    const events = options.lifetime ?? new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
     const touch = mode === 0 && phone;
     const portrait = matchMedia("(orientation: portrait)");
-    let game, wasm, shot, device, gpu, lost = false, sizeChanged = false, isSaved = true, losses = [], connection = 0;
+    let game, wasm, shot, device, gpu, coming, lost = false, sizeChanged = false, isSaved = true, losses = [], connection = 0;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
@@ -51,7 +51,17 @@ export async function openGame(canvas, options) {
     const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
     const paint = painter(phone);
     const art = pictures(paint);
-    const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl").then(response => response.text());
+    const listen = {signal: events.signal};
+    const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
+    // The page can give up before there is a game, even while the GPU is still on its way.
+    events.signal.addEventListener("abort", () => {
+        connection++;
+        coming?.drop();
+        art.close();
+        paint.close();
+        if (game) wasm.sky_close(game);
+        device?.destroy();
+    }, {once: true});
 
     function measurePaper(wide, high) {
         const x = wide / Math.max(1, canvas.clientWidth), y = high / Math.max(1, canvas.clientHeight);
@@ -92,11 +102,11 @@ export async function openGame(canvas, options) {
     }
 
     const [module] = await Promise.all([
-        WebAssembly.compileStreaming(fetchFile("game.wasm")), connect(),
+        WebAssembly.compileStreaming(fetchFile("game.wasm", listen)), connect(), code,
         document.fonts.load("900 24px Nunito"), document.fonts.load("700 24px Kalam"),
     ]);
     const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
-    const coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
+    coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
     let latest;
     const env = {
         // Only a landscape under construction calls these. See chapter.mjs.
@@ -138,7 +148,7 @@ export async function openGame(canvas, options) {
     game = start(wasm, mode, chapter, visit);
     if (touch) measurePaper(canvas.width, canvas.height);
     await all(() => !coming.isComing);
-    const listen = {signal: events.signal};
+    events.signal.throwIfAborted();
     const changed = () => { sizeChanged = true; };
     window.addEventListener("resize", changed, listen);
     window.visualViewport?.addEventListener("resize", changed, listen);
@@ -229,16 +239,8 @@ export async function openGame(canvas, options) {
         }
         return onlyShots && (shot || coming.isUrgent) ? settle(state) : state;
     }
-    function close() {
-        events.abort();
-        coming.drop();
-        art.close();
-        paint.close();
-        wasm.sky_close(game);
-        device?.destroy();
-    }
     return {
-        tick, close, resize, memory,
+        tick, close: () => events.abort(), resize, memory,
         // The page may miss the event that says it is on show again.
         get blocked() { if (blocked !== document.hidden) visibility(); return blocked; },
         // The GPU does not finish its frames. Start over with a new one.

@@ -13,11 +13,13 @@ const GPU_SECONDS = 5, STILL_SECONDS = 25, NOTICE_SECONDS = 1.5;
 let running = true, last, playing = false, game, isOpen = false;
 let loading = false, still = 0, waited = 0, fence = {pending: 0, seconds: 0};
 const notice = document.querySelector("#wait");
+const lifetime = new AbortController();
 
 function failed(error) {
     if (!running) return;
     console.error(error);
     running = false;
+    lifetime.abort();
     document.body.classList.remove("playing-touch");
     cover.hidden = false;
     notice.hidden = true;
@@ -55,7 +57,7 @@ try {
     if (!isSecureContext) throw Error("Abre el juego con HTTPS o en localhost para poder usar WebGPU.");
     if (!navigator.gpu) throw Error("Este navegador no tiene WebGPU. Prueba con Chrome actualizado o con Safari en iOS 26 o posterior.");
     const {openGame} = await import("./game.mjs");
-    game = await openGame(canvas, {mode, progress});
+    game = await openGame(canvas, {mode, progress, lifetime});
     let lastFrame;
     async function frame(now) {
         if (!running) return;
