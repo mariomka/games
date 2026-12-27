@@ -3,8 +3,6 @@ namespace sky_post.world
 
 pub const STEP_HZ: f64 = 120.0
 pub const DT: f32 = 1.0 / 120.0
-/// How far beside a person in the air the companion comes back.
-const ALOFT: f32 = 0.9
 const LIFT_SECONDS: f32 = 0.7
 /// A slab that someone stands on shakes this long before it drops, and stays away for a while.
 pub const CRUMBLE_SECONDS: f32 = 0.9
@@ -20,6 +18,16 @@ const GUST_RAMP: f32 = 0.25
 const SHELTER_REACH: f32 = 2.6
 /// How long the ending stays before a jump starts again.
 const ENDING_SECONDS: f32 = 1.5
+
+@derive(Copy)
+pub struct Return {
+    /// Who fell while the other one stood. Nobody when both were in the air, or out of air under water.
+    pub by: Option<u64>
+    /// Where the last of them was, and the checkpoint before it.
+    pub x: f32
+    pub checkpoint: u64
+    pub seconds: f32
+}
 
 pub struct World {
     pub route: sky_post.maps.Route
@@ -38,8 +46,6 @@ pub struct World {
     pub checkpoint: u64
     /// How many of the crossings of the route both have behind them.
     pub cleared: u64 = 0
-    /// Who is played by the companion in this step.
-    pub helper: Option<u64> = .None
     /// How long ago someone stepped on each crumbling slab, or 0.
     pub crumbled: Vec<f32>
     /// Which letters and stamps have been found.
@@ -54,6 +60,8 @@ pub struct World {
     /// When a letter was picked up or delivered, whichever came last.
     pub letter_seconds: f32
     pub falls: u64
+    /// Every time a fall took both back, for the sweeps.
+    pub returns: Vec<Return> = []
     suspended: f32 = 0.0
     dropping: [f32; 2] = [0.0, 0.0]
     /// What happened since the last `take_moments`.
@@ -183,7 +191,6 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
     world.rescue()
     world.reach_checkpoint()
     world.clear_crossings()
-    world.helper = .None
     if has_machines {
         world.move_lifts()
         world.shine()
@@ -459,23 +466,35 @@ priv fn World.rescue(mut world: World) {
         let has_fallen = world.crew.bodies[i].center.y < world.fall_limit()
         let lost = world.lost_grip(i)
         if !stranded && !has_fallen && !lost { continue }
-        let beside = if world.takes_both_back(i) { Option<math.Vec3>.None } else { world.place_beside_partner(i, false) }
-        // It falls on until there is room beside the person, or `Companion.play` puts it in the air next to them.
-        let costs_the_person = world.helper == .Some(i) && !stranded && beside.is_none() && world.are_crossing()
-        if costs_the_person { continue }
+        let beside = if world.takes_both_back(i) { Option<math.Vec3>.None } else { world.place_beside_partner(i) }
         world.suspended = 0.0
         world.dropping = [0.0, 0.0]
-        world.falls += 1
-        world.moments.push(.Respawned(i))
         if beside is .Some(place) {
+            world.falls += 1
+            world.moments.push(.Respawned(i))
             world.crew.place(i, place)
         } else {
-            let places = world.last_start()
-            for p in 0..2u64 { world.crew.place(p, places[p]) }
-            if world.route.map == .Moon { world.moon.recover_parcel(world.crew.bodies) }
+            // With the other one in the air as well it is hard to say whose fall it is.
+            world.start_again(i, if stranded || !world.crew.bodies[1 - i].grounded { .None } else { .Some(i) })
             return
         }
     }
+}
+
+/// Both back to where they last started, after a fall of `i`.
+priv fn World.start_again(mut world: World, i: u64, by: Option<u64>) {
+    world.note_return(by)
+    world.falls += 1
+    world.moments.push(.Respawned(i))
+    let places = world.last_start()
+    for p in 0..2u64 { world.crew.place(p, places[p]) }
+    if world.route.map == .Moon { world.moon.recover_parcel(world.crew.bodies) }
+}
+
+/// Remembers who is about to take both back, before anybody is moved. Only the sweeps ask.
+pub fn World.note_return(mut world: World, by: Option<u64>) {
+    let last = world.crew.bodies[0].center.x.min(world.crew.bodies[1].center.x)
+    world.returns.push(Return { by, x: last, checkpoint: world.checkpoint, seconds: world.seconds })
 }
 
 /// The first obstacle that both do not have behind them yet.
@@ -490,11 +509,11 @@ pub fn World.are_crossing(world: World) -> bool {
 }
 
 /// Whether coming back beside the partner would get this one past an obstacle. Beside a partner who has
-/// not begun it nobody gains anything, and a fall of the companion never costs the person any way.
+/// not begun it nobody gains anything.
 priv fn World.takes_both_back(world: World, i: u64) -> bool {
     if sky_post.maps.falls_together(world.route.map) { return true }
     let .Some(crossing) = world.crossing() else { return false }
-    world.helper != .Some(i) && world.crew.bodies[1 - i].center.x > crossing.from
+    world.crew.bodies[1 - i].center.x > crossing.from
 }
 
 /// Where both start again: at the obstacle they were at, or at the last checkpoint. An obstacle that
@@ -514,7 +533,7 @@ priv fn World.clear_crossings(mut world: World) {
     while are_safe && world.crossing() is .Some(crossing) && last > crossing.to { world.cleared += 1 }
 }
 
-priv fn World.fall_limit(world: World) -> f32 {
+pub fn World.fall_limit(world: World) -> f32 {
     world.route.checkpoints[world.checkpoint].places[0].y - world.route.fall_depth
 }
 
@@ -533,35 +552,28 @@ priv fn World.lost_grip(mut world: World, i: u64) -> bool {
     lost && engine.physics.ground_below(body.center, world.solids, sky_post.crew.TUNING).is_none()
 }
 
-/// Puts a carrier beside their partner without counting a fall, even on loose ground. Returns whether
-/// there was room.
-pub fn World.rejoin(mut world: World, i: u64) -> bool {
-    let safe = world.place_beside_partner(i, false)
-    let place = if safe.is_some() { safe } else { world.place_beside_partner(i, true) }
-    if place is .Some(center) { world.crew.place(i, center) } else if !world.rejoin_aloft(i) { return false }
+/// Whether the partner stands past an obstacle that this one has not got over, so that nobody may be put
+/// beside them.
+pub fn World.is_parted(world: World, i: u64) -> bool {
+    let is_behind = world.crew.bodies[i].center.x < world.crew.bodies[1 - i].center.x
+    is_behind && (world.takes_both_back(i) || sky_post.maps.is_parted(world, i))
+}
+
+/// Helps a companion that cannot get on by itself: beside the person, or past an obstacle both back as after
+/// a fall. Returns whether there was room.
+pub fn World.fetch(mut world: World, i: u64) -> bool {
+    if world.is_parted(i) {
+        if world.route.map == .Forest { sky_post.forest.take_both_back(mut world, i) } else { world.start_again(i, .Some(i)) }
+        return true
+    }
+    let .Some(place) = world.place_beside_partner(i) else { return false }
+    world.crew.place(i, place)
     world.moments.push(.Respawned(i))
     true
 }
 
-/// Puts the companion next to a person in the middle of a jump, going the same way, so that it does not
-/// drag them down.
-priv fn World.rejoin_aloft(mut world: World, i: u64) -> bool {
-    let person = world.crew.bodies[1 - i]
-    if person.grounded || !world.are_crossing() { return false }
-    for offset in [math.Vec3.new(-ALOFT, 0.0, 0.0), math.Vec3.new(0.0, 0.0, ALOFT), math.Vec3.new(0.0, 0.0, -ALOFT), math.Vec3.new(ALOFT, 0.0, 0.0)] {
-        let place = person.center.add(offset)
-        if !sky_post.crew.is_free(place, world.solids) || !sky_post.crew.is_free(place, world.crew.props) { continue }
-        world.crew.place(i, place)
-        world.crew.bodies[i].velocity = person.velocity
-        world.crew.bodies[i].grounded = false
-        return true
-    }
-    false
-}
-
-/// A free spot at the feet of a partner who stands safely, or on a loose slab when that will do.
 /// Where somebody can stand next to the partner, if the partner stands on firm ground.
-pub fn World.place_beside_partner(world: World, i: u64, takes_loose: bool) -> Option<math.Vec3> {
+pub fn World.place_beside_partner(world: World, i: u64) -> Option<math.Vec3> {
     if sky_post.maps.beside(world, i) is .Some(place) { return .Some(place) }
     let partner = world.crew.bodies[1 - i]
     if !partner.grounded { return .None }
@@ -570,7 +582,7 @@ pub fn World.place_beside_partner(world: World, i: u64, takes_loose: bool) -> Op
         let place = partner.center.add(offset)
         let margin = sky_post.tuning.RESPAWN_MARGIN
         for n in 0..world.solids.len() {
-            let is_loose = n >= world.first_slab && n < world.first_barge && !takes_loose
+            let is_loose = n >= world.first_slab && n < world.first_barge
             let solid = world.solids[n]
             let is_level = (solid.max.y - feet).abs() < 0.1
             if is_loose || !is_level { continue }

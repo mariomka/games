@@ -13,10 +13,10 @@ const QUICK_SLACK: f32 = 0.2
 const PATIENCE: f32 = 0.9
 /// It comes back beside the person after this long without getting any closer.
 const STUCK_SECONDS: f32 = 3.0
+/// So many times longer it waits for the person at an obstacle.
+const PATIENT: f32 = 4.0
 /// The same when they went on without helping it over.
 const LEFT_SECONDS: f32 = 4.0
-/// Falling this far below its last footing means nobody will catch it.
-const LOST_DEPTH: f32 = 3.0
 /// A call holds this long after it has come.
 const CALL_SECONDS: f32 = 2.5
 /// It stands and waves this long before it comes.
@@ -25,6 +25,10 @@ const WAVE_SECONDS: f32 = 0.4
 const ADRIFT_SECONDS: f32 = 1.9
 /// Someone dangling this long without swinging wants to be pulled up.
 const DANGLE_SECONDS: f32 = 0.7
+/// Someone who stands on its head this long and does nothing has no use for a step.
+const STEP_SECONDS: f32 = 6.0
+/// So near the height where somebody counts as fallen nothing brings them up again.
+const BRINK: f32 = 0.6
 /// Pulling this long in vain means they are caught on something.
 const TIRED_SECONDS: f32 = 3.0
 const SWING_SECONDS: f32 = 3.0
@@ -115,6 +119,8 @@ pub struct Companion {
     is_climbing_up: bool = false
     /// Whether it jumps down from a ledge on purpose, though the rope is held above.
     is_going_down: bool = false
+    /// Whether it is on its way down from the person's head.
+    is_stepping_off: bool = false
     /// How long it has pulled without the rope getting shorter, and whether it let go because of that.
     pulling: f32 = 0.0
     shortest: f32 = 100.0
@@ -123,7 +129,6 @@ pub struct Companion {
     /// Where it wants to come down, and on which solid that lies.
     aim: math.Vec3 = math.Vec3.ZERO
     aim_on: Option<u64> = .None
-    footing: f32 = 0.0
     goal: math.Vec2 = math.Vec2.ZERO
     closest: f32 = 1000.0
     stuck: f32 = 0.0
@@ -140,26 +145,25 @@ pub fn Companion.call(mut companion: Companion) {
 /// What it presses for the next step, given what the person presses.
 pub fn Companion.play(mut companion: Companion, mut world: sky_post.world.World, human: engine.input.Intent) -> engine.input.Intent {
     if world.delivered { return engine.input.Intent {} }
-    world.helper = .Some(companion.seat)
     if world.route.map == .Sea {
         companion.called = (companion.called - sky_post.world.DT).max(0.0)
         return sky_post.sea.hands.accompany(mut companion.diver, world, companion.seat, human, companion.called > 0.0)
     }
     companion.watch(world, human)
-    // Where a fall takes both back, being put beside them would skip the crossing.
-    let is_lost = if sky_post.maps.falls_together(world.route.map) { sky_post.maps.is_waiting(companion, world) } else { companion.is_lost(world) }
-    if is_lost && world.rejoin(companion.seat) {
+    if companion.needs_help(world) && world.fetch(companion.seat) {
         companion = Companion { seat: companion.seat, called: companion.called, side: companion.side, rejoins: companion.rejoins + 1 }
     }
-    // Under a cap or a bough nobody can be pulled up: the fall takes both back to a good place.
-    if companion.has_given_up && world.route.map == .Forest { return engine.input.Intent {} }
+    // Under a cap, a bough or an eave nobody can be pulled up: the fall takes both back to a good place.
+    let lets_go = companion.has_given_up && (world.route.map == .Forest || world.route.map == .Roofs)
+    let is_too_deep = world.route.map == .Forest && companion.holds_too_deep(world)
+    if lets_go || is_too_deep { return engine.input.Intent {} }
     if sky_post.maps.press(world, companion.seat, human) is .Some(intent) { return intent }
     let me = world.crew.bodies[companion.seat]
     if !me.grounded { return companion.fly(world) }
-    companion.footing = me.center.y
     companion.hung = 0.0
     companion.is_leaping = false
     companion.is_going_down = false
+    companion.is_stepping_off = false
     companion.aim_on = .None
     let wish = companion.wish(world, human)
     companion.is_bracing = match wish {
@@ -203,26 +207,21 @@ priv fn Companion.tire(mut companion: Companion, world: sky_post.world.World) {
     if companion.pulling > TIRED_SECONDS { companion.has_given_up = true }
 }
 
-/// Whether it has fallen off an obstacle and will drag the person down in the middle of a jump.
-priv fn Companion.is_a_burden(companion: Companion, world: sky_post.world.World) -> bool {
+/// Whether it cannot get on by itself. Falls are none of its business: they follow the rule for people. Where
+/// help takes both back it leaves the person a good while to pull it over first.
+priv fn Companion.needs_help(companion: Companion, world: sky_post.world.World) -> bool {
     let i = companion.seat
-    let me = world.crew.bodies[i]
-    let is_deep = me.center.y < world.crew.bodies[1 - i].center.y - LOST_DEPTH && me.center.y < sky_post.maps.footing(world, i, companion.footing) - LOST_DEPTH
-    let is_falling = !me.grounded && me.velocity.y < 0.0 && is_deep && world.are_crossing()
-    is_falling && engine.physics.ground_below(me.center, world.solids, sky_post.crew.TUNING).is_none()
+    if sky_post.maps.falls_together(world.route.map) { return sky_post.maps.is_waiting(companion, world) }
+    if sky_post.maps.is_theirs_to_save(world, i) || !world.crew.bodies[1 - i].grounded { return false }
+    let patience: f32 = if world.is_parted(i) { PATIENT } else { 1.0 }
+    companion.stuck > STUCK_SECONDS * patience || companion.left_behind > LEFT_SECONDS * patience || companion.adrift > ADRIFT_SECONDS * patience
 }
 
-/// Whether only being put back helps now.
-priv fn Companion.is_lost(companion: Companion, world: sky_post.world.World) -> bool {
-    let i = companion.seat
-    let me = world.crew.bodies[i]
-    let you = world.crew.bodies[1 - i]
-    if sky_post.maps.is_theirs_to_save(world, i) { return false }
-    if !you.grounded { return companion.is_a_burden(world) }
-    if companion.stuck > STUCK_SECONDS || companion.left_behind > LEFT_SECONDS || companion.adrift > ADRIFT_SECONDS { return true }
-    let is_held = world.crew.carriers[1 - i].bracing || world.crew.carriers[i].hanging
-    let is_falling = !me.grounded && !is_held && me.velocity.y < 0.0 && me.center.y < sky_post.maps.footing(world, i, companion.footing) - LOST_DEPTH
-    is_falling && engine.physics.ground_below(me.center, world.solids, sky_post.crew.TUNING).is_none()
+/// Whether the person swings so low on the rope that they are about to count as fallen. Held until then they
+/// would come back beside the companion, past the drop, so there it lets go and the fall is like any other.
+priv fn Companion.holds_too_deep(companion: Companion, world: sky_post.world.World) -> bool {
+    let you = world.crew.bodies[1 - companion.seat]
+    world.crew.carriers[1 - companion.seat].hanging && you.velocity.y < 0.0 && you.center.y < world.fall_limit() + BRINK
 }
 
 // In the air.
@@ -244,6 +243,13 @@ priv fn Companion.fly(mut companion: Companion, world: sky_post.world.World) -> 
         let off = flat(pivot.sub(me.center))
         let toward = if off.length() > 0.4 { off } else { flat(you.center.sub(me.center)) }
         return engine.input.Intent { run: toward.normalize_or_zero(), jump_held: true }
+    }
+    // Once the rope has brought it up, the place it once jumped for is behind it. Neither does the person wait
+    // where it got down from their head.
+    let goes_to_them = (companion.hung > 0.0 || companion.is_stepping_off) && !companion.is_leaping && !companion.is_going_down
+    if goes_to_them {
+        companion.aim = you.center
+        companion.aim_on = .None
     }
     // Keep up on the short shore before the first barge. Turning back to the original
     // landing spot leaves no time to board if the other carrier runs straight on.
@@ -293,7 +299,9 @@ priv fn Companion.wish(mut companion: Companion, world: sky_post.world.World, hu
     // Someone who stands there may only be looking around.
     let pace: f32 = if companion.idle > 0.0 { 0.4 } else { 1.0 }
     companion.left_behind = if sky_post.maps.is_waiting(companion, world) { companion.left_behind + sky_post.world.DT * pace } else { 0.0 }
-    if sky_post.partner.on_shoulders(you, me) { return .Brace }
+    // A step for as long as they need one, but nobody stays up there for ever.
+    let is_step = sky_post.partner.on_shoulders(you, me) && companion.idle < STEP_SECONDS
+    if is_step { return .Brace }
     if companion.has_given_up { return .Stay }
     if sky_post.partner.on_shoulders(me, you) && !companion.is_mounting { return .StepOff }
     if companion.called > 0.0 && you.grounded { return .Beside(SNUG) }
@@ -482,9 +490,12 @@ priv fn Companion.anchor(mut companion: Companion, world: sky_post.world.World, 
     let you = world.crew.bodies[1 - i]
     if you.grounded {
         let post = (swing.edge + 4.5).min(you.center.x + 5.0).max(swing.edge - 0.5)
-        // The ledges all run along the back.
-        if me.center.z > -1.0 && me.center.x < swing.edge { return .At(me.center.x, -1.8) }
-        let is_at_post = (me.center.x - post).abs() < 0.6 || (companion.is_bracing && me.center.x > swing.edge)
+        // The ledges all run along the back. Once on its way there it does not turn round for a hand's breadth.
+        let is_on_its_way = (companion.goal.x - post).abs() < 0.1
+        let is_in_front = me.center.z > (if is_on_its_way { -0.7 } else { -1.0 })
+        if is_in_front && me.center.x < swing.edge { return .At(me.center.x, -1.8) }
+        // Whoever waits below comes on once somebody stands at the end of the ledge.
+        let is_at_post = (me.center.x - post).abs() < (if companion.is_bracing { 1.8 } else { 0.6 })
         if !is_at_post { return .At(post, -1.2) }
         let is_coming = you.center.x > swing.edge - 3.2 && human.run.x >= 0.0
         return if is_coming { .Brace } else { .Stay }
@@ -642,6 +653,7 @@ priv fn Companion.follow_wish(mut companion: Companion, world: sky_post.world.Wo
         .StepOff => {
             let way = beside(world, you.center) ?? math.Vec2.new(-1.0, 0.0)
             companion.aim = you.center.add(math.Vec3.new(way.x, 0.0, way.y))
+            companion.is_stepping_off = true
             engine.input.Intent { run: way.normalize_or_zero() }
         }
         .Drop(x, z) => {
