@@ -374,11 +374,15 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         press(49); // Space
         assert.match(page, /Música/);
         // A second tab reached the last checkpoint while this one was on the title.
-        other = new TextEncoder().encode([letter, ...maps.slice(1).map(() => ""), tale].join("|"));
+        const winter = "correo-del-cielo 1\nplace 324\nletters 1\n";
+        const roofs = "correo-del-cielo 1\nplace 4794\nletters 7\nrun-letters ";
+        other = new TextEncoder().encode([letter, winter, "", roofs, ...maps.slice(4).map(() => ""), tale].join("|"));
         press(0); // A turns music down.
         assert.equal(saved.split("|").length, 8);
         for (const file of saved.split("|")) assert.match(file, /\nmusic 9\n/);
         assert.match(saved, /\nplace 4790\n/);
+        assert.match(saved.split("|")[1], /\nrun-letters 1\n/);
+        assert.match(saved.split("|")[3], /\nrun-letters 7\n/);
         assert.equal(savedStory, tale);
         // A failed change stays local until the next edit, without writing on every frame.
         other = new TextEncoder().encode(saved + "|" + savedStory);
