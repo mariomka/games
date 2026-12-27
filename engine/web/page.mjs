@@ -125,6 +125,8 @@ function keycap(ctx, part, x, middle, size) {
 
 function linesOf(ctx, words, size, face, width, button, phone) {
     const lines = [];
+    // Elsewhere a row a little too long is squeezed. A phone never shrinks its letters.
+    const slack = phone ? 1 : 1.02;
     let line;
     function next() {
         line = {width: 0, height: size * (face === 2 ? (phone ? 1.28 : 1.60) : 1.2), parts: []};
@@ -153,7 +155,7 @@ function linesOf(ctx, words, size, face, width, button, phone) {
         } else {
             part = {text: token, width: ctx.measureText(token).width, height: 0};
         }
-        if (line.width && line.width + gap + part.width > width * 1.02) next();
+        if (line.width && line.width + gap + part.width > width * slack) next();
         part.x = line.width + (line.width ? gap : 0);
         line.width = part.x + part.width;
         line.height = Math.max(line.height, part.height);
