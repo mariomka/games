@@ -38,7 +38,20 @@ priv fn plunge(mut world: sky_post.world.World, i: u64) {
     world.crew.bodies[i].grounded = false
 }
 
-priv fn rest(mut world: sky_post.world.World, seconds: f32) { for _ in 0..(seconds * 120.0).to_u64() { world.step([NOTHING, NOTHING]) } }
+/// What somebody does who only stands there: nothing, but in the storm of the desert they plant.
+priv fn standing(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let body = world.crew.bodies[i]
+    engine.input.Intent { brace_held: world.route.map == .Desert && body.grounded && sky_post.winds.is_stormy(body.center.x) }
+}
+
+/// Nobody touches anything, but in the storm those who have come back plant.
+priv fn rest(mut world: sky_post.world.World, seconds: f32) {
+    for _ in 0..(seconds * 120.0).to_u64() {
+        let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
+        if world.falls > 0 { intents = [standing(world, 0), standing(world, 1)] }
+        world.step(intents)
+    }
+}
 
 /// The storm of the desert takes whoever does not plant a few steps along.
 const BLOWN: f32 = 7.5
@@ -152,13 +165,15 @@ priv fn spare_the_person(map: sky_post.maps.Map, starts: [Start]) -> bool {
                 let world = across(map, starts, n)
                 let mate = sky_post.companion.Companion { seat: 1 - hero }
                 plunge(mut world, 1 - hero)
+                // The checkpoints of the desert are at the edge, where such a pull on the rope would take the person along.
+                if map == .Desert { world.crew.bodies[1 - hero].center.y -= world.route.fall_depth + 10.0 }
                 if is_jumping {
                     world.crew.bodies[hero].velocity.y = 6.0
                     world.crew.bodies[hero].grounded = false
                 }
                 for _ in 0..480u64 {
-                    let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
-                    intents[1 - hero] = mate.play(mut world, NOTHING)
+                    let intents = [standing(world, 0), standing(world, 1)]
+                    intents[1 - hero] = mate.play(mut world, intents[hero])
                     world.step(intents)
                     if were_swallowed(world) { break }
                     if world.crew.bodies[hero].center.x < starts[n].to - 0.5 { return false }
@@ -383,4 +398,64 @@ test "the roofs: after a fall from the train both are at the stop, and it comes 
     assert are_at(world, ROOFS[5])
     rest(mut world, 4.0)
     for car in world.roofs.trams.services[1].cars { assert car.out == 0.0 }
+}
+
+// The desert.
+
+const DESERT: [Start; 9] = sky_post.desert.STARTS
+
+test "the desert: each obstacle ends at a checkpoint or at the next one" { assert follow_each_other(.Desert, DESERT) }
+
+test "the desert: the marks lie on level ground where nobody falls again" { assert have_ground(.Desert, DESERT) }
+
+test "the desert: the marks cover no letter, stamp, bench, sign, tassel or hot air" {
+    let others: Vec<math.Vec3> = []
+    for sign in sky_post.desert.SIGNS { others.push(sign) }
+    for vent in sky_post.dunes.VENTS { others.push(vent.at) }
+    for tassel in sky_post.bazaar.TASSELS { others.push(tassel) }
+    assert cover_nothing(.Desert, DESERT, others)
+}
+
+test "the desert: a fall with the other across takes both back, whoever falls" { assert take_both_back(.Desert, DESERT) }
+
+test "the desert: once both are across a fall takes nobody back" { assert stay_behind(.Desert, DESERT) }
+
+test "the desert: both falling at once start again together" { assert start_again_together(.Desert, DESERT) }
+
+test "the desert: a fall of the companion never takes the person back, but for the quicksand" { assert spare_the_person(.Desert, DESERT) }
+
+test "the desert: alone, the person's own fall does" { assert cost_the_person_their_own(.Desert, DESERT) }
+
+test "the desert: the marks wake under one, turn gold under both and go afterwards" { assert show_it(.Desert, DESERT, 0) }
+
+test "the desert: nobody who starts again stands in hot air" {
+    for start in DESERT { for place in start.places() { assert sky_post.dunes.updraft(place) == 0.0 } }
+}
+
+test "the desert: quicksand that closes over somebody wins, and takes both to the last checkpoint" {
+    for case in [(1u64, v(66.0, -4.0 + HALF, 0.0)), (4u64, v(430.0, sky_post.desert.FINE_SAND - 1.0, 0.0)), (5u64, v(470.0, sky_post.desert.FINE_SAND - 1.0, 0.0))] {
+        for i in 0..2u64 {
+            let world = across(.Desert, DESERT, case.0)
+            world.crew.place(i, case.1)
+            if case.0 == 1 {
+                world.crew.place(1 - i, DESERT[1].places()[1])
+                world.desert.bog.depth[i] = 1.4
+            }
+            for _ in 0..600u64 {
+                world.step([NOTHING, NOTHING])
+                if world.falls > 0 { break }
+            }
+            rest(mut world, 0.5)
+            assert world.falls == 1 && world.cleared == case.0 && were_swallowed(world)
+        }
+    }
+}
+
+test "the desert: with nobody beyond the start whoever falls still comes back beside the partner on the sand" {
+    let world = at(.Desert, DESERT, 4, [v(412.0, HALF + 0.06, 0.0), v(410.0, HALF + 0.06, 0.0)])
+    rest(mut world, 0.2)
+    world.crew.place(1, v(409.0, -39.8, 0.0))
+    rest(mut world, 1.0)
+    assert world.falls == 1 && (world.crew.bodies[0].center.x - 412.0).abs() < 0.3
+    assert world.crew.bodies[1].center.distance(world.crew.bodies[0].center) < 2.0
 }
