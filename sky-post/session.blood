@@ -67,6 +67,12 @@ pub enum Stage {
 @derive(Copy, Eq)
 pub enum Dodge { Center, Left, Right, Hidden }
 
+@derive(Copy)
+struct MenuPress {
+    id: u64 = 0
+    buttons: u32 = 0
+}
+
 pub struct Session {
     pub world: sky_post.world.World
     pub shot: engine.camera.Shot
@@ -144,8 +150,9 @@ pub struct Session {
     wish: Option<sky_post.menu.Order> = .None
     /// The press that closed a menu must not make anyone jump.
     is_muted: [bool; 2] = [false, false]
-    /// Controllers whose B went back in a menu and has not come up since, so it braces nobody yet.
-    goes_back: [bool; 4] = [false; 4]
+    /// Menu presses still down, by device. A controller can change slots when another leaves.
+    menu_keys: u64 = 0
+    menu_pads: [MenuPress; 4] = [MenuPress {}; 4]
     /// Whether the last jump of each came from a button that only jumps.
     only_jumped: [bool; 2] = [false, false]
     /// Where the opening flight starts.
@@ -798,7 +805,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         session.area_seconds = 0.0
     }
     session.seats = session.seats.update(snapshot)
-    let played = session.without_back(snapshot, was_open || is_paused)
+    let played = session.without_menu_buttons(snapshot, was_open || is_paused)
     let held: [engine.input.Intent; 2] = match session.party {
         .Pair(both) => [engine.input.intent_from(played, both[0]), engine.input.intent_from(played, both[1])]
         .Alone(source) => [engine.input.intent_from(played, source), engine.input.Intent {}]
@@ -894,13 +901,24 @@ priv fn Session.greets(session: Session, snapshot: engine.input.Snapshot) -> [bo
     held
 }
 
-/// What the devices report, without the B that has just gone back in a menu.
-priv fn Session.without_back(mut session: Session, snapshot: engine.input.Snapshot, is_open: bool) -> engine.input.Snapshot {
+/// Filter before assigning carriers. Even a device without a seat can dismiss the pause,
+/// and its jump would otherwise bring in a guest.
+priv fn Session.without_menu_buttons(mut session: Session, snapshot: engine.input.Snapshot, is_open: bool) -> engine.input.Snapshot {
     let out = snapshot
-    for p in 0..engine.input.MAX_PADS {
-        let is_held = (snapshot.pads[p].buttons & engine.input.PAD_B) != 0
-        session.goes_back[p] = is_held && (is_open || session.goes_back[p])
-        if session.goes_back[p] { out.pads[p].buttons = snapshot.pads[p].buttons & ~engine.input.PAD_B }
+    let jump_keys = (1u64 << engine.input.LEFT_HAND.jump) | (1u64 << engine.input.RIGHT_HAND.jump)
+    if is_open { session.menu_keys = jump_keys }
+    session.menu_keys = session.menu_keys & snapshot.keys[0]
+    out.keys[0] = snapshot.keys[0] & ~session.menu_keys
+    let before = session.menu_pads
+    session.menu_pads = [MenuPress {}; 4]
+    for p in 0..snapshot.pad_count.to_u64() {
+        let pad = snapshot.pads[p]
+        let mask: u32 = 0
+        if is_open { mask = engine.input.PAD_A | engine.input.PAD_B } else {
+            for old in before { if old.id == pad.id { mask = old.buttons } }
+        }
+        session.menu_pads[p] = MenuPress { id: pad.id, buttons: pad.buttons & mask }
+        out.pads[p].buttons = pad.buttons & ~mask
     }
     out
 }
