@@ -754,6 +754,8 @@ struct Puff {
     at: math.Vec3
     size: f32
     picture: u64
+    /// The height of what it comes out of, which hides whatever is lower.
+    floor: f32
 }
 
 /// Every puff climbs from its grate and thins out. A wisp between puffs says more is coming.
@@ -774,7 +776,7 @@ fn puffs_of(world: sky_post.world.World, x: f32) -> Vec<Puff> {
             let size = (0.75 + age * 1.75) * (0.16 + 0.84 * strength) * (1.0 - age * age * age * 0.8) * (vent.reach * 0.5)
             let turn = ((shifted / life).floor().to_u64() * 5 + n) * 3 + g * 911
             let at = vent.at.add(v((engine.shape.chance(turn) - 0.5) * 0.9 * vent.reach, 0.3 + age * tall, (engine.shape.chance(turn + 1) - 0.5) * 0.6 * vent.reach - 0.4))
-            out.push(Puff { at, size, picture: n % 4 })
+            out.push(Puff { at, size, picture: n % 4, floor: vent.at.y })
         }
     }
     // Before a tall chimney smoke streams all the time, in the lane of whoever needs it.
@@ -788,7 +790,7 @@ fn puffs_of(world: sky_post.world.World, x: f32) -> Vec<Puff> {
             let turn = ((shifted / life).floor().to_u64() * 7 + n) * 3
             let across = hurdle.x - 0.6 - sky_post.cable.DRAFT_REACH * engine.shape.chance(turn)
             let at = v(across, foot + age * 6.4, z - 0.35 + (engine.shape.chance(turn + 1) - 0.5) * 0.5)
-            out.push(Puff { at, size: (0.5 + age * 1.1) * (1.0 - age * age * age * 0.8), picture: n % 4 })
+            out.push(Puff { at, size: (0.5 + age * 1.1) * (1.0 - age * age * age * 0.8), picture: n % 4, floor: foot })
         }
     }
     out
@@ -796,18 +798,30 @@ fn puffs_of(world: sky_post.world.World, x: f32) -> Vec<Puff> {
 
 /// How far behind the middle of a carrier no part of them reaches.
 const BEHIND: f32 = 0.75
+/// Half of what a carrier takes across and upwards, and of what a puff takes upwards for its size.
+const CARRIER_WIDE: f32 = 0.6
+const CARRIER_TALL: f32 = 1.05
+const PUFF_TALL: f32 = 0.75
 
 /// A puff that would hide someone goes behind them. It slides away from the eye and grows with the
-/// distance, so the column looks the same.
+/// distance, so the column looks the same. Where the roof would hide it back there, it stays and only
+/// shrinks until it touches nobody.
 fn Puff.behind(puff: Puff, eye: math.Vec3, centers: [math.Vec3]) -> Puff {
     let far = puff.at.z
+    let room = puff.size
     for center in centers {
         let seen = eye.add(center.sub(eye).scale((puff.at.z - eye.z) / (center.z - eye.z)))
-        let is_over = (seen.x - puff.at.x).abs() < puff.size + 1.1 && (seen.y - puff.at.y).abs() < puff.size * 0.75 + 1.5
-        if is_over { far = far.min(center.z - BEHIND) }
+        let across = (seen.x - puff.at.x).abs()
+        let along = (seen.y - puff.at.y).abs()
+        let is_over = across < puff.size + 1.1 && along < puff.size * PUFF_TALL + 1.5
+        if !is_over { continue }
+        far = far.min(center.z - BEHIND)
+        room = room.min((across - CARRIER_WIDE).max((along - CARRIER_TALL) / PUFF_TALL))
     }
     let share = (far - eye.z) / (puff.at.z - eye.z)
-    Puff { at: eye.add(puff.at.sub(eye).scale(share)), size: puff.size * share, picture: puff.picture }
+    let moved = Puff { at: eye.add(puff.at.sub(eye).scale(share)), size: puff.size * share, ..puff }
+    let is_sunk = moved.at.y + moved.size * PUFF_TALL < puff.floor
+    if is_sunk { Puff { size: room.max(0.0), ..puff } } else { moved }
 }
 
 priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32) {
@@ -815,6 +829,7 @@ priv fn Kit.smoke(kit: Kit, mut scene: engine.render.Scene, session: sky_post.se
     let centers = session.shown_centers()
     for free in puffs_of(session.world, x) {
         let puff = free.behind(eye, centers)
+        if puff.size == 0.0 { continue }
         let cloud = engine.render.Instance.at(puff.at, math.Quat.IDENTITY, v(puff.size, puff.size * 1.5, 1.0), SMOKE.lerp(v(0.52, 0.50, 0.78), night(puff.at.x)), engine.render.NO_OUTLINE)
         scene.add_unshaded(kit.puffs[puff.picture], cloud.made_of(engine.render.CARD, 0.0, 0.0).glowing(0.30).painted(kit.paint.clouds))
     }
