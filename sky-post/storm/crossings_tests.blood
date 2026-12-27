@@ -1,0 +1,216 @@
+/// Falls at the obstacles that both have to get past.
+namespace sky_post.storm
+
+const NOTHING: engine.input.Intent = engine.input.Intent {}
+const HOLDS: engine.input.Intent = engine.input.Intent { brace_held: true }
+
+/// Both at obstacle `n`, with everything before it done, each at a place along the way.
+priv fn at_obstacle(n: u64, a: f32, b: f32) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Storm)
+    let points = world.route.checkpoints
+    for p in 0..points.len() { if points[p].from < OBSTACLES[n].0 { world.checkpoint = p } }
+    world.cleared = n
+    world.crew.place(0, on_floor(a))
+    world.crew.place(1, on_floor(b))
+    world
+}
+
+/// Standing on the deck or the staging at `x`.
+priv fn on_floor(x: f32) -> math.Vec3 {
+    let staging = sky_post.storm.loads.LOADS[sky_post.storm.loads.STAGING]
+    if (x - staging.at.x).abs() < staging.half.x { return math.Vec3.new(x, staging.at.y + HALF + DROP, 0.0) }
+    sky_post.storm.ship.above(x, 0.0, HALF + DROP, 0.0)
+}
+
+/// Somebody runs off the front of the deck beside the partner, who does nothing about it.
+priv fn drop(mut world: sky_post.world.World, i: u64) {
+    let falls = world.falls
+    let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
+    intents[i] = engine.input.Intent { run: math.Vec2.new(0.0, 1.0) }
+    let left: u64 = 600
+    while world.falls == falls && left > 0 { world.step(intents); left -= 1 }
+}
+
+/// Somebody already far down, on the way into the void.
+priv fn plunge(mut world: sky_post.world.World, i: u64) {
+    world.crew.place(i, world.crew.bodies[1 - i].center.add(math.Vec3.new(-0.5, -4.0, 5.0)))
+    world.crew.bodies[i].velocity.y = -14.0
+    world.crew.bodies[i].grounded = false
+}
+
+priv fn rest(mut world: sky_post.world.World, seconds: f32) { for _ in 0..(seconds * 120.0).to_u64() { world.step([NOTHING, NOTHING]) } }
+
+priv fn are_at_start(world: sky_post.world.World, n: u64) -> bool {
+    for body in world.crew.bodies { if !body.grounded || (body.center.x - OBSTACLES[n].0).abs() > 2.6 { return false } }
+    true
+}
+
+test "the obstacles follow each other, and each begins behind its start" {
+    let last: f32 = 0.0
+    for obstacle in OBSTACLES {
+        assert obstacle.0 < obstacle.1 && obstacle.1 < obstacle.2
+        assert obstacle.0 > last - 3.4
+        last = obstacle.2
+    }
+}
+
+test "what lies beyond an obstacle is a place to start from: a checkpoint or the next obstacle" {
+    let world = sky_post.world.World.on(.Storm)
+    for n in 0..CROSSINGS {
+        let to = OBSTACLES[n].2
+        let is_checkpoint = for point in world.route.checkpoints { if (point.from - to).abs() < 0.6 { break true } } else { false }
+        assert is_checkpoint || n + 1 < CROSSINGS && OBSTACLES[n + 1].0 > to - 3.4 && OBSTACLES[n + 1].0 < to + 3.0
+    }
+}
+
+test "falling when the other is already across takes both back to the start, whoever falls" {
+    for n in 0..CROSSINGS {
+        for i in 0..2u64 {
+            let world = at_obstacle(n, OBSTACLES[n].2 + 1.2, OBSTACLES[n].2 + 1.2)
+            plunge(mut world, i)
+            rest(mut world, 3.0)
+            assert world.falls == 1 && world.cleared == n
+            assert are_at_start(world, n)
+        }
+    }
+}
+
+test "nobody falls again from the start, whatever way the deck leans" {
+    for n in 0..CROSSINGS {
+        for ahead in [0.0f32, 3.0, 6.0, 9.0] {
+            let world = at_obstacle(n, OBSTACLES[n].0 + 0.6, OBSTACLES[n].0 - 0.6)
+            world.seconds = ahead
+            let places = world.route.crossings[n].places
+            for i in 0..2u64 { world.crew.place(i, places[i]) }
+            rest(mut world, 6.0)
+            assert world.falls == 0
+            // Where the deck leans the most they slide, but not off it.
+            for body in world.crew.bodies { assert body.grounded && (body.center.x - OBSTACLES[n].0).abs() < 5.0 }
+        }
+    }
+}
+
+test "once both stand beyond it a fall brings nobody back" {
+    for n in 0..CROSSINGS {
+        let world = at_obstacle(n, OBSTACLES[n].2 + 1.0, OBSTACLES[n].2 + 2.2)
+        rest(mut world, 0.4)
+        assert world.cleared == n + 1
+        drop(mut world, 1)
+        rest(mut world, 1.0)
+        assert world.falls == 1
+        for body in world.crew.bodies { assert body.center.x > OBSTACLES[n].2 - 1.0 }
+    }
+}
+
+test "one alone beyond it has not passed it" {
+    for n in 0..CROSSINGS {
+        let world = at_obstacle(n, OBSTACLES[n].1 - 0.5, OBSTACLES[n].1 - 1.5)
+        world.crew.place(0, on_floor(OBSTACLES[n].2 + 1.0))
+        world.step([NOTHING, NOTHING])
+        assert world.cleared == n
+    }
+}
+
+test "on ordinary ground, and before anybody has begun, whoever falls comes back beside the other" {
+    // Before the nets, and on the baggage deck between the two cranes.
+    for spot in [(0u64, 38.0f32), (6, 225.0), (6, 236.0), (9, 335.0)] {
+        let world = at_obstacle(spot.0, spot.1, spot.1)
+        rest(mut world, 0.3)
+        let partner = world.crew.bodies[0].center
+        drop(mut world, 1)
+        rest(mut world, 1.0)
+        assert world.falls == 1
+        assert world.crew.bodies[0].center.distance(partner) < 3.0
+        assert world.crew.bodies[1].center.distance(partner) < 4.0
+    }
+}
+
+test "both falling at once start again together, once" {
+    for n in 0..CROSSINGS {
+        let world = at_obstacle(n, OBSTACLES[n].1 + 1.0, OBSTACLES[n].1 + 1.0)
+        for i in 0..2u64 {
+            world.crew.place(i, math.Vec3.new(OBSTACLES[n].1 + 1.0 + i.to_f32(), world.route.checkpoints[world.checkpoint].places[0].y - 9.0, 6.5))
+            world.crew.bodies[i].grounded = false
+        }
+        rest(mut world, 2.0)
+        assert world.falls == 1 && are_at_start(world, n)
+    }
+}
+
+test "hanging from a partner who holds is no fall, and letting go is" {
+    let world = at_obstacle(0, OBSTACLES[0].2 + 1.2, OBSTACLES[0].2 + 1.2)
+    world.crew.place(1, world.crew.bodies[0].center.add(math.Vec3.new(-3.0, -3.0, 0.0)))
+    world.crew.bodies[1].grounded = false
+    for _ in 0..600u64 { world.step([HOLDS, NOTHING]) }
+    assert world.falls == 0 && world.crew.carriers[1].hanging
+    rest(mut world, 3.0)
+    assert world.falls == 1 && are_at_start(world, 0)
+}
+
+test "off a net that swings and off a sack on the chain they go back like from anywhere else" {
+    for spot in [(0u64, 1u64), (3, sky_post.storm.loads.SACK + 1), (7, 13)] {
+        let world = at_obstacle(spot.0, OBSTACLES[spot.0].1 - 1.0, OBSTACLES[spot.0].1 - 1.0)
+        let top = sky_post.storm.loads.LOADS[spot.1].place(world.seconds)
+        world.crew.place(0, top.add(math.Vec3.new(0.3, HALF + 0.02, 0.0)))
+        world.crew.place(1, top.add(math.Vec3.new(-0.5, HALF + 0.02, 0.0)))
+        drop(mut world, 1)
+        rest(mut world, 1.0)
+        assert world.falls == 1 && are_at_start(world, spot.0)
+    }
+}
+
+test "what they found and the doors they opened stay so" {
+    let world = at_obstacle(4, OBSTACLES[4].2 + 1.2, OBSTACLES[4].2 + 1.2)
+    world.storm.ship.door_gone = 1.0
+    world.storm.ship.last_gone = 1.0
+    for found in mut world.letters { found = true }
+    plunge(mut world, 0)
+    rest(mut world, 3.0)
+    assert are_at_start(world, 4)
+    assert world.storm.ship.door_gone == 1.0 && world.storm.ship.last_gone == 1.0
+    for found in world.letters { assert found }
+}
+
+test "the companion's fall never takes the person back, not even in the middle of a jump" {
+    for n in 0..CROSSINGS {
+        for hero in 0..2u64 {
+            for is_jumping in [false, true] {
+                let world = at_obstacle(n, OBSTACLES[n].2 + 1.2, OBSTACLES[n].2 + 1.2)
+                let mate = sky_post.companion.Companion { seat: 1 - hero }
+                plunge(mut world, 1 - hero)
+                if is_jumping {
+                    world.crew.bodies[hero].velocity.y = 6.0
+                    world.crew.bodies[hero].grounded = false
+                }
+                for _ in 0..480u64 {
+                    let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
+                    intents[1 - hero] = mate.play(mut world, NOTHING)
+                    world.step(intents)
+                    assert world.crew.bodies[hero].center.x > OBSTACLES[n].2 - 0.5
+                }
+                assert world.crew.bodies[1 - hero].center.distance(world.crew.bodies[hero].center) < 5.0
+            }
+        }
+    }
+}
+
+test "the person's own fall takes both back also with the companion across" {
+    let world = at_obstacle(1, OBSTACLES[1].2 + 1.2, OBSTACLES[1].2 + 1.2)
+    let mate = sky_post.companion.Companion { seat: 1 }
+    plunge(mut world, 0)
+    for _ in 0..120u64 { world.step([NOTHING, mate.play(mut world, NOTHING)]) }
+    assert world.falls == 1 && world.crew.bodies[0].center.x < OBSTACLES[1].1
+}
+
+test "the mark at the start wakes under one, turns gold under both and goes once it is behind them" {
+    let world = at_obstacle(0, OBSTACLES[0].0 + 0.6, OBSTACLES[0].0 - 8.0)
+    rest(mut world, 0.2)
+    assert mark_stages(world)[FIRST_START] == .Awake
+    world.crew.place(1, world.route.crossings[0].places[1])
+    rest(mut world, 0.2)
+    assert mark_stages(world)[FIRST_START] == .Ready
+    world.cleared = 1
+    assert mark_stages(world)[FIRST_START] == .Gone
+    // Behind a closed door it would give away that there is something to come.
+    assert mark_stages(world)[FIRST_START + BEHIND_DOOR] == .Gone
+}
