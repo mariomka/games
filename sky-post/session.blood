@@ -8,6 +8,10 @@ const TELEPORT: f32 = 2.0
 const CURTAIN_SECONDS: f32 = 14.0
 /// Advice stays at least this long.
 const TIP_SECONDS: f32 = 1.4
+/// Advice that is no longer wanted waits this long, in case it is wanted again at once.
+const LULL_SECONDS: f32 = 0.5
+/// Advice hidden to uncover someone stays away at least this long, or it would blink.
+const HIDES_SECONDS: f32 = 0.5
 /// A passing foot on a partner's head is not a request for a boost.
 const SHOULDER_SECONDS: f32 = 0.12
 /// The companion keys get one quiet spell near the start of play.
@@ -92,6 +96,8 @@ pub struct Session {
     /// The advice on show, and for how long. It stays long enough to be read.
     pub tip: sky_post.words.Hint = .None
     pub tip_seconds: f32 = 0.0
+    /// How long no advice has been wanted.
+    lull: f32 = 0.0
     shoulder_seconds: f32 = 0.0
     sea_advice: sky_post.sea.words.Advice = sky_post.sea.words.Advice {}
     /// Whether a carrier or a nearby find needs the lower part of the picture.
@@ -100,6 +106,8 @@ pub struct Session {
     raised_seconds: f32 = 0.0
     /// Where raised advice goes when someone stands in its place.
     pub dodge: Dodge = .Center
+    /// How long the advice has been hidden.
+    hidden_seconds: f32 = 0.0
     pub actors: [sky_post.actor.Actor; 2]
     pub effects: sky_post.effects.Effects
     pub curtain: engine.look.Curtain
@@ -578,7 +586,9 @@ fn Session.advise(mut session: Session, dt: f32) {
     let finished = session.tip == .Company || session.tip == .Antic || session.tip == .Apart || session.tip == .Boost || session.tip == .Higher || has_let_go || has_swung || has_acted
     let is_sea_action = session.world.route.map == .Sea && sky_post.sea.words.is_urgent(session.tip, wanted)
     let is_urgent = is_swing || is_ice || is_takeoff || is_hooked || is_sea_action || finished
-    let is_due = wanted != session.tip && (is_urgent || session.tip == .None || session.tip_seconds > TIP_SECONDS)
+    session.lull = if wanted == .None { session.lull + dt } else { 0.0 }
+    let has_settled = session.tip_seconds > TIP_SECONDS && (wanted != .None || session.lull > LULL_SECONDS)
+    let is_due = wanted != session.tip && (is_urgent || session.tip == .None || has_settled)
     if is_due {
         // Seen for a moment is seen: it does not come back.
         if session.tip == .Antic && session.antic_shown > TIP_SECONDS { session.antic_shown = ANTIC_SECONDS }
@@ -710,11 +720,19 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
     let lift = is_low || finds.below && finds.above.is_none()
     session.raised_seconds = if in_the_way { 0.0 } else if lift { RAISED_SECONDS } else { (session.raised_seconds - dt).max(0.0) }
     let rising = is_low && !session.is_someone_low
+    let was_unseen = session.dodge == .Hidden && session.is_someone_low
     session.is_someone_low = session.raised_seconds > 0.0
     // Choose a side on the way up, never halfway through the instruction.
     if rising && !has_letter && highest > strip + STRIP_TALL && finds.above is .Some(x) {
         if x > STRIP_ASIDE { aside = .Left }
         if x < -STRIP_ASIDE { aside = .Right }
+    }
+    session.hidden_seconds = if was_unseen { session.hidden_seconds + dt } else { 0.0 }
+    let is_same_advice = session.tip_seconds > session.hidden_seconds
+    let stays_hidden = was_unseen && is_same_advice && (session.hidden_seconds < HIDES_SECONDS || session.lull > 0.0)
+    if stays_hidden {
+        session.is_someone_low = true
+        return
     }
     // It stays aside until it comes down, so it does not hop.
     if aside != .Center {
