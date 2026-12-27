@@ -309,7 +309,9 @@ pub fn after(mut world: sky_post.world.World) {
             let is_under = at.x > sink.0 - 1.0 && at.x < sink.1 + 1.0 && at.y < FINE_SAND - 1.6
             // Somebody who holds the rope can still pull them out.
             let is_held = world.crew.carriers[1 - i].bracing && world.crew.bodies[1 - i].grounded
-            if is_under && !is_held { return swallow(mut world, at) }
+            if !is_under || is_held { continue }
+            swallow(mut world, i, sink.0)
+            return
         }
         let was_on = world.desert.on_sand[i]
         world.desert.on_sand[i] = false
@@ -364,7 +366,7 @@ priv fn bump(mut world: sky_post.world.World, i: u64) {
     }
 }
 
-/// One step in quicksand. Whoever is swallowed takes both back to the last safe place.
+/// One step in quicksand.
 priv fn wade(mut world: sky_post.world.World, i: u64, reach: sky_post.dunes.Reach, dt: f32) {
     world.desert.slides[i] = false
     let body = world.crew.bodies[i]
@@ -374,12 +376,14 @@ priv fn wade(mut world: sky_post.world.World, i: u64, reach: sky_post.dunes.Reac
     let bottom = reach.bottom(body.center.x)
     world.desert.bog.depth[i] = world.desert.bog.depth[i].min(bottom)
     if !is_gone || bottom < sky_post.quicksand.DEEPEST { return }
-    swallow(mut world, body.center)
+    swallow(mut world, i, reach.from)
 }
 
-/// Sand closes over somebody and takes both back to the last safe place.
-priv fn swallow(mut world: sky_post.world.World, at: math.Vec3) {
-    world.report(.Blown(.Swallowed(at)))
+/// Sand that begins at `shore` closes over somebody and takes both back to the last safe place. Only the
+/// companion comes back alone, for its mistakes never cost the person any way.
+priv fn swallow(mut world: sky_post.world.World, i: u64, shore: f32) {
+    world.report(.Blown(.Swallowed(world.crew.bodies[i].center)))
+    if world.helper == .Some(i) { return spit_out(mut world, i, shore) }
     let old = world.desert
     world.desert = State {
         first_deck: old.first_deck, grains: (old.grains + SPILL).min(1.0), swallowed: old.swallowed + 1, since_stop: old.since_stop, since_falls: old.since_falls,
@@ -391,6 +395,28 @@ priv fn swallow(mut world: sky_post.world.World, at: math.Vec3) {
         world.crew.place(p, places[p])
         world.report(.Respawned(p))
     }
+}
+
+/// How far from the edge of the sand somebody comes back.
+const ASHORE: f32 = 1.2
+
+/// Puts the companion beside the person, or before the sand while the person has no firm ground: over there
+/// it would have got past the sand.
+priv fn spit_out(mut world: sky_post.world.World, i: u64, shore: f32) {
+    world.falls += 1
+    world.desert.swallowed += 1
+    world.desert.grains = (world.desert.grains + SPILL).min(1.0)
+    world.desert.bog.depth[i] = 0.0
+    world.desert.slides[i] = false
+    world.desert.on_sand[i] = false
+    let person = world.crew.bodies[1 - i].center
+    let beside = if is_in_quicksand(world, 1 - i) { Option<math.Vec3>.None } else { world.place_beside_partner(i, true) }
+    let x = shore - ASHORE
+    let place = beside ?? v(x, path_height(x) + HALF + 0.06, -0.8)
+    world.crew.place(i, place)
+    // A short rope would drag the person back to it.
+    world.crew.rope.length = world.crew.rope.length.max(place.distance(person) + 0.4)
+    world.report(.Respawned(i))
 }
 
 /// Steep sand runs away under them, and what speed it gives lasts a little on the flat.

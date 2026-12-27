@@ -106,6 +106,96 @@ test "quicksand takes whoever stands still, and both start again with sand in th
     assert world.crew.bodies[0].center.x < SHORE.x + 1.0
 }
 
+/// Sand that swallows: where it begins and ends, how high a person stands on either side, where somebody is
+/// about to go under, and the checkpoint before it.
+const SANDS: [(f32, f32, f32, math.Vec3, u64); 4] = [
+    (60.5, 71.8, -4.0, math.Vec3 { x: 67.0, y: -3.1, z: 0.0 }, 2), (97.0, 131.0, 1.0, math.Vec3 { x: 125.0, y: 1.9, z: 0.0 }, 4),
+    (420.0, 441.0, 0.0, math.Vec3 { x: 436.0, y: -7.0, z: 0.0 }, 14), (459.0, 480.0, 0.0, math.Vec3 { x: 475.0, y: -7.0, z: 0.0 }, 15),
+]
+
+/// The companion in seat `i` goes under while the person is there. Returns the world just after, and where
+/// the person was.
+priv fn gone_under(sand: (f32, f32, f32, math.Vec3, u64), i: u64, person: math.Vec3) -> (sky_post.world.World, math.Vec3) {
+    let world = at(sand.4, person, person)
+    world.crew.place(i, sand.3)
+    world.crew.bodies[i].grounded = false
+    world.crew.rope.length = 30.0
+    world.desert.bog.depth[i] = 1.4
+    let was = person
+    for _ in 0..240u64 {
+        was = world.crew.bodies[1 - i].center
+        world.helper = .Some(i)
+        world.step([IDLE, IDLE])
+        if world.desert.swallowed > 0 { break }
+    }
+    (world, was)
+}
+
+test "sand that closes over the companion brings it back beside the person, or before the sand, and never moves the person" {
+    for sand in SANDS {
+        for i in 0..2u64 {
+            let before = math.Vec3.new(sand.0 - 1.6, sand.2 + 0.93, 0.0)
+            let beyond = math.Vec3.new(sand.1 + 1.4, sand.2 + 0.93, 0.0)
+            let above = math.Vec3.new(sand.3.x + 2.0, sand.2 + 7.0, 0.0)
+            for person in [before, beyond, above] {
+                let (world, was) = gone_under(sand, i, person)
+                assert world.falls == 1 && world.desert.swallowed == 1
+                assert world.crew.bodies[1 - i].center.distance(was) < 0.3
+                let mate = world.crew.bodies[i].center
+                let is_beside = mate.distance(was) < 2.0
+                let is_before = mate.x < sand.0
+                assert if person == above { is_before } else { is_beside }
+                assert world.crew.rope.length >= mate.distance(was)
+                for _ in 0..60u64 { world.step([IDLE, IDLE]) }
+                assert world.crew.bodies[i].grounded && world.desert.bog.depth[i] == 0.0
+            }
+        }
+    }
+}
+
+test "a person who stands in quicksand does not get the companion back past it" {
+    for i in 0..2u64 {
+        let (world, was) = gone_under(SANDS[1], i, math.Vec3.new(129.0, 1.9, 0.0))
+        assert was.x > 128.0 && world.crew.bodies[i].center.x < SANDS[1].0
+        assert world.crew.bodies[1 - i].center.distance(was) < 0.3
+    }
+}
+
+test "sand that closes over the person takes both back, with a companion too" {
+    for sand in SANDS {
+        for i in 0..2u64 {
+            let world = at(sand.4, sand.3, sand.3)
+            world.crew.place(1 - i, math.Vec3.new(sand.1 + 1.4, sand.2 + 0.93, 0.0))
+            world.crew.rope.length = 30.0
+            world.desert.bog.depth[i] = 1.4
+            for _ in 0..240u64 {
+                world.helper = .Some(1 - i)
+                world.step([IDLE, IDLE])
+                if world.desert.swallowed > 0 { break }
+            }
+            for body in world.crew.bodies { assert body.center.x < sand.0 }
+        }
+    }
+}
+
+test "after the companion went under both still get over the sand" {
+    for sand in SANDS {
+        for hero in 0..2u64 {
+            let (world, _) = gone_under(sand, 1 - hero, math.Vec3.new(sand.0 - 1.6, sand.2 + 0.93, 0.0))
+            let person = sky_post.desert_walker.Walker { seat: hero, manner: .Normal, seed: 1, flies: true, leads: true }
+            let mate = sky_post.companion.Companion { seat: 1 - hero }
+            let are_over = false
+            while !are_over && world.seconds < 120.0 {
+                let intents: [engine.input.Intent; 2] = [person.press(world), person.press(world)]
+                intents[1 - hero] = mate.play(mut world, intents[hero])
+                world.step(intents)
+                are_over = world.crew.bodies.all(|body| body.grounded && body.center.x > sand.1)
+            }
+            assert are_over
+        }
+    }
+}
+
 test "a partner on firm sand pulls them out" {
     let world = at(4, math.Vec3.new(99.6, 1.9, 0.0), SHORE)
     for _ in 0..150u64 { world.step([IDLE, IDLE]) }
