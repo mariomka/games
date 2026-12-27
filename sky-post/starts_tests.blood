@@ -6,10 +6,12 @@ const HALF: f32 = 0.85
 
 priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
+priv fn past(place: math.Vec3, to: f32) -> math.Vec3 { math.Vec3 { x: place.x.max(to + 0.05), ..place } }
+
 /// The first place beyond an obstacle to stand on: the checkpoint there, or the start of the next one.
 priv fn beyond(map: sky_post.maps.Map, starts: [Start], n: u64) -> Option<[math.Vec3; 2]> {
     let to = starts[n].to
-    for point in sky_post.world.World.on(map).route.checkpoints { if (point.from - to).abs() < 0.6 { return .Some(point.places) } }
+    for point in sky_post.world.World.on(map).route.checkpoints { if (point.from - to).abs() < 0.6 { return .Some([past(point.places[0], to), past(point.places[1], to)]) } }
     let has_next = n + 1 < starts.len() && starts[n + 1].at.x > to && starts[n + 1].at.x < to + 3.0
     if has_next { .Some(starts[n + 1].places()) } else { .None }
 }
@@ -38,10 +40,28 @@ priv fn plunge(mut world: sky_post.world.World, i: u64) {
 
 priv fn rest(mut world: sky_post.world.World, seconds: f32) { for _ in 0..(seconds * 120.0).to_u64() { world.step([NOTHING, NOTHING]) } }
 
+/// The storm of the desert takes whoever does not plant a few steps along.
+const BLOWN: f32 = 7.5
+
 priv fn are_at(world: sky_post.world.World, start: Start) -> bool {
-    for body in world.crew.bodies { if !body.grounded || (body.center.x - start.at.x).abs() > 2.6 { return false } }
+    let is_blown = world.route.map == .Desert && sky_post.winds.is_stormy(start.at.x)
+    let ahead: f32 = if is_blown { 2.6 + BLOWN } else { 2.6 }
+    for body in world.crew.bodies {
+        let off = body.center.x - start.at.x
+        if !body.grounded || off < -2.6 || off > ahead { return false }
+    }
     true
 }
+
+/// Sand that closes over somebody has a rule of its own, and it wins: both start at the last checkpoint.
+priv fn were_swallowed(world: sky_post.world.World) -> bool {
+    if world.desert.swallowed == 0 { return false }
+    let places = world.route.checkpoints[world.checkpoint].places
+    for i in 0..2u64 { if !world.crew.bodies[i].grounded || (world.crew.bodies[i].center.x - places[i].x).abs() > 1.0 { return false } }
+    true
+}
+
+priv fn are_back(world: sky_post.world.World, start: Start) -> bool { are_at(world, start) || were_swallowed(world) }
 
 priv fn follow_each_other(map: sky_post.maps.Map, starts: [Start]) -> bool {
     let last: f32 = -100.0
@@ -53,6 +73,8 @@ priv fn follow_each_other(map: sky_post.maps.Map, starts: [Start]) -> bool {
     true
 }
 
+priv fn is_level_sand(x: f32, z: f32, top: f32) -> bool { sky_post.dunes.reach_at(x, z) is .Some(reach) && reach.kind == .Firm && (reach.height(x) - top).abs() < 0.02 }
+
 /// The whole mark is on one level floor, and nobody who comes back there falls again.
 priv fn have_ground(map: sky_post.maps.Map, starts: [Start]) -> bool {
     for n in 0..starts.len() {
@@ -60,7 +82,7 @@ priv fn have_ground(map: sky_post.maps.Map, starts: [Start]) -> bool {
         let world = at(map, starts, n, starts[n].places())
         for x in [mark.from, mark.to] {
             for z in [mark.z - mark.wide, mark.z + mark.wide] {
-                let has_floor = for solid in world.solids { if x >= solid.min.x && x <= solid.max.x && z >= solid.min.z && z <= solid.max.z && (solid.max.y - mark.top).abs() < 0.02 { break true } } else { false }
+                let has_floor = for solid in world.solids { if x >= solid.min.x && x <= solid.max.x && z >= solid.min.z && z <= solid.max.z && (solid.max.y - mark.top).abs() < 0.02 { break true } } else { map == .Desert && is_level_sand(x, z, mark.top) }
                 if !has_floor { return false }
             }
         }
@@ -87,7 +109,7 @@ priv fn take_both_back(map: sky_post.maps.Map, starts: [Start]) -> bool {
             let world = across(map, starts, n)
             plunge(mut world, i)
             rest(mut world, 3.0)
-            if world.falls != 1 || world.cleared != n || !are_at(world, starts[n]) { return false }
+            if world.falls != 1 || world.cleared != n || !are_back(world, starts[n]) { return false }
         }
     }
     true
@@ -117,7 +139,7 @@ priv fn start_again_together(map: sky_post.maps.Map, starts: [Start]) -> bool {
             world.crew.bodies[i].grounded = false
         }
         rest(mut world, 2.0)
-        if world.falls != 1 || !are_at(world, starts[n]) { return false }
+        if world.falls != 1 || !are_back(world, starts[n]) { return false }
     }
     true
 }
@@ -138,6 +160,7 @@ priv fn spare_the_person(map: sky_post.maps.Map, starts: [Start]) -> bool {
                     let intents: [engine.input.Intent; 2] = [NOTHING, NOTHING]
                     intents[1 - hero] = mate.play(mut world, NOTHING)
                     world.step(intents)
+                    if were_swallowed(world) { break }
                     if world.crew.bodies[hero].center.x < starts[n].to - 0.5 { return false }
                 }
                 if world.crew.bodies[0].center.distance(world.crew.bodies[1].center) > 7.0 { return false }
@@ -291,4 +314,73 @@ test "winter: the floes before the gate bear again after a fall" {
     plunge(mut world, 1)
     rest(mut world, 12.0)
     assert are_at(world, WINTER[4]) && sky_post.winter.is_bridge_sound(world)
+}
+
+// The roofs.
+
+const ROOFS: [Start; 7] = sky_post.roofs.STARTS
+
+test "the roofs: each obstacle ends at a checkpoint or at the next one" { assert follow_each_other(.Roofs, ROOFS) }
+
+test "the roofs: the marks lie on level ground where nobody falls again" { assert have_ground(.Roofs, ROOFS) }
+
+test "the roofs: the marks cover no letter, stamp, bench, sign, grate, post or other mark" {
+    let others: Vec<math.Vec3> = []
+    for sign in sky_post.roofs.SIGNS { others.push(sign) }
+    for vent in sky_post.roofs.VENTS { others.push(vent.at) }
+    for post in sky_post.roofs.TRAY.posts { others.push(v(post, sky_post.roofs.TRAY.top, sky_post.roofs.POST_Z)) }
+    assert cover_nothing(.Roofs, ROOFS, others)
+}
+
+test "the roofs: a fall with the other across takes both back, whoever falls" { assert take_both_back(.Roofs, ROOFS) }
+
+test "the roofs: once both are across a fall takes nobody back" { assert stay_behind(.Roofs, ROOFS) }
+
+test "the roofs: both falling at once start again together" { assert start_again_together(.Roofs, ROOFS) }
+
+test "the roofs: a fall of the companion never takes the person back" { assert spare_the_person(.Roofs, ROOFS) }
+
+test "the roofs: alone, the person's own fall does" { assert cost_the_person_their_own(.Roofs, ROOFS) }
+
+test "the roofs: the marks wake under one, turn gold under both and go afterwards" { assert show_it(.Roofs, ROOFS, sky_post.roofs.FIRST_START) }
+
+test "the roofs: nobody who starts again stands in the smoke or on another mark" {
+    for start in ROOFS {
+        for place in start.places() {
+            for vent in sky_post.roofs.VENTS { assert !sky_post.roofs.is_over(place, vent) }
+            for n in 0..sky_post.roofs.MARKS { assert !sky_post.roofs.mark(n).holds(place.sub(v(0.0, HALF, 0.0))) }
+        }
+    }
+}
+
+test "the roofs: a neighbour who has come to help stays when a fall takes both back" {
+    for case in [(0u64, sky_post.roofs.AT_WALL), (1u64, sky_post.roofs.AT_TRAY), (4u64, sky_post.roofs.AT_FLUE)] {
+        let world = across(.Roofs, ROOFS, case.0)
+        world.roofs.waited[case.1] = 60.0
+        world.crew.place(1, v(ROOFS[case.0].from - 1.0, ROOFS[case.0].at.y - 14.0, 6.5))
+        rest(mut world, 3.0)
+        assert are_at(world, ROOFS[case.0]) && sky_post.roofs.has_help(world, case.1)
+        assert sky_post.roofs.place_of(world) == .Some(case.1)
+    }
+}
+
+test "the roofs: after a fall the tray waits at the near post" {
+    let world = at(.Roofs, ROOFS, 1, [v(226.0, 18.2 + HALF, 0.0), v(232.6, 18.2 + HALF, 0.0)])
+    world.roofs.tray = 1.0
+    plunge(mut world, 0)
+    rest(mut world, 5.0)
+    assert are_at(world, ROOFS[1]) && world.roofs.tray == 0.0
+}
+
+test "the roofs: after a fall from the train both are at the stop, and it comes back for them" {
+    let world = at(.Roofs, ROOFS, 5, [v(753.0, 16.2 + HALF + 0.02, 0.4), v(751.0, 16.2 + HALF + 0.02, -0.4)])
+    rest(mut world, 0.5)
+    for _ in 0..60u64 { world.step([engine.input.Intent { brace_held: true }, NOTHING]) }
+    rest(mut world, 3.5)
+    assert world.roofs.trams.services[1].cars[2].out > 10.0
+    plunge(mut world, 0)
+    rest(mut world, 3.0)
+    assert are_at(world, ROOFS[5])
+    rest(mut world, 4.0)
+    for car in world.roofs.trams.services[1].cars { assert car.out == 0.0 }
 }
