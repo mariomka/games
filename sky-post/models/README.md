@@ -62,7 +62,6 @@ Pass continuous time in seconds to `Motion.seconds` for blinking, movement and c
 | `.Run` | `stride` gives the phase in radians from distance covered. `speed` sets amplitude from 0 to 1 |
 | `.Jump` | Takeoff stretch relaxes as `elapsed` increases |
 | `.Fall` | Arms out, scarf up and startled eyes |
-| `.Blown` | Thrown up by smoke: arms and legs flail and the coat stands up. The actor tips the whole figure over |
 | `.Brace` | Wide planted stance with the hands in front, facing the pull |
 | `.Hang` | Paired overhead grip and swinging legs |
 | `.Climb` | Hands trade places on the rope as the opposite knee lifts. `stride` gives the phase in radians |
