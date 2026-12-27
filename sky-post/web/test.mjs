@@ -59,7 +59,13 @@ assert.deepEqual(separate.load(), ["one|four", "story"]);
 separate.save("one|five", "story");
 memory.set("second", earlier.newValue);
 assert.equal(separate.conflict(overwritten), undefined, "another tab has moved on");
-memory.set("second", JSON.stringify(["one|two", "three", "story"]));
+for (const broken of ["one|two", null, "x".repeat(8192)]) {
+    memory.set("second", JSON.stringify([broken, "three", "story"]));
+    assert.deepEqual(separate.load(), ["|three", "story"], "a damaged slot must not discard the other saves");
+    memory.set("second", JSON.stringify(["one", "two", broken]));
+    assert.deepEqual(separate.load(), ["one|two", ""]);
+}
+memory.set("second", JSON.stringify(["one", "story"]));
 assert.deepEqual(separate.load(), ["", ""]);
 
 const {Snapshot, Pad, Mouse, Label, Frame} = structs;

@@ -5,9 +5,11 @@ export function saveSlots(key, count) {
     let read, written;
     function slots(text) {
         const row = JSON.parse(text);
-        if (Array.isArray(row) && row.length === count + 1 && row.every(valid)) {
-            return [row.slice(0, count).join("|"), row[count]];
-        }
+        const hasSlots = Array.isArray(row) && row.length === count + 1;
+        if (!hasSlots) return;
+        // Keep the positions intact so one damaged record cannot erase the others.
+        const safe = row.map(record => valid(record) ? record : "");
+        return [safe.slice(0, count).join("|"), safe[count]];
     }
 
     function load() {
