@@ -22,8 +22,10 @@ const BEHIND_AT_WALL: f32 = 0.08
 const JUMPS: f32 = 0.4
 /// Boots find a wall no further from the middle of the body than this.
 const NEAR: f32 = 0.66
-/// This far below the waist a hand lets go of the edge it pushes on.
-const PUSHED: f32 = -0.42
+/// This far below the waist a hand or a boot lets go of the edge it pushes on.
+const PUSHED: f32 = -1.0
+/// How soon a limb that came up a wall lies flat on its edge.
+const LIES_DOWN: f32 = 0.09
 /// How far from a wall a hand is on its way up to the edge.
 const HAND_OUT: f32 = 0.11
 
@@ -67,6 +69,9 @@ struct Limb {
     /// What is left of the way there, from 1 to 0, and how long all of it takes.
     left: f32 = 0.0
     seconds: f32 = STEP_SECONDS
+    /// How much it still holds on, and how flat it lies on top of an edge, from 0 to 1.
+    kept: f32 = 1.0
+    flat: f32 = 0.0
 }
 
 @derive(Copy)
@@ -126,6 +131,9 @@ priv fn Way.hold_near(way: Way, height: f32, is_hand: bool) -> f32 {
     }
 }
 
+/// Whether a height is that of the upper edge, where a limb comes to lie.
+priv fn Way.is_top(way: Way, height: f32) -> bool { if way.face is .Some(face) { height > face.top - 0.03 } else { false } }
+
 priv fn Limb.reach_for(mut limb: Limb, hold: f32, seconds: f32) {
     if (hold - limb.at).abs() < 0.02 { return }
     limb.from = limb.now()
@@ -177,7 +185,7 @@ pub fn Grasp.step(mut grasp: Grasp, who: sky_post.models.Carrier, size: f32, hal
         for n in 0..4u64 {
             let span = spans[n / 2]
             let at = now.hold_near(grasp.marks[n / 2] + span.low + (span.high - span.low) * starts[n], n < 2)
-            grasp.limbs[n] = Limb { at, from: at }
+            grasp.limbs[n] = Limb { at, from: at, flat: if now.is_top(at) { 1.0 } else { 0.0 } }
         }
     } else {
         let rate = (grasp.marks[0] - before[0]) / dt.max(0.0001)
@@ -186,7 +194,13 @@ pub fn Grasp.step(mut grasp: Grasp, who: sky_post.models.Carrier, size: f32, hal
     grasp.changing = (grasp.changing - dt / CHANGES).max(0.0)
     grasp.share = (grasp.share + dt / TAKES).min(1.0)
     for pair in 0..2u64 { grasp.go_on(now, pair, spans[pair], dt) }
-    for n in 0..4u64 { grasp.points[n] = grasp.spot(now, n, center) }
+    for n in 0..4u64 {
+        let is_flat = now.is_top(grasp.limbs[n].now())
+        grasp.limbs[n].flat = (grasp.limbs[n].flat + (if is_flat { dt } else { -dt }) / LIES_DOWN).clamp(0.0, 1.0)
+        grasp.points[n] = grasp.spot(now, n, center)
+        let holds = now.is_roped() || grasp.points[n].y > PUSHED
+        grasp.limbs[n].kept = (grasp.limbs[n].kept + (if holds { dt } else { -dt }) / LETS_GO).clamp(0.0, 1.0)
+    }
 }
 
 /// A limb left behind goes on to the next hold, one of each pair at a time unless both are lost. On a
@@ -229,9 +243,9 @@ priv fn Grasp.spot(grasp: Grasp, way: Way, n: u64, center: math.Vec3) -> math.Ve
         let into = face.out.scale(-1.0)
         let across = math.Vec3.Y.cross(into).scale(side)
         let gap = face.at.sub(center).dot(into)
-        let is_on_top = limb.now() > face.top - 0.03 && way.track != .Wall
-        let deep = if is_on_top { if is_hand { 0.10 } else { 0.16 } } else if is_hand { -HAND_OUT } else { -0.01 }
-        let high = if is_on_top && is_hand { GLOVE } else { 0.0 }
+        let flat = if way.track == .Wall { 0.0 } else { limb.flat }
+        let deep = if is_hand { (-HAND_OUT).lerp(0.10, flat) } else { (-0.01f32).lerp(0.16, flat) }
+        let high = if is_hand { GLOVE * flat } else { 0.0 }
         into.scale(gap + deep - lift).add(across.scale(if is_hand { 0.17 } else { 0.11 })).add(math.Vec3.Y.scale(off + high))
     } else { math.Vec3.ZERO }
     to.lerp(grasp.old[n], grasp.changing * grasp.changing)
@@ -262,12 +276,6 @@ pub fn Grasp.upright(grasp: Grasp, center: math.Vec3) -> math.Vec3 {
 /// Which hand is higher, from -1 for the first to 1 for the second.
 pub fn Grasp.sway(grasp: Grasp) -> f32 { ((grasp.points[1].y - grasp.points[0].y) / 0.42).clamp(-1.0, 1.0) * grasp.share }
 
-/// A hand that pushes on an edge far below the shoulders lets go of it.
-priv fn Grasp.has(grasp: Grasp, n: u64) -> bool {
-    let .Some(way) = grasp.way else { return false }
-    way.is_roped() || (if n < 2 { grasp.points[n].y > PUSHED } else { grasp.points[n].y > -1.0 })
-}
-
 /// How the gloves and boots are turned where they hold, in the space of a model that faces the hold.
 priv fn Grasp.turned(grasp: Grasp, way: Way, n: u64) -> math.Quat {
     let side = (n % 2).to_f32() * 2.0 - 1.0
@@ -275,11 +283,10 @@ priv fn Grasp.turned(grasp: Grasp, way: Way, n: u64) -> math.Quat {
         let fingers = if way.is_roped() { math.Vec3.new(-side * 0.42, 0.42, 1.0) } else if grasp.points[n].y > -0.05 { math.Vec3.new(-side * 0.10, 0.45, 1.0) } else { math.Vec3.new(-side * 0.35, -0.55, 1.0) }
         return math.Quat.from_rotation_arc(math.Vec3.NEG_Y, fingers.normalize_or_zero())
     }
-    let is_on_top = if way.face is .Some(face) { grasp.limbs[n].now() > face.top - 0.03 } else { false }
     let toe: f32 = match way.track {
         .Rope => 0.55
         .Wall => -1.15
-        .Edge => if is_on_top { 0.0 } else { -0.55 }
+        .Edge => -0.55 * (1.0 - grasp.limbs[n].flat)
     }
     math.Quat.from_rotation_y(if way.track == .Rope { -side * 0.30 } else { side * 0.12 }).mul(math.Quat.from_rotation_x(toe))
 }
@@ -293,7 +300,8 @@ pub fn Grasp.hold(grasp: Grasp, who: sky_post.models.Carrier, mut joints: [sky_p
     let sole = sky_post.models.reach_of(who).sole
     let share = grasp.share * grasp.share * (3.0 - 2.0 * grasp.share)
     for n in 0..4u64 {
-        if !grasp.has(n) { continue }
+        let limb = grasp.limbs[n]
+        if limb.kept <= 0.0 { continue }
         let turned = grasp.turned(way, n)
         let point = back.mul_vec3(center.add(grasp.points[n]).sub(feet)).scale(1.0 / size)
         let side = (n % 2).to_f32() * 2.0 - 1.0
@@ -302,10 +310,10 @@ pub fn Grasp.hold(grasp: Grasp, who: sky_post.models.Carrier, mut joints: [sky_p
             match way.track {
                 .Rope => point.add(math.Vec3.new(side * 0.088, 0.0, -0.055))
                 .Wall => point.sub(turned.mul_vec3(math.Vec3.new(0.0, -sole, 0.02)))
-                .Edge => if point.z > 0.0 && way.face is .Some(face) && grasp.limbs[n].now() > face.top - 0.03 { point.add(math.Vec3.Y.scale(sole)) } else { point.add(math.Vec3.new(0.0, 0.05, -TOE)) }
+                .Edge => point.add(math.Vec3.new(0.0, 0.05, -TOE).lerp(math.Vec3.Y.scale(sole), limb.flat))
             }
         }
-        holds[n] = sky_post.models.Hold { at, turn: turned, share }
+        holds[n] = sky_post.models.Hold { at, turn: turned, share: share * limb.kept }
     }
     sky_post.models.hold_on(who, mut joints, [holds[0], holds[1]], [holds[2], holds[3]])
 }
