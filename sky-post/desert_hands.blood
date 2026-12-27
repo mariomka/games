@@ -185,9 +185,7 @@ pub fn fly(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
     let is_rising_from_stack = is_over_stack(me) && me.velocity.x < 3.4 && feet(me) < -5.0
     if is_rising_from_stack { return engine.input.Intent { run: sky_post.bot.steer(me, sky_post.dunes.VENTS[2].at.x, 0.0), jump_held: true } }
     if is_over_ground(me) { return onward(me, 0.0, false) }
-    // The runner goes back for another try.
-    let is_called_back = you.grounded && you.velocity.x < -2.0 && you.center.x < me.center.x + 2.0
-    if is_called_back {
+    if is_called_back(me, you) {
         let is_over_floor = engine.physics.ground_below(me.center, world.solids, sky_post.crew.TUNING).is_some()
         return engine.input.Intent { run: math.Vec2.new(-1.0, -me.center.z * 0.2), jump_held: !is_over_floor }
     }
@@ -202,6 +200,9 @@ pub fn fly(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
     let across = ((lane - me.center.z) * 1.1 - me.velocity.z * 0.25).clamp(-1.0, 1.0)
     engine.input.Intent { run: math.Vec2.new(1.0, across), jump_held: true, brace_held: is_time }
 }
+
+/// Whether the runner goes back for another try.
+priv fn is_called_back(flyer: engine.physics.Body, runner: engine.physics.Body) -> bool { runner.grounded && runner.velocity.x < -2.0 && runner.center.x < flyer.center.x + 2.0 }
 
 /// Past the end of a leg with firm ground below.
 pub fn is_over_ground(me: engine.physics.Body) -> bool {
@@ -440,6 +441,34 @@ pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.i
 
 // The companion.
 
+/// The firm ground before the first sunken towers. Coming low out of the ravine nobody reaches both bells, so
+/// the companion comes down there first and takes off again behind the person.
+const BEFORE_TOWERS: (f32, f32) = (400.6, 408.0)
+
+/// The last firm ground before them, and the line it takes to get up to the second bell.
+const AT_TOWERS: (f32, f32) = (413.0, 417.5)
+const TO_SECOND_BELL: f32 = 5.0
+
+/// On too short a line a person who flies would miss the second bell. Then the companion holds and brings
+/// them down for another start instead of running on to where nothing comes up.
+priv fn hold_back(world: sky_post.world.World, me: engine.physics.Body) -> Option<engine.input.Intent> {
+    let is_before = me.center.x > BEFORE_TOWERS.0 && me.center.x < AT_TOWERS.1
+    if !is_before || world.crew.rope.length >= TO_SECOND_BELL { return .None }
+    if !me.grounded { return .Some(go(me, AT_TOWERS.0, 0.0)) }
+    if me.center.x > AT_TOWERS.0 { .Some(PULL) } else { .None }
+}
+
+/// Flies as anybody would, but comes down before the towers and never folds the cloth over quicksand.
+priv fn accompany(world: sky_post.world.World, seat: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[seat]
+    let is_before_towers = me.center.x > BEFORE_TOWERS.0 && me.center.x < BEFORE_TOWERS.1
+    if is_before_towers { return onward(me, 0.0, false) }
+    let intent = fly(world, seat)
+    let is_over_sink = for sink in sky_post.desert.SINKS { if me.center.x > sink.0 && me.center.x < sink.1 { break true } } else { false }
+    let comes_back = is_over_sink && is_called_back(me, world.crew.bodies[1 - seat])
+    if comes_back { engine.input.Intent { jump_held: true, ..intent } } else { intent }
+}
+
 /// What it does wherever only one thing will do. The person always picks first: whoever runs gets a
 /// kite over them, and whoever flies gets somebody to pull.
 pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
@@ -447,7 +476,7 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     let you = world.crew.bodies[1 - seat]
     let kite = world.desert.kite
     if world.crew.carriers[seat].hanging { return .None }
-    if kite.is_flying(seat) || is_coming_down(me) { return .Some(fly(world, seat)) }
+    if kite.is_flying(seat) || is_coming_down(me) { return .Some(accompany(world, seat)) }
     if follow_rope(world, seat) is .Some(intent) { return .Some(intent) }
     if climb_back(world, seat) is .Some(intent) { return .Some(intent) }
     // Somebody has to hold the rope for a person who was left behind.
@@ -467,8 +496,8 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
         return .Some(if is_kite { ride(world, seat, LEGS[k]) } else { hold_kite(world, seat, LEGS[k]) })
     }
     let is_with_flyer = kite.is_flying(1 - seat) && (n.is_some() || is_over_ravine(me))
-    if is_with_flyer { return .Some(tow(world, seat)) }
-    if is_in_pit(me) || me.center.x > sky_post.desert.LAKE.0 && me.center.x < sky_post.desert.LAKE.1 && you.center.x > me.center.x { return .Some(onward(me, 0.0, false)) }
+    if is_with_flyer { return .Some(hold_back(world, me) ?? tow(world, seat)) }
+    if is_in_pit(me) || me.center.x > sky_post.desert.LAKE.0 && me.center.x < sky_post.desert.LAKE.1 && (you.center.x > me.center.x || sky_post.desert.is_in_quicksand(world, seat)) { return .Some(onward(me, 0.0, false)) }
     if n is .Some(k) && me.grounded && !kite.is_flying(1 - seat) {
         let leg = LEGS[k]
         let is_off = you.velocity.x > 1.4 && you.center.x > me.center.x + 1.2 && you.center.x > leg.stage + (if k == 1 { 0.5 } else { 1.6 }) && you.center.x < leg.end && you.grounded
