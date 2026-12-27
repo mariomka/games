@@ -1,0 +1,184 @@
+namespace sky_post.roofs
+
+const CLIMBS: engine.input.Intent = engine.input.Intent { jump_held: true }
+const CATCHES: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 0.4, y: 0.0 }, jump_held: true }
+
+/// Both at the edge before a hoist, with everything that is drawn.
+priv fn before_hoist(n: u64) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(true)
+    session.go_to(.Roofs)
+    session.begin()
+    let cable = CABLES[HOISTS + n]
+    let floor = cable.from.y - 3.6
+    session.world = placed(v(cable.from.x - 2.3, floor, 0.8), v(cable.from.x - 3.3, floor, -0.8))
+    session
+}
+
+/// One step of the world, and what is drawn after it.
+priv fn show_step(mut session: sky_post.session.Session, intents: [engine.input.Intent; 2]) {
+    session.world.step(intents)
+    let centers = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
+    for i in 0..2u64 {
+        session.previous[i] = centers[i]
+        session.actors[i].update(i, session.world, centers[i], centers[1 - i], DT)
+    }
+}
+
+/// Follows the drawn rope of a hoist from end to end. Every stretch of it has to lie in the groove, hang
+/// plumb, or go to somebody who holds it.
+priv fn is_held_up(session: sky_post.session.Session, n: u64) -> bool {
+    let line = hoist_rope(session, n)
+    let axle = session.world.roofs.clockwork.hoists[n].axle(n, blend_of(session)).0
+    let centers = session.shown_centers()
+    let over_wheel: u64 = 0
+    for p in 1..line.len() {
+        let a = line[p - 1]
+        let b = line[p]
+        let in_groove = (a.distance(axle) - sky_post.cable.WHEEL).abs() < 0.02 && (b.distance(axle) - sky_post.cable.WHEEL).abs() < 0.02
+        if in_groove { over_wheel += 1; continue }
+        let is_plumb = math.Vec2.new(a.x - b.x, a.z - b.z).length() < 0.01
+        let is_by_somebody = for i in 0..2u64 { if session.actors[i].grasp.is_on_other_rope() && a.distance(centers[i]).min(b.distance(centers[i])) < 1.3 { break true } } else { false }
+        if !is_plumb && !is_by_somebody { return false }
+        // What hangs starts lower than the axle.
+        if a.y.max(b.y) > axle.y + 0.6 { return false }
+    }
+    let is_on_wood = (axle.x - CABLES[HOISTS + n].from.x).abs() < 0.01 || (axle.y - CABLES[HOISTS + n].to.y - AXLE_UP).abs() < 0.01
+    over_wheel >= ARC_STEPS && is_on_wood
+}
+
+/// Their own rope hangs between them: no part of it is higher than both ends.
+priv fn hangs_between(session: sky_post.session.Session) -> bool {
+    let line = sky_post.picture.led(session, session.shown_centers())
+    let high = line[0].y.max(line[line.len() - 1].y)
+    for point in line { if point.y > high + 0.05 { return false } }
+    true
+}
+
+test "no stretch of rope hangs from nothing on a hoist, from before the grab until both are on top" {
+    for n in 0..CABLES.len() - HOISTS {
+        // Swapping, doing nothing, both planted, and both letting go.
+        for manner in 0..4u64 {
+            let session = before_hoist(n)
+            let has_ridden = false
+            let has_arrived = false
+            for tick in 0..2400u64 {
+                let is_riding = hoist_of(session.world) == .Some(n)
+                let turn = tick / 96 % 2
+                let swap = if turn == 0 { [CLIMBS, PLANT] } else { [PLANT, CLIMBS] }
+                let hands = if has_ridden && !is_riding { [STILL, STILL] } else if !is_riding { [CATCHES, STILL] } else if manner == 0 { swap } else if manner == 1 { [STILL, STILL] } else if manner == 2 { [PLANT, PLANT] } else { [CLIMBS, CLIMBS] }
+                show_step(mut session, hands)
+                if is_riding { has_ridden = true }
+                assert is_held_up(session, n)
+                if is_riding { assert hangs_between(session) }
+                let feet_of = [feet(session.world.crew.bodies[0]), feet(session.world.crew.bodies[1])]
+                let is_on_top = (feet_of[0].min(feet_of[1]) - CABLES[HOISTS + n].to.y + ENDS_ABOVE).abs() < 1.0 && session.world.crew.bodies[0].grounded && session.world.crew.bodies[1].grounded
+                if is_on_top { has_arrived = true; break }
+                if manner > 0 && tick > 600 { break }
+            }
+            assert has_ridden
+            assert has_arrived == (manner == 0)
+        }
+    }
+}
+
+test "the wheel turns as fast as its rope runs, towards whoever sinks" {
+    let session = before_hoist(0)
+    for _ in 0..90u64 { show_step(mut session, [if hoist_of(session.world).is_some() { STILL } else { CATCHES }, STILL]) }
+    assert hoist_of(session.world) == .Some(0)
+    let old = hoist_rope(session, 0)
+    let before = session.world.roofs.clockwork.hoists[0]
+    for _ in 0..60u64 { show_step(mut session, [PLANT, CLIMBS]) }
+    let now = hoist_rope(session, 0)
+    let after = session.world.roofs.clockwork.hoists[0]
+    // Pía's end is the first, and the wheel itself has climbed.
+    let sunk = after.at * 11.8 / CABLES[HOISTS].length() - (now[0].y - old[0].y)
+    assert after.run > before.run + 0.3
+    assert (sunk - (after.run - before.run)).abs() < 0.12
+    assert session.world.crew.bodies[0].center.y < session.world.crew.bodies[1].center.y
+}
+
+test "on a hoist gloves are on its rope, bodies face it and their own rope stays on the belts" {
+    let session = before_hoist(0)
+    let looked: u64 = 0
+    for tick in 0..900u64 {
+        let is_riding = hoist_of(session.world).is_some()
+        show_step(mut session, if !is_riding { [CATCHES, STILL] } else if tick / 96 % 2 == 0 { [CLIMBS, PLANT] } else { [PLANT, CLIMBS] })
+        let .Some(ride) = session.world.roofs.ride else { continue }
+        if ride.aboard < 0.8 { continue }
+        looked += 1
+        let line = hoist_rope(session, 0)
+        for i in 0..2u64 {
+            let center = session.world.crew.bodies[i].center
+            for hand in session.actors[i].hands(center) {
+                let nearest: f32 = 9.0
+                for p in 1..line.len() {
+                    let way = line[p].sub(line[p - 1])
+                    let t = (hand.sub(line[p - 1]).dot(way) / way.length_sq().max(0.0001)).clamp(0.0, 1.0)
+                    nearest = nearest.min(hand.distance(line[p - 1].add(way.scale(t))))
+                }
+                assert nearest < 0.12
+            }
+            // Pía hangs on the right and looks left.
+            assert session.actors[i].yaw * (if i == 0 { -1.0 } else { 1.0 }) > 0.5
+            let ends = session.actors[i].ties(center)
+            assert ends[0] == ends[1]
+        }
+    }
+    assert looked > 300
+}
+
+test "the wheel goes back down for whoever let go, and stays up over whoever has just arrived" {
+    let session = before_hoist(0)
+    session.world.roofs.clockwork.hoists[0].at = 8.0
+    for _ in 0..360u64 { show_step(mut session, [STILL, STILL]) }
+    assert session.world.roofs.clockwork.hoists[0].at == 0.0
+    let cable = CABLES[HOISTS]
+    session.world = placed(v(1055.5, FLOORS[1].top, 0.8), v(1056.5, FLOORS[1].top, -0.8))
+    session.world.roofs.clockwork.hoists[0].at = cable.whole()
+    for _ in 0..240u64 { show_step(mut session, [STILL, STILL]) }
+    assert session.world.roofs.clockwork.hoists[0].at == cable.whole()
+}
+
+/// Whether the whole wheel is in the picture.
+priv fn shows_wheel(session: sky_post.session.Session, shot: engine.camera.Shot, aspect: f32, n: u64) -> bool {
+    let view = session.rig.view_projection(shot, aspect)
+    let axle = session.world.roofs.clockwork.hoists[n].axle(n).0
+    for way in [math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.X, math.Vec3.NEG_X] {
+        let at = view.mul_vec4(axle.add(way.scale(sky_post.cable.WHEEL)).extend(1.0))
+        if at.x.abs() > at.w || at.y.abs() > at.w { return false }
+    }
+    true
+}
+
+test "the wheel is in the picture before they jump, while it carries them and as they land, on the desktop and the phone" {
+    let desk = engine.input.Snapshot { width: 1280, height: 720 }
+    let phone = engine.input.Snapshot { width: 915, height: 412 }
+    for n in 0..CABLES.len() - HOISTS {
+        let cable = CABLES[HOISTS + n]
+        let landing: [u64; 2] = [0, 0]
+        let session = sky_post.session.Session.new(true)
+        session.go_to(.Roofs)
+        session.begin()
+        session.visit(cable.from.x - 5.0)
+        session.bot = .Some(sky_post.bot.Bot {})
+        let lens = sky_post.lens.Lens {}
+        let frames: u64 = 0
+        let missing: [u64; 2] = [0, 0]
+        for tick in 0..2400u64 {
+            session.advance(desk, 1.0 / 60.0)
+            let close = lens.closer(session, phone)
+            let is_near = hoist_near(session.world, session.shown_centers()) == .Some(n)
+            if tick < 60 || !is_near { continue }
+            frames += 1
+            if !shows_wheel(session, session.shot, 1280.0 / 720.0, n) { missing[0] += 1 }
+            if !shows_wheel(session, close, 915.0 / 412.0, n) { missing[1] += 1 }
+            if hoist_of(session.world).is_none() && session.world.roofs.clockwork.hoists[n].at > cable.length() {
+                if !shows_wheel(session, session.shot, 1280.0 / 720.0, n) { landing[0] += 1 }
+                if !shows_wheel(session, close, 915.0 / 412.0, n) { landing[1] += 1 }
+            }
+        }
+        assert frames > 300
+        for lost in missing { assert lost * 20 < frames }
+        for lost in landing { assert lost <= 6 }
+    }
+}

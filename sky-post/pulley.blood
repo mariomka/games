@@ -1,0 +1,289 @@
+/// The three hoists of the clock tower: a big wheel in an iron strap, on a sleeve that climbs an oak post
+/// with teeth and rolls along its arm to over the next floor. Its own rope lies in the groove all the
+/// time, with both ends hanging free until somebody takes them.
+namespace sky_post.roofs
+
+/// From the point where a ride hangs up to the axle, so that caps pass below the wheel.
+const AXLE_UP: f32 = 0.80
+/// Rope on each side of the wheel while it hangs even. It is longer than the lowest boots.
+const ROPE_SIDE: f32 = 5.1
+/// The hands take half of what somebody rises or sinks, and the rope runs over the wheel for the rest.
+pub const HAND_SHARE: f32 = 0.5
+/// Metres per second: a wheel that catches up with a ride, one nobody needs goes back down, and the rope.
+const CATCHES_UP: f32 = 14.0
+const GOES_HOME: f32 = 5.0
+const RUNS: f32 = 6.0
+/// How high above the next floor a ride ends.
+const ENDS_ABOVE: f32 = 5.2
+/// It stays up while somebody is this near.
+const STAYS_NEAR: f32 = 9.0
+/// The picture shows the wheel from this far before the post, and to this far after the landing. The
+/// room it asks for goes this far above the axle.
+const SEEN_BEFORE: f32 = 9.0
+const SEEN_AFTER: f32 = 2.5
+const WHEEL_ROOM: f32 = 0.7
+/// While it carries them, and until they leave its landing, the film aims this much higher, at the middle of boots and wheel. That includes
+/// how far it stays behind on the way up.
+const AIMS_HIGHER: f32 = 2.3
+/// Somebody drawn to the rope takes hold of it from here.
+const ARM_REACH: f32 = 0.85
+/// How finely the rope is bent over the wheel.
+const ARC_STEPS: u64 = 12
+/// Up to the top of the strap from the axle.
+const STRAP_TOP: f32 = 1.20
+const OAK_Z: f32 = -1.3
+const OAK_HALF: f32 = 0.20
+const OAK_LOW: f32 = -7.0
+
+/// Where the wheel of a hoist is and how far its rope has run.
+@derive(Copy)
+pub struct Hoist {
+    /// Metres along its cable.
+    pub at: f32 = 0.0
+    /// How much rope has run over to Pía's side.
+    pub run: f32 = 0.0
+    /// Both one step earlier.
+    old_at: f32 = 0.0
+    old_run: f32 = 0.0
+}
+
+pub fn hoist_of(world: sky_post.world.World) -> Option<u64> {
+    let .Some(ride) = world.roofs.ride else { return .None }
+    if CABLES[ride.cable].is_hoist() { .Some(ride.cable - HOISTS) } else { .None }
+}
+
+/// The wheel is where the ride is. Left alone it waits for whoever is still near, and then goes back.
+priv fn run_hoists(mut world: sky_post.world.World) {
+    let ridden = hoist_of(world)
+    for n in 0..CABLES.len() - HOISTS {
+        let old = world.roofs.clockwork.hoists[n]
+        let next = Hoist { old_at: old.at, old_run: old.run, ..old }
+        if ridden == .Some(n) && world.roofs.ride is .Some(ride) {
+            next.at += (ride.at - old.at).clamp(-CATCHES_UP * DT, CATCHES_UP * DT)
+            next.run += (ride.sunk(CABLES) * (1.0 - HAND_SHARE) - old.run).clamp(-RUNS * DT, RUNS * DT)
+        } else if !is_landing(world, CABLES[HOISTS + n], old) {
+            next.at = (old.at - GOES_HOME * DT).max(0.0)
+            next.run -= old.run.clamp(-RUNS * DT, RUNS * DT)
+        }
+        world.roofs.clockwork.hoists[n] = next
+    }
+}
+
+priv fn is_landing(world: sky_post.world.World, cable: sky_post.cable.Cable, hoist: Hoist) -> bool {
+    if hoist.at <= cable.length() { return false }
+    for body in world.crew.bodies { if (body.center.x - cable.to.x).abs() < STAYS_NEAR && body.center.y > cable.to.y - ENDS_ABOVE { return true } }
+    false
+}
+
+/// The axle of a hoist, and how far its rope has run, this share of the way through the last step.
+pub fn Hoist.axle(hoist: Hoist, n: u64, blend: f32 = 1.0) -> (math.Vec3, f32) {
+    let at = hoist.old_at + (hoist.at - hoist.old_at) * blend
+    (CABLES[HOISTS + n].point(at).add(v(0.0, AXLE_UP, 0.0)), hoist.old_run + (hoist.run - hoist.old_run) * blend)
+}
+
+/// Where the rope leaves the wheel above this carrier: Pía hangs on the right.
+priv fn side_of(player: u64) -> f32 { if player == 0 { 1.0 } else { -1.0 } }
+
+/// The point above somebody on a hoist that their rope comes down from, once they can reach it.
+pub fn rope_above(world: sky_post.world.World, player: u64, center: math.Vec3) -> Option<math.Vec3> {
+    let .Some(n) = hoist_of(world) else { return .None }
+    let top = world.roofs.clockwork.hoists[n].axle(n).0.add(v(side_of(player) * sky_post.cable.WHEEL, 0.0, 0.0))
+    let aside = math.Vec2.new(top.x - center.x, top.z - center.z).length()
+    if aside < ARM_REACH { .Some(top) } else { .None }
+}
+
+/// How far through the last step the picture is.
+priv fn blend_of(session: sky_post.session.Session) -> f32 { 1.0 - (session.world.seconds - session.blend_seconds()) / DT }
+
+/// One side of the rope, from the wheel down: plumb by itself, or through the gloves and between the
+/// boots of whoever holds it, and plumb again below them.
+priv fn hanging_side(top: math.Vec3, long: f32, held: [math.Vec3], share: f32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let gone: f32 = 0.0
+    let last = top
+    for point in held {
+        gone += last.distance(point)
+        last = point
+        out.push(top.sub(math.Vec3.Y.scale(gone.min(long))).lerp(point, share))
+    }
+    let from = if held.len() > 0 { out[out.len() - 1] } else { top }
+    let left = (long - gone).max(0.0)
+    for n in 1..5u64 { out.push(from.sub(math.Vec3.Y.scale(left * n.to_f32() / 4.0))) }
+    out
+}
+
+/// The way round the wheel at which a rope that comes from `point` touches its groove.
+priv fn touches(axle: math.Vec3, point: math.Vec3, side: f32) -> f32 {
+    let x = (point.x - axle.x) * side
+    let y = point.y - axle.y
+    let far = math.Vec2.new(x, y).length().max(sky_post.cable.WHEEL)
+    y.atan2(x) + (sky_post.cable.WHEEL / far).acos()
+}
+
+/// The whole rope of a hoist, from Pía's end over the wheel to Olmo's.
+pub fn hoist_rope(session: sky_post.session.Session, n: u64) -> Vec<math.Vec3> {
+    let (axle, run) = session.world.roofs.clockwork.hoists[n].axle(n, blend_of(session))
+    let is_ridden = hoist_of(session.world) == .Some(n)
+    let centers = session.shown_centers()
+    let sides: Vec<Vec<math.Vec3>> = []
+    let angles: [f32; 2] = [0.0; 2]
+    for i in 0..2u64 {
+        let side = side_of(i)
+        let grasp = session.actors[i].grasp
+        let is_held = grasp.is_on_other_rope() && (is_ridden || grasp.share < 1.0) && centers[i].distance(axle) < ROPE_SIDE + 1.0
+        let held: Vec<math.Vec3> = []
+        if is_held { for point in grasp.along(centers[i]) { held.push(point) } }
+        let top = axle.add(v(side * sky_post.cable.WHEEL, 0.0, 0.0))
+        let line = hanging_side(top, ROPE_SIDE + run * side, held, grasp.share)
+        angles[i] = touches(axle, line[0], side)
+        sides.push(line)
+    }
+    let out: Vec<math.Vec3> = []
+    for p in 0..sides[0].len() { out.push(sides[0][sides[0].len() - 1 - p]) }
+    let first = angles[0]
+    let last = std.f32.PI - angles[1]
+    for step in 0..ARC_STEPS + 1 {
+        let angle = first + (last - first) * step.to_f32() / ARC_STEPS.to_f32()
+        out.push(axle.add(v(angle.cos() * sky_post.cable.WHEEL, angle.sin() * sky_post.cable.WHEEL, 0.0)))
+    }
+    for point in sides[1] { out.push(point) }
+    out
+}
+
+pub fn hoist_ropes(session: sky_post.session.Session, x: f32) -> Vec<Vec<math.Vec3>> {
+    [hoist_rope(session, n) for n in 0..CABLES.len() - HOISTS if (CABLES[HOISTS + n].from.x - x).abs() < SEEN_FAR]
+}
+
+/// The hoist that matters to them here: the one that carries them, the one they come up to, or the one
+/// that has just set them down.
+pub fn hoist_near(world: sky_post.world.World, centers: [math.Vec3; 2]) -> Option<u64> {
+    if hoist_of(world) is .Some(n) { return .Some(n) }
+    let middle = centers[0].lerp(centers[1], 0.5)
+    for n in 0..CABLES.len() - HOISTS {
+        let cable = CABLES[HOISTS + n]
+        let is_at_foot = middle.x > cable.from.x - SEEN_BEFORE && middle.x < cable.from.x && (middle.y - cable.from.y).abs() < HOOK
+        let is_at_top = middle.x > cable.from.x && middle.x < cable.to.x + SEEN_AFTER && middle.y > cable.to.y - ENDS_ABOVE
+        let is_up = world.roofs.clockwork.hoists[n].at > cable.length()
+        if (is_at_foot && !is_up) || (is_at_top && is_up) { return .Some(n) }
+    }
+    .None
+}
+
+/// The axle of the wheel near them, which nothing may cover.
+pub fn wheels(world: sky_post.world.World, centers: [math.Vec3; 2]) -> Vec<math.Vec3> {
+    let .Some(n) = hoist_near(world, centers) else { return [] }
+    [world.roofs.clockwork.hoists[n].axle(n).0]
+}
+
+/// How much higher the film aims for the wheel near them.
+pub fn aims_higher(world: sky_post.world.World, centers: [math.Vec3; 2]) -> f32 {
+    let .Some(n) = hoist_near(world, centers) else { return 0.0 }
+    if hoist_of(world).is_some() || world.roofs.clockwork.hoists[n].at > 0.0 { AIMS_HIGHER } else { 0.0 }
+}
+
+/// What the film holds in the picture besides them. It follows loosely, so it asks for room to spare.
+pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2]) -> Vec<math.Vec3> { [axle.add(v(0.0, WHEEL_ROOM, 0.0)) for axle in wheels(world, centers)] }
+
+// How it looks.
+
+const HOIST_OAK: math.Vec3 = math.Vec3 { x: 0.62, y: 0.38, z: 0.25 }
+const SHEAVE_WOOD: math.Vec3 = math.Vec3 { x: 0.93, y: 0.72, z: 0.44 }
+
+/// The post with its teeth, the arm over the floor and what holds both to the wall, about the foot of
+/// the cable.
+priv fn gallows(cable: sky_post.cable.Cable) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let top = cable.to.y - cable.from.y + AXLE_UP
+    let reach = cable.to.x - cable.from.x
+    pen.part(1)
+    pen.paint(HOIST_OAK)
+    pen.slab(v(0.0, (OAK_LOW + top + 0.7) * 0.5, OAK_Z), v(OAK_HALF, (top + 0.7 - OAK_LOW) * 0.5, OAK_HALF), 0.04)
+    pen.part(2)
+    pen.slab(v((reach + 0.7) * 0.5, top, OAK_Z), v((reach + 2.1) * 0.5, OAK_HALF, OAK_HALF), 0.04)
+    // The brace under the arm, behind the sleeve.
+    pen.part(3)
+    pen.paint(HOIST_OAK.scale(0.85))
+    let long: f32 = 1.7
+    pen.place(v(1.05, top - 1.05, OAK_Z - 0.34), math.Quat.from_rotation_z(-std.f32.PI * 0.25), math.Vec3.ONE)
+    pen.slab(math.Vec3.ZERO, v(0.13, long, 0.13), 0.03)
+    pen.home()
+    let ties: Vec<math.Vec3> = [v(0.0, -2.2, 0.0), v(0.0, top * 0.5, 0.0), v(0.0, top, 0.0), v(reach + 1.1, top, 0.0)]
+    for tie in ties {
+        pen.part(4)
+        pen.paint(HOIST_OAK.scale(0.75))
+        let deep = OAK_Z - BAYS_Z
+        pen.slab(tie.add(v(0.0, 0.0, OAK_Z - OAK_HALF - deep * 0.5)), v(0.17, 0.17, deep * 0.5), 0.03)
+        pen.part(5)
+        pen.paint(CAST_IRON)
+        pen.slab(tie.add(v(0.0, 0.0, BAYS_Z + 0.08)), v(0.42, 0.42, 0.08), 0.03)
+        pen.slab(tie.add(v(0.0, 0.0, OAK_Z)), v(OAK_HALF + 0.035, 0.09, OAK_HALF + 0.035), 0.02)
+    }
+    pen.paint(CAST_IRON)
+    let count = (cable.length() / cable.notch).to_u64()
+    for n in 0..count {
+        pen.part(6 + n % 2)
+        pen.place(v(-OAK_HALF - 0.07, AXLE_UP + n.to_f32() * cable.notch * (top - AXLE_UP) / cable.length(), OAK_Z), math.Quat.from_rotation_z(0.5), math.Vec3.ONE)
+        pen.slab(math.Vec3.ZERO, v(0.17, 0.075, 0.13), 0.02)
+    }
+    pen.mesh
+}
+
+/// The sleeve round the post, the axle and the strap over the wheel, about the axle.
+priv fn block() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    pen.part(1)
+    pen.paint(CAST_IRON)
+    pen.slab(v(0.0, 0.0, OAK_Z), v(0.36, 0.36, 0.30), 0.06)
+    pen.tube([v(0.0, 0.0, OAK_Z), v(0.0, 0.0, 0.30)], [0.10, 0.10], 10)
+    let high = STRAP_TOP - 0.05
+    pen.part(2)
+    pen.slab(v(0.0, high * 0.5 - 0.06, 0.25), v(0.10, high * 0.5 + 0.06, 0.035), 0.02)
+    pen.slab(v(0.0, high * 0.5 - 0.06, -0.25), v(0.10, high * 0.5 + 0.06, 0.035), 0.02)
+    pen.slab(v(0.0, high, OAK_Z * 0.42), v(0.10, 0.05, 0.86), 0.02)
+    pen.tube([v(0.0, 0.30, OAK_Z + 0.1), v(0.0, high, OAK_Z + 0.2)], [0.08, 0.08], 7)
+    pen.part(3)
+    pen.paint(BRASS)
+    pen.ball(v(0.0, 0.0, 0.30), v(0.17, 0.17, 0.08), 12)
+    pen.mesh
+}
+
+/// The wheel with its groove. Its spokes show how it turns.
+priv fn sheave() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let groove = sky_post.cable.WHEEL - 0.055
+    let rim = sky_post.cable.WHEEL + 0.03
+    let upright = math.Quat.from_rotation_x(std.f32.PI * 0.5)
+    pen.part(1)
+    pen.paint(SHEAVE_WOOD)
+    pen.place(math.Vec3.ZERO, upright, math.Vec3.ONE)
+    // The flange in front is lower, so that the rope shows as it goes over the top.
+    let front = sky_post.cable.WHEEL - 0.035
+    pen.lathe([(0.0, 0.10), (front - 0.10, 0.10), (front - 0.10, 0.07), (groove, 0.03), (groove, -0.03), (rim, -0.10), (rim, -0.15), (0.0, -0.15)], 36)
+    pen.part(3)
+    pen.paint(CAST_IRON)
+    pen.lathe([(front - 0.11, 0.06), (front - 0.11, 0.14), (front, 0.14), (front, 0.07), (front - 0.11, 0.06)], 36)
+    for spoke in 0..4u64 {
+        let turn = spoke.to_f32() * std.f32.PI * 0.5
+        pen.part(2)
+        pen.paint(HOIST_OAK)
+        pen.place(v(turn.cos() * 0.41, turn.sin() * 0.41, 0.10), math.Quat.from_rotation_z(turn), math.Vec3.ONE)
+        pen.slab(math.Vec3.ZERO, v(0.30, 0.065, 0.03), 0.015)
+    }
+    pen.home()
+    pen.mesh
+}
+
+/// Draws every wheel on its post.
+fn Tower.hoists(tower: Tower, mut scene: engine.render.Scene, session: sky_post.session.Session, group: u64) -> u64 {
+    let next = group
+    let level = math.Quat.IDENTITY
+    let ONE = math.Vec3.ONE
+    for n in 0..tower.gallows.len() {
+        let (axle, run) = session.world.roofs.clockwork.hoists[n].axle(n, blend_of(session))
+        scene.add(tower.gallows[n], engine.render.Instance.at(CABLES[HOISTS + n].from, level, ONE, ONE, next))
+        scene.add(tower.sheave, engine.render.Instance.at(axle, math.Quat.from_rotation_z(-run / sky_post.cable.WHEEL), ONE, ONE, next + 1))
+        scene.add(tower.block, engine.render.Instance.at(axle, level, ONE, ONE, next + 2))
+        next += 3
+    }
+    next
+}

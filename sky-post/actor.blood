@@ -13,6 +13,8 @@ const TAKES_HOLD: f32 = 0.6
 const FALLS_OFF: f32 = -1.5
 /// Under a cable they look the way they go, a little towards the camera.
 const RIDING_YAW: f32 = 1.05
+/// On a hoist each looks at the rope of the other, Pía from the right, a little towards the camera.
+const HOIST_YAW: [f32; 2] = [-1.0, 1.0]
 /// How much lower the middle of someone is who lies flat.
 const LYING_LOW: f32 = 0.52
 /// The moonwalk shows its side.
@@ -64,6 +66,8 @@ pub struct Actor {
     was_grounded: bool = true
     /// Whether they hang from a cloth of their own, and not from the rope.
     is_aloft: bool = false
+    /// Whether they hold the rope of a hoist, and leave their own on the belt.
+    is_on_hoist: bool = false
     /// How far they are turned over by a throw, and from 0 to 1 how flat they lie.
     roll: f32 = 0.0
     lying: f32 = 0.0
@@ -302,6 +306,10 @@ priv fn Actor.way(actor: Actor, world: sky_post.world.World, player: u64, center
         return .Some(sky_post.climbing.Way { track, face: .Some(before) })
     }
     if !state.hanging { return .None }
+    if actor.is_on_hoist {
+        let .Some(top) = sky_post.roofs.rope_above(world, player, center) else { return .None }
+        return .Some(sky_post.climbing.Way { track: .Rope, top, own: sky_post.roofs.HAND_SHARE, is_other: true })
+    }
     let top = world.crew.rope.pivots(world.crew.bodies[0].center, world.crew.bodies[1].center)[player]
     // Nobody climbs a rope that comes from beside them or from below.
     let is_above = top.y > center.y + 0.9
@@ -315,7 +323,7 @@ priv fn Actor.way(actor: Actor, world: sky_post.world.World, player: u64, center
 
 pub fn Actor.answer(mut actor: Actor) { actor.answering = ANSWER_SECONDS }
 
-priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.Vec3, line: math.Vec3, player: u64, is_riding: bool, dt: f32) {
+priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.Vec3, line: math.Vec3, player: u64, riding: Option<f32>, dt: f32) {
     let distance = math.Vec2.new(gap.x, gap.z).length()
     let beside = distance > 0.24
     let toward = gap.x.atan2(gap.z)
@@ -323,7 +331,7 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
     let is_on_wall = wall.is_some() && actor.grasp.share > 0.0
     let is_roped = action == .Hang || (action == .Climb && !(is_on_wall && !actor.grasp.is_on_rope()))
     let pulling = !actor.is_aloft && (action == .Brace || is_roped)
-    let grasp: f32 = if pulling { 1.0 } else { 0.0 }
+    let grasp: f32 = if pulling && !actor.is_on_hoist { 1.0 } else { 0.0 }
     let fast = action == .Hang || action == .Climb
     actor.hold = if actor.ready { chase(actor.hold, grasp, if fast { 33.0 } else { 20.0 }, dt) } else { grasp }
     let angled = line.x * line.x + line.z * line.z > 0.0576
@@ -340,7 +348,7 @@ priv fn Actor.look(mut actor: Actor, action: sky_post.models.Action, gap: math.V
         .Carry => front * (0.32 + actor.pace * 0.51)
         .Celebrate => front * 0.15
         .Skid => if actor.elapsed < 0.061 { actor.yaw } else { front }
-        _ => if is_riding { RIDING_YAW } else if is_on_wall && wall is .Some(face) { (-face.out.x).atan2(-face.out.z) } else if pulling && angled { line.x.atan2(line.z) } else if pulling && actor.ready { actor.yaw } else { front }
+        _ => if riding is .Some(yaw) { yaw } else if is_on_wall && wall is .Some(face) { (-face.out.x).atan2(-face.out.z) } else if pulling && angled { line.x.atan2(line.z) } else if pulling && actor.ready { actor.yaw } else { front }
     }
     let change = wrap(goal - actor.yaw)
     let rate: f32 = if action == .HighFive { 27.0 } else if action == .Turn { 17.0 } else { 13.0 }
@@ -375,6 +383,7 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let parcel = if world.route.map == .Winter { rolling(body, world.winter.ball, player) } else { pushing(body, world.cargo) }
     actor.answering = (actor.answering - dt).max(0.0)
     actor.is_aloft = sky_post.maps.is_aloft(world, player)
+    actor.is_on_hoist = sky_post.maps.hoist_of(world).is_some()
     let action = actor.choose(world, player, gap, parcel.is_some())
     if action != actor.action {
         actor.from = actor.joints
@@ -412,7 +421,8 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let braided = world.crew.rope.bends.len() > 0
     let ends = world.crew.rope.pivots(world.crew.bodies[0].center, world.crew.bodies[1].center)
     let line = if braided { ends[player].sub(center) } else { gap }
-    actor.look(action, gap, line, player, world.crew.is_carried && is_holding, dt)
+    let riding: Option<f32> = if !world.crew.is_carried || !is_holding { .None } else if actor.grasp.is_on_other_rope() { .Some(HOIST_YAW[player]) } else { .Some(RIDING_YAW) }
+    actor.look(action, gap, line, player, riding, dt)
     let billow = world.reactions.cloth[player].bend()
     let boost: f32 = if carrier.boosted && !body.grounded { 0.31 } else { 0.0 }
     let follow = actor.pace * 0.28 - body.velocity.y * 0.033 + actor.turn.abs() * 0.187 + boost
@@ -506,13 +516,13 @@ pub fn Actor.ties(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
     let belt = sky_post.models.hitch(actor.joints)
     let hands = sky_post.models.grip(actor.joints, 0).lerp(sky_post.models.grip(actor.joints, 1), 0.5)
     let tie = feet.add(turn.mul_vec3(belt.lerp(hands, actor.hold).scale(SIZE)))
-    let held = if actor.grasp.is_on_rope() { tie.lerp(actor.grasp.upper(center), actor.grasp.share) } else { tie }
+    let held = if actor.grasp.is_on_rope() && !actor.grasp.is_on_other_rope() { tie.lerp(actor.grasp.upper(center), actor.grasp.share) } else { tie }
     [feet.add(turn.mul_vec3(belt.scale(SIZE))), held]
 }
 
 /// The rope between those two, from the belt on, when more than one hand holds it.
 pub fn Actor.tail(actor: Actor, center: math.Vec3) -> Vec<math.Vec3> {
-    if !actor.grasp.is_on_rope() { return [] }
+    if !actor.grasp.is_on_rope() || actor.grasp.is_on_other_rope() { return [] }
     let ends = actor.ties(center)
     actor.grasp.tail(center, ends[0], ends[1])
 }

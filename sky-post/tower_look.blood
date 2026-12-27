@@ -15,8 +15,6 @@ const BAY_TALL: f32 = 9.0
 const BAYS_Z: f32 = -6.6
 /// How far above and below the way it is laid.
 const BAYS_FAR: f32 = 24.0
-/// How far behind the rope it stands.
-const RACK_Z: f32 = -1.7
 const TOWER_LEFT: f32 = 1040.0
 const DOOR_TALL: f32 = 5.4
 const ATTIC: u64 = 6
@@ -69,7 +67,9 @@ struct Tower {
     step: u32
     hub: u32
     board: Vec<u32>
-    racks: Vec<(u32, math.Vec3)>
+    gallows: Vec<u32>
+    block: u32
+    sheave: u32
     bell: u32
     door: u32
     clock: House
@@ -239,38 +239,6 @@ priv fn wheel() -> engine.mesh.Mesh {
         pen.slab(math.Vec3.ZERO, v(0.30, 0.055, 0.055), 0.02)
     }
     pen.home()
-    pen.mesh
-}
-
-/// The toothed beam behind the way of a hoist, about the foot of its cable, with a wheel on top.
-priv fn rack(cable: sky_post.cable.Cable) -> engine.mesh.Mesh {
-    let pen = engine.shape.Pen.new()
-    let way = v(0.0, cable.to.y - cable.from.y, RACK_Z)
-    let along = math.Vec3.Y
-    let across = v(-1.0, 0.0, 0.0)
-    for side in [-1.0f32, 1.0] {
-        pen.part(1)
-        pen.paint(CAST_IRON)
-        let off = v(side * 0.17, 0.0, 0.0)
-        pen.tube([off.add(v(0.0, -2.6, RACK_Z)), way.add(off).add(along.scale(0.6))], [0.075, 0.075], 7)
-    }
-    let count = (cable.length() / cable.notch).to_u64()
-    for n in 0..count + 1 {
-        let at = v(0.0, n.to_f32() * cable.notch, RACK_Z)
-        pen.part(2 + n % 2)
-        pen.paint(BRASS)
-        pen.tube([at.sub(v(0.24, 0.0, 0.0)), at.add(v(0.24, 0.0, 0.0))], [0.07, 0.07], 7)
-        pen.tube([at, at.add(across.scale(0.42)).add(along.scale(0.16))], [0.09, 0.03], 6)
-    }
-    pen.part(5)
-    pen.paint(OAK.scale(0.7))
-    pen.slab(v(0.0, way.y + 1.0, BAYS_Z * 0.5), v(0.22, 0.22, 3.6), 0.04)
-    pen.part(6)
-    pen.paint(BRONZE)
-    pen.ball(v(0.0, way.y + 0.55, 0.0), v(0.62, 0.62, 0.12), 18)
-    pen.part(7)
-    pen.paint(BRASS)
-    pen.ball(v(0.0, way.y + 0.55, 0.12), v(0.20, 0.20, 0.08), 10)
     pen.mesh
 }
 
@@ -536,8 +504,8 @@ priv fn load_tower() -> Tower needs { engine.Host } fails { engine.HostError } {
     floors.push((engine.Host.upload(planking((GALLERY.to - GALLERY.from) * 0.5, GALLERY_WIDE, false))?, v((GALLERY.from + GALLERY.to) * 0.5, GALLERY.top, 0.0)))
     for one in beams() { floors.push((engine.Host.upload(beam(one.0, one.1))?, one.0)) }
     floors.push((engine.Host.upload(bell_yoke())?, bell_hinge()))
-    let racks: Vec<(u32, math.Vec3)> = []
-    for hoist in HOISTS..CABLES.len() { racks.push((engine.Host.upload(rack(CABLES[hoist]))?, CABLES[hoist].from)) }
+    let posts: Vec<u32> = []
+    for hoist in HOISTS..CABLES.len() { posts.push(engine.Host.upload(gallows(CABLES[hoist]))?) }
     let boards: Vec<u32> = []
     for n in 0..BOARD_COUNT { boards.push(engine.Host.upload(worn(n))?) }
     let rod = engine.shape.Pen.new()
@@ -581,7 +549,8 @@ priv fn load_tower() -> Tower needs { engine.Host } fails { engine.HostError } {
     let things = belongings_of_tomas()
     Tower {
         bays, floors, wheel: engine.Host.upload(wheel())?, lamp: engine.Host.upload(lamp.mesh)?,
-        rod: engine.Host.upload(rod.mesh)?, bob: engine.Host.upload(bob.mesh)?, step: engine.Host.upload(step.mesh)?, hub: engine.Host.upload(hub.mesh)?, board: boards, racks,
+        rod: engine.Host.upload(rod.mesh)?, bob: engine.Host.upload(bob.mesh)?, step: engine.Host.upload(step.mesh)?, hub: engine.Host.upload(hub.mesh)?, board: boards,
+        gallows: posts, block: engine.Host.upload(block())?, sheave: engine.Host.upload(sheave())?,
         bell: engine.Host.upload(bell())?, door: engine.Host.upload(door())?, clock: kept(face.0, face.1)?, hands: engine.Host.upload(clock_hand())?, attic: kept(things.0, things.1)?,
         coping: engine.Host.upload(coping.mesh)?, rafters: engine.Host.upload(rafters())?,
     }
@@ -612,8 +581,9 @@ priv fn Kit.motes(kit: Kit, mut scene: engine.render.Scene, lamp: math.Vec3, x: 
     }
 }
 
-fn Kit.inside_tower(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, x: f32, time: f32, group: u64) -> u64 {
+fn Kit.inside_tower(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, x: f32, time: f32, group: u64) -> u64 {
     if x < TOWER_LEFT - SEEN_FAR { return group }
+    let world = session.world
     let tower = kit.clockwork
     let next = group
     let ONE = math.Vec3.ONE
@@ -657,10 +627,7 @@ fn Kit.inside_tower(kit: Kit, mut scene: engine.render.Scene, world: sky_post.wo
         scene.add_unshaded(kit.globe, engine.render.Instance.at(lamp, level, math.Vec3.splat(0.8), ONE, next).glowing(0.5 + 0.03 * (time * 7.0 + lamp.x).sin()))
         next += 1
     }
-    for rack in tower.racks {
-        scene.add(rack.0, engine.render.Instance.at(rack.1, level, ONE, ONE, next))
-        next += 1
-    }
+    next = tower.hoists(mut scene, session, next)
     for pendulum in PENDULUMS {
         let bob = pendulum.bob(world.seconds)
         let pivot = v(pendulum.x, GALLERY.top + BOB_RISE + BOB_ROPE, 0.0)
