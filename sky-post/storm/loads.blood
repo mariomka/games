@@ -29,13 +29,28 @@ pub struct Load {
 }
 
 const CHAIN_SPEED: f32 = 0.9
-/// Where a sack comes up, and how long the chain is until it comes up again.
+/// Where a sack comes up, and how much chain runs by until the one that comes four behind it does.
 const CHAIN_FROM: f32 = 150.15
 const CHAIN_LONG: f32 = 16.0
+/// The chain is a loop twice as long. At the end a trolley turns off behind the way, before the deck,
+/// and lowers its sack out of sight. It goes back with its ropes reeled in and fetches the next one.
+const CHAIN_LOOP: f32 = CHAIN_LONG * 2.0
+pub const CHAIN_BACK: f32 = -4.5
 /// At both ends it dips below the decks within this much chain.
 const CHAIN_DIP: f32 = 1.0
 const CHAIN_SHOWN: f32 = 13.7
 const CHAIN_DEEP: f32 = 6.0
+/// From there it is lowered on to here, below what an upright phone shows, over this much chain.
+const CHAIN_LOWEST: f32 = 30.0
+const CHAIN_LOWERS: f32 = 4.2
+/// The ropes are reeled in over this much chain, to this far below the rail.
+const CHAIN_REELS: f32 = 4.9
+const HOOK_UP: f32 = 1.5
+/// The way of the sacks, which is also where the rail above them starts and ends.
+pub const CHAIN_WAY: (f32, f32) = (CHAIN_FROM - CHAIN_SHOWN, CHAIN_FROM)
+pub const RAIL_Y: f32 = 18.0
+/// How far above a load its ropes part.
+const SPREAD: f32 = 4.6
 
 /// A board cracks for this long under someone's feet, and is back after a while.
 pub const CRACK_SECONDS: f32 = 0.8
@@ -81,6 +96,10 @@ pub const LOADS: [Load; 20] = [
 ]
 pub const SPAR: u64 = 2
 pub const STAGING: u64 = 4
+/// The first of the sacks, and how many trolleys the chain has: as many again are on their way back.
+pub const SACK: u64 = 5
+pub const SACKS: u64 = 4
+pub const TROLLEYS: u64 = SACKS * 2
 /// The first of the rotten boards. They are all of one size.
 pub const BOARD: u64 = 9
 pub const BUOY: u64 = 16
@@ -98,10 +117,92 @@ pub fn Load.place(load: Load, seconds: f32) -> math.Vec3 {
         .Sways { way, period, ahead } => load.at.add(way.scale(((seconds / period + ahead) * 2.0 * std.f32.PI).sin()))
         .Chain { along } => {
             let run = (along + seconds * CHAIN_SPEED).rem_euclid(CHAIN_LONG)
-            let up = (run / CHAIN_DIP).min((CHAIN_SHOWN - run) / CHAIN_DIP).clamp(0.0, 1.0)
-            math.Vec3.new(CHAIN_FROM - run, load.at.y - CHAIN_DEEP * (1.0 - up * up * (3.0 - 2.0 * up)), load.at.z)
+            load.at.add(on_chain(run))
         }
         _ => load.at
+    }
+}
+
+priv fn eased(share: f32) -> f32 {
+    let t = share.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How far below the way a sack is, this much chain past the end of it, or before its start.
+priv fn dipped(past: f32) -> f32 {
+    CHAIN_DEEP * (1.0 - eased(-past / CHAIN_DIP)) + (CHAIN_LOWEST - CHAIN_DEEP) * eased(past / CHAIN_LOWERS)
+}
+
+/// How much chain past the end of the way, or before its start, whichever is nearer. Negative on it.
+priv fn past_way(run: f32) -> f32 {
+    let to_start = if run > CHAIN_LONG { CHAIN_LOOP - run } else { -run }
+    if run > CHAIN_LONG { (run - CHAIN_SHOWN).min(to_start) } else { (run - CHAIN_SHOWN).max(to_start) }
+}
+
+/// Where the chain has a sack after `run` metres from where one comes up: along the way, down and
+/// round behind it, back, and round to the front again.
+priv fn on_chain(run: f32) -> math.Vec3 {
+    let round = CHAIN_LONG - CHAIN_SHOWN
+    let is_returning = run > CHAIN_LONG
+    let x = if is_returning { (CHAIN_WAY.0 + run - CHAIN_LONG).min(CHAIN_WAY.1) } else { (CHAIN_WAY.1 - run).max(CHAIN_WAY.0) }
+    let behind = if is_returning { eased((CHAIN_LOOP - run) / round) } else { eased((run - CHAIN_SHOWN) / round) }
+    math.Vec3.new(x, -dipped(past_way(run)), CHAIN_BACK * behind)
+}
+
+/// What hangs from a trolley: a sack, by the middle of its top, or the hook where its ropes meet.
+@derive(Copy)
+pub struct Hung { pub at: math.Vec3, pub is_sack: bool }
+
+pub fn hung(trolley: u64, seconds: f32) -> Hung {
+    let run = (trolley.to_f32() * CHAIN_LONG / SACKS.to_f32() + seconds * CHAIN_SPEED).rem_euclid(CHAIN_LOOP)
+    let at = LOADS[SACK].at.add(on_chain(run))
+    let empty = past_way(run) - CHAIN_LOWERS
+    if empty < 0.0 { return Hung { at, is_sack: true } }
+    Hung { at: math.Vec3.new(at.x, at.y + (RAIL_Y - HOOK_UP - at.y) * eased(empty / CHAIN_REELS), at.z), is_sack: false }
+}
+
+pub fn Hung.ropes(hung: Hung, mut out: Vec<Rope>) {
+    if hung.is_sack { LOADS[SACK].ropes(hung.at, mut out); return }
+    for x in [-0.27f32, 0.27] { for z in [-0.16f32, 0.16] { out.push(Rope { from: hung.at, to: point(hung.at.x + x, RAIL_Y - 0.2, hung.at.z + z), can_hide: true }) } }
+}
+
+priv fn point(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// A taut rope from one point to another. Those near the way turn see-through beside a carrier.
+@derive(Copy)
+pub struct Rope { pub from: math.Vec3, pub to: math.Vec3, pub can_hide: bool }
+
+/// Where the ropes of a load that swings part.
+pub fn Load.parting(load: Load, at: math.Vec3) -> math.Vec3 { at.lerp(load.at, 0.35).add(math.Vec3.new(0.0, SPREAD, 0.0)) }
+
+/// Adds the ropes that hold a load while the middle of its top is at `at`.
+pub fn Load.ropes(load: Load, at: math.Vec3, mut out: Vec<Rope>) {
+    let half = load.half
+    match load.look {
+        .Buoy | .Raft => {}
+        .Sack => {
+            let wheel = point(at.x, RAIL_Y, at.z)
+            for x in [-0.9f32, 0.9] { for z in [-0.94f32, 0.94] { out.push(Rope { from: at.add(point(x * half.x, -0.05, z * half.y)), to: wheel.add(point(x * 0.3, -0.2, z * 0.17)), can_hide: true }) } }
+        }
+        .Spar | .Staging => {
+            for x in [-0.86f32, 0.86] { for z in [-0.9f32, 0.9] { out.push(Rope { from: at.add(point(x * half.x, -0.05, z * half.y)), to: at.add(point(x * half.x, 9.0, z * half.y - 5.0)), can_hide: true }) } }
+        }
+        .Board => {
+            for x in [-0.94f32, 0.94] { for z in [-0.92f32, 0.92] {
+                let ring = at.add(point(x * half.x, -0.04, z * half.y))
+                out.push(Rope { from: ring, to: ring.add(point(0.0, 9.0, -5.0)), can_hide: false })
+            } }
+        }
+        _ => {
+            let above = load.parting(at)
+            let knot = load.at.add(point(0.0, SPREAD + 3.0, -1.0))
+            for x in [-1.0f32, 1.0] { for z in [-1.0f32, 1.0] {
+                let corner = point(x * half.x, 0.0, z * half.y)
+                out.push(Rope { from: at.add(corner), to: above.add(corner), can_hide: true })
+                out.push(Rope { from: above.add(corner), to: knot, can_hide: false })
+            } }
+            out.push(Rope { from: knot, to: load.at.add(point(0.4, 15.0, -8.0)), can_hide: false })
+        }
     }
 }
 
