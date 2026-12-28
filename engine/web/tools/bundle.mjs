@@ -14,8 +14,8 @@ function notices(out) {
     }
 }
 
-// Both hosts use the generated layout. Only the local server negotiates Brotli sidecars.
-export function bundle(folder, files, panoramaId) {
+// `write` can change index.html first. Both hosts use the generated layout. Only the local server negotiates Brotli sidecars.
+export function bundle(folder, files, panoramaId, write = html => html) {
     const out = process.env.WEB_ROOT ?? "build/web";
     copyFileSync("build/game.wasm", join(out, "game.wasm"));
     writeFileSync(join(out, "game.wgsl"), shader(panoramaId));
@@ -31,7 +31,7 @@ export function bundle(folder, files, panoramaId) {
     const index = join(out, "index.html");
     // The retry code itself must not have to wait for a download.
     const retry = readFileSync(new URL("./retry.js", import.meta.url), "utf8");
-    const html = readFileSync(index, "utf8")
+    const html = write(readFileSync(index, "utf8"))
         .replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,
             (_, name) => "<style>\n" + readFileSync(join(folder, name), "utf8") + "</style>")
         .replace('<script type="module"', () => "<script>" + retry + '</script>\n<script type="module"');

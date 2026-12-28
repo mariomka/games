@@ -31,22 +31,24 @@ async function downloadWasm(listen, progress) {
 }
 
 function start(wasm, mode, chapter, visit, load) {
-    if (mode) return wasm.sky_start(mode, 0, 0, 0, 0, chapter, visit);
     const encoder = new TextEncoder();
-    const [progress, story] = load().map(text => encoder.encode(text));
-    const size = progress.length + story.length;
+    const saved = mode ? ["", ""] : load();
+    const [progress, story, languages] = [...saved, navigator.languages.join(",")].map(text => encoder.encode(text));
+    const size = progress.length + story.length + languages.length;
     const at = size ? wasm.blood_alloc(size, 16) : 0;
     const bytes = new Uint8Array(wasm.memory.buffer, at, size);
     bytes.set(progress);
     bytes.set(story, progress.length);
-    const handle = wasm.sky_start(mode, at, progress.length, at + progress.length, story.length, 0, -1);
+    bytes.set(languages, progress.length + story.length);
+    const handle = wasm.sky_start(mode, at, progress.length, at + progress.length, story.length,
+        at + progress.length + story.length, languages.length, chapter, visit);
     if (size) wasm.blood_free(at, size);
     return handle;
 }
 
 export async function openGame(canvas, options) {
-    const {mode = 0, progress = () => {}, onlyShots = false, chapter = 0, visit = -1} = options;
-    if (!navigator.gpu) throw Error("Este navegador necesita WebGPU y aceleración por hardware.");
+    const {mode = 0, progress = () => {}, speak = () => {}, onlyShots = false, chapter = 0, visit = -1} = options;
+    if (!navigator.gpu) throw Error("This browser has no WebGPU");
     const events = options.lifetime ?? new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
     const touch = mode === 0 && phone;
@@ -95,8 +97,7 @@ export async function openGame(canvas, options) {
         const mine = ++connection;
         const adapter = await navigator.gpu.requestAdapter();
         events.signal.throwIfAborted();
-        if (!adapter) throw Object.assign(Error("No WebGPU adapter"),
-            {hint: "WebGPU no está disponible en este dispositivo. Comprueba la aceleración gráfica o prueba en otro dispositivo."});
+        if (!adapter) throw Object.assign(Error("No WebGPU adapter"), {hint: "no_gpu"});
         const next = await adapter.requestDevice();
         // Whoever asked gave up and asked again.
         if (mine !== connection) return next.destroy();
@@ -144,6 +145,7 @@ export async function openGame(canvas, options) {
         },
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
+        sky_speak: (at, length) => speak(read(at, length)),
         sky_shot: (at, length) => { shot = read(at, length); },
         sky_read(at, length) {
             if (!length) latest = new TextEncoder().encode((missed ?? load()).join("|"));

@@ -1,6 +1,7 @@
 // Exercise the compiled program, including the ABI, in V8 without a display or audio device.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { buildChapter } from "./chapter.mjs";
 import { panoramaId, phoneLayer } from "./pictures.mjs";
 import { saveSlots } from "../../engine/web/storage.mjs";
@@ -83,6 +84,55 @@ for (const broken of ["one|two", null, "x".repeat(8192)]) {
 memory.set("second", JSON.stringify(["one", "story"]));
 assert.deepEqual(separate.load(), ["", ""]);
 
+// The page picks its language before the game is there, by the rule of `sky_post.languages.preferred`.
+const languages = JSON.parse(readFileSync("build/page-texts.json", "utf8"));
+const speakSource = readFileSync("sky-post/web/speak.js", "utf8").replace("TEXTS", JSON.stringify(languages));
+function openPage(preferred, record) {
+    const nodes = new Map();
+    const node = name => {
+        if (!nodes.has(name)) nodes.set(name, {dataset: {}, src: "v-1/art/title-logo.webp",
+            getAttribute(key) { return this[key]; }, setAttribute(key, value) { this[key] = value; }});
+        return nodes.get(name);
+    };
+    const move = Object.assign(node("move"), {dataset: {action: "move"}});
+    const document = {documentElement: {}, querySelector: node, querySelectorAll: () => [move]};
+    const localStorage = {getItem: () => record === undefined ? null : JSON.stringify([record, "story"])};
+    const page = runInNewContext(speakSource + "\npage", {document, localStorage, navigator: {languages: preferred}});
+    return {page, document, node};
+}
+const picks = [
+    [["es"], "es"], [["es-MX"], "es"], [["es-419", "en"], "es"], [["ES_ar"], "es"], [["en"], "en"], [["en-GB", "es"], "en"],
+    [["fr", "de-DE", "es-ES", "en"], "es"], [["fr-FR"], "en"], [["est"], "en"], [[], "en"], [undefined, "en"],
+];
+for (const [preferred, tag] of picks) assert.equal(openPage(preferred).page.say.tag, tag, preferred);
+assert.equal(openPage(["en"], letter + "language es\n").page.say.tag, "es", "the choice goes before the browser");
+assert.equal(openPage(["es"], letter + "language en\n").page.say.tag, "en");
+assert.equal(openPage(["es"], letter).page.say.tag, "es", "a save from before there were languages");
+assert.equal(openPage(["es"], letter + "language xx\n").page.say.tag, "es", "a language we no longer have");
+{
+    const {page, document, node} = openPage(["es"]);
+    for (const say of [languages[1], languages[0]]) {
+        page.speak(say.tag);
+        assert.equal(document.documentElement.lang, say.tag);
+        assert.equal(document.title, say.title);
+        assert.equal(node('meta[name="description"]').content, say.description);
+        assert.equal(node("main img").src, "v-1/art/" + say.logo + ".webp");
+        assert.equal(node("p").dataset.failed, say.not_loaded);
+        assert.equal(node("move")["aria-label"], say["buttons.move"]);
+        const shown = [...nodeValues(node)];
+        assert.ok(!shown.includes(undefined), "a text of the page is missing");
+    }
+    function* nodeValues(node) {
+        yield* [node("canvas")["aria-label"], node("progress")["aria-label"], node("main img").alt];
+        for (const name of ["p", "main a", "#wait", "#fullscreen"]) yield node(name).textContent;
+    }
+}
+// Every name that the page and its errors ask for is there in every language.
+const pageCode = ["main.mjs", "game.mjs", "index.html"].map(name => readFileSync("sky-post/web/" + name, "utf8")).join("\n");
+const asked = [...pageCode.matchAll(/say\.(\w+)|hint: "(\w+)"|{{(\w+)}}|"(needs_\w+)"/g)].map(match => match.slice(1).find(Boolean));
+assert.ok(asked.length > 15);
+for (const say of languages) for (const name of asked) assert.ok(say[name], say.tag + " has no " + name);
+
 const {Snapshot, Pad, Mouse, Label, Frame} = structs;
 
 // Moving the cutout from left to right reveals more sky on that side. The original safe
@@ -164,7 +214,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
     const mode = run === "climb" ? 1 : typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
     let other = new Uint8Array(), savedStory, full = false, attempts = 0;
-    const shots = new Set();
+    const shots = new Set(), spoken = [];
     const fingers = run === "touch" ? new Fingers() : null;
     const pads = controllers(Pad, Snapshot);
     const targets = new Map();
@@ -248,17 +298,19 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             savedStory = read(story, bytes);
             return 1;
         },
+        sky_speak(at, count) { spoken.push(read(at, count)); },
         sky_shot(at, count) { shots.add(read(at, count)); },
     };
     game = new WebAssembly.Instance(module, {env}).exports;
     game.__wasm_call_ctors?.();
     const book = run === "tales" ? new TextEncoder().encode(tale.replace("seen 1", "seen 1023"))
         : run === "journey" ? new TextEncoder().encode(tale) : null;
-    const at = book ? game.blood_alloc(book.length, 16) : 0;
-    if (book) new Uint8Array(game.memory.buffer, at, book.length).set(book);
-    const handle = game.sky_start(mode, 0, 0, at, book?.length ?? 0, run === "climb" ? maps.indexOf("roofs") : 0, -1);
+    const story = book ?? new Uint8Array(), tags = new TextEncoder().encode("ca-ES,es-ES,en");
+    const at = game.blood_alloc(story.length + tags.length, 16);
+    new Uint8Array(game.memory.buffer, at).set([...story, ...tags]);
+    const handle = game.sky_start(mode, 0, 0, at, story.length, at + story.length, tags.length, run === "climb" ? maps.indexOf("roofs") : 0, -1);
     if (fingers || run === "climb") game.sky_pixels(handle, 1278, 590, 0, 0, 1278, 590);
-    if (book) game.blood_free(at, book.length);
+    game.blood_free(at, story.length + tags.length);
     // The worker's part, done in no time.
     function deliver() {
         if (wanted === undefined) return;
@@ -447,6 +499,21 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         press(0);
         assert.match(saved, /\nmusic 8\neffects 9\n/);
         assert.match(saved, /\nplace 4790\n/);
+        assert.deepEqual(spoken, ["es"], "the page has to know the language of the game from its first frame");
+        assert.doesNotMatch(saved, /language/, "nobody chose one");
+        press(1); // Full screen
+        press(1); // Frames per second
+        press(1); // Language
+        press(2); // Español
+        assert.match(saved.split("|")[0], /\nlanguage es\n/);
+        press(2); // English, at once
+        assert.match(page, /Music/);
+        assert.match(saved.split("|")[0], /\nlanguage en\n/);
+        assert.deepEqual(spoken, ["es", "en"]);
+        press(2); // Automatic again
+        assert.match(page, /Música/);
+        assert.doesNotMatch(saved, /language/);
+        assert.deepEqual(spoken, ["es", "en", "es"]);
         press(53);
         press(13); // W
         press(13);

@@ -2,7 +2,7 @@ import { icons } from "./touch-icons.mjs";
 
 // Bits of engine.input.Pad, including both stick clicks.
 const bits = {jump: 1, brace: 2, greet: 4, reel: 8, pause: 32, call: 64, swap: 128};
-const names = {move: "Moverse", jump: "Saltar", brace: "Plantarse", reel: "Recoger cuerda", pause: "Pausa", greet: "Hacer un gesto", call: "Llamar", swap: "Cambiar de cartero"};
+const actions = ["move", ...Object.keys(bits)];
 
 // Invert the quarter turn applied when the browser stays in portrait.
 export function localPoint(rect, x, y, turned) {
@@ -70,10 +70,9 @@ export function controls(sound, signal) {
     panel.id = "touch";
     panel.hidden = true;
     const buttons = {};
-    for (const [action, label] of Object.entries(names)) {
+    for (const action of actions) {
         const button = document.createElement("button");
         button.dataset.action = action;
-        button.setAttribute("aria-label", label);
         button.tabIndex = -1;
         const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
         icon.setAttribute("viewBox", "0 0 24 24");

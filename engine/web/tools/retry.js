@@ -24,7 +24,8 @@ window.addEventListener("error", event => {
         location.replace(url);
         return;
     }
-    document.querySelector("p").textContent = "No se ha podido cargar el juego. Comprueba la conexión e inténtalo de nuevo.";
+    const status = document.querySelector("p");
+    status.textContent = status.dataset.failed;
     document.querySelector("progress").hidden = true;
     offerRetry();
 }, true);

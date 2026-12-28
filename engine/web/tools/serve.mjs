@@ -7,9 +7,12 @@ import { extname, join, resolve } from "node:path";
 const address = "127.0.0.1";
 const port = 18996;
 const root = resolve("build/web");
-// Only the retry script from the bundle may run inline.
-const retry = await readFile(new URL("./retry.js", import.meta.url));
-const hash = createHash("sha256").update(retry).digest("base64");
+// Only the scripts that the bundle put into the page may run inline.
+async function inlineScripts() {
+    const html = await readFile(join(root, "index.html"), "utf8");
+    return [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+        .map(([, code]) => `'sha256-${createHash("sha256").update(code).digest("base64")}'`).join(" ");
+}
 const types = {
     ".html": "text/html; charset=utf-8", ".css": "text/css", ".mjs": "text/javascript",
     ".js": "text/javascript", ".json": "application/json", ".wasm": "application/wasm",
@@ -35,7 +38,7 @@ createServer(async (req, res) => {
         res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
         res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
         res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-        res.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-${hash}'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
+        res.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' ${await inlineScripts()}; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
         const art = type === "image/webp" || type === "font/woff2";
         res.setHeader("Cache-Control", art ? "private, max-age=300" : "no-cache");
         res.setHeader("Vary", "Accept-Encoding");

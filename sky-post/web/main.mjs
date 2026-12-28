@@ -1,3 +1,4 @@
+// `page` comes from speak.js. Hints of errors are names of its texts.
 const canvas = document.querySelector("canvas");
 const cover = document.querySelector("main");
 const status = document.querySelector("p");
@@ -13,8 +14,8 @@ let running = true, last, playing = false, game, isOpen = false;
 let loading = false, still = 0, waited = 0, fence = {pending: 0, seconds: 0};
 const notice = document.querySelector("#wait");
 const lifetime = new AbortController();
-const unsupported = !isSecureContext ? "Abre el juego con HTTPS o en localhost para poder usar WebGPU."
-    : !navigator.gpu ? "Este navegador no tiene WebGPU. Prueba con Chrome actualizado o con Safari en iOS 26 o posterior." : "";
+const unsupported = !isSecureContext ? "needs_https"
+    : !navigator.gpu ? "needs_webgpu" : "";
 
 function failed(error) {
     if (!running) return;
@@ -25,14 +26,14 @@ function failed(error) {
     document.body.classList.remove("playing-touch");
     cover.hidden = false;
     notice.hidden = true;
-    const hint = unsupported || error.hint || "Comprueba la conexión e inténtalo de nuevo.";
-    status.textContent = !isOpen ? "No se pudo abrir el correo. " + hint
-        : "El juego se ha parado." + (saved ? " Tu partida está guardada." : "");
+    const {say} = page;
+    const hint = say[unsupported || error.hint || "check_connection"];
+    status.textContent = !isOpen ? say.not_opened.replace("{hint}", hint) : saved ? say.stopped_but_saved : say.stopped;
     bar.hidden = true;
     const url = new URL(location.href);
     url.searchParams.set("refresh", Date.now());
     retry.href = url.href;
-    if (isOpen) retry.textContent = "Volver a cargar";
+    if (isOpen) retry.textContent = say.reload;
     retry.hidden = false;
     retry.focus();
 }
@@ -45,7 +46,7 @@ function progress(value) {
 function watch(seconds) {
     still += seconds;
     if (still > STILL_SECONDS) throw Object.assign(Error("Nothing moved for " + STILL_SECONDS + " s"),
-        {hint: "La carga tarda demasiado. Vuelve a intentarlo."});
+        {hint: "too_slow"});
     if (!game) return;
     fence.seconds = fence.pending >= 2 ? fence.seconds + seconds : 0;
     if (fence.seconds > GPU_SECONDS) {
@@ -111,7 +112,7 @@ try {
     const [{isPhone}, {openGame}] = await Promise.all([import("./display.mjs"), import("./game.mjs")]);
     lifetime.signal.throwIfAborted();
     document.body.classList.toggle("phone", isPhone(navigator.maxTouchPoints, screen.width, screen.height));
-    game = await openGame(canvas, {mode, progress, lifetime});
+    game = await openGame(canvas, {mode, progress, lifetime, speak: page.speak});
 } catch (error) {
     failed(error);
 }

@@ -157,7 +157,7 @@ if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === aban
 await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
     const HEADER = "correo-del-cielo 1\n";
-    const book = JSON.stringify([...MAPS.map((_, n) => HEADER + (n ? "" : "letters 5\n")), HEADER + "map islands\nbegun 1\nseen 1\n"]);
+    const book = JSON.stringify([...MAPS.map((_, n) => HEADER + (n ? "" : "letters 5\nlanguage es\n")), HEADER + "map islands\nbegun 1\nseen 1\n"]);
     await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + sabotage + ")(); if (!localStorage.length) localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(book) + ")"});
     const see = () => evaluate(() => ({state: probe.state, playing: history.state?.playing, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
         button: document.querySelector("a").hidden ? "" : document.querySelector("a").textContent, href: document.querySelector("a").href, notice: !document.querySelector("#wait").hidden}));
