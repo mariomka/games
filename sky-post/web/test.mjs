@@ -203,6 +203,8 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             }
             view.setUint32(Snapshot.mouse + Mouse.has_pressed, tap ? 1 : 0, true);
             if (tap) {
+                view.setFloat32(Snapshot.mouse + Mouse.x, tap[0], true);
+                view.setFloat32(Snapshot.mouse + Mouse.y, tap[1], true);
                 view.setFloat32(Snapshot.mouse + Mouse.pressed_x, tap[0], true);
                 view.setFloat32(Snapshot.mouse + Mouse.pressed_y, tap[1], true);
                 tap = undefined;
