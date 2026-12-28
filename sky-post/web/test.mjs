@@ -328,7 +328,10 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             step();
             assert.match(page, /Pausa/);
             assert.equal(game.sky_touch(handle), 0);
+            assert.equal(game.sky_present(handle, 1), 1);
             tap = targets.get("Seguir jugando");
+            assert.equal(game.sky_tick(handle, 1 / 60), 1);
+            assert.doesNotMatch(page, /Seguir jugando/, "a closed menu still covers the landscape");
             step();
             assert.equal(game.sky_touch(handle), 2);
             press(2);
