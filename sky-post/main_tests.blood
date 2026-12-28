@@ -86,3 +86,55 @@ test "two windows sharing a save retry a busy folder before merging the next edi
         assert writes.is_saved()
     }
 }
+
+test "a full save slot never holds a frame and closing writes the latest change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = std.r#test.TempDir.with_prefix("sky-post-slow")?
+        defer std.r#test.TempDir.close(move files)?
+        let home = files.path()
+        let pending = std.sync.Channel.new<Save>(1)
+        defer std.sync.Channel.release(move pending)
+        let opening = Save { shelf: [sky_post.save.Progress {}; 8], story: sky_post.save.Story {} }
+        let sent = opening
+        let latest = opening
+        let _ = pending.send(opening)
+        // The disk has not even taken the opening snapshot yet.
+        latest.shelf[0] = sky_post.save.Progress { place: 795, reached: 795 }
+        offer_save(mut sent, pending, latest)
+        latest.shelf[0].letters[2] = true
+        offer_save(mut sent, pending, latest)
+        assert sent == opening
+        assert pending.len() == 1
+        scope {
+            let writer = fork { write_pending(home, pending) }
+            defer std.tasks.Task.join_ok(move writer)
+            defer pending.close()
+            defer finish_saves(sent, pending, latest)
+            latest.story.has_begun = true
+        }
+        assert sky_post.save.load(home, .Islands) == latest.shelf[0]
+        assert sky_post.save.load_story(home) == latest.story
+    }
+}
+
+test "a queued volume change keeps the checkpoint another window reached" {
+    provide { std.sys.Host } {
+        let files = std.r#test.TempDir.with_prefix("sky-post-queue")?
+        defer std.r#test.TempDir.close(move files)?
+        let home = files.path()
+        let pending = std.sync.Channel.new<Save>(2)
+        defer std.sync.Channel.release(move pending)
+        let sent = Save { shelf: [sky_post.save.Progress {}; 8], story: sky_post.save.Story {} }
+        let _ = pending.send(sent)
+        let latest = sent
+        latest.shelf[0].settings.music = 4
+        offer_save(mut sent, pending, latest)
+        assert sent == latest
+        pending.close()
+        let other = sky_post.save.Progress { place: 4790, reached: 4790 }
+        sky_post.save.store(home, .Islands, other)?
+        write_pending(home, pending)
+        let saved = sky_post.save.load(home, .Islands)
+        assert saved.place == 4790 && saved.settings.music == 4
+    }
+}

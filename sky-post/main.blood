@@ -147,9 +147,18 @@ priv fn value(args: [str], i: u64) -> str fails { BadUsage } {
 priv fn number(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage {} } }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { engine.MacHost, engine.Host.Mac } {
+    provide { engine.MacHost, engine.Host.Mac, std.tasks.PoolTasks } {
         try {
-            play(parse(std.os.args())?)?
+            let options = parse(std.os.args())?
+            let home = if options.keep.len() > 0 { options.keep.clone() } else { std.sys.Env.var("HOME") ?? "" }
+            let pending = std.sync.Channel.new<Save>(1)
+            defer std.sync.Channel.release(move pending)
+            scope {
+                let writer = fork { write_pending(home, pending) }
+                defer std.tasks.Task.join_ok(move writer)
+                defer pending.close()
+                play(options, home, pending)?
+            }
             0
         } catch {
             BadUsage {} => {
@@ -164,7 +173,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
+priv fn play(options: Options, home: str, pending: std.sync.Channel<Save>) needs { engine.MacHost, engine.Host, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
     let is_scripted = options.shots.len() > 0 || options.film.len() > 0 || options.reel.len() > 0
     // Pictures can be taken while somebody plays or works.
     if is_scripted { engine.Host.stay_behind() }
@@ -193,7 +202,6 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
     // Only people keep their game: no bots, no visits.
     let is_kept_apart = options.keep.len() > 0
     let is_keeping = !options.demo && !is_visiting && (!is_scripted || is_kept_apart) && !options.checkpoints && options.hero.is_none() && options.tale.is_none()
-    let home = if is_kept_apart { options.keep.clone() } else { std.sys.Env.var("HOME") ?? "" }
     if is_keeping {
         for n in 0..sky_post.maps.ALL.len() { session.shelf[n] = sky_post.save.load(home, sky_post.maps.ALL[n]) }
         session.story = sky_post.save.load_story(home)
@@ -207,7 +215,10 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
         session.choose_map()
     }
     if options.checkpoints { session.test_places() }
-    let writes = sky_post.save.Writes.new(session.shelf, session.story)
+    let sent = Save { shelf: session.shelf, story: session.story }
+    let latest = sent
+    defer finish_saves(sent, pending, latest)
+    if is_keeping { let _ = pending.send(sent) }
     // Scripts and bots have nobody to ask.
     session.menu.asks = !is_scripted && !options.demo
     if options.meter { session.menu.settings.meter = true }
@@ -257,8 +268,8 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
         if wish == .Some(.Quit) { break }
         if wish == .Some(.FullScreen) { engine.Host.toggle_fullscreen() }
         if is_keeping {
-            let shelf = session.kept()
-            if writes.begin(shelf, session.story) { save_changes(home, mut writes, shelf, session.story) }
+            latest = Save { shelf: session.kept(), story: session.story }
+            offer_save(mut sent, pending, latest)
         }
 
         engine.Host.show_pointer(session.pointer.is_shown)
@@ -325,10 +336,48 @@ priv fn play(options: Options) needs { engine.MacHost, engine.Host, std.sys.Env,
     std.sys.Stdio.eprintln(report.summary())
 }
 
+@derive(Copy, Eq)
+struct Save {
+    shelf: [sky_post.save.Progress; 8]
+    story: sky_post.save.Story
+}
+
+/// Never wait for the disk on a frame. While the slot is full, the next frame
+/// will try again with the latest checkpoint, album and settings.
+priv fn offer_save(mut sent: Save, pending: std.sync.Channel<Save>, latest: Save) {
+    if latest != sent && pending.try_send(latest) is .Ok(_) { sent = latest }
+}
+
+/// Closing can land before a busy writer has taken the preceding change.
+priv fn finish_saves(sent: Save, pending: std.sync.Channel<Save>, latest: Save) {
+    if latest != sent { let _ = pending.send(latest) }
+}
+
+/// The first snapshot is the state read on opening. One writer owns the
+/// comparison with disk and drains the slot before the window closes.
+priv fn write_pending(home: str, pending: std.sync.Channel<Save>) needs { std.sys.Fs, std.sys.Stdio } {
+    let next = pending.recv() catch { std.sync.ChannelClosed {} => return }
+    let writes = sky_post.save.Writes.new(next.shelf, next.story)
+    loop {
+        if writes.is_busy {
+            match pending.recv_timeout(16_666_667) {
+                .Ok(newer) => next = newer
+                .Err(.Closed) => return
+                .Err(.Timeout) => ()
+            }
+        } else {
+            next = pending.recv() catch { std.sync.ChannelClosed {} => return }
+        }
+        if writes.begin(next.shelf, next.story) {
+            save_changes(home, mut writes, next.shelf, next.story)
+        }
+    }
+}
+
 /// A full disk must not stop the game. Each file can succeed or fail on its own.
 priv fn save_changes(home: str, mut writes: sky_post.save.Writes, shelf: [sky_post.save.Progress; 8], story: sky_post.save.Story) needs { std.sys.Fs, std.sys.Stdio } {
     // Take one turn from reading the other window's changes through the last rename.
-    // If that window is still writing, let the next frame try without stalling play.
+    // If that window is still writing, the writer retries after a frame.
     let folder = sky_post.save.open_folder(home) catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("sky-post: cannot save $path")
