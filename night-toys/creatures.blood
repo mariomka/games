@@ -48,66 +48,111 @@ pub fn Being.new(creature: night_toys.drawings.Creature, home: math.Vec3, pigmen
 pub fn girth(creature: night_toys.drawings.Creature) -> f32 {
     match creature {
         .Flower => 0.55
-        .House => 2.0
-        .Whale => 1.7
-        .Snail => 0.9
+        .House => 1.82
+        .Tree => 0.86
+        .Octopus => 1.1
         _ => 0.0
     }
 }
 
-/// A pop-up folds back towards the paper while somebody passes behind it.
+/// The small pop-ups duck if somebody is close enough to hide behind one.
 pub fn Being.room_for_heroes(being: Being, stage: night_toys.stage.Stage) -> f32 {
-    let size: (f32, f32) = match being.creature {
-        .House => (1.8, 3.8)
-        .Flower => (1.25, 3.4)
-        .Whale => (2.65, 2.6)
-        .Snail => (1.35, 1.8)
-        .Frog => (0.9, 1.3)
-        .Balloon => (1.25, 3.9)
-        .Butterfly | .Sun => return 1.0
-    }
+    let high = being.at.y > 1.8 || being.creature == .Sun
+    if high { return 1.0 }
     let scale: f32 = 1.0
     for hero in stage.heroes {
         if !hero.is_in { continue }
         let across = (hero.at.x - being.at.x).abs()
         let ahead = being.at.z - hero.at.z
-        let beside = night_toys.stage.eased((across - 0.65) / size.0)
-        let beyond = night_toys.stage.eased((ahead - 0.55 - being.at.y) / size.1)
+        let beside = night_toys.stage.eased((across - 0.6) / 1.55)
+        let beyond = night_toys.stage.eased((ahead - 0.65 - being.at.y) / 2.7)
         let behind = night_toys.stage.eased((0.3 - ahead) / 0.85)
         scale = scale.min(beside.max(beyond).max(behind))
     }
-    scale
+    0.36 + scale * 0.64
 }
 
-/// What it says.
 pub fn voice(creature: night_toys.drawings.Creature) -> night_toys.stage.Sound {
     match creature {
-        .Butterfly => .Star
+        .Butterfly => .Flutter
         .Flower => .Giggle
         .Snail => .Peep
+        .Frog => .Ribbit
+        .Ladybird => .Buzz
+        .Tree => .Birds
+        .Fish => .Blub
+        .Boat => .Toot
+        .Crab => .Clack
+        .Turtle => .Purr
         .Whale => .Splash
+        .Octopus => .Gulp
+        .Kite => .Flutter
         .Balloon => .Whoosh
-        .House => .Chime
-        .Frog => .Quack
+        .House => .Bell
+        .Owl => .Hoot
+        .Rocket => .WindUp
         .Sun => .Cheer
     }
 }
 
-/// Somebody pressed the button beside it.
 pub fn Being.play(mut being: Being) {
     being.played = 0.0
-    let leaps = being.creature == .Whale && being.leap > WHALE_LEAP
-    if leaps { being.start_leap() }
+    if being.creature == .Whale && being.leap > WHALE_LEAP { being.breach() }
+    if being.creature == .Frog && being.leap > FROG_LEAP { being.leap = FROG_EVERY }
 }
 
-priv fn Being.start_leap(mut being: Being) {
+priv fn Being.breach(mut being: Being) {
     let side: f32 = if being.at.x > being.home.x { -1.0 } else { 1.0 }
     being.from = being.at
     being.to = being.home.add(v(side * 1.8, 0.0, 0.0))
     being.leap = 0.0
 }
 
-/// One step. Returns the paint it leaves, if any.
+priv fn Being.arc(mut being: Being, duration: f32, high: f32, radius: f32) -> Option<Splat> {
+    let t = being.leap / duration
+    if t >= 1.0 { return .None }
+    let lands = being.leap + night_toys.stage.DT >= duration
+    let flat = being.from.lerp(being.to, t)
+    being.at = if lands { being.to } else { v(flat.x, (t * std.f32.PI).sin() * high, flat.z) }
+    if lands { .Some(Splat { at: being.to, radius, pigment: being.pigments[1] }) } else { .None }
+}
+
+/// Fly behind the nearest child, lifting over a jumper and steering around the other player.
+priv fn Being.follow(mut being: Being, stage: night_toys.stage.Stage, hero: math.Vec3, t: f32) {
+    let kite = being.creature == .Kite
+    let angle = t * (if kite { 0.63 } else { 1.18 })
+    let wide: f32 = if kite { 3.5 } else { 2.75 }
+    let high: f32 = if kite { 3.30 } else { 2.55 }
+    let goal = v(hero.x + angle.sin() * wide, high + (t * 2.1).sin() * 0.32, hero.z - 1.85 + (angle * 1.7).cos() * 0.45)
+    let next = being.at.lerp(goal, night_toys.stage.DT * 2.4)
+    for friend in stage.heroes {
+        if !friend.is_free() { continue }
+        let near = 1.0 - night_toys.stage.eased(((next.x - friend.at.x).abs() - 1.72) / 1.9)
+        let front = 1.0 - night_toys.stage.eased((next.z - friend.at.z - 3.6) / 1.6)
+        next.z = next.z.lerp(next.z.min(friend.at.z - 1.6 - friend.at.y), near * front)
+    }
+    being.yaw = (next.x - being.at.x).clamp(-0.15, 0.15) * 2.5
+    being.at = next
+}
+
+priv fn Being.hop(mut being: Being, mut stage: night_toys.stage.Stage, near: (u64, f32)) -> Option<Splat> {
+    if being.leap >= FROG_EVERY {
+        let hero = stage.heroes[near.0].at
+        let flat = v(hero.x - being.at.x, 0.0, hero.z - being.at.z)
+        let way = if near.1 > 3.4 { flat.normalize_or_zero() } else { v((being.seconds * 1.9).sin(), 0.0, (being.seconds * 2.7).cos()) }
+        being.from = v(being.at.x, 0.0, being.at.z)
+        let goal = stage.beside_bumps(being.from.add(way.scale(2.15)), 0.9)
+        being.to = stage.inside(goal, 1.0)
+        being.yaw = way.x * 0.72
+        being.leap = 0.0
+    }
+    let high: f32 = if being.played < FROG_LEAP { 2.6 } else { 1.3 }
+    being.arc(FROG_LEAP, high, high * 0.68)
+}
+
+/// The first performance starts as it leaves the paper. A tap nearby plays it again.
+pub fn Being.act(being: Being) -> f32 { being.seconds.min(being.played) }
+
 pub fn Being.step(mut being: Being, mut stage: night_toys.stage.Stage) -> Option<Splat> {
     let before = being.seconds
     being.seconds += night_toys.stage.DT
@@ -115,80 +160,133 @@ pub fn Being.step(mut being: Being, mut stage: night_toys.stage.Stage) -> Option
     being.leap += night_toys.stage.DT
     if stage.party.is_none() {
         let spring = (-being.seconds * 3.2).exp() * (being.seconds * 13.0).sin()
-        being.size = night_toys.stage.eased(being.seconds / 0.45) * (1.0 + spring * 0.3)
+        being.size = night_toys.stage.eased(being.seconds / 0.49) * (1.0 + spring * 0.4)
     }
-    if being.seconds < JUMP_SECONDS { return .None }
+    let t = (being.seconds - JUMP_SECONDS).max(0.0)
+    let act = being.act()
+    let age = act - night_toys.stage.DT
     let near = stage.nearest_hero(being.at)
     let hero = stage.heroes[near.0].at
+    let home = being.home
+    let a = being.pigments[0]
+    let b = being.pigments[1]
     match being.creature {
-        .Butterfly => {
-            let angle = being.seconds * 0.9
-            let goal = v(hero.x + angle.sin() * 2.8, 2.7 + (being.seconds * 2.1).sin() * 0.35, hero.z - 2.2 + (angle * 1.7).cos() * 0.45)
-            let next = being.at.lerp(goal, night_toys.stage.DT * 2.2)
-            for friend in stage.heroes {
-                if !friend.is_free() { continue }
-                let near_path = 1.0 - night_toys.stage.eased(((next.x - friend.at.x).abs() - 1.8) / 1.6)
-                let safe = friend.at.z - 1.8 - friend.at.y
-                next.z = next.z.lerp(next.z.min(safe), near_path)
+        .Butterfly | .Kite => {
+            if t > 0.0 {
+                being.follow(stage, hero, t)
+                let shines = being.played < 1.1 && night_toys.stage.ticks(age, act, 0.18)
+                if shines { stage.burst(.Star, being.at, 1) }
+            } else {
+                let up = night_toys.stage.eased(being.seconds / JUMP_SECONDS)
+                being.at = home.add(v(0.0, up * 2.9, up * -1.7))
             }
-            let way = next.sub(being.at)
-            if way.length() > 0.004 { being.yaw = night_toys.stage.turned(being.yaw, way.x.atan2(way.z), night_toys.stage.DT * 4.0) }
-            being.at = next
-            .None
+        }
+        .Flower => {
+            if night_toys.stage.passes(age, act, 1.05) {
+                stage.burst(.Heart, home.add(v(0.0, 2.55, 0.0)), 4)
+                return .Some(Splat { at: home, radius: 2.9, pigment: b })
+            }
         }
         .Snail => {
-            // Round and round its home, with its own paint behind it.
-            let angle = (being.seconds - JUMP_SECONDS) * 0.30
-            let goal = stage.inside(being.home.add(v(angle.sin() * 3.6, 0.0, (1.0 - angle.cos()) * -2.6)), 1.0)
+            let angle = t * 0.38 + (being.played * std.f32.PI).sin() * (1.0 - night_toys.stage.eased(being.played)) * 0.53
+            let goal = stage.inside(home.add(v(angle.sin() * 3.25, 0.0, (angle.cos() - 1.0) * 2.4)), 1.0)
             let way = goal.sub(being.at)
             if way.length() > 0.001 { being.yaw = night_toys.stage.turned(being.yaw, way.x.atan2(way.z), night_toys.stage.DT * 3.0) }
             being.at = goal
-            if !night_toys.stage.ticks(before, being.seconds, 0.2) { return .None }
-            .Some(Splat { at: being.at, radius: 0.8, pigment: being.pigments[0], is_trail: true })
-        }
-        .Whale => {
-            if being.leap > WHALE_EVERY { being.start_leap() }
-            let t = being.leap / WHALE_LEAP
-            if t >= 1.0 { return .None }
-            let has_landed = (being.leap + night_toys.stage.DT) >= WHALE_LEAP
-            let flat = being.from.lerp(being.to, t)
-            being.at = v(flat.x, if has_landed { 0.0 } else { (t * std.f32.PI).sin() * 2.6 }, flat.z)
-            if has_landed { .Some(Splat { at: being.to, radius: 3.0, pigment: being.pigments[1] }) } else { .None }
-        }
-        .Balloon => {
-            let angle = (being.seconds - JUMP_SECONDS) * 0.25
-            let up = night_toys.stage.eased((being.seconds - JUMP_SECONDS) / 4.0)
-            // Along the back of the page, where it hides nobody.
-            let sky = v(being.home.x * angle.cos(), 3.4 + (being.seconds * 0.9).sin() * 0.3, -stage.half.y + 0.6)
-            being.at = being.home.lerp(sky, up)
-            let drops = up >= 1.0 && (night_toys.stage.ticks(before, being.seconds, BALLOON_EVERY) || being.played <= night_toys.stage.DT)
-            if !drops { return .None }
-            let ahead = stage.inside(v(being.at.x, 0.0, hero.z.lerp(being.at.z, 0.5)), 1.0)
-            .Some(Splat { at: ahead, radius: 1.8, pigment: being.pigments[1] })
+            if t > 0.0 && night_toys.stage.ticks(before, being.seconds, 0.25) {
+                return .Some(Splat { at: being.at, radius: if being.played < 1.0 { 1.32 } else { 0.64 }, pigment: a, is_trail: true })
+            }
         }
         .Frog => {
-            if being.leap > FROG_EVERY {
-                let is_far = near.1 > 3.0
-                let away = if is_far { v(hero.x - being.at.x, 0.0, hero.z - being.at.z).normalize_or_zero() } else { v((being.seconds * 1.9).sin(), 0.0, (being.seconds * 2.7).cos()) }
-                being.from = v(being.at.x, 0.0, being.at.z)
-                being.to = stage.beside_bumps(stage.inside(being.from.add(away.scale(2.3)), 1.0), 0.9)
-                being.to.y = 0.0
-                being.yaw = away.x.atan2(away.z)
-                being.leap = 0.0
-                stage.say(.Hop, being.at, 0.4, 0.7)
+            if being.seconds > 0.62 { return being.hop(mut stage, near) }
+        }
+        .Ladybird => {
+            let up = night_toys.stage.eased((being.seconds - 0.6) / 1.2)
+            let angle = t * 0.93
+            let lift = (t * 0.71).sin().abs()
+            being.at = home.add(v(angle.sin() * 3.0, up * (1.1 + 1.3 * lift), (angle * 2.0).sin() * 1.1))
+            being.yaw = angle.cos() * 0.65
+            if night_toys.stage.ticks(before, being.seconds, 2.4) || night_toys.stage.passes(age, act, 0.78) {
+                return .Some(Splat { at: being.at, radius: 1.05, pigment: a })
             }
-            let t = being.leap / FROG_LEAP
-            if t >= 1.0 { return .None }
-            let has_landed = (being.leap + night_toys.stage.DT) >= FROG_LEAP
-            let flat = being.from.lerp(being.to, t)
-            being.at = v(flat.x, if has_landed { 0.0 } else { (t * std.f32.PI).sin() * 1.5 }, flat.z)
-            if has_landed { .Some(Splat { at: being.to, radius: 1.0, pigment: being.pigments[1] }) } else { .None }
+        }
+        .Tree => {
+            if night_toys.stage.passes(age, act, 1.32) {
+                stage.burst(.Heart, home.add(v(0.0, 2.8, 0.0)), 5)
+                return .Some(Splat { at: home.add(v(0.0, 0.0, 1.5)), radius: 2.1, pigment: a })
+            }
+        }
+        .Fish => {
+            let angle = t * 1.3
+            let leap = (act * 2.1).sin().max(0.0)
+            being.at = home.add(v(angle.sin() * 3.25, 0.25 + leap * leap * 1.4, (angle * 2.0).sin() * 1.6))
+            being.yaw = angle.cos() * -0.5
+            if night_toys.stage.ticks(age, act, 1.5) {
+                stage.burst(.Bubble, being.at, 3)
+                return .Some(Splat { at: being.at, radius: 0.95, pigment: a, is_trail: true })
+            }
+        }
+        .Boat => {
+            let angle = t * 0.63
+            being.at = home.add(v(angle.sin() * 3.6, (t * 2.6).sin().abs() * 0.12, angle.sin() * angle.cos() * 2.9))
+            being.yaw = angle.cos() * 0.5
+            if t > 0.0 && night_toys.stage.ticks(before, being.seconds, 0.34) {
+                return .Some(Splat { at: being.at, radius: 0.76, pigment: b, is_trail: true })
+            }
+        }
+        .Crab => {
+            let up = (act * 6.2).sin().abs() * (1.0 - night_toys.stage.eased(act / 2.0))
+            being.at = home.add(v((t * 1.25).sin() * 2.9, up * 0.8, (t * 1.9).sin() * 0.62))
+            if night_toys.stage.passes(age, act, 0.83) { stage.burst(.Note, being.at.add(v(0.0, 1.4, 0.0)), 4) }
+        }
+        .Turtle => {
+            let angle = t * 0.57
+            being.at = home.add(v(angle.sin() * 3.1, (act * 2.2).sin().abs() * 0.32, (1.0 - angle.cos()) * 1.69))
+            being.yaw = angle.cos() * 0.85
+            if night_toys.stage.passes(age, act, 0.94) { stage.burst(.Bubble, being.at.add(v(0.0, 0.8, 0.65)), 6) }
+        }
+        .Whale => {
+            if being.seconds < 0.42 { return .None }
+            if being.leap > WHALE_EVERY { being.breach() }
+            return being.arc(WHALE_LEAP, 2.45, 2.9)
+        }
+        .Octopus => {
+            if night_toys.stage.passes(age, act, 1.4) {
+                stage.burst(.Bubble, home.add(v(0.0, 2.0, 0.0)), 8)
+                return .Some(Splat { at: home, radius: 3.4, pigment: b })
+            }
+        }
+        .Balloon => {
+            let angle = t * 0.27
+            let up = night_toys.stage.eased(t / 3.5)
+            let sky = v(home.x * 1.7 * angle.cos(), 2.6 + (t * 0.9).sin() * 0.42, -stage.half.y + 2.6)
+            being.at = home.lerp(sky, up)
+            if up >= 1.0 && (night_toys.stage.ticks(before, being.seconds, BALLOON_EVERY) || being.played <= night_toys.stage.DT) {
+                let ahead = stage.inside(v(being.at.x, 0.0, hero.z.lerp(being.at.z, 0.5)), 1.0)
+                return .Some(Splat { at: ahead, radius: 1.8, pigment: b })
+            }
+        }
+        .House => {
+            if night_toys.stage.passes(age, act, 1.08) { stage.burst(.Heart, home.add(v(1.04, 3.4, 0.0)), 4) }
+        }
+        .Owl => {
+            let angle = t * 0.75
+            let up = night_toys.stage.eased((being.seconds - 0.65) / 0.96)
+            being.at = home.add(v(angle.sin() * 3.1, up * (1.75 + angle.sin() * 0.6 + (act * 6.0).sin() * (-act).exp()), (angle * 2.0).sin() * 1.05))
+            being.yaw = angle.cos() * 0.35
+        }
+        .Rocket => {
+            let launch = night_toys.stage.eased((act - 0.65) / 1.05)
+            let down = night_toys.stage.eased((act - 2.08) / 1.25)
+            let up = launch - down
+            being.at = home.add(v(up * (act * 3.0).sin(), up * 4.4, -up * 1.7))
+            if night_toys.stage.passes(age, act, 1.77) { stage.confetti(being.at, 22) }
+            if night_toys.stage.passes(age, act, 3.29) { return .Some(Splat { at: being.at, radius: 2.45, pigment: b }) }
         }
         .Sun => {
-            let up = night_toys.stage.eased((being.seconds - JUMP_SECONDS) / 3.5)
-            being.at = being.home.lerp(v(0.0, 5.6, -stage.half.y - 1.0), up)
-            .None
+            let up = night_toys.stage.eased((being.seconds - 0.6) / 2.5)
+            being.at = home.lerp(v(0.0, 3.5, -stage.half.y + 2.5), up)
         }
-        _ => .None
     }
+    .None
 }

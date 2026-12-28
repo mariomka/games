@@ -2,9 +2,10 @@ namespace night_toys.paint
 
 priv fn night(party: night_toys.rehearsal.Party, limit: f32) -> Option<f32> { night_toys.rehearsal.play(Paint.of(night_toys.first_page.plan()), party, limit) }
 
-test "the page is finished alone and with two" {
-    assert night(night_toys.rehearsal.alone(), 400.0).is_some()
-    assert night(night_toys.rehearsal.together(), 400.0).is_some()
+test "sharing paint gets both players to the party sooner" {
+    let one = night(night_toys.rehearsal.alone(), 400.0) ?? 0.0
+    let two = night(night_toys.rehearsal.together(), 400.0) ?? 0.0
+    assert two > 0.0 && two < one * 0.92
 }
 
 test "the second player may come and go at any moment" {
@@ -38,7 +39,7 @@ test "one walk across the petals wakes the flower without chasing the tips" {
     play.stage.heroes[0].at = centre.sub(math.Vec3.X.scale(3.6))
     let walking = night_toys.devices.Input {}
     walking.press[0].run = math.Vec2.X
-    move_for(mut play, walking, 1.5)
+    move_for(mut play, walking, 1.12)
     move_for(mut play, night_toys.devices.Input {}, 1.5)
     assert play.mode.drawings[1].phase == .Alive
     for part in play.mode.drawings[1].parts {
@@ -66,5 +67,100 @@ test "the three pairs of primary paints mix both ways" {
     for pair in [(RED, YELLOW, ORANGE), (YELLOW, BLUE, GREEN), (BLUE, RED, VIOLET)] {
         assert mixed(pair.0, pair.1) == pair.2
         assert mixed(pair.1, pair.0) == pair.2
+    }
+}
+
+test "paint across the book cannot wake a drawing until somebody sees it all" {
+    let play = ready()
+    let at = play.mode.drawings[1].at
+    play.stage.heroes[0].at = v(-17.0, 0.0, 7.0)
+    play.mode.daub(0.0, at, 6.0, BLUE, 2, 1)
+    move_for(mut play, night_toys.devices.Input {}, 2.5)
+    assert play.mode.drawings[1].phase == .Ready
+    assert play.mode.beings.len() == 0
+    // Close enough, but the camera is still at the left edge.
+    play.stage.heroes[0].at = at
+    move_for(mut play, night_toys.devices.Input {}, 0.05)
+    assert play.mode.drawings[1].phase == .Ready
+    move_for(mut play, night_toys.devices.Input {}, 1.8)
+    assert play.mode.drawings[1].phase == .Alive
+    assert play.mode.beings.len() == 1
+}
+
+test "two finished drawings wait for separate turns and a player on either side counts" {
+    let play = ready()
+    play.stage.heroes[1].is_in = true
+    let both = night_toys.devices.Input { is_in: [true, true] }
+    for n in 0..2u64 {
+        let at = play.mode.drawings[n].at
+        play.stage.heroes[n].at = at
+        play.mode.daub(0.0, at, 6.0, BLUE, 2, 1)
+    }
+    move_for(mut play, both, 1.65)
+    assert play.mode.beings.len() == 1
+    assert play.mode.drawings[1].phase == .Ready
+    move_for(mut play, both, 1.9)
+    assert play.mode.beings.len() == 2
+    assert play.mode.drawings[1].woke - play.mode.drawings[0].woke >= night_toys.creatures.JUMP_SECONDS
+}
+
+priv fn check_reveal(play: night_toys.mode.Play<Paint>, n: u64) {
+    let drawing = play.mode.drawings[n]
+    let stage = play.stage
+    assert watching(stage, drawing.at)
+    let view = stage.rig.view_projection(stage.shot, stage.aspect)
+    for stroke in drawing.strokes {
+        let x = drawing.at.x + stroke.from.x
+        let at = v(x, night_toys.looks.brush.page_height(x), drawing.at.z + stroke.from.y)
+        let clip = view.mul_vec4(at.extend(1.0))
+        assert clip.x.abs() < clip.w && clip.y.abs() < clip.w
+    }
+    for part in drawing.parts {
+        for c in part.cells { assert play.mode.cells[c].is_painted }
+    }
+}
+
+test "all eighteen pictures wake in view with just one sound each" {
+    for together in [false, true] {
+        let play = night_toys.mode.Play.new(Paint.of(night_toys.first_page.plan()))
+        let previous: f32 = -10.0
+        let woke: u64 = 0
+        let scratches: u64 = 0
+        let fills: u64 = 0
+        while !play.is_over() && play.stage.seconds < 400.0 {
+            let at_night = play.part == .Night
+            let time = play.stage.seconds
+            let input = play.hands([true, together])
+            play.advance(input, 1.78, 1.0 / 60.0)
+            if at_night {
+                let heard: u64 = 0
+                for moment in play.stage.moments {
+                    assert play.stage.sees(moment.at)
+                    if moment.sound == .Wake { heard += 1 }
+                    if moment.sound == .Scribble { scratches += 1 }
+                    if moment.sound == .Fill { fills += 1 }
+                }
+                let seen: u64 = 0
+                for n in 0..play.mode.drawings.len() {
+                    let newly_awake = play.mode.drawings[n].phase == .Alive && play.mode.drawings[n].woke > time
+                    if !newly_awake { continue }
+                    assert play.mode.drawings[n].woke - previous >= night_toys.creatures.JUMP_SECONDS
+                    previous = play.mode.drawings[n].woke
+                    check_reveal(play, n)
+                    seen += 1
+                }
+                assert heard == seen && seen <= 1
+                woke += seen
+            }
+            play.stage.moments.clear()
+        }
+        assert play.is_over()
+        assert woke == 18
+        assert scratches <= 12 && fills <= 18
+        assert play.mode.turned == 1.0 && play.stage.bumps.len() == 0
+        assert play.mode.beings.len() == 0 && play.mode.solid.len() == 0
+        assert play.mode.sparks.len() == 0 && play.mode.smalls.len() == 0
+        assert play.mode.splashes.len() == 0 && play.mode.prints.len() == 0
+        assert play.mode.duet.is_none() && play.mode.jump.is_none()
     }
 }

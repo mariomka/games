@@ -8,7 +8,7 @@ priv fn about_z(angle: f32) -> math.Quat { math.Quat.from_rotation_z(angle) }
 const INK: math.Vec3 = math.Vec3 { x: 0.045, y: 0.040, z: 0.065 }
 const PAPER: math.Vec3 = math.Vec3 { x: 1.0, y: 0.99, z: 0.965 }
 /// Half as thick as the lines are.
-const LINE: f32 = 0.085
+const LINE: f32 = 0.069
 const STRIPS: u64 = 28
 
 /// A place on the paper, and how the paper leans there.
@@ -61,9 +61,13 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Pain
         next_page(mut brush)
         return
     }
-    for piece in mode.plan.scenery {
-        for n in 1..piece.len() { line(mut brush, leaf, math.Vec3.ZERO, piece[n - 1], piece[n], 0.62, INK) }
+    brush.dullness = 1.0
+    brush.has_shadow = false
+    for piece in mode.plan.pages[mode.page].scenery {
+        for n in 1..piece.len() { line(mut brush, leaf, math.Vec3.ZERO, piece[n - 1], piece[n], 0.82, INK) }
     }
+    brush.dullness = 0.0
+    brush.has_shadow = true
     for n in 0..mode.cells.len() {
         let cell = mode.cells[n]
         if !cell.is_painted { continue }
@@ -77,36 +81,115 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Pain
         let level = 0.012 + (n % mode.columns % 3).to_f32() * 0.006 + (n / mode.columns % 3).to_f32() * 0.0025
         let spot = leaf.spot(middle.x + aside.x, middle.z + aside.z, level)
         let color = night_toys.looks.light.shown(cell.pigment)
-        let shown = if cell.is_pale { color.lerp(PAPER, 0.42) } else { color }
+        let dry = if cell.is_pale { 0.54 } else { night_toys.stage.eased((age - 1.5) / 5.0) * 0.42 }
+        let shown = color.lerp(PAPER, dry)
         brush.dab(spot.at, about_z(spot.lean), (0.46 + luck * 0.10) * grown * (1.0 + fresh * 0.15), shown.scale(0.97 + luck * 0.05), fresh)
     }
     for foot in mode.prints { footprint(mut brush, foot) }
     if mode.duet is .Some(duet) { rainbow(mut brush, duet) }
     let calls = if mode.idle > night_toys.paint.HINT_SECONDS && stage.party.is_none() { (stage.seconds * 5.0).sin() * 0.5 + 0.5 } else { 0.0 }
-    for drawing in mode.drawings {
-        if !drawing.is_on_paper(stage) { continue }
-        let is_open = drawing.phase is .Open(_)
-        let far = if drawing.phase is .Drawing(drawn) { drawn } else { 1000.0 }
-        let pulse = if is_open { calls } else { 0.0 }
-        for stroke in drawing.strokes { if stroke.start < far { line(mut brush, leaf, drawing.at, stroke.from, stroke.to, 1.0 + pulse * 0.6, INK.lerp(night_toys.looks.shapes.rgb(0xff9a2e), pulse * 0.8)) } }
-    }
+    for drawing in mode.drawings { picture(mut brush, leaf, drawing, stage, calls) }
     for small in mode.smalls { doodle(mut brush, leaf, mode, small, stage) }
-    if !leaf.is_turning { for pot in mode.plan.pots { puddle(mut brush, pot.0, night_toys.looks.light.shown(pot.1)) } }
+    if !leaf.is_turning {
+        for pot in mode.plan.pages[mode.page].pots { puddle(mut brush, pot.0, night_toys.looks.light.shown(pot.1), mode.on_page(pot.0.z)) }
+    }
+    for n in 0..mode.sparks.len() { spark(mut brush, mode, n) }
+    if mode.wipe() > 0.0 { wipe(mut brush, mode) }
+}
+
+/// A thin layer of colour inside the ink. Its strips lie along the fold, including on a turning page.
+priv fn colour(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, drawing: night_toys.paint.Drawing, at: math.Vec3, fade: f32) {
+    for index in 0..2u64 {
+        let p = 1 - index
+        let ratio = drawing.parts[p].fill_ratio()
+        if ratio <= 0.0 { continue }
+        let pigment = night_toys.looks.light.shown(drawing.parts[p].pigment)
+        let tint = pigment.lerp(PAPER, fade * 0.39)
+        let lift = 0.046 + index.to_f32() * 0.011
+        let width = night_toys.drawings.WIDTH
+        brush.glow = 0.12 * (1.0 - ratio)
+        for band in drawing.parts[p].bands {
+            let z = (band.front + band.back) * 0.5
+            let length = (band.front - band.back) * 0.5 * ratio
+            let spot = leaf.spot(at.x + band.x - width * 0.5, at.z + z, lift)
+            brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
+            let across = if leaf.is_turning { width } else { width / spot.lean.cos() }
+            brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(across * 1.03, 1.0, length), tint)
+        }
+        brush.glow = 0.0
+    }
+}
+
+priv fn picture(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, drawing: night_toys.paint.Drawing, stage: night_toys.stage.Stage, calls: f32) {
+    if drawing.phase == .Blank { return }
+    let is_open = drawing.phase is .Open(_)
+    let far = if drawing.phase is .Drawing(drawn) { drawn } else { drawing.length + 1.0 }
+    let ready = drawing.phase == .Ready
+    let shake = if ready { (stage.seconds * 3.4).sin().max(0.0) } else { 0.0 }
+    let at = drawing.at.add(v((stage.seconds * 14.0).sin() * shake * 0.15, 0.0, -shake * 0.22))
+    let pulse = if is_open { calls } else { shake }
+    let age = stage.seconds - drawing.woke
+    let is_alive = drawing.phase == .Alive && (stage.party ?? 0.0) < night_toys.paint.BACK
+    let fade = if is_alive { night_toys.stage.eased((age - 0.35) / 1.0) } else { 0.0 }
+    let ink = INK.lerp(night_toys.looks.shapes.rgb(0xd96924), pulse * 0.90).lerp(night_toys.looks.shapes.rgb(0x706376), fade)
+    brush.dullness = 1.0
+    brush.has_shadow = false
+    colour(mut brush, leaf, drawing, at, fade)
+    for stroke in drawing.strokes {
+        if stroke.start >= far { break }
+        let t = (stroke.start / drawing.length - age * 0.72).abs()
+        let shine = if is_alive && t < 0.065 { 1.0 - t / 0.065 } else { 0.0 }
+        let color = ink.lerp(night_toys.looks.shapes.rgb(0xffc241), shine)
+        line(mut brush, leaf, at, stroke.from, stroke.to, stroke.weight * (1.0 + pulse * 0.34 + shine * 0.6 - fade * 0.18), color)
+    }
+    if far > drawing.length {
+        for eye in drawing.eyes {
+            let spot = leaf.spot(at.x + eye.x, at.z + eye.y, 0.085)
+            brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
+            brush.part(.Ball, math.Vec3.ZERO, math.Quat.IDENTITY, v(0.134, 0.016, 0.179), ink)
+            brush.ball(0xffffff, v(-0.027, 0.02, -0.058), v(0.041, 0.010, 0.046))
+        }
+    }
+    brush.dullness = 0.0
+    brush.has_shadow = true
 }
 
 priv fn line(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, at: math.Vec3, from: math.Vec2, to: math.Vec2, thick: f32, color: math.Vec3) {
-    let a = leaf.spot(at.x + from.x, at.z + from.y, 0.02).at
-    let b = leaf.spot(at.x + to.x, at.z + to.y, 0.02).at
-    let way = b.sub(a)
-    // A little too long, so that no corner has a gap.
-    let more = way.normalize_or_zero().scale(LINE * 0.35)
-    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, way.normalize_or_zero())
+    let middle = from.lerp(to, 0.5)
+    let spot = leaf.spot(at.x + middle.x, at.z + middle.y, 0.075)
+    let way = to.sub(from)
+    let x = if leaf.is_turning { way.x } else { way.x / spot.lean.cos() }
+    let yaw = math.Quat.from_rotation_y(x.atan2(way.y))
+    let width = LINE * thick
+    let long = math.Vec2.new(x, way.y).length() * 0.5 + width * 0.96
+    brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean).mul(yaw) }
+    brush.part(.Ink, math.Vec3.ZERO, math.Quat.IDENTITY, v(width, 1.0, long), color)
+}
+
+/// A wave of clean paper passes under the heroes.
+priv fn wipe(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Paint) {
+    let half = mode.plan.paper.y + 2.0
+    let edge = (mode.wipe() * 2.0 - 1.0) * half
+    let wide = night_toys.looks.paint_models.PAGES.x
     brush.dullness = 1.0
     brush.has_shadow = false
-    brush.place = night_toys.looks.brush.Place { at: a.sub(more) }
-    brush.part(.Stroke, math.Vec3.ZERO, turn, v(LINE * thick, way.length() + LINE * 0.7, LINE * thick), color)
-    brush.has_shadow = true
+    for n in 0..160u64 {
+        let x = (n.to_f32() / 80.0 - 1.0) * wide
+        let z = edge + (x * 0.36 + brush.seconds * 1.6).sin() * 0.6
+        let slope = night_toys.looks.brush.page_slope(x)
+        let depth = ((z + 11.6) * 0.5).clamp(0.0, 11.6)
+        brush.stand(v(x, 0.14, depth - 11.6), about_z(slope))
+        brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(wide * 0.0128 / slope.cos(), 1.0, depth), PAPER)
+        if n % 4 == 0 {
+            let sparkle = (brush.seconds * 10.0 + n.to_f32()).sin() * 0.11 + 0.18
+            brush.stand(v(x, 0.29, z), brush.towards_viewer(), sparkle)
+            brush.glow = 0.24
+            brush.part(.Star, math.Vec3.ZERO, about_z(x * 1.41), math.Vec3.ONE, night_toys.looks.shapes.rgb(0xffca36))
+            brush.glow = 0.0
+        }
+    }
     brush.dullness = 0.0
+    brush.has_shadow = true
 }
 
 /// The rug, the cover, the pages and the crayons around them.
@@ -144,7 +227,9 @@ priv fn turning(mut brush: night_toys.looks.brush.Brush, leaf: Leaf) {
 priv fn next_page(mut brush: night_toys.looks.brush.Brush) {
     let leaf = Leaf.new(0.0)
     for drawing in [(night_toys.drawings.Creature.Whale, -10.0f32, 0.0f32), (.Balloon, 9.6, -0.6)] {
-        for stroke in night_toys.drawings.strokes(night_toys.drawings.outline(drawing.0)) { line(mut brush, leaf, v(drawing.1, 0.0, drawing.2), stroke.from, stroke.to, 1.0, INK) }
+        brush.has_shadow = false
+        for stroke in night_toys.drawings.strokes(night_toys.drawings.outline(drawing.0)) { line(mut brush, leaf, v(drawing.1, 0.0, drawing.2), stroke.from, stroke.to, stroke.weight, INK) }
+        brush.has_shadow = true
     }
 }
 
@@ -153,18 +238,37 @@ priv fn doodle(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, mode: night_
     let party = stage.party ?? 0.0
     let is_flat = small.since.is_none() || party > night_toys.paint.BACK
     if is_flat {
-        for stroke in small.strokes { line(mut brush, leaf, small.at, stroke.from, stroke.to, 0.8, INK) }
+        brush.has_shadow = false
+        for stroke in small.strokes { line(mut brush, leaf, small.at, stroke.from, stroke.to, stroke.weight, INK) }
+        brush.has_shadow = true
         return
     }
     let age = stage.seconds - (small.since ?? 0.0)
     let size = night_toys.stage.eased(age / 0.25) * (1.0 + (-age * 3.4).exp() * (age * 15.0).sin() * 0.45)
     let color = night_toys.looks.light.shown(small.pigment)
     let sway = (stage.seconds * 2.0 + small.at.x).sin() * 0.10
-    brush.stand(small.at, about_z(sway), size)
+    brush.stand(small.at, about_z(sway), size * mode.on_page(small.at.z))
     match small.doodle {
         .Star => brush.part(.Star, v(0.0, 0.62, 0.0), about_z(stage.seconds.sin() * 0.2), v(0.55, 0.55, 0.60), color)
         .Heart => brush.part(.Heart, v(0.0, 0.58, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.58), color)
         .Note => brush.part(.Note, v(0.0, 0.70, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.72), color)
+        .Shell => {
+            for n in 0..5u64 {
+                let angle = (n.to_f32() - 2.0) * 0.38
+                brush.part(.Ball, v(angle.sin() * 0.32, 0.26 + angle.cos() * 0.32, 0.0), about_z(-angle), v(0.14, 0.40, 0.12), color.lerp(math.Vec3.ONE, (n % 2).to_f32() * 0.25))
+            }
+            brush.ball(0xfff3dc, v(0.0, 0.32, 0.14), math.Vec3.splat(0.20))
+        }
+        .Bubble => {
+            brush.place.turn = brush.towards_viewer()
+            brush.part(.Ring, v(0.0, 0.72, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.44), color)
+            brush.ball(0xffffff, v(-0.21, 0.92, 0.0), v(0.10, 0.067, 0.045))
+        }
+        .Leaf => {
+            for side in [-1.0f32, 1.0] {
+                brush.part(.Ball, v(side * 0.24, 0.4, 0.0), about_z(-side * 0.83), v(0.2, 0.45, 0.076), color)
+            }
+        }
         .Mushroom => {
             brush.ball(0xfff3dc, v(0.0, 0.22, 0.0), v(0.17, 0.30, 0.17))
             brush.part(.Ball, v(0.0, 0.52, 0.0), math.Quat.IDENTITY, v(0.44, 0.28, 0.44), color)
@@ -181,6 +285,50 @@ priv fn doodle(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, mode: night_
     }
 }
 
+/// When touched, each bud, bubble or star flies back to the last drawing in the colour that touched it.
+priv fn spark(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Paint, n: u64) {
+    let pick = mode.sparks[n]
+    let t = brush.seconds * 3.8 + n.to_f32() * 1.65
+    let at = pick.at.add(v(0.0, 0.88 + t.sin() * 0.24, 0.0))
+    let sunny = night_toys.looks.shapes.rgb(0xffca36)
+    let color = sunny
+    let size = 0.94 + t.cos() * 0.10
+    if pick.since is .Some(since) {
+        let flight = night_toys.stage.eased((brush.seconds - since) / 0.7)
+        if flight >= 1.0 { return }
+        let target = mode.drawings[mode.drawings.len() - 1].at
+        let up = (flight * std.f32.PI).sin() * 2.4
+        at = at.lerp(target, flight).add(v(0.0, up, 0.0))
+        color = night_toys.looks.light.shown(pick.pigment)
+        size *= 1.0 - flight * 0.85
+    } else {
+        brush.light(0.1)
+        brush.stand(pick.at.add(v(0.0, 0.11, 0.0)), math.Quat.from_rotation_x(-std.f32.PI * 0.5))
+        brush.part(.Ring, math.Vec3.ZERO, math.Quat.IDENTITY, v(size, size, 0.45), sunny)
+        brush.matter()
+    }
+    brush.stand(at, brush.towards_viewer().mul(about_z(t.cos() * 0.18)), size)
+    brush.glow = 0.12
+    match mode.plan.pages[mode.page].theme {
+        .Garden => {
+            for j in 0..6u64 {
+                let angle = j.to_f32() / 6.0 * std.f32.TAU + t * 0.08
+                brush.part(.Ball, v(angle.sin() * 0.39, angle.cos() * 0.39, 0.0), about_z(-angle), v(0.20, 0.32, 0.11), night_toys.looks.shapes.rgb(0xfc7996))
+            }
+            brush.part(.Ball, v(0.0, 0.0, 0.1), math.Quat.IDENTITY, math.Vec3.splat(0.31), color)
+        }
+        .Sea => {
+            brush.part(.Ring, math.Vec3.ZERO, math.Quat.IDENTITY, v(0.77, 0.77, 0.78), night_toys.looks.shapes.rgb(0x5bc4ee))
+            brush.ball(0xffffff, v(-0.41, 0.43, 0.10), v(0.16, 0.09, 0.08))
+            brush.ball(0xffffff, v(-0.19, 0.57, 0.07), math.Vec3.splat(0.075))
+            brush.part(.Ball, v(0.0, -0.07, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.35), color)
+        }
+        .Sky => brush.part(.Star, math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.82), color)
+    }
+    brush.glow = 0.0
+    brush.eyes(v(0.0, 0.045, 0.39), 0.12, 0.073, brush.blink(n.to_f32()))
+}
+
 /// The bear has soft paw pads. The robot leaves the two treads of a boot.
 priv fn footprint(mut brush: night_toys.looks.brush.Brush, foot: night_toys.paint.Print) {
     let age = (brush.seconds - foot.since) / night_toys.paint.PRINT_SECONDS
@@ -189,7 +337,7 @@ priv fn footprint(mut brush: night_toys.looks.brush.Brush, foot: night_toys.pain
     let tilt = about_z(night_toys.looks.brush.page_slope(foot.at.x))
     brush.has_shadow = false
     brush.dullness = 0.7
-    brush.stand(foot.at.add(v(0.0, 0.055, 0.0)), tilt.mul(math.Quat.from_rotation_y(foot.yaw)), size)
+    brush.stand(foot.at.add(v(0.0, 0.095, 0.0)), tilt.mul(math.Quat.from_rotation_y(foot.yaw)), size)
     if foot.who == 0 {
         brush.part(.Ball, v(0.0, 0.0, -0.07), math.Quat.IDENTITY, v(0.15, 0.022, 0.12), color)
         for toe in [-1.0f32, 0.0, 1.0] {
@@ -235,15 +383,17 @@ priv fn rainbow(mut brush: night_toys.looks.brush.Brush, duet: night_toys.paint.
 }
 
 /// Paint in a dish that is flat enough to walk through.
-priv fn puddle(mut brush: night_toys.looks.brush.Brush, at: math.Vec3, color: math.Vec3) {
-    brush.stand(at, about_z(night_toys.looks.brush.page_slope(at.x)))
-    brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(1.14, 0.09, 1.14), night_toys.looks.shapes.rgb(0xfffdf8))
-    brush.part(.Tube, v(0.0, 0.03, 0.0), math.Quat.IDENTITY, v(1.0, 0.085, 1.0), color)
+priv fn puddle(mut brush: night_toys.looks.brush.Brush, at: math.Vec3, color: math.Vec3, size: f32) {
+    if size < 0.01 { return }
+    brush.stand(at, about_z(night_toys.looks.brush.page_slope(at.x)), size)
+    brush.part(.PaintPan)
+    brush.part(.Ball, v(0.0, 0.10, 0.0), math.Quat.IDENTITY, v(0.99, 0.069, 0.99), color)
+    brush.ball(0xffffff, v(-0.51, 0.158, -0.38), v(0.18, 0.01, 0.068))
     for n in 0..3u64 {
         let clock = brush.seconds * 0.5 + at.x + n.to_f32() * 0.37
-        let t = clock.fract()
+        let t = clock - clock.floor()
         let angle = n.to_f32() * 2.1 + clock.floor()
-        if t < 0.92 { brush.part(.Ball, v(angle.sin() * 0.55, 0.10, angle.cos() * 0.45), math.Quat.IDENTITY, math.Vec3.splat(0.24 * t.sqrt()), color) }
+        if t < 0.92 { brush.part(.Ball, v(angle.sin() * 0.55, 0.14, angle.cos() * 0.45), math.Quat.IDENTITY, math.Vec3.splat(0.17 * t.sqrt()), color) }
     }
 }
 
@@ -253,12 +403,10 @@ pub fn drop(mut brush: night_toys.looks.brush.Brush, hero: night_toys.stage.Hero
     let bob = (brush.seconds * 4.0 + player.to_f32()).sin() * 0.05
     let color = night_toys.looks.light.shown(pigment)
     let above = if player == 0 { 0.54 } else { 0.78 }
-    brush.is_star = true
     brush.light(0.10)
     brush.stand(night_toys.looks.figures.hands_of(player, hero.at).add(v(0.0, above + bob, -0.08)))
     brush.part(.Ball, math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.23), color)
     brush.part(.Cone, v(0.0, 0.05, 0.0), math.Quat.IDENTITY, v(0.215, 0.40, 0.215), color)
     brush.ball(0xffffff, v(-0.09, 0.10, 0.17), v(0.046, 0.060, 0.025))
     brush.matter()
-    brush.is_star = false
 }
