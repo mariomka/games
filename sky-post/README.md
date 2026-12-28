@@ -6,11 +6,11 @@ Pía and Olmo are rookie postal carriers tied together by an elastic rope. Six l
 
 ## Choose who plays
 
-For two players choose **Partida nueva**. At **¿Quién juega?**, press jump on each device. The first player takes Pía, the second takes Olmo. Use two controllers, both halves of a keyboard or a mix. Push towards the other card to swap, or press back to give up your seat. Wait two seconds or press jump again to start.
+For two players choose **New game**. At **Who’s playing?**, press jump on each device. The first player takes Pía, the second takes Olmo. Use two controllers, both halves of a keyboard or a mix. Push towards the other card to swap, or press back to give up your seat. Wait two seconds or press jump again to start.
 
-For one player choose **Jugar solo**, then **Con Pía** or **Con Olmo**. A companion plays the other carrier. A guest can take over with the other keys or a controller. The companion returns after 12 seconds without input or after a pause.
+For one player choose **Play solo**, then **As Pía** or **As Olmo**. A companion plays the other carrier. A guest can take over with the other keys or a controller. The companion returns after 12 seconds without input or after a pause.
 
-Choose **Quién juega** from the pause menu to change devices. If a controller disconnects, play pauses until it returns or its player presses jump on a replacement. In Chrome, focus the tab and press a button to make a controller visible. A click, key press or tap unlocks sound.
+Choose **Who’s playing** from the pause menu to change devices. If a controller disconnects, play pauses until it returns or its player presses jump on a replacement. In Chrome, focus the tab and press a button to make a controller visible. A click, key press or tap unlocks sound.
 
 ## Keyboard and controllers
 
@@ -25,7 +25,7 @@ Choose **Quién juega** from the pause menu to change devices. If a controller d
 | Gesture | R | Backspace | Left button (X on Xbox, □ on PlayStation, Y on Switch Pro) |
 | Pause | Esc | Esc | Menu |
 
-Hold jump to skip a scene. F toggles full screen. On Mac, Cmd+P toggles the frame counter. In the browser, use **Opciones**. The browser may reserve Esc and some keyboard shortcuts in full screen. On numbered controllers, the filled dot in a prompt shows which button to press.
+Hold jump to skip a scene. F toggles full screen. On Mac, Cmd+P toggles the frame counter. In the browser, use **Options**. The browser may reserve Esc and some keyboard shortcuts in full screen. On numbered controllers, the filled dot in a prompt shows which button to press.
 
 - Brace to anchor the rope. Hold brace and reel together to pull your partner up.
 - When hanging from a braced partner, hold reel to climb. Hold a direction to swing further.
@@ -47,30 +47,34 @@ Hold each half sideways with SL and SR on top. macOS presents a pair as one cont
 
 ## On a phone
 
-Hold the phone sideways. If the screen stays in portrait, keep the top of the phone on your left. On Android, choose **Opciones → Pantalla completa** to request full screen and landscape lock. Tap **Jugar solo**, then **Con Pía** or **Con Olmo**. At **¿Quién juega?**, tap the carrier or **Pantalla** to join. For two players you can share with someone using a controller. Only one seat can own the screen.
+Hold the phone sideways. If the screen stays in portrait, keep the top of the phone on your left. On Android, choose **Options → Full screen** to request full screen and landscape lock. Tap **Play solo**, then **As Pía** or **As Olmo**. At **Who’s playing?**, tap the carrier or **Screen** to join. For two players you can share with someone using a controller. Only one seat can own the screen.
 
 - Drag the left stick to move. The arrow jumps, the anchor braces and the coil reels. Keep one thumb on the stick. With the other, slide from the anchor to jump or reel without letting go. Separate fingers work too.
-- The loudspeaker calls the companion and the two arrows swap carriers. The small hand under pause makes a gesture. Tap pause to open the menu. Tap menu items and page arrows directly, including **Saltar la escena**. The first tap unlocks audio.
-- Moving or using an action on a physical controller or keyboard during solo play takes over the seat. A partner’s controller leaves the touch controls in place. To choose another device, use **¿Quién juega?** from the pause menu.
+- The loudspeaker calls the companion and the two arrows swap carriers. The small hand under pause makes a gesture. Tap pause to open the menu. Tap menu items and page arrows directly, including **Skip scene**. The first tap unlocks audio.
+- Moving or using an action on a physical controller or keyboard during solo play takes over the seat. A partner’s controller leaves the touch controls in place. To choose another device, use **Who’s playing?** from the pause menu.
 - Swipe up or down on taller pages.
-- Android Back opens pause during play and goes back one menu level. At the title it leaves the game. Switching tabs suspends sound and pauses play. Tap **Seguir jugando** on return. If the browser evicts the tab, reload from the last saved checkpoint.
+- Android Back opens pause during play and goes back one menu level. At the title it leaves the game. Switching tabs suspends sound and pauses play. Tap **Back to the game** on return. If the browser evicts the tab, reload from the last saved checkpoint.
+
+## Language
+
+The game speaks English and Spanish. It follows the languages of your browser or your Mac, and uses English if it has none of them. To change it at any time, choose **Options → Language**. The choice is kept with your saved game.
 
 ## Maps
 
-Choose **Mapas** on the title screen to preview a route. On Mac, `just play --map winter` from the repository root starts straight on that map.
+Choose **Maps** on the title screen to preview a route. On Mac, `just play --map winter` from the repository root starts straight on that map.
 
 | Map | `--map` | What to look for |
 | --- | --- | --- |
-| Las islas | `islands` | Six letters and ten stamps between the meadow and the sunset mailbox |
-| El invierno de arriba | `winter` | Spins on the ice and bridges of light |
-| El barco correo | `storm` | Swinging cargo and lightning rods on the airship |
-| Los tejados | `roofs` | Cables, trams and the clock tower |
-| El desierto | `desert` | A kite and the winds of the canyon |
-| El bosque gigante | `forest` | Slingshots and tightropes among the trees |
-| El fondo del mar | `sea` | A bubble, heavy boots and a sunken post office |
-| La luna | `moon` | Low gravity and lanterns that open flowers |
+| The islands | `islands` | Six letters and ten stamps between the meadow and the sunset mailbox |
+| The winter above | `winter` | Spins on the ice and bridges of light |
+| The mail ship | `storm` | Swinging cargo and lightning rods on the airship |
+| The rooftops | `roofs` | Cables, trams and the clock tower |
+| The desert | `desert` | A kite and the winds of the canyon |
+| The giant forest | `forest` | Slingshots and tightropes among the trees |
+| The sea floor | `sea` | A bubble, heavy boots and a sunken post office |
+| The moon | `moon` | Low gravity and lanterns that open flowers |
 
-The first four maps have letters. The next four have delivery notes. Check **Álbum de sellos** for the stamps you’ve found.
+The first four maps have letters. The next four have delivery notes. Check **Stamp album** for the stamps you’ve found.
 
 ## Saves
 
