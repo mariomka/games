@@ -40,6 +40,7 @@ A level asks for shared things like this:
 - **A sound.** `stage.say(.Name, at, gain, rate)`. The names are in `stage.Sound`. Every name needs its sound in `clips.blood` (`Take.play`, and `loudness` if it is not an ordinary one). A level may add the sounds of its own names there. The audition prints how loud it came out.
 - **Music.** `stage.band`, from 0 to 1, says how many instruments play.
 - **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. The mood of a whole level is what `Mode.light` returns.
+- **Night.** `looks/room.blood` draws the bedroom dark and makes lamps stronger. Whatever a level draws after `room.floor` gets `brush.lift`, a little light of its own, so that it stands out. Set it to 0 for scenery that should stay in the dark, and put it back.
 - **What a hero holds or wears.** Set `brush.is_star = true` while drawing it and back to `false` after. Otherwise the hero behind shows through it in stripes, as through a wall.
 - **Camera.** `stage.rig` in `Mode.stage`. A steeper `pitch` fills the picture with the floor, a flatter one shows the wall.
 - **Signs.** `stage.burst`, `confetti`, `dust` and `spatter`.
