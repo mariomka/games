@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 const game = join(import.meta.dirname, "..");
 // What players never read: tests, tools for the terminal and the format of the saved game.
-const others = /(_tests|sweep|rehearsal|returns|audition(_main)?|drive|reel|viewer|package|save)\.blood$/;
+const others = /(_tests|sweep|rehearsal|returns|audition(_main)?|drive|reel|viewer|ghosts|bulk_bake|package|save)\.blood$/;
 const failure = /eprintln|HostError/;
 const words = /\p{L}{2,} +\p{L}|^\p{Lu}\p{Ll}{2,}|[À-ÿ]/u;
 
