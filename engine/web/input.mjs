@@ -63,10 +63,11 @@ export function input(surface, memory, sound, signal, touch) {
     }
     window.addEventListener("blur", clear, {signal});
     if (touch) {
-        window.addEventListener("popstate", () => {
-            if (!active) return;
-            pressed |= 1n << BigInt(codes.Escape);
-            active = false;
+        window.addEventListener("popstate", event => {
+            // Forward can restore the play entry while the game is still at the title.
+            const playing = !!event.state?.playing;
+            if (active && !playing) pressed |= 1n << BigInt(codes.Escape);
+            active = playing;
         }, {signal});
         document.addEventListener("fullscreenchange", () => {
             const orientation = screen.orientation;

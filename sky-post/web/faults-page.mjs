@@ -360,6 +360,11 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         await loaded;
         await until(seen => !seen.message && seen.draws > 10, 40);
         assert.ok(!await evaluate(() => history.state?.playing), "a stale play entry swallows Back on the title");
+        // Forward can revisit the same marker without reloading the document.
+        const forward = once(events, "Page.navigatedWithinDocument", {signal: AbortSignal.timeout(6000)});
+        await evaluate(() => history.forward());
+        await forward;
+        await until(seen => !seen.playing, 5);
         const left = once(events, "Page.frameNavigated", {signal: AbortSignal.timeout(6000)});
         await evaluate(() => history.back());
         const [{frame}] = await left;
