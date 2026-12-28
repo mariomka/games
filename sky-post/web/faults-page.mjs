@@ -44,7 +44,7 @@ const MAPS = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", 
 
 // Runs before the page. `trouble` turns the faults on.
 function sabotage() {
-    const probe = window.probe = {state: 0, shown: -1, draws: 0, log: [], devices: [], workers: []};
+    const probe = window.probe = {state: 0, shown: -1, draws: 0, audio: 0, log: [], devices: [], workers: []};
     const trouble = window.trouble = {};
     for (const kind of ["warn", "error"]) {
         const real = console[kind];
@@ -83,6 +83,10 @@ function sabotage() {
         const instance = new Real(module, {env: {...env,
             sky_want(map, isNow) { if (map >= 0) wanted = map; probe.wanted = [map, isNow]; want(map, isNow); },
             sky_show() { probe.shown = wanted; show(); },
+            engine_host_write_audio(at, length) {
+                probe.audio += length;
+                env.engine_host_write_audio(at, length);
+            },
             engine_host_draw(...args) {
                 if (trouble.frame) throw Error("Drawing failed inside sky_tick");
                 probe.draws++;
@@ -106,7 +110,7 @@ async function slowly(name) {
 
 const faults = {
     "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
-    "Wasm arrives slowly": {loads: 45, minimum: 25, serve: name => name === "game.wasm" ? "trickle" : undefined},
+    "Wasm arrives slowly": {loads: 45, minimum: 25, click: true, serve: name => name === "game.wasm" ? "trickle" : undefined},
     "Wasm stops mid-download": {opening: true, stalled: true, serve: name => name === "game.wasm" ? "partial" : undefined},
     "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
     "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
@@ -216,9 +220,17 @@ await withChrome(async ({tab, evaluate, open, events}) => {
                 serve = fault.serve;
                 const from = Date.now();
                 await open(address);
+                if (fault.click) {
+                    // Someone playing with a controller may only click once, on the loading screen.
+                    assert.ok((await see()).message);
+                    for (const type of ["mousePressed", "mouseReleased"]) {
+                        await tab("Input.dispatchMouseEvent", {type, button: "left", clickCount: 1, x: 640, y: 360});
+                    }
+                }
                 const seen = await until(seen => seen.button || !seen.message && seen.draws > 15, fault.loads);
                 assert.equal(seen.button, "", seen.message);
                 if (fault.minimum) assert.ok(Date.now() - from > fault.minimum * 1000);
+                if (fault.click) assert.ok(await evaluate(() => probe.audio > 0), "the first click must unlock sound");
                 console.log("ok   " + name);
                 continue;
             }

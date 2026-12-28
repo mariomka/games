@@ -17,6 +17,8 @@ export function audio(memory, signal) {
     signal.addEventListener("abort", () => context?.close(), {once: true});
 
     function room() {
+        // A controller player may have clicked only the loading screen, before input was ready.
+        if (!context && navigator.userActivation?.hasBeenActive) unlock();
         if (context?.state !== "running") return -1n;
         const queued = Math.max(0, Math.round((end - context.currentTime) * rate));
         return BigInt(Math.max(0, capacity - queued));
