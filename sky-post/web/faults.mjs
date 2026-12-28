@@ -31,8 +31,8 @@ class FakeWorker {
         workers.push(this);
         if (fault.workerFails) setImmediate(() => this.onerror?.({message: "script gone"}));
     }
-    postMessage({id, build: order, paint}) {
-        if (fault.workerFails) return;
+    postMessage({id, build: order, paint, cancel}) {
+        if (cancel || fault.workerFails) return;
         const answer = data => { if (!this.isGone) this.onmessage({data}); };
         const kind = order ? "build" : "paint";
         const {silent, fails, late = 0, twice} = fault[kind] ?? {};
@@ -49,7 +49,8 @@ class FakeWorker {
 }
 let held = [];
 globalThis.Worker = FakeWorker;
-globalThis.fetch = async url => {
+globalThis.fetch = async (url, {signal}) => {
+    fault.request?.(signal);
     fetched++;
     const name = String(url).split("/").at(-1);
     if (fault.offline || fetched <= (fault.dropped ?? 0)) throw TypeError("Failed to fetch");
@@ -143,6 +144,16 @@ await check("first downloads fail", {paint: {fails: true}, dropped: 6});
     await check("GPU refuses twice", {refuses: () => left-- > 0}, {isNow: true});
 }
 
+{
+    // When workers are unavailable, dropping a preview must still free its connections.
+    const requests = [];
+    begin({noWorkers: true, hangs: true, request: signal => requests.push(signal)});
+    const paint = painter(false);
+    const card = paint.ask("abandoned", 512);
+    paint.drop(card);
+    assert.equal(requests.length, 1);
+    assert.ok(requests[0].aborted, "still downloading an abandoned picture");
+}
 {
     // Late pictures of a map nobody wants any more must not hold up the wanted one.
     const game = begin({paint: {late: 0.5}});

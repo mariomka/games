@@ -144,14 +144,15 @@ const faults = {
     "GPU gone for good": {during: () => { trouble.hangs = 100; probe.devices.at(-1).destroy(); }, ends: true, limit: 60},
     "every GPU gets stuck": {during: () => { trouble.stuckQueues = true; }, ends: true, limit: 60},
 };
+const abandoned = "Stalled pictures of an abandoned map";
 const back = "Back after reloading from pause";
 const styles = "Phone stylesheet missing";
 const release = "Finger lifted after leaving controls";
 const doubleTap = "Double tap while the seat picker loads";
 const waitingMenu = "Menu over a slow map";
 const phones = [back, styles, release, doubleTap, waitingMenu];
-if (only) assert.ok(faults[only] || only.startsWith("six maps") || phones.includes(only),
-    "Choose one of: " + [...Object.keys(faults), ...phones].join(", "));
+if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === abandoned || phones.includes(only),
+    "Choose one of: " + [...Object.keys(faults), abandoned, ...phones].join(", "));
 
 await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
@@ -365,6 +366,24 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         const from = Date.now();
         const seen = await until(seen => seen.shown === at && seen.wanted[1] === 0, 60).catch(error => { failures++; console.log("FAIL " + switching + error.message); });
         if (seen) console.log("ok   " + switching.padEnd(44) + ((Date.now() - from) / 1000).toFixed(1).padStart(5) + " s  arrived at " + MAPS[at]);
+    }
+    if (!only || only === abandoned) {
+        serve = () => {};
+        await openSave(book);
+        for (let n = 0; n < 3; n++) await press("KeyS");
+        await press("Space");
+        // Winter fills every HTTP connection. None of its stamps is needed on the ship.
+        let stalled = 0;
+        serve = name => {
+            if (!name.startsWith("art/stamp-winter-")) return;
+            stalled++;
+            return "stall";
+        };
+        await press("KeyD");
+        await until(seen => seen.wanted[0] === 1 && stalled >= 6, 10);
+        await press("KeyD");
+        await until(seen => seen.shown === 2 && seen.wanted[1] === 0, 10);
+        console.log("ok   " + abandoned);
     }
     if (!only || phones.includes(only)) {
         await tab("Emulation.setDeviceMetricsOverride", {width: 667, height: 375, screenWidth: 667, screenHeight: 375,

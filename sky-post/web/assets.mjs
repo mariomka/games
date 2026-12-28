@@ -21,11 +21,12 @@ export async function fetchFile(name, options) {
     return response;
 }
 
-export async function painting({name, size, phone, isAgain}) {
+export async function painting({name, size, phone, isAgain}, lifetime) {
     const small = phone && isWorld(name);
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(FETCH_MS)]);
     // A second try takes any copy the browser kept, even one the server dropped with a new release.
     const file = await fetchFile((small ? "art/phone/" : "art/") + name + ".webp",
-        {signal: AbortSignal.timeout(FETCH_MS), cache: isAgain ? "force-cache" : "default"});
+        {signal, cache: isAgain ? "force-cache" : "default"});
     const options = {premultiplyAlpha: "premultiply"};
     if (size && !small) Object.assign(options, {resizeWidth: size, resizeHeight: size, resizeQuality: "high"});
     return createImageBitmap(await file.blob(), options);
@@ -39,7 +40,7 @@ function hire() {
     let serial = 0, broken;
     worker.onmessage = ({data: {id, made, error}}) => {
         const job = jobs.get(id);
-        if (!job) return;
+        if (!job) return made?.close?.();
         jobs.delete(id);
         if (error) job.reject(Error(error));
         else job.resolve(made);
@@ -49,10 +50,15 @@ function hire() {
         for (const {reject} of jobs.values()) reject(broken);
         jobs.clear();
     };
-    const ask = job => new Promise((resolve, reject) => {
+    const ask = (job, signal) => new Promise((resolve, reject) => {
         if (broken) throw broken;
         const id = ++serial;
         jobs.set(id, {resolve, reject});
+        signal?.addEventListener("abort", () => {
+            if (!jobs.delete(id)) return;
+            reject(signal.reason);
+            worker.postMessage({id, cancel: true});
+        }, {once: true});
         worker.postMessage({id, ...job});
     });
     return {ask, dismiss: () => worker.terminate()};
@@ -71,26 +77,32 @@ export function painter(phone) {
         card.age = 0;
         card.running++;
         card.byWorker = byWorker;
-        (byWorker ? worker.ask({paint: job}) : painting(job)).then(image => {
+        const {signal} = card.controller;
+        (byWorker ? worker.ask({paint: job}, signal) : painting(job, signal)).then(image => {
             card.running--;
             if (byWorker) isTrusted = true;
             if (card.image || !open.has(card)) return image.close();
             card.image = image;
             open.delete(card);
+            if (card.running) card.controller.abort();
         }, error => {
             card.running--;
+            if (signal.aborted) return;
             card.error = error;
             if (byWorker) isTrusted = false;
         });
     }
     function ask(name, size) {
-        const card = {name, size, image: undefined, error: undefined, tries: 0, age: 0, waited: 0, running: 0, byWorker: false};
+        const card = {name, size, controller: new AbortController(), image: undefined, error: undefined,
+            tries: 0, age: 0, waited: 0, running: 0, byWorker: false};
         open.add(card);
         attempt(card, isTrusted);
         return card;
     }
     function drop(card) {
         open.delete(card);
+        // A discarded preview can otherwise hold every connection the next map needs.
+        card.controller.abort();
         card.image?.close();
         card.image = undefined;
     }
