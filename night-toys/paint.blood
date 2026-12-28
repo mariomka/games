@@ -55,6 +55,15 @@ pub struct Plan {
 @derive(Copy, Eq)
 pub enum Theme { Garden, Sea, Sky }
 
+/// Buds stay put. Bubbles sway and stars twirl within their patch of paper.
+pub fn Theme.drift(theme: Theme) -> f32 {
+    match theme {
+        .Garden => 0.0
+        .Sea => 0.24
+        .Sky => 0.34
+    }
+}
+
 pub struct Page {
     pub theme: Theme
     /// The pencil draws the last picture after the little ones have come out to play.
@@ -62,6 +71,8 @@ pub struct Page {
     pub doodles: Vec<(night_toys.drawings.Doodle, math.Vec3)>
     pub pots: Vec<(math.Vec3, math.Vec3)>
     pub scenery: Vec<Vec<math.Vec2>>
+    /// A patch of clear paper for the pencil between sketches.
+    pub pencil: math.Vec3
     pub trail: Vec<math.Vec3>
 }
 
@@ -303,7 +314,7 @@ impl night_toys.mode.Mode for Paint {
         stage.rig.min_distance = CLOSE
         stage.feast = v(0.0, 0.0, mode.plan.paper.y - 1.4)
         stage.party_shot = .Some(engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 })
-        stage.toys = [night_toys.stage.Toy { kind: .Pencil, at: v(-1.6, 0.0, -2.7), is_solid: false, speed: 7.5 }]
+        stage.toys = [night_toys.stage.Toy { kind: .Pencil, at: mode.plan.pages[mode.page].pencil, is_solid: false, speed: 7.5 }]
         stage.reach = 23.0
         stage
     }
@@ -366,6 +377,7 @@ impl night_toys.mode.Mode for Paint {
     fn draw(mode: Paint, stage: night_toys.stage.Stage, mut brush: night_toys.looks.brush.Brush) -> () {
         night_toys.looks.book.page(mut brush, mode, stage)
         brush.clears_heroes = true
+        if !stage.toys[PENCIL].is_shown { night_toys.looks.book.pencil(mut brush, stage.toys[PENCIL].at) }
         for being in mode.beings {
             let shown = being
             shown.size *= being.room_for_heroes(stage) * mode.on_page(being.home.z)
@@ -458,7 +470,12 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         mode.left_foot[n] = !mode.left_foot[n]
         let side: f32 = if mode.left_foot[n] { -0.19 } else { 0.19 }
         let offset = math.Quat.from_rotation_y(hero.yaw).mul_vec3(v(side, 0.0, -0.2))
-        mode.prints.push(Print { at: hero.at.add(offset), yaw: hero.yaw, who: n, pigment: mode.pigment[n], since: stage.seconds })
+        let foot = hero.at.add(offset)
+        let clear = true
+        for pot in mode.plan.pages[mode.page].pots {
+            if night_toys.stage.flat(foot, pot.0) < night_toys.looks.paint_models.PAN_RADIUS + 0.26 { clear = false }
+        }
+        if clear { mode.prints.push(Print { at: foot, yaw: hero.yaw, who: n, pigment: mode.pigment[n], since: stage.seconds }) }
     }
     if !hero.pressed { return }
     mode.play(mut stage, n)
@@ -529,9 +546,9 @@ priv fn Paint.play(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         best = .Some(i)
         gap = away
     }
-    let .Some(n) = best else { return }
-    mode.beings[n].play()
-    let friend = mode.beings[n]
+    let .Some(chosen) = best else { return }
+    mode.beings[chosen].play()
+    let friend = mode.beings[chosen]
     mode.cue(mut stage, night_toys.creatures.voice(friend.creature), friend.at, 0.58)
     stage.burst(.Heart, friend.at.add(v(0.0, 1.8, 0.0)), 3)
 }
@@ -759,14 +776,14 @@ priv fn Paint.draw_next(mut mode: Paint, mut stage: night_toys.stage.Stage) {
         let now = far + speed * night_toys.stage.DT
         let point = night_toys.drawings.point_at(mode.drawings[n].strokes, now)
         let tip = at.add(v(point.x, 0.0, point.y))
-        let over = 1.0 - night_toys.stage.eased((stage.nearest_hero(tip).1 - 0.85) / 1.5)
-        stage.toys[PENCIL].at = tip.add(v(0.0, over * 3.1, 0.0))
+        stage.toys[PENCIL].at = tip
         stage.toys[PENCIL].goal = .None
         if night_toys.stage.passes(far, now, 1.4) { mode.cue(mut stage, .Scribble, stage.toys[PENCIL].at, 0.16) }
         let is_done = now >= mode.drawings[n].length
         mode.drawings[n].phase = if is_done { .Open(0.0) } else { .Drawing(now) }
         if is_done {
-            stage.toys[PENCIL].goal = .Some(stage.inside(at.add(v(if at.x > 0.0 { -6.4 } else { 6.4 }, 0.0, -1.0)), 1.0))
+            stage.toys[PENCIL].is_shown = true
+            stage.toys[PENCIL].goal = .Some(mode.plan.pages[mode.page].pencil)
             stage.toys[PENCIL].feel(.Waving)
         }
         return
@@ -792,7 +809,9 @@ priv fn Paint.draw_next(mut mode: Paint, mut stage: night_toys.stage.Stage) {
     }
     mode.drawings[n].phase = .Drawing(0.0)
     mode.idle = 0.0
-    stage.toys[PENCIL].feel(.Happy)
+    // While drawing the brush pivots it around its tip on the paper.
+    stage.toys[PENCIL].at = place
+    stage.toys[PENCIL].is_shown = false
     for part in mode.drawings[n].parts { for c in part.cells { mode.cells[c] = Cell {} } }
 }
 
@@ -813,14 +832,14 @@ priv fn Paint.follow_trail(mut mode: Paint, mut stage: night_toys.stage.Stage, a
         let t = now + n.to_f32() * 1.7
         let (who, gap) = stage.nearest_hero(spark.at)
         let hero = stage.heroes[who]
-        let drifting = match mode.plan.pages[mode.page].theme {
-            .Garden => home
-            .Sea => home.add(v(t.sin() * 0.9, 0.0, (t * 0.73).cos() * 0.58))
-            .Sky => home.add(v((t * 1.3).sin() * 1.25, 0.0, t.cos() * 0.75))
-        }
+        let theme = mode.plan.pages[mode.page].theme
+        let angle = if theme == .Sky { t * 1.3 } else { t }
+        let drifting = home.add(v(angle.sin(), 0.0, angle.cos() * 0.82).scale(theme.drift()))
         let help = night_toys.stage.eased((mode.idle - HINT_SECONDS) / 8.0)
-        let lure = drifting.lerp(hero.at, help)
-        mode.sparks[n].at = v(lure.x, 0.0, lure.z)
+        // Leave the circle on clear paper and take off before crossing the ink.
+        let lure = drifting.lerp(hero.at, night_toys.stage.eased((help - 0.12) / 0.88))
+        let rise = night_toys.stage.eased(help / 0.12)
+        mode.sparks[n].at = v(lure.x, rise * 1.2, lure.z)
         let touched = gap <= (if hero.at.y > 0.0 || hero.pressed { 3.3 } else { 1.72 })
         let cell = mode.cells[mode.cell_at(spark.at)]
         let painted = cell.is_painted && cell.since > stage.seconds - age
@@ -828,7 +847,7 @@ priv fn Paint.follow_trail(mut mode: Paint, mut stage: night_toys.stage.Stage, a
         mode.sparks[n].since = .Some(stage.seconds)
         let color = if painted { cell.pigment } else { mode.pigment[who] }
         mode.sparks[n].pigment = color
-        mode.splash(spark.at, 1.65, color, 2)
+        mode.splash(v(spark.at.x, 0.0, spark.at.z), 1.65, color, 2)
         if touched { mode.cue(mut stage, .Pop, spark.at, 0.48, 0.9 + n.to_f32() * 0.1) }
         stage.burst(.Star, spark.at.add(v(0.0, 0.65, 0.0)), 4)
         mode.idle = 0.0
@@ -951,7 +970,7 @@ priv fn Paint.finish_page(mut mode: Paint, mut stage: night_toys.stage.Stage, ag
     mode.page += 1
     mode.open_page()
     stage.toys[PENCIL].feel(.Waving)
-    stage.toys[PENCIL].goal = .Some(v(0.0, 0.0, -2.0))
+    stage.toys[PENCIL].goal = .Some(mode.plan.pages[mode.page].pencil)
 }
 
 pub fn Paint.wipe(mode: Paint) -> f32 {
