@@ -1,0 +1,939 @@
+/// Carry. Every toy misses something and thinks of it. The heroes find it, carry it and give it back, and the
+/// toy shows off. The rules are here. What there is and where comes from a `Plan`, such as `bedroom.plan()`.
+namespace night_toys.carry
+
+const PICK_REACH: f32 = 2.1
+const GIVE_REACH: f32 = 2.7
+/// Added to both for what is big.
+const BIG_REACH: f32 = 1.0
+/// Standing beside somebody with what they miss is enough after this long.
+const PATIENCE: f32 = 1.6
+/// When nothing was given back for this long, whatever is missing wiggles and a firefly shows the way. Later it
+/// comes hopping, and whoever misses it too.
+pub const HINT_SECONDS: f32 = 14.0
+const COME_SECONDS: f32 = 55.0
+const THROW_SECONDS: f32 = 0.75
+/// Speed of a big thing with one hero and with two.
+const ALONE_SPEED: f32 = 2.4
+const TOGETHER_SPEED: f32 = 6.6
+/// Where the hands are on a big thing, from its middle.
+const HANDLE: f32 = 1.9
+const BIG_ROOM: f32 = 1.4
+/// The thief: how near one has to be to scare it, how long it can run and how long it gets its breath back.
+const SCARE: f32 = 4.6
+const BREATH: f32 = 5.0
+const REST: f32 = 3.0
+const RUN: f32 = 4.5
+const STROLL: f32 = 1.7
+/// How far around a toy somebody finds it to play with.
+const PLAY_REACH: f32 = 1.5
+/// The firefly from one end of its way to the other.
+const FIREFLY_SECONDS: f32 = 2.8
+
+/// Everything somebody can miss, find or carry.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Gift { Wheel, Button, Crown, Yarn, Tub, Nose, Egg, Wing, Key, Block, Teacup }
+
+pub fn Gift.is_big(gift: Gift) -> bool { gift is .Tub | .Key }
+
+/// Whether it rolls when somebody walks into it.
+priv fn Gift.is_round(gift: Gift) -> bool { gift is .Yarn | .Wheel }
+
+@derive(Copy, Eq)
+pub enum Hold {
+    /// Under a cover, or with the thief.
+    Hidden,
+    /// Through the air to `lands`, for so long already.
+    Flying(f32),
+    Lying, Held, Given,
+}
+
+@derive(Copy)
+pub struct Item {
+    pub gift: Gift
+    pub at: math.Vec3
+    pub hold: Hold = .Lying
+    pub lands: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// How fast it wobbles about, from 0 to 1.
+    pub wobble: f32 = 0.0
+}
+
+/// Which toy misses which thing. They wish in this order, `OPEN` at once, and the last one waits until it is alone.
+@derive(Copy)
+pub struct Wish {
+    pub toy: u64
+    pub item: u64
+    pub show: night_toys.shows.Show
+    pub is_done: bool = false
+    /// Since it came true, and where the toy stood then.
+    pub seconds: f32 = 0.0
+    pub from: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Somebody who runs about with a thing and lets go of it when caught.
+@derive(Copy)
+pub struct Thief {
+    pub toy: u64
+    pub item: u64
+    /// Where it runs, corner by corner.
+    pub path: [math.Vec3; 4]
+    next: u64 = 0
+    breath: f32 = BREATH
+    rest: f32 = 0.0
+    pub is_caught: bool = false
+}
+
+/// A toy that plays with whoever pressed beside it.
+@derive(Copy)
+pub struct Trick {
+    pub wish: u64
+    pub seconds: f32 = 0.0
+    pub riders: [bool; 2]
+}
+
+/// What stands in a room to walk around.
+@derive(Copy, Eq)
+pub enum Furniture { Slipper, Leg, Books, Basket }
+
+pub fn Furniture.radius(furniture: Furniture) -> f32 {
+    match furniture {
+        .Slipper => 1.2
+        .Leg => 1.1
+        .Books => 1.0
+        .Basket => 1.6
+    }
+}
+
+pub struct Plan {
+    pub half: math.Vec2
+    pub start: math.Vec3
+    pub feast: math.Vec3
+    pub toys: Vec<night_toys.stage.Toy>
+    pub items: Vec<Item>
+    pub wishes: Vec<Wish>
+    pub covers: Vec<night_toys.covers.Cover>
+    pub thief: Option<Thief> = .None
+    /// Who comes out of the egg.
+    pub hatchling: Option<u64> = .None
+    pub pieces: Vec<night_toys.trinkets.Piece>
+    /// What stands there besides.
+    pub furniture: Vec<(Furniture, math.Vec3)>
+}
+
+/// How many wishes are open at once.
+const OPEN: u64 = 2
+
+pub struct Carry {
+    pub plan: Plan
+    /// What each hero holds, and on which side of a big thing.
+    pub holding: [Option<u64>; 2] = [.None, .None]
+    side: [f32; 2] = [-1.0, 1.0]
+    beside: [f32; 2] = [0.0, 0.0]
+    pub tricks: Vec<Trick> = []
+    /// Since a wish last came true or a cover opened.
+    pub since: f32 = 0.0
+    heave: f32 = 0.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn Carry.of(move plan: Plan) -> Carry { Carry { plan } }
+
+impl night_toys.mode.Mode for Carry {
+    fn stage(mode: Carry) -> night_toys.stage.Stage {
+        let stage = night_toys.stage.Stage.new(mode.plan.half, mode.plan.start)
+        stage.feast = mode.plan.feast
+        stage.toys = mode.plan.toys.clone()
+        for piece in mode.plan.furniture { stage.bumps.push(night_toys.stage.Bump { at: piece.1, radius: piece.0.radius() }) }
+        for cover in mode.plan.covers { if cover.look.is_solid() { stage.bumps.push(night_toys.stage.Bump { at: cover.at, radius: cover.look.radius() }) } }
+        stage
+    }
+
+    fn step(mut mode: Carry, mut stage: night_toys.stage.Stage) -> () {
+        mode.since += night_toys.stage.DT
+        for n in 0..2u64 { mode.hands_of(mut stage, n) }
+        mode.move_big(mut stage)
+        mode.move_small(mut stage)
+        for n in 0..2u64 { mode.keep_clear(mut stage, n) }
+        for n in 0..2u64 { mode.wait_beside(mut stage, n) }
+        mode.open_covers(mut stage)
+        mode.chase(mut stage)
+        for w in 0..mode.plan.wishes.len() { if mode.plan.wishes[w].is_done { mode.enjoy(mut stage, w) } }
+        mode.play_along(mut stage)
+        mode.help(mut stage)
+        mode.feel(mut stage)
+        night_toys.trinkets.step(mut mode.plan.pieces, mut stage)
+        stage.band = 0.3 + mode.count_done().to_f32() / mode.plan.wishes.len().to_f32() * 0.7
+        let last = mode.plan.wishes[mode.plan.wishes.len() - 1]
+        let is_finished = last.is_done && last.seconds > last.show.seconds()
+        if is_finished {
+            mode.tidy(mut stage)
+            stage.celebrate()
+        }
+    }
+
+    fn rejoice(mut mode: Carry, mut stage: night_toys.stage.Stage, seconds: f32) -> () {
+        for w in 0..mode.plan.wishes.len() { mode.plan.wishes[w].seconds += night_toys.stage.DT }
+        for n in 0..2u64 { mode.keep_clear(mut stage, n) }
+        night_toys.trinkets.step(mut mode.plan.pieces, mut stage)
+    }
+
+    fn draw(mode: Carry, stage: night_toys.stage.Stage, mut brush: night_toys.looks.brush.Brush) -> () {
+        night_toys.looks.room.floor(mut brush, stage.half)
+        night_toys.looks.corners.all(mut brush, stage.half)
+        night_toys.looks.corners.garland(mut brush, stage.half, mode.stars(), mode.plan.wishes.len())
+        for piece in mode.plan.furniture { night_toys.looks.corners.furniture(mut brush, piece.0, piece.1) }
+        for cover in mode.plan.covers { night_toys.looks.props.cover(mut brush, cover, mode.is_calling(cover.item)) }
+        for piece in mode.plan.pieces { night_toys.looks.props.piece(mut brush, piece) }
+        for n in 0..mode.plan.items.len() { mode.draw_item(mut brush, stage, n) }
+        if stage.party.is_some() { return }
+        for w in 0..mode.plan.wishes.len() {
+            if !mode.is_open(w) { continue }
+            let wish = mode.plan.wishes[w]
+            let is_coming = mode.plan.items[wish.item].hold == .Held
+            let pulse = if is_coming || mode.since > HINT_SECONDS { (stage.seconds * 6.0).sin() * 0.5 + 0.5 } else { 0.0 }
+            let place = brush.thought(night_toys.looks.figures.head_top(stage.toys[wish.toy]), pulse)
+            night_toys.looks.props.pictured(mut brush, mode.plan.items[wish.item].gift, place)
+        }
+        if mode.firefly(stage) is .Some(at) { brush.firefly(at) }
+    }
+
+    fn hand(mode: Carry, stage: night_toys.stage.Stage, player: u64) -> night_toys.devices.Press {
+        let taps = night_toys.hands.tap(stage, player, 0.5)
+        if mode.holding[player] is .Some(item) {
+            for wish_at in 0..mode.plan.wishes.len() {
+                let wish = mode.plan.wishes[wish_at]
+                if !mode.is_open(wish_at) || wish.item != item { continue }
+                let goal = stage.toys[wish.toy].at
+                let is_big = mode.plan.items[item].gift.is_big()
+                let reach = (if is_big { 2.4 } else { 1.3 }) + stage.toys[wish.toy].kind.girth() * 0.6
+                let from = if is_big { mode.plan.items[item].at } else { stage.heroes[player].at }
+                let run = night_toys.hands.way(stage, from, goal, reach, if is_big { BIG_ROOM + 0.3 } else { 0.75 })
+                return night_toys.devices.Press { run, is_down: run.length() == 0.0 && taps }
+            }
+            return night_toys.devices.Press { is_down: taps }
+        }
+        let other = mode.holding[1 - player]
+        let choices: Vec<u64> = []
+        for w in 0..mode.plan.wishes.len() {
+            let item = mode.plan.wishes[w].item
+            let is_taken = other == .Some(item) && !mode.plan.items[item].gift.is_big()
+            if mode.is_open(w) && !is_taken { choices.push(item) }
+        }
+        if choices.len() == 0 { return night_toys.devices.Press {} }
+        let goal = choices[player % choices.len()]
+        for item in choices { if other == .Some(item) { goal = item } }
+        let near = if mode.plan.items[goal].gift.is_big() { 2.5 } else { 1.2 }
+        for cover in mode.plan.covers { if cover.item == goal && cover.opened.is_none() { near = cover.look.radius() + 0.8 } }
+        let walk = night_toys.hands.toward(stage, player, mode.place_of(stage, goal), near)
+        night_toys.devices.Press { is_down: walk.run.length() == 0.0 && taps, ..walk }
+    }
+
+    fn light(mode: Carry) -> night_toys.looks.light.Mood { .Night }
+
+    fn clue(mode: Carry) -> night_toys.tale.Clue { .Crown }
+}
+
+/// Where a thing is to be looked for: itself, its cover or whoever took it.
+priv fn Carry.place_of(mode: Carry, stage: night_toys.stage.Stage, item: u64) -> math.Vec3 {
+    if mode.plan.items[item].hold != .Hidden { return mode.plan.items[item].at }
+    if mode.plan.thief is .Some(thief) { if thief.item == item && !thief.is_caught { return stage.toys[thief.toy].at } }
+    for cover in mode.plan.covers { if cover.item == item { return cover.at } }
+    mode.plan.items[item].at
+}
+
+/// The first wishes that have not come true. The last one waits until it is alone.
+pub fn Carry.is_open(mode: Carry, w: u64) -> bool {
+    if mode.plan.wishes[w].is_done { return false }
+    let before: u64 = 0
+    for n in 0..w { if !mode.plan.wishes[n].is_done { before += 1 } }
+    if w == mode.plan.wishes.len() - 1 { before == 0 } else { before < OPEN }
+}
+
+pub fn Carry.count_done(mode: Carry) -> u64 {
+    let count: u64 = 0
+    for wish in mode.plan.wishes { if wish.is_done { count += 1 } }
+    count
+}
+
+/// How many stars burn on the string along the wall. Each lights up a moment after the wish came true.
+priv fn Carry.stars(mode: Carry) -> f32 {
+    let lit: f32 = 0.0
+    for wish in mode.plan.wishes { if wish.is_done { lit += ((wish.seconds - (if wish.show == .LiftOff { 3.0 } else { 0.9 })) / 0.5).clamp(0.0, 1.0) } }
+    lit
+}
+
+/// Whether a thing is wanted now and nobody finds it.
+priv fn Carry.is_calling(mode: Carry, item: u64) -> bool {
+    mode.since >= HINT_SECONDS && mode.is_wanted(item)
+}
+
+priv fn Carry.reach(mode: Carry, item: u64, reach: f32) -> f32 { if mode.plan.items[item].gift.is_big() { reach + BIG_REACH } else { reach } }
+
+/// Whether a hero who holds `item` can give it to `toy`, which may be wide itself. Somebody behind a big thing is far
+/// from the toy when the thing already touches it, so the nearer of the two counts.
+priv fn Carry.can_give(mode: Carry, item: u64, hero: math.Vec3, toy: night_toys.stage.Toy) -> bool {
+    let thing = mode.plan.items[item]
+    let from_hero = night_toys.stage.flat(toy.at, hero)
+    let gap = if thing.gift.is_big() { from_hero.min(night_toys.stage.flat(toy.at, thing.at)) } else { from_hero }
+    gap < mode.give_reach(item, toy.kind)
+}
+
+priv fn Carry.give_reach(mode: Carry, item: u64, kind: night_toys.stage.Kind) -> f32 { mode.reach(item, GIVE_REACH - 0.6 + kind.girth()) }
+
+priv fn Carry.is_wanted(mode: Carry, item: u64) -> bool {
+    for w in 0..mode.plan.wishes.len() { if mode.is_open(w) && mode.plan.wishes[w].item == item { return true } }
+    false
+}
+
+/// What the button of one hero does, and that nobody holds anything after leaving.
+priv fn Carry.hands_of(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
+    let hero = stage.heroes[n]
+    if !hero.is_in || hero.bubble.is_some() {
+        mode.let_go(mut stage, n)
+        return
+    }
+    if mode.holding[n] is .Some(item) {
+        let is_big = mode.plan.items[item].gift.is_big()
+        stage.heroes[n].is_led = is_big
+        stage.heroes[n].arms = if is_big { .Ahead } else { .Up }
+        if !is_big { mode.plan.items[item].at = night_toys.looks.figures.hands_of(n, hero.at) }
+    }
+    if !hero.pressed { return }
+    stage.answer(n)
+    if mode.is_riding(n) {
+        stage.say(.Cheer, hero.at, 0.5)
+        stage.burst(.Heart, hero.at.add(v(0.0, 1.4, 0.0)), 2)
+        return
+    }
+    if mode.holding[n] is .Some(item) {
+        for w in 0..mode.plan.wishes.len() {
+            let toy = stage.toys[mode.plan.wishes[w].toy]
+            let is_near = mode.is_open(w) && mode.can_give(item, hero.at, toy)
+            if !is_near { continue }
+            if mode.plan.wishes[w].item == item { mode.fulfil(mut stage, w) } else { laugh(mut stage, mode.plan.wishes[w].toy) }
+            return
+        }
+        mode.let_go(mut stage, n)
+        stage.say(.Drop, hero.at)
+        return
+    }
+    if mode.nearest_item(hero.at) is .Some(item) {
+        mode.pick(mut stage, n, item)
+        return
+    }
+    if mode.knock(mut stage, hero.at) || mode.catch_thief(mut stage, hero.at, PICK_REACH) { return }
+    if mode.play(mut stage, n) { return }
+    if night_toys.trinkets.press(mut mode.plan.pieces, mut stage, n) { return }
+    // Nothing to do here: the base hops.
+    stage.heroes[n].is_answered = false
+}
+
+priv fn laugh(mut stage: night_toys.stage.Stage, toy: u64) {
+    stage.toys[toy].feel(.Laughing)
+    stage.say(.Laugh, stage.toys[toy].at)
+}
+
+/// What a press picks up. Something that a toy wishes for goes before whatever only lies nearer.
+priv fn Carry.nearest_item(mode: Carry, at: math.Vec3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f32 = 1000.0
+    for n in 0..mode.plan.items.len() {
+        let item = mode.plan.items[n]
+        // The other may help with what is big, but never take away what is small.
+        let is_free = item.hold == .Lying || (item.hold == .Held && item.gift.is_big())
+        let gap = night_toys.stage.flat(item.at, at)
+        let rank = if mode.is_wanted(n) { gap } else { gap + 100.0 }
+        if is_free && gap < mode.reach(n, PICK_REACH) && rank < least {
+            least = rank
+            best = .Some(n)
+        }
+    }
+    best
+}
+
+priv fn Carry.pick(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64, item: u64) {
+    let is_shared = mode.holding[1 - n] == .Some(item)
+    mode.side[n] = if is_shared { -mode.side[1 - n] } else if stage.heroes[n].at.x < mode.plan.items[item].at.x { -1.0 } else { 1.0 }
+    mode.holding[n] = .Some(item)
+    mode.plan.items[item].hold = .Held
+    mode.beside[n] = 0.0
+    stage.heroes[n].at.y = 0.0
+    stage.heroes[n].velocity.y = 0.0
+    stage.say(if mode.plan.items[item].gift.is_big() { .Heave } else { .Pick }, stage.heroes[n].at)
+    stage.burst(.Star, mode.plan.items[item].at.add(v(0.0, 0.8, 0.0)), 4)
+}
+
+priv fn Carry.let_go(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
+    let .Some(item) = mode.holding[n] else { return }
+    let hero = stage.heroes[n]
+    mode.holding[n] = .None
+    stage.heroes[n].is_led = false
+    stage.heroes[n].arms = .Down
+    let is_still_held = mode.holding[1 - n] == .Some(item)
+    if is_still_held { return }
+    mode.plan.items[item].hold = .Lying
+    mode.plan.items[item].velocity = math.Vec3.ZERO
+    if mode.plan.items[item].gift.is_big() { return }
+    let ahead = hero.at.add(v(hero.yaw.sin(), 0.0, hero.yaw.cos()).scale(0.95))
+    let place = stage.beside_bumps(stage.inside(ahead, 0.6), 0.5)
+    mode.plan.items[item].at = v(place.x, 0.0, place.z)
+}
+
+priv fn Carry.fulfil(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64) {
+    let wish = mode.plan.wishes[w]
+    for n in 0..2u64 { if mode.holding[n] == .Some(wish.item) { mode.let_go(mut stage, n) } }
+    let at = stage.toys[wish.toy].at
+    let is_tub = mode.plan.items[wish.item].gift == .Tub
+    if is_tub { stage.bumps.push(night_toys.stage.Bump { at: mode.plan.items[wish.item].at, radius: 1.5 }) }
+    mode.plan.items[wish.item].hold = .Given
+    mode.plan.wishes[w].is_done = true
+    mode.plan.wishes[w].from = v(at.x, 0.0, at.z)
+    mode.since = 0.0
+    stage.say(.Give, at)
+    stage.burst(.Heart, at.add(v(0.0, 1.7, 0.0)), 7)
+    stage.toys[wish.toy].goal = .None
+    stage.toys[wish.toy].feel(.Happy)
+    stage.toys[wish.toy].is_mended = true
+    stage.toys[wish.toy].is_solid = false
+}
+
+/// Big things go where the sticks of those who hold them agree.
+priv fn Carry.move_big(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    for i in 0..mode.plan.items.len() {
+        let item = mode.plan.items[i]
+        if !item.gift.is_big() || item.hold != .Held { continue }
+        let run = math.Vec2.ZERO
+        let count: f32 = 0.0
+        for n in 0..2u64 {
+            if mode.holding[n] != .Some(i) { continue }
+            run = run.add(stage.heroes[n].run)
+            count += 1.0
+        }
+        let is_shared = count > 1.5
+        let speed = if is_shared { TOGETHER_SPEED * 0.5 } else { ALONE_SPEED }
+        let wanted = stage.softened(item.at, run, HANDLE + night_toys.stage.HERO_RADIUS).scale(speed)
+        let blend = night_toys.stage.DT * 6.0
+        item.velocity = item.velocity.lerp(v(wanted.x, 0.0, wanted.y), blend)
+        let moved = stage.beside_bumps(item.at.add(item.velocity.scale(night_toys.stage.DT)), BIG_ROOM)
+        item.at = stage.inside(moved, HANDLE + night_toys.stage.HERO_RADIUS)
+        let pace = item.velocity.length()
+        item.wobble = item.wobble.lerp(if is_shared { (pace / TOGETHER_SPEED).min(1.0) } else { 0.0 }, blend)
+        mode.plan.items[i] = item
+        mode.heave += pace * night_toys.stage.DT
+        if mode.heave > (if is_shared { 3.4 } else { 1.5 }) {
+            mode.heave = 0.0
+            stage.say(if is_shared { .Wobble } else { .Heave }, item.at, 0.8, 0.92 + stage.chance() * 0.2)
+            stage.dust(item.at, 4)
+        }
+        for n in 0..2u64 {
+            if mode.holding[n] != .Some(i) { continue }
+            let hero = stage.heroes[n]
+            let place = item.at.add(v(mode.side[n] * HANDLE, 0.0, 0.1))
+            hero.velocity = v(item.velocity.x, 0.0, item.velocity.z)
+            hero.at = hero.at.lerp(v(place.x, 0.0, place.z), night_toys.stage.DT * 14.0)
+            hero.yaw = night_toys.stage.turned(hero.yaw, mode.side[n] * -1.35, night_toys.stage.DT * 10.0)
+            stage.heroes[n] = hero
+        }
+    }
+}
+
+/// What flies lands, and what is round rolls away from the feet.
+priv fn Carry.move_small(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    for i in 0..mode.plan.items.len() {
+        let item = mode.plan.items[i]
+        if item.hold is .Flying(before) {
+            let now = before + night_toys.stage.DT
+            let has_landed = now >= THROW_SECONDS
+            item.hold = if has_landed { .Lying } else { .Flying(now) }
+            if has_landed {
+                item.at = item.lands
+                stage.say(.Drop, item.at)
+                stage.dust(item.at, 4)
+            }
+        } else if item.hold == .Lying && item.gift.is_round() {
+            for hero in stage.heroes {
+                let gap = v(item.at.x - hero.at.x, 0.0, item.at.z - hero.at.z)
+                let speed = v(hero.velocity.x, 0.0, hero.velocity.z).length()
+                let is_kicked = hero.is_free() && hero.at.y < 0.3 && gap.length() < 0.95 && speed > item.velocity.length()
+                if !is_kicked { continue }
+                item.velocity = gap.normalize_or_zero().scale(speed * 1.05)
+                stage.say(.Roll, item.at, 0.3)
+            }
+            let next = stage.beside_bumps(stage.inside(item.at.add(item.velocity.scale(night_toys.stage.DT)), 0.6), 0.5)
+            item.at = v(next.x, 0.0, next.z)
+            item.velocity = item.velocity.scale(1.0 - night_toys.stage.DT * 2.6)
+        }
+        mode.plan.items[i] = item
+    }
+}
+
+/// Where a thing is on its flight.
+fn Item.shown_at(item: Item) -> math.Vec3 {
+    let .Flying(seconds) = item.hold else { return item.at }
+    let t = (seconds / THROW_SECONDS).min(1.0)
+    item.at.lerp(item.lands, t).add(v(0.0, (t * std.f32.PI).sin() * 3.0 + 0.6 * (1.0 - t), 0.0))
+}
+
+/// Nobody walks through a bathtub.
+priv fn Carry.keep_clear(mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
+    let hero = stage.heroes[n]
+    if !hero.is_free() { return }
+    for item in mode.plan.items {
+        let is_there = item.gift.is_big() && (item.hold is .Lying | .Held)
+        if !is_there { continue }
+        let wide: f32 = 1.75
+        let deep: f32 = 1.15
+        let inner = v((hero.at.x - item.at.x) / wide, 0.0, (hero.at.z - item.at.z) / deep)
+        let distance = inner.length()
+        if distance >= 1.0 { continue }
+        let out = if distance < 0.01 { v(0.0, 0.0, 1.0) } else { inner.scale(1.0 / distance) }
+        hero.at = v(item.at.x + out.x * wide, hero.at.y, item.at.z + out.z * deep)
+    }
+    stage.heroes[n] = hero
+}
+
+/// Whoever stands beside the right one with the right thing need not press.
+priv fn Carry.wait_beside(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
+    let .Some(item) = mode.holding[n] else {
+        mode.beside[n] = 0.0
+        return
+    }
+    let is_beside = false
+    for w in 0..mode.plan.wishes.len() {
+        if !mode.is_open(w) || mode.plan.wishes[w].item != item { continue }
+        let toy = stage.toys[mode.plan.wishes[w].toy]
+        if !mode.can_give(item, stage.heroes[n].at, toy) { continue }
+        is_beside = true
+        mode.beside[n] += night_toys.stage.DT
+        if mode.beside[n] > PATIENCE {
+            mode.fulfil(mut stage, w)
+            return
+        }
+    }
+    if !is_beside { mode.beside[n] = 0.0 }
+}
+
+/// A press beside a cover. False when there is none.
+priv fn Carry.knock(mut mode: Carry, mut stage: night_toys.stage.Stage, at: math.Vec3) -> bool {
+    for n in 0..mode.plan.covers.len() {
+        if !mode.plan.covers[n].is_near(at) { continue }
+        mode.knock_on(mut stage, n)
+        return true
+    }
+    false
+}
+
+priv fn Carry.knock_on(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
+    let opens = mode.plan.covers[n].knock(mut stage)
+    if !opens { return }
+    let cover = mode.plan.covers[n]
+    mode.since = mode.since.min(HINT_SECONDS - 6.0)
+    if mode.plan.items[cover.item].gift.is_big() {
+        mode.plan.items[cover.item].hold = .Lying
+        return
+    }
+    mode.plan.items[cover.item].at = cover.at
+    mode.plan.items[cover.item].lands = cover.lands
+    mode.plan.items[cover.item].hold = .Flying(0.0)
+}
+
+priv fn Carry.open_covers(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    for n in 0..mode.plan.covers.len() {
+        mode.plan.covers[n].step()
+        for h in 0..2u64 { if mode.plan.covers[n].is_bumped(stage.heroes[h]) { mode.knock_on(mut stage, n) } }
+        // In the end it opens by itself.
+        let is_late = mode.is_calling(mode.plan.covers[n].item) && mode.since > COME_SECONDS && mode.plan.covers[n].opened.is_none() && mode.plan.covers[n].since > 1.0
+        if is_late {
+            let since = mode.since
+            mode.knock_on(mut stage, n)
+            mode.since = since
+        }
+    }
+}
+
+/// Whoever took something runs from people, gets tired and laughs when caught.
+priv fn Carry.chase(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    let .Some(thief) = mode.plan.thief else { return }
+    let at = stage.toys[thief.toy].at
+    let near = stage.nearest_hero(at)
+    if thief.is_caught {
+        // From now on it is a friend and comes along.
+        let is_far = near.1 > 3.4
+        stage.toys[thief.toy].speed = 4.4
+        if is_far { stage.toys[thief.toy].goal = .Some(stage.inside(v(at.x, 0.0, at.z).lerp(ground(stage.heroes[near.0].at), 0.6), 0.6)) }
+        if stage.toys[thief.toy].goal.is_none() { stage.toys[thief.toy].feel(.Still) }
+        return
+    }
+    let is_late = mode.is_calling(thief.item) && mode.since > COME_SECONDS
+    let is_scared = near.1 < SCARE && !is_late
+    if thief.rest > 0.0 {
+        thief.rest -= night_toys.stage.DT
+        stage.toys[thief.toy].goal = .None
+        stage.toys[thief.toy].feel(.Dizzy)
+        if thief.rest <= 0.0 { thief.breath = BREATH }
+    } else if is_late {
+        stage.toys[thief.toy].speed = 3.0
+        stage.toys[thief.toy].goal = .Some(ground(stage.heroes[near.0].at))
+    } else {
+        stage.toys[thief.toy].feel(.Still)
+        stage.toys[thief.toy].speed = if is_scared { RUN } else { STROLL }
+        if is_scared {
+            let before = thief.breath
+            thief.breath -= night_toys.stage.DT
+            if night_toys.stage.ticks(before, thief.breath, 1.2) { stage.say(.Squeak, at, 0.6) }
+            if thief.breath <= 0.0 { thief.rest = REST }
+        }
+        if stage.toys[thief.toy].goal.is_none() {
+            thief.next = (thief.next + 1) % thief.path.len()
+            stage.toys[thief.toy].goal = .Some(thief.path[thief.next])
+        }
+    }
+    mode.plan.items[thief.item].at = at
+    mode.plan.thief = .Some(thief)
+    let _ = mode.catch_thief(mut stage, stage.heroes[near.0].at, 0.95)
+}
+
+priv fn ground(at: math.Vec3) -> math.Vec3 { v(at.x, 0.0, at.z) }
+
+/// Within `reach` it lets go. False when there is nobody to catch here.
+priv fn Carry.catch_thief(mut mode: Carry, mut stage: night_toys.stage.Stage, by: math.Vec3, reach: f32) -> bool {
+    let .Some(thief) = mode.plan.thief else { return false }
+    let at = stage.toys[thief.toy].at
+    let is_caught = !thief.is_caught && night_toys.stage.flat(at, by) < reach
+    if !is_caught { return false }
+    thief.is_caught = true
+    mode.plan.thief = .Some(thief)
+    mode.since = mode.since.min(HINT_SECONDS - 6.0)
+    stage.toys[thief.toy].goal = .None
+    stage.toys[thief.toy].feel(.Laughing)
+    stage.say(.Squeak, at)
+    stage.say(.Laugh, at, 0.7, 1.3)
+    stage.burst(.Heart, at.add(v(0.0, 1.0, 0.0)), 4)
+    let lands = stage.beside_bumps(stage.inside(by.lerp(at, 0.5).add(v(0.0, 0.0, 1.2)), 0.8), 0.6)
+    mode.plan.items[thief.item].at = at
+    mode.plan.items[thief.item].lands = ground(lands)
+    mode.plan.items[thief.item].hold = .Flying(0.0)
+    true
+}
+
+/// What a toy does with its thing.
+priv fn Carry.enjoy(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64) {
+    let before = mode.plan.wishes[w].seconds
+    let now = before + night_toys.stage.DT
+    mode.plan.wishes[w].seconds = now
+    let wish = mode.plan.wishes[w]
+    let length = wish.show.seconds()
+    if before > length { return }
+    let kind = stage.toys[wish.toy].kind
+    let at = stage.toys[wish.toy].at
+    if night_toys.stage.passes(before, now, 0.5) { stage.say(kind.voice(), at) }
+    let place = wish.show.at(now, 1.0, false)
+    pose(mut stage.toys[wish.toy], wish.from, place)
+    match wish.show {
+        .Lap => {
+            if night_toys.stage.ticks(before, now, 0.22) { stage.dust(at, 2) }
+            if night_toys.stage.passes(before, now, 2.4) { stage.say(.Honk, at, 0.8, 1.12) }
+        }
+        .Flight => {
+            if night_toys.stage.ticks(before, now, 0.3) { stage.burst(.Star, at, 1) }
+            if night_toys.stage.passes(before, now, 1.0) { stage.say(.Whoosh, at, 0.6) }
+        }
+        .LiftOff => {
+            if now < 3.0 && night_toys.stage.ticks(before, now, 0.1) { stage.dust(ground(at), 3) }
+            if night_toys.stage.passes(before, now, 1.3) { stage.say(.Whoosh, at) }
+            if night_toys.stage.passes(before, now, 3.0) { stage.say(.Star, wish.from) }
+        }
+        .Splash => {
+            // Into the water in one leap, and it stays there.
+            let tub = mode.plan.items[wish.item].at
+            let t = night_toys.stage.eased((now - 0.5) / 0.6)
+            stage.toys[wish.toy].at = wish.from.lerp(tub.add(v(0.0, 0.55, 0.0)), t).add(v(0.0, (t * std.f32.PI).sin() * 1.8, 0.0))
+            if night_toys.stage.passes(before, now, 1.1) {
+                stage.say(.Splash, tub)
+                stage.burst(.Bubble, tub.add(v(0.0, 0.8, 0.0)), 16)
+                stage.spatter(tub.add(v(0.0, 0.6, 0.0)), v(0.72, 0.88, 1.0), 14, 1.1)
+            }
+        }
+        .Hatch => {
+            if night_toys.stage.ticks(before, now, 0.5) && now < 2.3 { stage.say(.Clack, at, 0.5, 1.5) }
+            if night_toys.stage.passes(before, now, 2.4) { mode.hatch(mut stage, wish) }
+        }
+        .Puff => if night_toys.stage.passes(before, now, 0.6) {
+            stage.say(.Pop, at)
+            stage.dust(at.add(v(0.0, 0.8, 0.0)), 12)
+        }
+        .Cartwheels | .Twirl => if night_toys.stage.ticks(before, now, 0.4) { stage.burst(if wish.show == .Twirl { .Star } else { .Heart }, at.add(v(0.0, 1.6, 0.0)), 1) }
+        .Music => if night_toys.stage.ticks(before, now, 0.3) { stage.burst(.Note, at.add(v(0.0, 2.4, 0.0)), 1) }
+    }
+    if now < length { return }
+    // It stays where it is, whole and ready to play.
+    let rests = if wish.show == .Splash { mode.plan.items[wish.item].at.add(v(0.0, 0.55, 0.0)) } else { wish.from }
+    mode.plan.wishes[w].from = rests
+    settle(mut stage.toys[wish.toy], rests)
+}
+
+priv fn pose(mut toy: night_toys.stage.Toy, from: math.Vec3, place: night_toys.shows.Place) {
+    let before = toy.at
+    toy.at = from.add(place.away)
+    toy.stride += night_toys.stage.flat(before, toy.at) * 3.4
+    if place.yaw is .Some(yaw) { toy.yaw = night_toys.stage.turned(toy.yaw, yaw, night_toys.stage.DT * 12.0) }
+    toy.spin = place.spin
+    toy.roll = place.roll
+}
+
+priv fn settle(mut toy: night_toys.stage.Toy, at: math.Vec3) {
+    toy.at = at
+    toy.spin = 0.0
+    toy.roll = 0.0
+    // Whoever sits in a tub is behind its rim.
+    toy.is_solid = at.y == 0.0
+    toy.feel(.Still)
+}
+
+priv fn Carry.hatch(mut mode: Carry, mut stage: night_toys.stage.Stage, wish: Wish) {
+    let .Some(who) = mode.plan.hatchling else { return }
+    let place = stage.inside(wish.from.add(v(1.7, 0.0, 0.8)), 0.6)
+    stage.toys[who].at = place
+    stage.toys[who].is_shown = true
+    stage.toys[who].feel(.Happy)
+    stage.say(.Peep, place)
+    stage.say(.Pop, place)
+    stage.burst(.Star, place.add(v(0.0, 0.8, 0.0)), 8)
+}
+
+priv fn Carry.is_riding(mode: Carry, n: u64) -> bool {
+    for trick in mode.tricks { if trick.riders[n] { return true } }
+    false
+}
+
+/// A press beside a toy. One that is whole again plays, and the others wave. False when there is none.
+priv fn Carry.play(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) -> bool {
+    let hero = stage.heroes[n]
+    let best: Option<u64> = .None
+    let least = PLAY_REACH
+    for t in 0..stage.toys.len() {
+        let toy = stage.toys[t]
+        let gap = night_toys.stage.flat(toy.at, hero.at) - toy.kind.girth()
+        if toy.is_shown && gap < least {
+            least = gap
+            best = .Some(t)
+        }
+    }
+    let .Some(who) = best else { return false }
+    for w in 0..mode.plan.wishes.len() {
+        let wish = mode.plan.wishes[w]
+        if wish.toy != who || !wish.is_done { continue }
+        // While it shows off, it has no time.
+        if wish.seconds < wish.show.seconds() { return false }
+        let is_whole = wish.show != .Music
+        if !is_whole { return false }
+        for t in 0..mode.tricks.len() {
+            if mode.tricks[t].wish != w { continue }
+            // Somebody hops on behind the other.
+            let can_join = wish.show.play() == .Ride && mode.tricks[t].seconds < 0.8 && stage.heroes[n].is_free()
+            if can_join { mode.tricks[t].riders[n] = true }
+            return can_join
+        }
+        let takes_along = wish.show.play() != .Toss
+        mode.tricks.push(Trick { wish: w, riders: [n == 0 && takes_along, n == 1 && takes_along] })
+        stage.say(stage.toys[who].kind.voice(), stage.toys[who].at)
+        stage.toys[who].is_solid = false
+        if wish.show.play() == .Toss {
+            stage.heroes[n].velocity.y = 9.4
+            stage.heroes[n].at.y = 0.02
+            stage.say(.Boing, hero.at, 0.8)
+            stage.burst(if wish.show == .Splash { .Bubble } else { .Star }, stage.toys[who].at.add(v(0.0, 1.2, 0.0)), 8)
+        }
+        return true
+    }
+    let kind = stage.toys[who].kind
+    stage.toys[who].feel(.Waving)
+    stage.say(kind.voice(), stage.toys[who].at, 0.7)
+    true
+}
+
+/// Rides and dances with toys that are whole again. Both can go on the same one.
+priv fn Carry.play_along(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    for t in 0..mode.tricks.len() {
+        let trick = mode.tricks[t]
+        let before = trick.seconds
+        trick.seconds += night_toys.stage.DT
+        let wish = mode.plan.wishes[trick.wish]
+        let has_riders = trick.riders[0] || trick.riders[1]
+        let play = wish.show.play()
+        let place = if play == .Toss { night_toys.shows.Show.Puff.at(trick.seconds, 1.0, false) } else { wish.show.at(trick.seconds, 1.0, has_riders) }
+        pose(mut stage.toys[wish.toy], wish.from, place)
+        let toy = stage.toys[wish.toy]
+        if play == .Ride && night_toys.stage.ticks(before, trick.seconds, 0.25) { stage.dust(ground(toy.at), 2) }
+        let is_over = trick.seconds >= wish.show.seconds()
+        let is_shared = trick.riders[0] && trick.riders[1]
+        for n in 0..2u64 {
+            if !trick.riders[n] { continue }
+            let hero = stage.heroes[n]
+            if !hero.is_in || hero.bubble.is_some() {
+                trick.riders[n] = false
+                stage.heroes[n].is_led = false
+                stage.heroes[n].arms = .Down
+                continue
+            }
+            let side: f32 = if n == 0 { -1.0 } else { 1.0 }
+            hero.is_led = true
+            hero.arms = .Up
+            hero.velocity = math.Vec3.ZERO
+            let seat = if play == .Ride {
+                hero.yaw = toy.yaw
+                let behind: f32 = if is_shared { side * 0.42 } else { 0.0 }
+                toy.at.add(v(toy.yaw.sin() * behind, wish.show.saddle(), toy.yaw.cos() * behind))
+            } else {
+                // Hand in hand round the toy.
+                let angle = trick.seconds * 3.4 + side * (std.f32.PI * 0.5)
+                hero.yaw = angle + (std.f32.PI * 0.5)
+                toy.at.add(v(angle.sin() * 1.5, (trick.seconds * 7.0).sin().abs() * 0.35, angle.cos() * 1.5))
+            }
+            hero.at = hero.at.lerp(seat, (trick.seconds * 0.2).min(1.0))
+            if is_over {
+                let beside = stage.beside_bumps(stage.inside(wish.from.add(v(side * 1.9, 0.0, 1.0)), night_toys.stage.HERO_RADIUS), night_toys.stage.HERO_RADIUS)
+                hero.at = v(beside.x, 0.0, beside.z)
+                hero.is_led = false
+                hero.arms = .Down
+                hero.landed = 0.0
+                stage.say(.Pop, hero.at, 0.7)
+            }
+            stage.heroes[n] = hero
+        }
+        if is_over { settle(mut stage.toys[wish.toy], wish.from) }
+        mode.tricks[t] = trick
+    }
+    let wishes = [wish.show.seconds() for wish in mode.plan.wishes]
+    mode.tricks.retain { t => t.seconds < wishes[t.wish] }
+}
+
+/// Nobody is ever stuck: first the thing calls, then it comes, and so does whoever misses it.
+priv fn Carry.help(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    if mode.since < HINT_SECONDS { return }
+    let calls = night_toys.stage.ticks(mode.since - night_toys.stage.DT, mode.since, FIREFLY_SECONDS)
+    for w in 0..mode.plan.wishes.len() {
+        if !mode.is_open(w) { continue }
+        let wish = mode.plan.wishes[w]
+        let item = mode.plan.items[wish.item]
+        if calls && item.hold != .Held {
+            let place = mode.place_of(stage, wish.item)
+            stage.say(.Hint, place, 0.8)
+            stage.burst(.Star, place.add(v(0.0, 1.0, 0.0)), 3)
+        }
+        if mode.since < COME_SECONDS { continue }
+        if item.hold == .Lying {
+            let near = stage.nearest_hero(item.at)
+            if near.1 < 1.6 { continue }
+            let way = ground(stage.heroes[near.0].at.sub(item.at)).normalize_or_zero()
+            let next = item.at.add(way.scale(1.5 * night_toys.stage.DT))
+            mode.plan.items[wish.item].at = ground(stage.inside(stage.beside_bumps(next, 0.5), if item.gift.is_big() { HANDLE + night_toys.stage.HERO_RADIUS } else { 0.6 }))
+        } else if item.hold == .Held {
+            let holder: u64 = if mode.holding[0] == .Some(wish.item) { 0 } else { 1 }
+            let toy = stage.toys[wish.toy]
+            // The music box is too heavy to walk. It is where everybody ends up anyway.
+            if toy.kind == .MusicBox { continue }
+            let to = ground(stage.heroes[holder].at)
+            let is_far = night_toys.stage.flat(toy.at, to) > mode.give_reach(wish.item, toy.kind) - 0.8
+            stage.toys[wish.toy].goal = .Some(if is_far { to } else { toy.at })
+        }
+    }
+}
+
+/// A light that flies from the nearest hero to what comes next.
+priv fn Carry.firefly(mode: Carry, stage: night_toys.stage.Stage) -> Option<math.Vec3> {
+    if mode.since < HINT_SECONDS { return .None }
+    for w in 0..mode.plan.wishes.len() {
+        if !mode.is_open(w) { continue }
+        let wish = mode.plan.wishes[w]
+        let is_held = mode.plan.items[wish.item].hold == .Held
+        let to = if is_held { stage.toys[wish.toy].at } else { mode.place_of(stage, wish.item) }
+        let hero = if is_held && mode.holding[1] == .Some(wish.item) { 1u64 } else if is_held { 0 } else { stage.nearest_hero(to).0 }
+        let t = night_toys.stage.eased((mode.since / FIREFLY_SECONDS).fract() * 1.2)
+        let weave = (stage.seconds * 5.0).sin() * 0.35
+        return .Some(stage.heroes[hero].at.lerp(to, t).add(v(weave, 1.5 + (t * std.f32.PI).sin() * 0.8 + weave * 0.5, 0.0)))
+    }
+    .None
+}
+
+/// How everybody feels while nothing special happens.
+priv fn Carry.feel(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    for t in 0..stage.toys.len() {
+        let is_thief = if mode.plan.thief is .Some(thief) { thief.toy == t } else { false }
+        if is_thief || !stage.toys[t].is_shown { continue }
+        let is_hatchling = mode.plan.hatchling == .Some(t)
+        if is_hatchling { mode.follow(mut stage, t) }
+        let is_busy = stage.toys[t].goal.is_some()
+        let is_wishing = false
+        for w in 0..mode.plan.wishes.len() {
+            let wish = mode.plan.wishes[w]
+            if wish.toy != t { continue }
+            is_wishing = mode.is_open(w)
+            is_busy = is_busy || (wish.is_done && wish.seconds < wish.show.seconds())
+            for trick in mode.tricks { is_busy = is_busy || trick.wish == w }
+        }
+        if is_busy { continue }
+        let toy = stage.toys[t]
+        // A laugh or a wave lasts a moment.
+        let is_passing = (toy.mood is .Laughing | .Waving | .Happy) && toy.mood_seconds < 1.5
+        if is_passing { continue }
+        stage.toys[t].feel(if is_wishing { .Wishing } else { .Still })
+        let near = stage.nearest_hero(toy.at)
+        let goal = if near.1 < 6.0 { night_toys.stage.yaw_to(toy.at, stage.heroes[near.0].at) } else { 0.0 }
+        // Faces stay in view.
+        stage.toys[t].yaw = night_toys.stage.turned(toy.yaw, goal.clamp(-0.9, 0.9), night_toys.stage.DT * 3.0)
+    }
+}
+
+/// The little one toddles after whoever is near.
+priv fn Carry.follow(mut mode: Carry, mut stage: night_toys.stage.Stage, who: u64) {
+    let toy = stage.toys[who]
+    if toy.mood == .Happy && toy.mood_seconds < 2.4 { return }
+    let near = stage.nearest_hero(toy.at)
+    let is_left = near.1 > 3.0
+    if is_left { stage.toys[who].goal = .Some(stage.inside(ground(toy.at).lerp(ground(stage.heroes[near.0].at), 0.5), 0.6)) }
+    if near.1 < 1.8 { stage.toys[who].goal = .None }
+}
+
+/// Before the celebration nobody rides or holds anything.
+priv fn Carry.tidy(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    for n in 0..2u64 { mode.let_go(mut stage, n) }
+    for trick in mode.tricks {
+        let wish = mode.plan.wishes[trick.wish]
+        settle(mut stage.toys[wish.toy], wish.from)
+        for n in 0..2u64 { if trick.riders[n] { stage.heroes[n].at.y = 0.0 } }
+    }
+    mode.tricks.clear()
+    for n in 0..stage.toys.len() { stage.toys[n].spin = 0.0 }
+}
+
+priv fn Carry.draw_item(mode: Carry, mut brush: night_toys.looks.brush.Brush, stage: night_toys.stage.Stage, n: u64) {
+    let item = mode.plan.items[n]
+    let seconds = stage.seconds
+    for wish in mode.plan.wishes {
+        if wish.item != n || !wish.is_done { continue }
+        night_toys.looks.props.given(mut brush, item.gift, item.at, wish.seconds)
+        return
+    }
+    match item.hold {
+        .Hidden => {
+            if mode.plan.thief is .Some(thief) { if thief.item == n { night_toys.looks.props.gift(mut brush, item.gift, night_toys.looks.figures.head_top(stage.toys[thief.toy]), 0.0, 0.8, 0.12) } }
+        }
+        .Held => {
+            if item.gift.is_big() {
+                let lift = 0.32 + (seconds * 13.0).sin().abs() * 0.14 * item.wobble
+                night_toys.looks.props.gift(mut brush, item.gift, item.at.add(v(0.0, lift, 0.0)), 0.0, 1.0, (seconds * 9.0).sin() * 0.11 * item.wobble)
+            } else {
+                night_toys.looks.props.gift(mut brush, item.gift, item.at, 0.0, 1.0, (seconds * 6.0).sin() * 0.07)
+            }
+        }
+        _ => {
+            let is_calling = mode.is_calling(n)
+            let hop = if is_calling { (seconds * 7.0).sin().max(0.0) } else { 0.0 }
+            let tilt = if is_calling { (seconds * 14.0).sin() * 0.16 } else { 0.0 }
+            night_toys.looks.props.gift(mut brush, item.gift, item.shown_at().add(v(0.0, hop * 0.45, 0.0)), 0.0, if item.gift.is_big() { 1.0 } else { 1.12 }, tilt)
+        }
+    }
+}

@@ -1,0 +1,175 @@
+/// Small things all over the room that answer when somebody touches them. None is needed for anything.
+namespace night_toys.trinkets
+
+@derive(Copy, Eq)
+pub enum Trinket {
+    /// A bar of a xylophone. The number is its note, from 0.
+    Bar(u64),
+    /// Falls when the one before it in the list falls, and stands up again after a while.
+    Domino,
+    Ball, Marble,
+    /// Hums and wanders in circles.
+    Top,
+    /// A night light: every touch is another colour.
+    Lantern,
+    /// Whoever steps on it flies up.
+    Pillow,
+    /// A ball of dust with eyes that hides from people.
+    Fluff,
+    /// A felt flower that swings.
+    Flower,
+}
+
+@derive(Copy)
+pub struct Piece {
+    pub trinket: Trinket
+    pub at: math.Vec3
+    pub yaw: f32 = 0.0
+    /// Since it was last touched, and how often it has been.
+    pub since: f32 = 100.0
+    pub count: u64 = 0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// How far a ball has rolled.
+    pub rolled: f32 = 0.0
+    is_touched: bool = false
+}
+
+const PUSH: f32 = 7.5
+const KICK: f32 = 12.0
+const DOMINO_DELAY: f32 = 0.09
+pub const DOMINO_FALL: f32 = 0.3
+pub const DOMINO_REST: f32 = 9.0
+pub const TOP_SECONDS: f32 = 5.0
+const PILLOW_SPEED: f32 = 8.6
+/// The major scale of the xylophone.
+const SCALE: [f32; 8] = [1.0, 1.1225, 1.2599, 1.3348, 1.4983, 1.6818, 1.8877, 2.0]
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn Trinket.radius(trinket: Trinket) -> f32 {
+    match trinket {
+        .Bar(_) => 0.62
+        .Domino => 0.35
+        .Ball => 0.7
+        .Marble => 0.35
+        .Top => 0.55
+        .Lantern => 0.5
+        .Pillow => 1.3
+        .Fluff => 2.6
+        .Flower => 0.55
+    }
+}
+
+/// Whether a press beside it does something that a touch does not.
+priv fn Trinket.answers(trinket: Trinket) -> bool { trinket is .Ball | .Marble | .Top | .Lantern }
+
+/// Everything reacts to whoever touches it.
+pub fn step(mut pieces: Vec<Piece>, mut stage: night_toys.stage.Stage) {
+    for n in 0..pieces.len() {
+        let piece = pieces[n]
+        piece.since += night_toys.stage.DT
+        let toucher: Option<u64> = .None
+        for h in 0..2u64 {
+            let hero = stage.heroes[h]
+            let is_low = hero.at.y < 0.25 && hero.bubble.is_none() && hero.is_in
+            if is_low && night_toys.stage.flat(hero.at, piece.at) < piece.trinket.radius() + 0.2 { toucher = .Some(h) }
+        }
+        let is_new = toucher.is_some() && !piece.is_touched
+        piece.is_touched = toucher.is_some()
+        if toucher is .Some(h) { piece.touch(mut stage, h, is_new) }
+        piece.roll(stage)
+        let falls_after = n > 0 && piece.trinket == .Domino && pieces[n - 1].trinket == .Domino && night_toys.stage.passes(pieces[n - 1].since - night_toys.stage.DT, pieces[n - 1].since, DOMINO_DELAY)
+        let falls_before = n + 1 < pieces.len() && piece.trinket == .Domino && pieces[n + 1].trinket == .Domino && night_toys.stage.passes(pieces[n + 1].since, pieces[n + 1].since + night_toys.stage.DT, DOMINO_DELAY)
+        if (falls_after || falls_before) && piece.since > DOMINO_REST { piece.start(mut stage) }
+        pieces[n] = piece
+    }
+}
+
+priv fn Piece.start(mut piece: Piece, mut stage: night_toys.stage.Stage) {
+    piece.since = 0.0
+    piece.count += 1
+    let rate = 0.94 + stage.chance() * 0.14
+    match piece.trinket {
+        .Bar(note) => stage.say(.Chime, piece.at, 0.8, SCALE[note % 8])
+        .Domino => stage.say(.Clack, piece.at, 0.35, rate)
+        .Top => stage.say(.WindUp, piece.at, 0.8)
+        .Lantern => {
+            stage.say(.Star, piece.at, 0.8, 0.8 + (piece.count % 4).to_f32() * 0.12)
+            stage.burst(.Star, piece.at.add(v(0.0, 1.0, 0.0)), 4)
+        }
+        .Fluff => stage.say(.Peep, piece.at, 0.4, 1.4)
+        .Flower => stage.say(.Pick, piece.at, 0.25, 0.9 + stage.chance() * 0.5)
+        _ => stage.say(.Roll, piece.at, 0.5, rate)
+    }
+}
+
+priv fn Piece.touch(mut piece: Piece, mut stage: night_toys.stage.Stage, h: u64, is_new: bool) {
+    let hero = stage.heroes[h]
+    match piece.trinket {
+        .Ball | .Marble => {
+            let way = v(piece.at.x - hero.at.x, 0.0, piece.at.z - hero.at.z).normalize_or_zero()
+            let speed = v(hero.velocity.x, 0.0, hero.velocity.z).length()
+            let pushed = way.scale((speed * 1.25).min(PUSH))
+            if pushed.length() > piece.velocity.length() { piece.velocity = pushed }
+            if is_new && speed > 1.0 { piece.start(mut stage) }
+        }
+        .Pillow => {
+            if !hero.is_free() { return }
+            stage.heroes[h].velocity.y = PILLOW_SPEED
+            stage.heroes[h].at.y = 0.26
+            piece.since = 0.0
+            piece.count += 1
+            stage.say(.Boing, piece.at, 0.7, 0.9 + stage.chance() * 0.25)
+        }
+        .Domino => if is_new && piece.since > DOMINO_REST { piece.start(mut stage) }
+        .Top => if is_new && piece.since > TOP_SECONDS { piece.start(mut stage) }
+        _ => if is_new { piece.start(mut stage) }
+    }
+}
+
+priv fn Piece.roll(mut piece: Piece, stage: night_toys.stage.Stage) {
+    let is_spinning = piece.trinket == .Top && piece.since < TOP_SECONDS
+    if is_spinning {
+        let angle = piece.since * 2.6
+        piece.velocity = v(angle.cos(), 0.0, angle.sin()).scale(1.8 * (1.0 - piece.since / TOP_SECONDS))
+    }
+    if piece.velocity.length() < 0.02 { return }
+    let radius = piece.trinket.radius()
+    let next = piece.at.add(piece.velocity.scale(night_toys.stage.DT))
+    let kept = stage.beside_bumps(stage.inside(next, radius), radius)
+    let is_stopped = kept.sub(next).length() > 0.001
+    if is_stopped {
+        // It bounces off along the way out.
+        let out = kept.sub(next).normalize_or_zero()
+        let into = piece.velocity.dot(out)
+        if into < 0.0 { piece.velocity = piece.velocity.sub(out.scale(into * 1.7)) }
+    }
+    let is_rolling = piece.velocity.length() > 0.4 && !is_spinning
+    if is_rolling { piece.yaw = piece.velocity.x.atan2(piece.velocity.z) }
+    piece.rolled += piece.velocity.length() * night_toys.stage.DT / radius
+    piece.at = v(kept.x, piece.at.y, kept.z)
+    if !is_spinning { piece.velocity = piece.velocity.scale(1.0 - night_toys.stage.DT * 1.1) }
+}
+
+/// What a press does to the nearest of them. True when there was one.
+pub fn press(mut pieces: Vec<Piece>, mut stage: night_toys.stage.Stage, player: u64) -> bool {
+    let hero = stage.heroes[player]
+    let best: Option<u64> = .None
+    let least: f32 = 1.0
+    for n in 0..pieces.len() {
+        if !pieces[n].trinket.answers() { continue }
+        let gap = night_toys.stage.flat(pieces[n].at, hero.at) - pieces[n].trinket.radius()
+        if gap < least {
+            least = gap
+            best = .Some(n)
+        }
+    }
+    let .Some(n) = best else { return false }
+    let is_ball = pieces[n].trinket is .Ball | .Marble
+    if is_ball {
+        let way = v(pieces[n].at.x - hero.at.x, 0.0, pieces[n].at.z - hero.at.z).normalize_or_zero()
+        pieces[n].velocity = way.scale(KICK)
+    }
+    pieces[n].start(mut stage)
+    true
+}

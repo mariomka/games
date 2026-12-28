@@ -1,0 +1,103 @@
+/// The two ways to play share this. A level is the data that one of them starts from: `levels.blood` lists them.
+namespace night_toys.mode
+
+pub trait Mode {
+    /// The place it happens in: how big it is, what stands there and who lives there.
+    fn stage(mode: Self) -> night_toys.stage.Stage
+    /// One step of `night_toys.stage.DT`, after everybody has moved. It ends the level with `stage.celebrate()`.
+    fn step(mut mode: Self, mut stage: night_toys.stage.Stage) -> ()
+    /// The same while everybody celebrates.
+    fn rejoice(mut mode: Self, mut stage: night_toys.stage.Stage, seconds: f32) -> ()
+    /// Everything but the heroes, the toys and what flies about, which the base draws.
+    fn draw(mode: Self, stage: night_toys.stage.Stage, mut brush: night_toys.looks.brush.Brush) -> ()
+    /// What a scripted player does now. It has to finish the level, alone or with the other.
+    fn hand(mode: Self, stage: night_toys.stage.Stage, player: u64) -> night_toys.devices.Press
+    /// How the room is lit.
+    fn light(mode: Self) -> night_toys.looks.light.Mood
+    /// What is left behind in the morning.
+    fn clue(mode: Self) -> night_toys.tale.Clue
+}
+
+/// Bedtime, the level and the morning, in this order.
+@derive(Copy, Eq)
+pub enum Part { Bedtime, Night, Morning }
+
+/// A level being played, from the light going out to the sunrise. Pure, so tests and scripts run it without a window.
+pub struct Play<G> {
+    pub mode: G
+    pub stage: night_toys.stage.Stage
+    pub part: Part = .Bedtime
+    /// Since this part began. The night counts in `stage.seconds`.
+    pub seconds: f32 = 0.0
+    was_down: [bool; 2] = [true, true]
+    clock: engine.clock.FixedClock
+}
+
+pub fn Play.new<G: Mode>(move mode: G) -> Play<G> {
+    let stage = Mode.stage(mode)
+    Play { mode, stage, clock: engine.clock.FixedClock.at_hz(night_toys.stage.HZ) }
+}
+
+pub fn Play.advance<G: Mode>(mut play: Play<G>, input: night_toys.devices.Input, aspect: f32, elapsed: f64) {
+    if play.part != .Night {
+        play.tell(input, elapsed.to_f32())
+        return
+    }
+    play.stage.listen(input)
+    for _ in 0..play.clock.advance(elapsed) {
+        play.stage.step()
+        if play.stage.party is .Some(seconds) {
+            Mode.rejoice(mut play.mode, mut play.stage, seconds)
+        } else {
+            Mode.step(mut play.mode, mut play.stage)
+        }
+        play.stage.settle()
+    }
+    play.stage.look(aspect, elapsed.to_f32())
+    if play.stage.is_over() { play.begin(.Morning) }
+}
+
+/// The two scenes. The button goes on, once somebody has let go of it and presses again.
+priv fn Play.tell<G: Mode>(mut play: Play<G>, input: night_toys.devices.Input, elapsed: f32) {
+    let before = play.seconds
+    let skips = false
+    for n in 0..2u64 {
+        let is_down = input.is_in[n] && input.press[n].is_down
+        skips = skips || (is_down && !play.was_down[n])
+        play.was_down[n] = is_down
+    }
+    let is_bedtime = play.part == .Bedtime
+    let limit = if is_bedtime { night_toys.tale.BEDTIME_SECONDS } else { night_toys.tale.MORNING_SECONDS }
+    // It fades out even when somebody is in a hurry.
+    let is_leaving = skips && before > 0.4 && before < limit - night_toys.tale.FADE_SECONDS
+    play.seconds = if is_leaving { limit - night_toys.tale.FADE_SECONDS } else { (before + elapsed).min(limit) }
+    if !is_leaving { night_toys.tale.sounds(mut play.stage, is_bedtime, before, play.seconds) }
+    if is_bedtime && play.seconds >= limit {
+        play.begin(.Night)
+        play.stage.heroes[0].is_down = play.was_down[0]
+        play.stage.heroes[1].is_down = play.was_down[1]
+    }
+}
+
+priv fn Play.begin<G: Mode>(mut play: Play<G>, part: Part) {
+    play.part = part
+    play.seconds = 0.0
+    play.was_down = [true, true]
+}
+
+pub fn Play.is_over<G: Mode>(play: Play<G>) -> bool { play.part == .Morning && play.seconds >= night_toys.tale.MORNING_SECONDS }
+
+/// How far the picture is between two steps.
+pub fn Play.blend<G: Mode>(play: Play<G>) -> f32 { play.clock.blend() }
+
+/// What the scripted players do now, for those who are in.
+pub fn Play.hands<G: Mode>(play: Play<G>, is_in: [bool; 2]) -> night_toys.devices.Input {
+    let input = night_toys.devices.Input { is_in }
+    if play.part != .Night { return input }
+    for n in 0..2u64 {
+        let plays = is_in[n] && play.stage.heroes[n].is_in && play.stage.heroes[n].bubble.is_none()
+        if !plays { continue }
+        input.press[n] = if play.stage.party.is_some() { night_toys.hands.dancing(play.stage, n) } else { Mode.hand(play.mode, play.stage, n) }
+    }
+    input
+}

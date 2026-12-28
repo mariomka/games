@@ -1,0 +1,104 @@
+namespace night_toys.base_tests
+
+const FRAME: f64 = 1.0 / 60.0
+
+priv fn hold(mut snapshot: engine.input.Snapshot, key: u64) { snapshot.keys[key / 64] |= 1 << (key % 64) }
+
+priv fn typed(keys: [u64]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { width: 1600, height: 900 }
+    for key in keys { hold(mut snapshot, key) }
+    snapshot
+}
+
+priv fn padded(buttons: [u32]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { width: 1600, height: 900, pad_count: buttons.len().to_u32() }
+    for n in 0..buttons.len() { snapshot.pads[n] = engine.input.Pad { id: n + 1, buttons: buttons[n] } }
+    snapshot
+}
+
+test "every model has a shape" {
+    for n in 0..night_toys.looks.models.count() { assert night_toys.looks.models.mesh_of(std.arena.Ordinal.of(n)).indices.len() > 0 }
+}
+
+test "the second half of the keyboard joins, and its key leaves" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(typed([]), FRAME)
+    assert devices.update(typed([49]), FRAME).is_in == [true, false]
+    let both = devices.update(typed([49, 36]), FRAME)
+    assert both.is_in == [true, true]
+    assert both.press[0].is_down && both.press[1].is_down
+    let _ = devices.update(typed([]), FRAME)
+    assert devices.update(typed([51]), FRAME).is_in == [true, false]
+    let _ = devices.update(typed([]), FRAME)
+    assert devices.update(typed([36]), FRAME).is_in == [true, true]
+    let _ = devices.update(typed([]), FRAME)
+    // The first one may go too, and the last one stays whatever they press.
+    assert devices.update(typed([12]), FRAME).is_in == [false, true]
+    let _ = devices.update(typed([]), FRAME)
+    assert devices.update(typed([51]), FRAME).is_in == [false, true]
+}
+
+test "every action button of a controller counts, and an unplugged one leaves" {
+    for button in [engine.input.PAD_A, engine.input.PAD_B, engine.input.PAD_X, engine.input.PAD_Y, engine.input.PAD_LEFT_SHOULDER, engine.input.PAD_RIGHT_SHOULDER] {
+        let devices = night_toys.devices.Devices {}
+        assert devices.update(padded([button]), FRAME).press[0].is_down
+        assert devices.update(padded([0, button]), FRAME).is_in == [true, true]
+        assert devices.update(padded([0]), FRAME).is_in == [true, false]
+    }
+}
+
+test "holding the menu goes back once, and a short press leaves" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([engine.input.PAD_A, 0]), FRAME)
+    let _ = devices.update(padded([0, engine.input.PAD_A]), FRAME)
+    let backs: u64 = 0
+    for _ in 0..90u64 { if devices.update(padded([engine.input.PAD_MENU, 0]), FRAME).goes_back { backs += 1 } }
+    assert backs == 1
+    assert devices.update(padded([0, 0]), FRAME).is_in == [true, true]
+    let _ = devices.update(padded([0, engine.input.PAD_MENU]), FRAME)
+    assert devices.update(padded([0, 0]), FRAME).is_in == [true, false]
+}
+
+priv fn step(mut stage: night_toys.stage.Stage, input: night_toys.devices.Input, seconds: f32) {
+    for _ in 0..(seconds * 120.0).to_u64() {
+        stage.listen(input)
+        stage.step()
+        stage.settle()
+    }
+}
+
+test "the edge of the level stops a hero softly" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(6.0, 5.0), math.Vec3.ZERO)
+    let input = night_toys.devices.Input {}
+    input.press[0].run = math.Vec2.X
+    step(mut stage, input, 1.2)
+    let before = stage.heroes[0].velocity.x
+    step(mut stage, input, 4.0)
+    assert before > stage.heroes[0].velocity.x
+    assert stage.heroes[0].at.x > 5.0 && stage.heroes[0].at.x <= 6.0
+}
+
+test "a press with nothing around is a hop that sounds" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(6.0, 5.0), math.Vec3.ZERO)
+    let input = night_toys.devices.Input {}
+    step(mut stage, input, 0.1)
+    input.press[0].is_down = true
+    step(mut stage, input, 0.1)
+    assert stage.heroes[0].at.y > 0.2
+    assert stage.moments[0].sound == .Hop
+}
+
+test "whoever is left behind comes back beside the other" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(20.0, 5.0), math.Vec3.ZERO)
+    stage.reach = 12.0
+    let input = night_toys.devices.Input { is_in: [true, true] }
+    step(mut stage, input, 2.0)
+    input.press[1].run = math.Vec2.X
+    let widest: f32 = 0.0
+    for _ in 0..60u64 {
+        step(mut stage, input, 0.1)
+        widest = widest.max(night_toys.stage.flat(stage.heroes[0].at, stage.heroes[1].at))
+    }
+    assert widest < 13.0
+    assert stage.heroes[0].at.x > 0.0
+}

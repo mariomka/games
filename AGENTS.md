@@ -6,6 +6,8 @@ Use `sky-post` as the folder, package and code name (`sky_post` in Blood identif
 
 See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its checks.
 
+Use `night-toys` and `night_toys` in the same way for **Juguetes de noche**. See [night-toys/AGENTS.md](night-toys/AGENTS.md).
+
 ## Commands
 
 | Command | Does |

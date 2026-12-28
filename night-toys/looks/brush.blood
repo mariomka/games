@@ -1,0 +1,244 @@
+/// Draws models. A place says where the thing stands that is being drawn, and every part is given from there. All that
+/// is seen goes through here.
+namespace night_toys.looks.brush
+
+const NOWHERE: math.Vec3 = math.Vec3 { x: 0.0, y: -50.0, z: 0.0 }
+
+/// The place, turn and size of what is being drawn.
+@derive(Copy)
+pub struct Place {
+    pub at: math.Vec3
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub size: f32 = 1.0
+}
+
+pub struct Brush {
+    pub scene: engine.render.Scene
+    meshes: Vec<u32>
+    pub place: Place = Place { at: math.Vec3.ZERO }
+    /// These last until they are changed.
+    pub glow: f32 = 0.0
+    pub has_shadow: bool = true
+    /// For whom one plays: brighter, and seen in stripes behind other things.
+    pub is_star: bool = false
+    /// Without shine, such as cloth, paper and walls. From 0 to 1.
+    pub dullness: f32 = 0.0
+    /// While it is set, what is drawn lets the heroes behind it show through. `feet` says where they are.
+    pub clears_heroes: bool = false
+    /// The pages of a book are not flat: everything on them stands as high as they are there.
+    pub is_on_pages: bool = false
+    /// Moves and shrinks all that is drawn, for the pictures of the page to choose.
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    pub scale: f32 = 1.0
+    pub feet: [math.Vec3; 2] = [NOWHERE; 2]
+    pub rig: engine.camera.Rig = engine.camera.Rig {}
+    pub shot: engine.camera.Shot = engine.camera.Shot { target: math.Vec3.ZERO, distance: 20.0 }
+    pub aspect: f32 = 1.6
+    pub seconds: f32 = 0.0
+    /// Where light comes from in this frame, and how strong.
+    pub lamps: Vec<(math.Vec3, f32)> = []
+    /// Where the thoughts of this frame are, so that none covers another.
+    thoughts: Vec<math.Vec3> = []
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn load() -> Brush needs { engine.Host } fails { engine.HostError } {
+    let meshes: Vec<u32> = []
+    for n in 0..night_toys.looks.models.count() { meshes.push(engine.Host.upload(night_toys.looks.models.mesh_of(std.arena.Ordinal.of(n)))?) }
+    Brush { scene: engine.render.Scene.new(), meshes }
+}
+
+pub fn Brush.clear(mut brush: Brush) {
+    brush.scene.clear()
+    brush.thoughts.clear()
+    brush.lamps.clear()
+    brush.glow = 0.0
+    brush.has_shadow = true
+    brush.is_star = false
+    brush.dullness = 0.0
+    brush.clears_heroes = false
+    brush.is_on_pages = false
+    brush.origin = math.Vec3.ZERO
+    brush.scale = 1.0
+    brush.feet = [NOWHERE; 2]
+}
+
+/// How high the pages of the open book are: they rise from the fold and sink a little towards their edges.
+pub fn page_height(x: f32) -> f32 {
+    let out = x.abs()
+    0.62 * (1.0 - (-out / 1.5).exp()) - 0.0012 * out * out
+}
+
+/// How steep they are there.
+pub fn page_slope(x: f32) -> f32 { ((page_height(x + 0.05) - page_height(x - 0.05)) / 0.1).atan() }
+
+/// A new thing at a place.
+pub fn Brush.stand(mut brush: Brush, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, size: f32 = 1.0) {
+    let lift = if brush.is_on_pages { page_height(at.x) } else { 0.0 }
+    brush.place = Place { at: at.add(v(0.0, lift, 0.0)), turn, size }
+}
+
+/// A place given from the one being drawn, for what is turned by itself. Set `place` back afterwards.
+pub fn Place.on(place: Place, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, size: f32 = 1.0) -> Place {
+    Place { at: place.point(at), turn: place.turn.mul(turn), size: place.size * size }
+}
+
+pub fn Place.point(place: Place, at: math.Vec3) -> math.Vec3 { place.at.add(place.turn.mul_vec3(at.scale(place.size))) }
+
+/// A model in its own colours, or tinted. `size` stretches it.
+pub fn Brush.part(mut brush: Brush, model: night_toys.looks.models.Model, at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ONE, color: math.Vec3 = math.Vec3.ONE) {
+    let place = brush.origin.add(brush.place.point(at).scale(brush.scale))
+    let material = if brush.is_star { engine.render.STAR } else { engine.render.VINYL }
+    let made = engine.render.Instance.at(place, brush.place.turn.mul(turn), size.scale(brush.place.size * brush.scale), color, engine.render.FIRST_GROUP)
+        .made_of(material, brush.dullness, 0.0).glowing(brush.glow)
+    if brush.clears_heroes { made = made.clearing_players(0.85) }
+    let mesh = brush.meshes[std.arena.Ordinal.index(model)]
+    if brush.has_shadow { brush.scene.add(mesh, made) } else { brush.scene.add_unshaded(mesh, made) }
+}
+
+/// A whole thing in its own colours.
+pub fn Brush.thing(mut brush: Brush, model: night_toys.looks.models.Model, at: math.Vec3, yaw: f32 = 0.0, size: f32 = 1.0) {
+    brush.stand(at, math.Quat.from_rotation_y(yaw), size)
+    brush.part(model)
+}
+
+/// Lit by itself and without a shadow, until `matter` is called.
+pub fn Brush.light(mut brush: Brush, glow: f32) {
+    brush.glow = glow
+    brush.has_shadow = false
+}
+
+pub fn Brush.matter(mut brush: Brush) {
+    brush.glow = 0.0
+    brush.has_shadow = true
+}
+
+/// A dab of wax crayon that lies flat on the paper.
+pub fn Brush.dab(mut brush: Brush, at: math.Vec3, turn: math.Quat, radius: f32, color: math.Vec3, fresh: f32) {
+    let made = engine.render.Instance.at(at, turn, v(radius, 1.0, radius), color, engine.render.FIRST_GROUP).made_of(engine.render.CRAYON, 1.0, fresh).glowing(fresh * 0.25)
+    brush.scene.add_unshaded(brush.meshes[std.arena.Ordinal.index<night_toys.looks.models.Model>(.Dab)], made)
+}
+
+pub fn Brush.ball(mut brush: Brush, color: u32, at: math.Vec3, radii: math.Vec3) { brush.part(.Ball, at, math.Quat.IDENTITY, radii, night_toys.looks.shapes.rgb(color)) }
+
+/// A rounded stick from one point to another.
+pub fn Brush.limb(mut brush: Brush, color: math.Vec3, from: math.Vec3, to: math.Vec3, thick: f32) {
+    let way = to.sub(from)
+    brush.part(.Limb, from, upright_to(way), v(thick, way.length(), thick), color)
+}
+
+/// Turns what points up into the direction of `way`.
+priv fn upright_to(way: math.Vec3) -> math.Quat {
+    let around = way.x.atan2(way.z)
+    let down = math.Vec2.new(way.x, way.z).length().atan2(way.y)
+    math.Quat.from_rotation_y(around).mul(math.Quat.from_rotation_x(down))
+}
+
+/// Turned to face the camera, which looks down.
+pub fn Brush.towards_viewer(brush: Brush) -> math.Quat { math.Quat.from_rotation_x(-brush.rig.pitch) }
+
+/// Two eyes, open or shut, for a face that looks along z.
+pub fn Brush.eyes(mut brush: Brush, at: math.Vec3, apart: f32, size: f32, open: f32) {
+    for side in [-1.0f32, 1.0] {
+        let place = at.add(v(side * apart, 0.0, 0.0))
+        let turn = math.Quat.from_rotation_y(side * 0.22)
+        if open < 0.2 { brush.part(.Lid, place, turn, v(size * 0.9, size, size)) } else { brush.part(.Eye, place, turn, v(size, size * open, size)) }
+    }
+}
+
+/// How wide the eyes of somebody are open, who blinks now and then.
+pub fn Brush.blink(brush: Brush, phase: f32) -> f32 { if (brush.seconds * 0.29 + phase * 0.37).fract() < 0.035 { 0.0 } else { 1.0 } }
+
+/// `at`, or the nearest place to it that the picture shows, a little inside its edges.
+priv fn Brush.in_view(brush: Brush, at: math.Vec3, margin: f32) -> math.Vec3 {
+    let turn = brush.towards_viewer()
+    let up = turn.mul_vec3(math.Vec3.Y)
+    let gap = at.sub(brush.rig.eye(brush.shot))
+    let deep = gap.dot(turn.mul_vec3(math.Vec3.NEG_Z)).max(1.0)
+    let half = (brush.rig.fov_y * 0.5).tan() * deep
+    let wide = half * brush.aspect - margin
+    let tall = half - margin
+    let y = gap.dot(up)
+    at.add(v(gap.x.clamp(-wide, wide) - gap.x, 0.0, 0.0)).add(up.scale(y.clamp(-tall, tall) - y))
+}
+
+/// The white cloud of a thought over a head, and where its picture goes. It stays in view even if the head is not.
+/// `pulse` from 0 to 1 makes it swell.
+pub fn Brush.thought(mut brush: Brush, head: math.Vec3, pulse: f32) -> Place {
+    let turn = brush.towards_viewer()
+    let bob = (brush.seconds * 2.2 + head.x).sin() * 0.07
+    let above = head.add(v(0.45, 1.65 + bob, 0.0))
+    let middle = brush.in_view(above, 1.5)
+    // At the upper edge it moves aside, off the face below it.
+    if above.y - middle.y > 0.4 { middle.x += 1.5 }
+    // Smaller at the edge, where it only tells which way to go.
+    let size = (if middle.sub(above).length() > 0.6 { 0.70 } else { 0.92 }) * (1.0 + pulse * 0.16)
+    for other in brush.thoughts {
+        let is_covered = middle.sub(other).length() < 2.3
+        if is_covered { middle = other.add(turn.mul_vec3(v(0.0, if brush.shot.target.z > other.z { -2.4 } else { 2.4 }, 0.0))) }
+    }
+    brush.thoughts.push(middle)
+    let was_on_pages = brush.is_on_pages
+    brush.is_on_pages = false
+    brush.light(0.12)
+    brush.dullness = 1.0
+    brush.stand(middle, turn, size)
+    for lump in [(0.0f32, 0.0f32, 1.0f32), (-0.62, -0.18, 0.66), (0.64, -0.16, 0.66), (-0.36, 0.44, 0.62), (0.40, 0.42, 0.62)] {
+        brush.ball(0xfffcf4, v(lump.0, lump.1, -0.12), v(lump.2, lump.2 * 0.92, 0.10))
+    }
+    let low = brush.place.point(v(-0.25, -0.75, 0.0))
+    for step in [(0.34f32, 0.12f32), (0.66, 0.20)] {
+        brush.stand(head.lerp(low, step.0), turn)
+        brush.ball(0xfffcf4, math.Vec3.ZERO, math.Vec3.splat(step.1))
+    }
+    brush.dullness = 0.0
+    brush.matter()
+    brush.is_on_pages = was_on_pages
+    Place { at: middle.add(turn.mul_vec3(v(0.0, 0.0, 0.42))), turn: turn.mul(math.Quat.from_rotation_y((brush.seconds * 1.1).sin() * 0.25)), size }
+}
+
+/// The lamps that matter most where the camera looks, as `engine.look.View` wants them.
+pub fn Brush.nearest_lamps(brush: Brush) -> [simd<f32, 4>; 8] {
+    let chosen: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    let taken = Vec.filled<bool>(brush.lamps.len(), false)
+    for slot in 0..8u64 {
+        let best: Option<u64> = .None
+        let most: f32 = -1000.0
+        for n in 0..brush.lamps.len() {
+            if taken[n] { continue }
+            let worth = brush.lamps[n].1 * 4.0 - brush.lamps[n].0.sub(brush.shot.target).length()
+            if worth > most {
+                most = worth
+                best = .Some(n)
+            }
+        }
+        let .Some(n) = best else { break }
+        taken[n] = true
+        // A lamp far away fades instead of going out all at once.
+        let near = (1.0 - (brush.lamps[n].0.sub(brush.shot.target).length() - 20.0) / 6.0).clamp(0.0, 1.0)
+        chosen[slot] = engine.mesh.lanes(brush.lamps[n].0, brush.lamps[n].1 * near)
+    }
+    chosen
+}
+
+/// Shows the way.
+pub fn Brush.firefly(mut brush: Brush, at: math.Vec3) {
+    brush.lamps.push((at, 0.5))
+    brush.light(0.9)
+    brush.stand(at, brush.towards_viewer())
+    brush.ball(0xffe06a, math.Vec3.ZERO, math.Vec3.splat(0.17))
+    let beat = (brush.seconds * 40.0).sin() * 0.5
+    brush.glow = 0.7
+    for side in [-1.0f32, 1.0] { brush.part(.Ball, v(side * 0.19, 0.14, 0.0), math.Quat.from_rotation_z(side * (0.5 + beat)), v(0.17, 0.08, 0.03), night_toys.looks.shapes.rgb(0xfff7d0)) }
+    brush.matter()
+}
+
+/// A soap bubble around whoever is brought back.
+pub fn Brush.bubble(mut brush: Brush, middle: math.Vec3, radius: f32) {
+    brush.light(0.5)
+    brush.stand(middle, brush.towards_viewer(), radius)
+    brush.part(.Ring, v(0.0, 0.0, 0.6), math.Quat.IDENTITY, v(1.0, 1.0, 0.6), v(0.62, 0.90, 1.0))
+    brush.ball(0xffffff, v(-0.45, 0.5, 0.6), v(0.16, 0.10, 0.05))
+    brush.matter()
+}

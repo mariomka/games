@@ -1,0 +1,49 @@
+# Juguetes de noche
+
+Follow the [workspace rules](../AGENTS.md). Run commands from the repository root. File names below are relative to this folder.
+
+Two games for a five-year-old in a bedroom at night, where the toys wake up. Copy from `sky-post`, never depend on it. Native Mac for now. Anything new in `engine/shader.blood` still has to be written in `engine/web/scene.wgsl` before a browser build.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `just night-toys` | The page with the pictures |
+| `just night-toys --level 1 --demo 2` | Two scripted players play that level. `--demo 1` for one, `--wild` for random presses, `--joins S --leaves S` for a second one who comes and goes. `--mute` silences it. Level 1 is Carry, level 2 is Paint |
+| `just night-toys --level 1 --demo 2 --shots DIR --times 14,40` | Saves a picture at each of those seconds, off screen, and quits. `DIR` must exist. The first 10 seconds are bedtime. Without `--level`, pictures of the first page |
+| `just night-toys --level 1 --demo 2 --frames 1800` | Prints the frame times |
+| `just test night-toys/carry_tests.blood` | The tests of one mode. `paint_tests.blood` has the other and `base_tests.blood` the base |
+
+## Rules of the game
+
+- One stick and one button. One or two players, and the second comes and goes at any moment. Nothing needs two.
+- Nobody loses, falls, gets stuck or runs out of time. There is nothing to read.
+- Every press answers. Whatever comes next calls for attention after a while.
+- The camera looks straight ahead and down, turned five degrees at most, and shows both players.
+- Everything is smooth clay in clear colours, without outlines. Only the colouring book has black lines.
+
+## Who touches what
+
+| Part | Files |
+|---|---|
+| Carry | `carry.blood` (rules), `bedroom.blood` (the level), `covers.blood`, `trinkets.blood`, `shows.blood`, `looks/props.blood`, `looks/corners.blood`, `looks/carry_models.blood`, `carry_tests.blood` |
+| Paint | `paint.blood` (rules), `first_page.blood` (the level), `drawings.blood`, `creatures.blood`, `looks/book.blood`, `looks/beings.blood`, `looks/paint_models.blood`, `paint_tests.blood` |
+| Shared | Everything else here, and `engine/` |
+
+`looks/models.blood` lists every model. Its enum has a stretch for each mode, and each mode may add its own names there. The shape goes in `carry_models.blood` or `paint_models.blood`.
+
+A level asks for shared things like this:
+
+- **A toy.** Put a `night_toys.stage.Toy` in the plan. `toy.feel(mood)` changes its face and moves, `goal` makes it walk. `looks/figures.blood` draws it. A new kind of toy is a shared change.
+- **A model.** Add it to your own model file with `looks/shapes.blood`, whose `Clay` makes soft shapes, and draw it with `brush.thing(.Name, at, yaw, size)`.
+- **A sound.** `stage.say(.Name, at, gain, rate)`. The names are in `stage.Sound`. Add a name there and it stays silent until `sounds.blood` plays it, so tell whoever owns the shared part what it should sound like.
+- **Music.** `stage.band`, from 0 to 1, says how many instruments play.
+- **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. The mood of a whole level is what `Mode.light` returns.
+- **Signs.** `stage.burst`, `confetti`, `dust` and `spatter`.
+- **Engine.** Ask. `sky-post` must look the same afterwards.
+
+## Add a level
+
+A level is data. Write a file with a `plan()` that returns `night_toys.carry.Plan` or `night_toys.paint.Plan`, and add a line to `levels.blood`. A new way to play is a type that implements `night_toys.mode.Mode`. Test both with `night_toys.rehearsal.play`: alone, together, with a visitor and wild.
+
+Steps are `night_toys.stage.DT` long. Keep all but `desk.blood` and `main.blood` pure.

@@ -1,0 +1,161 @@
+/// Who plays with what. The first device somebody touches is the first child's, the next one the second's.
+namespace night_toys.devices
+
+/// What one child wants now. `run.y` goes towards the viewer.
+@derive(Copy, Eq)
+pub struct Press {
+    pub run: math.Vec2 = math.Vec2.ZERO
+    pub is_down: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Input {
+    pub is_in: [bool; 2] = [true, false]
+    pub press: [Press; 2] = [Press {}, Press {}]
+    /// Somebody wants the page with the pictures.
+    pub goes_back: bool = false
+}
+
+@derive(Copy, Eq)
+struct Seat {
+    is_in: bool = false
+    source: Option<engine.input.Source> = .None
+    idle: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Devices {
+    seats: [Seat; 2] = [Seat { is_in: true }, Seat {}]
+    menu_seconds: [f64; 2] = [0.0, 0.0]
+    escape_was_down: bool = true
+    leave_was_down: [bool; 2] = [true, true]
+}
+
+/// Every button but the menu and the clicks of the sticks.
+const ACTIONS: u32 = engine.input.PAD_A | engine.input.PAD_B | engine.input.PAD_X | engine.input.PAD_Y | engine.input.PAD_LEFT_SHOULDER | engine.input.PAD_RIGHT_SHOULDER
+/// Space and E, or Return and the right Shift.
+const KEYS: [[u64; 2]; 2] = [[49, 14], [36, 60]]
+/// Q, or Backspace.
+const LEAVE_KEYS: [u64; 2] = [12, 51]
+const HOLD_SECONDS: f64 = 0.8
+/// Somebody new may take over a device nobody has touched for this long.
+const FORGOTTEN_SECONDS: f64 = 10.0
+/// Whoever does nothing for this long has left, if the other still plays.
+const ASLEEP_SECONDS: f64 = 90.0
+
+pub fn Devices.update(mut devices: Devices, snapshot: engine.input.Snapshot, elapsed: f64) -> Input {
+    for n in 0..2u64 { devices.seats[n].idle += elapsed }
+    let sources = engine.input.sources(snapshot)
+    devices.forget_unplugged(sources)
+    for source in sources {
+        let press = press_of(snapshot, source)
+        let is_moving = press.run.length() > 0.0
+        if !press.is_down && !is_moving { continue }
+        // A stick that does not rest must not let anybody in.
+        let is_deliberate = press.is_down || source == .LeftHand || source == .RightHand
+        devices.used(source, is_deliberate)
+    }
+    let input = Input { goes_back: devices.escaped(snapshot) }
+    for n in 0..2u64 {
+        let menu = devices.menu(n, snapshot, elapsed)
+        input.goes_back = input.goes_back || menu == .GoBack
+        let is_asleep = devices.seats[n].idle > ASLEEP_SECONDS && devices.seats[1 - n].idle < 1.0
+        if menu == .Leave || is_asleep { devices.leave(n) }
+    }
+    for n in 0..2u64 {
+        input.is_in[n] = devices.seats[n].is_in
+        if devices.seats[n].source is .Some(source) { input.press[n] = press_of(snapshot, source) }
+    }
+    input
+}
+
+/// The last one never leaves.
+priv fn Devices.leave(mut devices: Devices, n: u64) {
+    if devices.seats[1 - n].is_in { devices.seats[n] = Seat {} }
+}
+
+priv fn Devices.forget_unplugged(mut devices: Devices, sources: [engine.input.Source]) {
+    for n in 0..2u64 {
+        let .Some(source) = devices.seats[n].source else { continue }
+        let is_there = false
+        for other in sources { is_there = is_there || other == source }
+        if is_there { continue }
+        devices.seats[n].source = .None
+        devices.leave(n)
+    }
+}
+
+priv fn Devices.used(mut devices: Devices, source: engine.input.Source, is_deliberate: bool) {
+    for n in 0..2u64 {
+        if devices.seats[n].source == .Some(source) {
+            devices.seats[n].idle = 0.0
+            return
+        }
+    }
+    for n in 0..2u64 {
+        let seat = devices.seats[n]
+        let is_waiting = seat.is_in && seat.source.is_none()
+        if is_waiting {
+            devices.seats[n] = Seat { is_in: true, source: .Some(source) }
+            return
+        }
+    }
+    if !is_deliberate { return }
+    for n in 0..2u64 {
+        let seat = devices.seats[n]
+        let is_free = !seat.is_in || seat.idle > FORGOTTEN_SECONDS
+        let is_other_in = devices.seats[1 - n].is_in
+        // Alone, a second device is a second child, however still the first one is.
+        if is_free && is_other_in {
+            devices.seats[n] = Seat { is_in: true, source: .Some(source) }
+            return
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum Menu { Nothing, Leave, GoBack }
+
+/// Held, the menu button goes back to the pictures. A short press of it, or the key, leaves the other one playing.
+priv fn Devices.menu(mut devices: Devices, n: u64, snapshot: engine.input.Snapshot, elapsed: f64) -> Menu {
+    let source = devices.seats[n].source
+    let leaves: bool = if source == .Some(.LeftHand) { snapshot.is_down(LEAVE_KEYS[0]) } else if source == .Some(.RightHand) { snapshot.is_down(LEAVE_KEYS[1]) } else { false }
+    let has_left = leaves && !devices.leave_was_down[n]
+    devices.leave_was_down[n] = leaves
+    if has_left { return .Leave }
+    let pad = if source is .Some(.Pad(id)) { pad_of(snapshot, id) } else { engine.input.Pad {} }
+    if (pad.buttons & engine.input.PAD_MENU) != 0 {
+        let before = devices.menu_seconds[n]
+        devices.menu_seconds[n] = before + elapsed
+        return if before < HOLD_SECONDS && before + elapsed >= HOLD_SECONDS { .GoBack } else { .Nothing }
+    }
+    let held = devices.menu_seconds[n]
+    devices.menu_seconds[n] = 0.0
+    if held > 0.0 && held < HOLD_SECONDS { .Leave } else { .Nothing }
+}
+
+priv fn Devices.escaped(mut devices: Devices, snapshot: engine.input.Snapshot) -> bool {
+    let is_down = snapshot.is_down(engine.input.KEY_ESCAPE)
+    let is_new = is_down && !devices.escape_was_down
+    devices.escape_was_down = is_down
+    is_new
+}
+
+priv fn pad_of(snapshot: engine.input.Snapshot, id: u64) -> engine.input.Pad {
+    for n in 0..snapshot.pad_count.to_u64() { if snapshot.pads[n].id == id { return snapshot.pads[n] } }
+    engine.input.Pad {}
+}
+
+priv fn press_of(snapshot: engine.input.Snapshot, source: engine.input.Source) -> Press {
+    let run = engine.input.intent_from(snapshot, source).run
+    let is_down = match source {
+        .LeftHand => snapshot.is_down(KEYS[0][0]) || snapshot.is_down(KEYS[0][1])
+        .RightHand => snapshot.is_down(KEYS[1][0]) || snapshot.is_down(KEYS[1][1])
+        .Pad(id) => {
+            // The top button of a sideways Joy-Con arrives as a click.
+            let actions = if engine.joy_con.is_joy_con(id) { ACTIONS | engine.input.PAD_RIGHT_CLICK } else { ACTIONS }
+            (pad_of(snapshot, id).buttons & actions) != 0
+        }
+    }
+    Press { run, is_down }
+}
