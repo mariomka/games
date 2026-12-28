@@ -223,7 +223,7 @@ priv fn round_tip(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [mat
         }
         let from = before(bends, a, i - 1)
         let to = after(bends, b, i)
-        if !next.presses(from, to, solid) || !next.fits(from, to, solid) || next.is_covered(corner, solids) { continue }
+        if !next.presses(from, to, solid) || !next.fits(from, to, solid) || next.covered_by(corner, solids).is_some() { continue }
         bends[i - 1] = Bend.on(next, next.at(lane(corner, axis), solid), solid)
         let _ = bends.try_remove(i)
         return true
@@ -249,7 +249,7 @@ priv fn turn(mut bends: Vec<Bend>, a: math.Vec3, b: math.Vec3, solids: [math.Aab
             Edge { solid: edge.solid, axis: (edge.axis + 2) % 3, first_high: is_high, second_high: edge.first_high },
         ]
         for next in turned {
-            if next.fits(from, to, solid) && next.presses(from, to, solid) && !next.is_covered(bends[i].point, solids) {
+            if next.fits(from, to, solid) && next.presses(from, to, solid) && next.covered_by(bends[i].point, solids).is_none() {
                 bends[i] = Bend.on(next, bends[i].point, solid)
                 return true
             }
@@ -300,17 +300,41 @@ priv fn shortest(s: u64, from: math.Vec3, to: math.Vec3, solids: [math.Aabb]) ->
         for side in 0..4u64 {
             let edge = Edge { solid: s, axis, first_high: side % 2 == 1, second_high: side >= 2 }
             let point = edge.at(edge.ideal(from, to, solids[s]), solids[s])
+            let candidate = Bend.on(edge, point, solids[s])
             let cost = from.distance(point) + point.distance(to)
             if engine.physics.crosses(from, point, touched) { cost += PENALTY }
             if engine.physics.crosses(point, to, touched) { cost += PENALTY }
-            if edge.is_covered(point, solids) { cost += PENALTY }
+            if edge.covered_by(point, solids) is .Some(other) {
+                if edge.rim(other, point, from, to, solids) is .Some(rim) {
+                    candidate = rim
+                    cost = from.distance(rim.point) + rim.point.distance(to)
+                } else {
+                    cost += PENALTY
+                }
+            }
             if cost < best_cost {
                 best_cost = cost
-                best = .Some(Bend.on(edge, point, solids[s]))
+                best = .Some(candidate)
             }
         }
     }
     best ?? Bend.on(Edge { solid: s, axis: 0, first_high: true, second_high: true }, from, solids[s])
+}
+
+/// A railing flush with a deck covers its edge. A strand passing from above
+/// to below can still turn on that side, over the outer edge of the railing.
+priv fn Edge.rim(edge: Edge, other: u64, point: math.Vec3, from: math.Vec3, to: math.Vec3, solids: [math.Aabb]) -> Option<Bend> {
+    let rim = Edge { solid: other, ..edge }
+    let box = solids[other]
+    let over = rim.at(lane(point, edge.axis), box)
+    let by = edge.apart(over, solids[edge.solid])
+    let a = edge.apart(from, solids[edge.solid])
+    let b = edge.apart(to, solids[edge.solid])
+    let across = (by.x == 0.0 && by.y > 0.0 && a.y * b.y < 0.0) || (by.y == 0.0 && by.x > 0.0 && a.x * b.x < 0.0)
+    if !across || rim.covered_by(over, solids).is_some() || !rim.presses(from, to, box) { return .None }
+    // A leg already on the rim needs the next corner, not this one again.
+    if rim.apart(from, box).length() < 0.001 || rim.apart(to, box).length() < 0.001 { return .None }
+    .Some(Bend.on(rim, over, box))
 }
 
 /// Where along the edge's axis the string would cross it if the edge never ended: unfold the two
@@ -365,8 +389,8 @@ priv fn Edge.presses(edge: Edge, from: math.Vec3, to: math.Vec3, solid: math.Aab
     leave - enter > 0.00001
 }
 
-/// Whether another box stands against the edge here, so there is no corner to bend round.
-priv fn Edge.is_covered(edge: Edge, point: math.Vec3, solids: [math.Aabb]) -> bool {
+/// Which box stands against the edge here, hiding the corner.
+priv fn Edge.covered_by(edge: Edge, point: math.Vec3, solids: [math.Aabb]) -> Option<u64> {
     let along = lane(point, edge.axis)
     let solid = solids[edge.solid]
     let first = (edge.axis + 1) % 3
@@ -378,10 +402,10 @@ priv fn Edge.is_covered(edge: Edge, point: math.Vec3, solids: [math.Aabb]) -> bo
         lanes[second] = if edge.second_high { lane(solid.max, second) + steps.1 } else { lane(solid.min, second) - steps.1 }
         let beside = math.Vec3.new(lanes[0], lanes[1], lanes[2])
         for s in 0..solids.len() {
-            if s != edge.solid && solids[s].contains(beside) { return true }
+            if s != edge.solid && solids[s].contains(beside) { return .Some(s) }
         }
     }
-    false
+    .None
 }
 
 priv fn Edge.fits(edge: Edge, from: math.Vec3, to: math.Vec3, solid: math.Aabb) -> bool {
