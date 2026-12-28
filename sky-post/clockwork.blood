@@ -87,6 +87,7 @@ pub struct Clockwork {
     pub since_notch: f32 = 100.0
     pub hoists: [Hoist; 3] = [Hoist {}; 3]
     first_solid: u64 = 0
+    before: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
 }
 
 priv fn start_clockwork(mut world: sky_post.world.World) {
@@ -97,6 +98,7 @@ priv fn start_clockwork(mut world: sky_post.world.World) {
 
 priv fn turn_clockwork(mut world: sky_post.world.World) {
     world.roofs.clockwork.since_notch += DT
+    world.roofs.clockwork.before = [world.crew.bodies[0].center, world.crew.bodies[1].center]
     let first = world.roofs.clockwork.first_solid
     world.carry(first, [crank.box(world.seconds) for crank in CRANKS])
     for n in 0..BOARD_COUNT {
@@ -110,6 +112,37 @@ priv fn turn_clockwork(mut world: sky_post.world.World) {
         if is_back { age = 0.0 }
         world.roofs.clockwork.stepped[n] = age
         world.solids[first + CRANKS.len() + n] = if age > BOARD_SECONDS { away(box) } else { box }
+    }
+}
+
+/// Sliding off one rim can put a foot back into the other when a crank
+/// closes on a step or landing. Finish those contacts locally.
+priv fn clear_steps(mut world: sky_post.world.World) {
+    let size = sky_post.crew.TUNING
+    let near = world.crew.bodies.any(|body| body.center.x > FLOORS[2].to - size.radius && body.center.x < FLOORS[3].from + size.radius)
+    if !near { return }
+    let first = world.roofs.clockwork.first_solid
+    let steps = [floor_box(FLOORS[2]), world.solids[first], world.solids[first + 1], world.solids[first + 2], floor_box(FLOORS[3])]
+    let inside = engine.physics.Tuning { radius: size.radius - 0.001, ..size }
+    for i in 0..2u64 {
+        let one = [world.crew.bodies[i]]
+        for _ in 0..64u64 {
+            let at = one[0].center
+            let blocked = steps.any(|step| engine.physics.capsule_box(at, inside, step).is_some())
+            if !blocked { break }
+            engine.physics.collide(mut one, steps, size)
+            if one[0].center == at { break }
+        }
+        // A planted partner and a carrier pinned between rims cannot take up
+        // the extra stretch. Keep the trapped one on the side they came from.
+        let held = world.crew.bodies[1 - i].pinned && world.crew.tension() >= 1.0
+        let pinched = held && steps.any(|step| engine.physics.capsule_box(one[0].center, inside, step).is_some())
+        if pinched {
+            one[0].center = world.roofs.clockwork.before[i]
+            engine.physics.collide(mut one, steps, size)
+        }
+        world.crew.bodies[i] = one[0]
+        if pinched { world.crew.rope.give(world.crew.bodies[0].center, world.crew.bodies[1].center) }
     }
 }
 
