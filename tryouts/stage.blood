@@ -1,0 +1,498 @@
+/// What every game shares: two children who walk and bump, the dragon and the animals, the camera, what
+/// flies about and what sounds. Pure, so tests play it without a window. It advances in steps of `DT`.
+namespace tryouts.stage
+
+pub const HZ: f64 = 120.0
+pub const DT: f32 = 1.0 / 120.0
+pub const KID_RADIUS: f32 = 0.42
+const SPEED: f32 = 5.4
+const GATHER: f32 = 14.0
+const HOP_SPEED: f32 = 5.2
+const GRAVITY: f32 = 20.0
+/// How far from an edge steps begin to shorten.
+const SOFT_EDGE: f32 = 1.3
+const BUBBLE_SECONDS: f32 = 1.3
+/// The celebration, from the last deed to the page with the pictures.
+pub const PARTY_SECONDS: f32 = 21.0
+
+/// Something round to walk around.
+@derive(Copy)
+pub struct Bump {
+    pub at: math.Vec3
+    pub radius: f32
+}
+
+@derive(Copy, Eq)
+pub enum Arms { Down, Up, Ahead }
+
+@derive(Copy)
+pub struct Kid {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    pub is_in: bool = false
+    /// Where the stick points, and whether the button went down in this step and is still down.
+    pub run: math.Vec2 = math.Vec2.ZERO
+    pub pressed: bool = false
+    pub is_down: bool = false
+    /// A game may slow a child down or speed one up, and say what the arms do. Both last until it changes them.
+    pub pace: f32 = 1.0
+    pub arms: Arms = .Down
+    /// The game moves this child itself: the base neither walks nor bumps it.
+    pub is_led: bool = false
+    /// Seconds in the bubble that brings whoever was left behind, and where it started.
+    pub bubble: Option<f32> = .None
+    from: math.Vec3 = math.Vec3.ZERO
+    /// In radians, for the legs.
+    pub stride: f32 = 0.0
+    /// How much they have moved of late. The less lively one is who was left behind.
+    pub lively: f32 = 0.0
+    pending: bool = false
+    is_answered: bool = false
+    /// Seconds since they last landed, for a little squash.
+    pub landed: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Dragon, Rabbit, Bear, Duck, Cat, Frog, Pig }
+
+@derive(Copy, Eq)
+pub enum Mood {
+    Still,
+    /// Crouches, makes itself small and peeps out.
+    Shy,
+    /// Looks up and bounces a little, with a wish.
+    Wishing,
+    Happy, Laughing, Dancing, Waving,
+    /// Leans back and then blows or sneezes at one second.
+    Blowing,
+    /// Beats with both arms.
+    Drumming,
+}
+
+@derive(Copy)
+pub struct Friend {
+    pub kind: Kind
+    pub at: math.Vec3
+    pub yaw: f32 = 0.0
+    pub mood: Mood = .Still
+    pub mood_seconds: f32 = 0.0
+    /// Where they are walking, if anywhere.
+    pub goal: Option<math.Vec3> = .None
+    pub is_shown: bool = true
+    pub size: f32 = 1.0
+    pub stride: f32 = 0.0
+    pub is_walking: bool = false
+    /// Children walk around whoever stands still.
+    pub is_solid: bool = true
+}
+
+/// What sounds, and where.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Sound { Hop, Pick, Drop, Give, Laugh, Hint, Bubble, Pop, Join, Leave, Cheer, Drum, Sneeze, Boing, Blow, Step, Move, Choose, Fanfare, Heave }
+
+@derive(Copy)
+pub struct Moment {
+    pub sound: Sound
+    pub at: math.Vec3
+}
+
+/// A sign that flies and fades.
+@derive(Copy)
+pub struct Puff {
+    pub thing: tryouts.things.Thing
+    pub at: math.Vec3
+    pub velocity: math.Vec3
+    pub color: math.Vec3
+    pub size: f32
+    pub age: f32 = 0.0
+    pub life: f32
+}
+
+pub struct Stage {
+    pub kids: [Kid; 2]
+    previous: [Kid; 2]
+    pub dragon: Friend
+    pub friends: Vec<Friend> = []
+    pub bumps: Vec<Bump> = []
+    /// Half the width and half the depth of the garden, around the origin.
+    pub half: math.Vec2
+    /// Where the celebration is.
+    pub feast: math.Vec3 = math.Vec3.ZERO
+    /// Whether the game has a cake of its own at the feast. If not, the base brings one.
+    pub has_cake: bool = false
+    /// Farther apart than this, the one left behind comes in a bubble.
+    pub reach: f32 = 19.0
+    pub rig: engine.camera.Rig = engine.camera.Rig { pitch: 0.70, fov_y: 0.52, min_distance: 22.0, clearance: 2.4, follow_rate: 3.5 }
+    pub shot: engine.camera.Shot
+    pub seconds: f32 = 0.0
+    /// Seconds since the celebration began.
+    pub party: Option<f32> = .None
+    pub puffs: Vec<Puff> = []
+    pub moments: Vec<Moment> = []
+    luck: u64 = 1
+}
+
+pub fn Stage.new(half: math.Vec2, dragon: math.Vec3) -> Stage {
+    let kids: [Kid; 2] = [Kid { at: v(-1.0, 0.0, half.y * 0.45) }, Kid { at: v(1.0, 0.0, half.y * 0.45) }]
+    Stage {
+        kids, previous: kids, half, dragon: Friend { kind: .Dragon, at: dragon },
+        shot: engine.camera.Shot { target: math.Vec3.ZERO, distance: 24.0 },
+    }
+}
+
+pub fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The distance along the ground.
+pub fn flat(a: math.Vec3, b: math.Vec3) -> f32 { math.Vec2.new(a.x - b.x, a.z - b.z).length() }
+
+/// The way somebody at `from` faces to look at `to`.
+pub fn yaw_to(from: math.Vec3, to: math.Vec3) -> f32 { (to.x - from.x).atan2(to.z - from.z) }
+
+pub fn Stage.say(mut stage: Stage, sound: Sound, at: math.Vec3) { stage.moments.push(Moment { sound, at }) }
+
+/// Always the same numbers in the same game, from 0 to 1.
+pub fn Stage.chance(mut stage: Stage) -> f32 {
+    stage.luck += 1
+    engine.shape.chance(stage.luck * 7919)
+}
+
+/// Tells the base that a press did something, so it needs no hop.
+pub fn Stage.answer(mut stage: Stage, player: u64) { stage.kids[player].is_answered = true }
+
+pub fn Stage.count_in(stage: Stage) -> u64 {
+    let count: u64 = 0
+    for kid in stage.kids { if kid.is_in { count += 1 } }
+    count
+}
+
+/// The nearest child that plays, and how far away.
+pub fn Stage.nearest_kid(stage: Stage, at: math.Vec3) -> (u64, f32) {
+    let best: (u64, f32) = (0, 1000.0)
+    for n in 0..2u64 {
+        let gap = flat(stage.kids[n].at, at)
+        if stage.kids[n].is_in && gap < best.1 { best = (n, gap) }
+    }
+    best
+}
+
+pub fn Friend.feel(mut friend: Friend, mood: Mood) {
+    if friend.mood == mood { return }
+    friend.mood = mood
+    friend.mood_seconds = 0.0
+}
+
+/// Throws `count` signs into the air.
+pub fn Stage.burst(mut stage: Stage, thing: tryouts.things.Thing, at: math.Vec3, count: u64) {
+    for _ in 0..count {
+        let angle = stage.chance() * std.f32.TAU
+        let out = 0.6 + stage.chance() * 1.6
+        let velocity = v(angle.sin() * out, 2.6 + stage.chance() * 2.4, angle.cos() * out)
+        let size = 0.16 + stage.chance() * 0.12
+        let life = 0.9 + stage.chance() * 0.6
+        stage.puffs.push(Puff { thing, at, velocity, color: math.Vec3.ONE, size, life })
+    }
+}
+
+/// Coloured paper that falls slowly.
+pub fn Stage.confetti(mut stage: Stage, at: math.Vec3, count: u64) {
+    let colors: [u32; 5] = [0xf0453f, 0xffd23e, 0x3f9be8, 0x5fc35a, 0xf06fb2]
+    for _ in 0..count {
+        let angle = stage.chance() * std.f32.TAU
+        let out = stage.chance() * 3.4
+        let color = tryouts.things.rgb(colors[(stage.chance() * 4.99).to_u64()])
+        let velocity = v(angle.sin() * out, 4.5 + stage.chance() * 4.0, angle.cos() * out)
+        stage.puffs.push(Puff { thing: .Scrap, at, velocity, color, size: 0.13, life: 2.2 + stage.chance() })
+    }
+}
+
+/// Starts the celebration. After it, the page with the pictures comes back.
+pub fn Stage.celebrate(mut stage: Stage) {
+    if stage.party.is_some() { return }
+    stage.party = .Some(0.0)
+    stage.say(.Fanfare, stage.feast)
+    for n in 0..2u64 {
+        stage.kids[n].is_led = false
+        stage.kids[n].pace = 1.0
+        stage.kids[n].arms = .Down
+    }
+}
+
+pub fn Stage.is_over(stage: Stage) -> bool { (stage.party ?? 0.0) >= PARTY_SECONDS }
+
+/// Once each frame, before its steps. A frame may have none, so a quick press waits here.
+pub fn Stage.listen(mut stage: Stage, input: tryouts.devices.Input) {
+    for n in 0..2u64 {
+        let press = input.press[n]
+        let kid = stage.kids[n]
+        let joins = input.is_in[n] && !kid.is_in
+        let leaves = !input.is_in[n] && kid.is_in
+        if joins {
+            // The press that joins does nothing else.
+            kid = Kid { at: kid.at, is_in: true, is_down: true, yaw: kid.yaw }
+            stage.kids[n] = kid
+            let is_first = stage.count_in() == 1
+            if !is_first {
+                kid.from = stage.kids[1 - n].at.add(v(if n == 0 { -7.0 } else { 7.0 }, 6.0, 0.0))
+                kid.bubble = .Some(0.0)
+                stage.say(.Join, kid.from)
+            }
+        }
+        if leaves {
+            stage.burst(.Star, kid.at.add(v(0.0, 0.8, 0.0)), 6)
+            stage.say(.Leave, kid.at)
+            kid = Kid { at: kid.at, yaw: kid.yaw }
+        }
+        if kid.is_in {
+            kid.pending = kid.pending || (press.is_down && !kid.is_down)
+            kid.is_down = press.is_down
+            kid.run = press.run
+        }
+        stage.kids[n] = kid
+        if joins || leaves { stage.previous[n] = kid }
+    }
+}
+
+/// The first half of a step: everybody moves. The game does its part next, and then comes `settle`.
+pub fn Stage.step(mut stage: Stage) {
+    stage.seconds += DT
+    stage.previous = stage.kids
+    for n in 0..2u64 {
+        stage.kids[n].pressed = stage.kids[n].pending && stage.kids[n].bubble.is_none()
+        stage.kids[n].pending = false
+        stage.kids[n].is_answered = false
+        if stage.kids[n].is_in { stage.walk(n) }
+    }
+    stage.nudge()
+    stage.call_back()
+    stage.dragon.live()
+    for friend in mut stage.friends { friend.live() }
+    for puff in mut stage.puffs {
+        let is_paper = puff.thing == .Scrap
+        let fall: f32 = if is_paper { 5.0 } else { 3.2 }
+        puff.age += DT
+        puff.velocity.y = (puff.velocity.y - fall * DT).max(if is_paper { -1.3 } else { -9.0 })
+        puff.at = puff.at.add(puff.velocity.scale(DT))
+    }
+    stage.puffs.retain { p => p.age < p.life }
+    if stage.party is .Some(before) { stage.dance(before) }
+}
+
+/// The second half of a step: presses that did nothing become a hop, and nobody ends up outside.
+pub fn Stage.settle(mut stage: Stage) {
+    for n in 0..2u64 {
+        let kid = stage.kids[n]
+        let hops = kid.pressed && !kid.is_answered && kid.at.y <= 0.0
+        if hops {
+            kid.velocity.y = HOP_SPEED
+            stage.say(.Hop, kid.at)
+            if stage.party.is_some() { stage.confetti(kid.at.add(v(0.0, 1.4, 0.0)), 14) }
+        }
+        kid.at = stage.inside(kid.at, KID_RADIUS)
+        stage.kids[n] = kid
+    }
+}
+
+/// The nearest place in the garden for something this wide.
+pub fn Stage.inside(stage: Stage, at: math.Vec3, radius: f32) -> math.Vec3 {
+    v(at.x.clamp(radius - stage.half.x, stage.half.x - radius), at.y, at.z.clamp(radius - stage.half.y, stage.half.y - radius))
+}
+
+/// `run` with the part that leads out of the garden taken away little by little.
+pub fn Stage.softened(stage: Stage, at: math.Vec3, run: math.Vec2, radius: f32) -> math.Vec2 {
+    math.Vec2.new(soft(at.x, run.x, stage.half.x - radius), soft(at.z, run.y, stage.half.y - radius))
+}
+
+priv fn soft(at: f32, run: f32, limit: f32) -> f32 {
+    let left = if run > 0.0 { limit - at } else { limit + at }
+    run * (left / SOFT_EDGE).clamp(0.0, 1.0)
+}
+
+/// Out of everything round that stands in the garden.
+pub fn Stage.beside_bumps(stage: Stage, at: math.Vec3, radius: f32) -> math.Vec3 {
+    let out = at
+    for bump in stage.bumps { out = bump.beside(out, radius) }
+    if stage.dragon.is_in_the_way() { out = stage.dragon.bump().beside(out, radius) }
+    for friend in stage.friends { if friend.is_in_the_way() { out = friend.bump().beside(out, radius) } }
+    out
+}
+
+/// Everything round to walk around now: what stands in the garden and whoever stands still.
+pub fn Stage.obstacles(stage: Stage) -> Vec<Bump> {
+    let all = stage.bumps.clone()
+    if stage.dragon.is_in_the_way() { all.push(stage.dragon.bump()) }
+    for friend in stage.friends { if friend.is_in_the_way() { all.push(friend.bump()) } }
+    all
+}
+
+priv fn Friend.is_in_the_way(friend: Friend) -> bool { friend.is_solid && friend.is_shown && friend.goal.is_none() }
+
+priv fn Friend.bump(friend: Friend) -> Bump { Bump { at: friend.at, radius: 0.55 * friend.size } }
+
+priv fn Bump.beside(bump: Bump, at: math.Vec3, radius: f32) -> math.Vec3 {
+    let gap = v(at.x - bump.at.x, 0.0, at.z - bump.at.z)
+    let near = bump.radius + radius
+    let distance = gap.length()
+    if distance >= near { return at }
+    let way = if distance < 0.001 { math.Vec3.Z } else { gap.scale(1.0 / distance) }
+    v(bump.at.x + way.x * near, at.y, bump.at.z + way.z * near)
+}
+
+priv fn Stage.walk(mut stage: Stage, n: u64) {
+    let kid = stage.kids[n]
+    kid.landed += DT
+    let is_airborne = kid.at.y > 0.0 || kid.velocity.y > 0.0
+    if is_airborne {
+        kid.velocity.y -= GRAVITY * DT
+        kid.at.y += kid.velocity.y * DT
+        if kid.at.y <= 0.0 {
+            kid.at.y = 0.0
+            kid.velocity.y = 0.0
+            kid.landed = 0.0
+        }
+    }
+    kid.lively = kid.lively.lerp(kid.run.length(), DT * 1.5)
+    if kid.bubble is .Some(before) {
+        let seconds = before + DT
+        let beside = stage.kids[1 - n].at.add(v(if n == 0 { -1.3 } else { 1.3 }, 0.0, 0.3))
+        let goal = stage.beside_bumps(stage.inside(beside, KID_RADIUS), KID_RADIUS)
+        let t = (seconds / BUBBLE_SECONDS).min(1.0)
+        let eased = t * t * (3.0 - 2.0 * t)
+        kid.at = kid.from.lerp(v(goal.x, 0.0, goal.z), eased)
+        kid.at.y += (t * std.f32.PI).sin() * 2.2
+        kid.velocity = math.Vec3.ZERO
+        kid.bubble = if t >= 1.0 { .None } else { .Some(seconds) }
+        if t >= 1.0 {
+            kid.at.y = 0.0
+            kid.landed = 0.0
+            stage.say(.Pop, kid.at)
+            stage.burst(.Star, kid.at.add(v(0.0, 1.0, 0.0)), 5)
+        }
+        stage.kids[n] = kid
+        return
+    }
+    if !kid.is_led {
+        let run = stage.softened(kid.at, kid.run, KID_RADIUS).scale(SPEED * kid.pace)
+        let blend = 1.0 - (-GATHER * DT).exp()
+        kid.velocity.x = kid.velocity.x.lerp(run.x, blend)
+        kid.velocity.z = kid.velocity.z.lerp(run.y, blend)
+        kid.at = kid.at.add(v(kid.velocity.x * DT, 0.0, kid.velocity.z * DT))
+        kid.at = stage.beside_bumps(kid.at, KID_RADIUS)
+        let is_steering = kid.run.length() > 0.1
+        if is_steering { kid.yaw = turned(kid.yaw, kid.run.x.atan2(kid.run.y), 12.0 * DT) }
+        // At the celebration everybody shows their face.
+        if !is_steering && stage.party.is_some() { kid.yaw = turned(kid.yaw, 0.0, 4.0 * DT) }
+    }
+    kid.stride += math.Vec2.new(kid.velocity.x, kid.velocity.z).length() * DT * 2.6
+    stage.kids[n] = kid
+}
+
+/// Part of the way from one direction to another, the short way round.
+pub fn turned(yaw: f32, goal: f32, part: f32) -> f32 {
+    let gap = goal - yaw
+    let short = gap - (gap / std.f32.TAU).round() * std.f32.TAU
+    yaw + short * part.min(1.0)
+}
+
+/// Two children never stand in the same place.
+priv fn Stage.nudge(mut stage: Stage) {
+    let a = stage.kids[0]
+    let b = stage.kids[1]
+    let can_touch = a.is_in && b.is_in && !a.is_led && !b.is_led && a.bubble.is_none() && b.bubble.is_none()
+    let gap = v(a.at.x - b.at.x, 0.0, a.at.z - b.at.z)
+    let distance = gap.length()
+    let overlap = KID_RADIUS * 2.0 - distance
+    if !can_touch || overlap <= 0.0 { return }
+    let way = if distance < 0.001 { math.Vec3.X } else { gap.scale(1.0 / distance) }
+    stage.kids[0].at = a.at.add(way.scale(overlap * 0.5))
+    stage.kids[1].at = b.at.sub(way.scale(overlap * 0.5))
+}
+
+/// Whoever is left behind comes back beside the other in a bubble.
+priv fn Stage.call_back(mut stage: Stage) {
+    let a = stage.kids[0]
+    let b = stage.kids[1]
+    let is_far = a.is_in && b.is_in && a.bubble.is_none() && b.bubble.is_none() && flat(a.at, b.at) > stage.reach
+    if !is_far { return }
+    let left: u64 = if a.is_led { 1 } else if b.is_led { 0 } else if a.lively < b.lively { 0 } else { 1 }
+    stage.kids[left].bubble = .Some(0.0)
+    stage.kids[left].from = stage.kids[left].at
+    stage.say(.Bubble, stage.kids[left].at)
+}
+
+priv fn Friend.live(mut friend: Friend) {
+    friend.mood_seconds += DT
+    friend.is_walking = false
+    let .Some(goal) = friend.goal else { return }
+    let gap = v(goal.x - friend.at.x, 0.0, goal.z - friend.at.z)
+    let distance = gap.length()
+    let pace: f32 = 3.2 * DT
+    if distance <= pace {
+        friend.at = v(goal.x, friend.at.y, goal.z)
+        friend.goal = .None
+        return
+    }
+    friend.at = v(friend.at.x, 0.0, friend.at.z).add(gap.scale(pace / distance))
+    friend.yaw = turned(friend.yaw, gap.x.atan2(gap.z), 10.0 * DT)
+    friend.stride += pace * 3.4
+    friend.is_walking = true
+}
+
+/// Where guest number `n` of `count` dances: half a ring behind the dragon.
+priv fn Stage.place_at_feast(stage: Stage, n: u64, count: u64) -> math.Vec3 {
+    let part = if count < 2 { 0.5 } else { n.to_f32() / (count - 1).to_f32() }
+    let angle = (part - 0.5) * 3.3
+    stage.feast.add(v(angle.sin() * 4.6, 0.0, 0.9 - angle.cos() * 2.4))
+}
+
+priv fn Stage.dance(mut stage: Stage, before: f32) {
+    let seconds = before + DT
+    stage.party = .Some(seconds)
+    let count = stage.friends.len()
+    if before == 0.0 {
+        stage.dragon.goal = .Some(stage.feast.add(v(0.0, 0.0, 1.9)))
+        for n in 0..count {
+            stage.friends[n].is_shown = true
+            stage.friends[n].goal = .Some(stage.place_at_feast(n, count))
+        }
+    }
+    let beat = seconds * 2.0
+    let is_new_beat = beat.floor() != (before * 2.0).floor()
+    if stage.dragon.goal.is_none() {
+        stage.dragon.feel(.Dancing)
+        stage.dragon.yaw = turned(stage.dragon.yaw, 0.0, 6.0 * DT)
+    }
+    for friend in mut stage.friends {
+        if friend.goal.is_some() { continue }
+        friend.feel(.Dancing)
+        friend.yaw = turned(friend.yaw, 0.0, 6.0 * DT)
+    }
+    if !is_new_beat { return }
+    let round = beat.to_u64()
+    if round % 3 == 0 {
+        let side = (stage.chance() - 0.5) * 11.0
+        stage.confetti(stage.feast.add(v(side, 1.0, 1.0)), 22)
+    }
+    if round % 8 == 3 { stage.say(.Cheer, stage.feast) }
+    if round % 4 == 1 { stage.burst(.Heart, stage.dragon.at.add(v(0.0, 2.2, 0.0)), 3) }
+}
+
+/// Once each frame, after its steps.
+pub fn Stage.look(mut stage: Stage, aspect: f32, elapsed: f32) {
+    let a = if stage.kids[0].is_in { stage.kids[0].at } else { stage.kids[1].at }
+    let b = if stage.kids[1].is_in { stage.kids[1].at } else { stage.kids[0].at }
+    let shot = stage.rig.frame_pair(v(a.x, 0.8, a.z), v(b.x, 0.8, b.z), aspect)
+    if stage.party.is_some() {
+        shot = engine.camera.Shot { target: stage.feast.add(v(0.0, 1.0, 0.6)), distance: 18.0 }
+    } else {
+        // The edges of the garden need no more than the edge of the picture, but thoughts need room at the back.
+        let wide = (stage.half.x - shot.distance * 0.36).max(0.0)
+        let deep = (stage.half.y - shot.distance * 0.26).max(0.0)
+        shot.target = v(shot.target.x.clamp(-wide, wide), 0.8, shot.target.z.clamp(-deep - 1.8, deep))
+        shot = stage.rig.holding(shot, v(a.x, 0.8, a.z), v(b.x, 0.8, b.z), aspect)
+    }
+    stage.shot = stage.rig.follow(stage.shot, shot, elapsed)
+}
+
+/// Where a child is between the last two steps.
+pub fn Stage.shown_at(stage: Stage, n: u64, blend: f32) -> math.Vec3 { stage.previous[n].at.lerp(stage.kids[n].at, blend) }

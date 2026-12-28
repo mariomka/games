@@ -1,0 +1,557 @@
+/// Find and carry. The dragon and the animals each wish for a thing. The children find it in the garden and
+/// bring it, and with every one the birthday grows around the dragon.
+namespace tryouts.carry
+
+const PICK_REACH: f32 = 2.1
+const GIVE_REACH: f32 = 2.7
+/// Added to both for what is big.
+const BIG_REACH: f32 = 1.0
+/// Standing beside somebody with what they wish for is enough after this long.
+const PATIENCE: f32 = 1.6
+/// Without a wish coming true for this long, the thing wiggles and squeaks. Later it comes hopping, and whoever wishes for it too.
+const HINT_SECONDS: f32 = 14.0
+const COME_SECONDS: f32 = 50.0
+const GESTURE_SECONDS: f32 = 2.8
+const FLIGHT_SECONDS: f32 = 1.1
+/// Speed of a big thing with one child and with two.
+const ALONE_SPEED: f32 = 2.1
+const TOGETHER_SPEED: f32 = 6.4
+/// Where the hands are on a big thing, from its middle.
+const HANDLE: f32 = 1.9
+const BIG_ROOM: f32 = 1.5
+const HALF: math.Vec2 = math.Vec2 { x: 15.0, y: 9.0 }
+
+const DRAGON: u64 = 100
+const WISHES: u64 = 8
+/// How many wishes are open at once.
+const OPEN: u64 = 2
+
+/// Who wishes for what, in this order.
+@derive(Copy)
+struct Wish {
+    /// A place in `stage.friends`, or `DRAGON`.
+    who: u64
+    item: u64
+    gesture: tryouts.stage.Mood
+    /// Where they go to celebrate, and what they do there.
+    seat: math.Vec3
+    after: tryouts.stage.Mood
+    is_done: bool = false
+    /// Since it came true.
+    seconds: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+enum Hold { Lying, Held, Given }
+
+@derive(Copy)
+struct Item {
+    thing: tryouts.things.Thing
+    at: math.Vec3
+    is_big: bool = false
+    hold: Hold = .Lying
+    velocity: math.Vec3 = math.Vec3.ZERO
+    /// How fast it wobbles about, from 0 to 1.
+    wobble: f32 = 0.0
+}
+
+pub struct Carry {
+    items: Vec<Item>
+    wishes: [Wish; 8]
+    /// What each child holds, and on which side of a big thing.
+    holding: [Option<u64>; 2] = [.None, .None]
+    side: [f32; 2] = [-1.0, 1.0]
+    beside: [f32; 2] = [0.0, 0.0]
+    /// Since a wish last came true.
+    since: f32 = 0.0
+    heave: f32 = 0.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+const FEAST: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.4 }
+const TABLE: math.Vec3 = math.Vec3 { x: -3.6, y: 0.0, z: -4.2 }
+const SOFA: math.Vec3 = math.Vec3 { x: 4.3, y: 0.0, z: -4.3 }
+
+impl tryouts.game.Game for Carry {
+    fn fresh() -> Carry {
+        Carry {
+            items: [
+                Item { thing: .Flower, at: v(-12.6, 0.0, 6.4) },
+                Item { thing: .Balloon, at: v(-12.4, 0.0, -5.6) },
+                Item { thing: .Drum, at: v(12.4, 0.0, 6.6) },
+                Item { thing: .Sofa, at: v(10.8, 0.0, 1.6), is_big: true },
+                Item { thing: .Hat, at: v(12.6, 0.0, -5.6) },
+                Item { thing: .Beachball, at: v(-7.4, 0.0, 7.4) },
+                Item { thing: .Cake, at: v(-11.2, 0.0, 0.6), is_big: true },
+                Item { thing: .Candles, at: v(7.8, 0.0, 7.6) },
+                // Nobody asks for these.
+                Item { thing: .Pot, at: v(8.6, 0.0, -7.2) },
+                Item { thing: .Present, at: v(-8.4, 0.0, -7.2) },
+            ],
+            wishes: [
+                Wish { who: 0, item: 0, gesture: .Blowing, seat: v(-6.4, 0.0, -1.6), after: .Still },
+                Wish { who: DRAGON, item: 1, gesture: .Happy, seat: v(0.0, 0.0, -3.2), after: .Still },
+                Wish { who: 1, item: 2, gesture: .Drumming, seat: v(6.9, 0.0, -2.2), after: .Drumming },
+                Wish { who: 2, item: 3, gesture: .Happy, seat: SOFA, after: .Still },
+                Wish { who: 3, item: 4, gesture: .Dancing, seat: v(1.9, 0.0, -4.6), after: .Dancing },
+                Wish { who: 4, item: 5, gesture: .Happy, seat: v(-5.4, 0.0, 0.8), after: .Waving },
+                Wish { who: 5, item: 6, gesture: .Laughing, seat: v(-1.7, 0.0, -4.9), after: .Still },
+                Wish { who: DRAGON, item: 7, gesture: .Blowing, seat: v(0.0, 0.0, -1.8), after: .Still },
+            ],
+        }
+    }
+
+    fn stage(game: Carry) -> tryouts.stage.Stage {
+        let stage = tryouts.stage.Stage.new(HALF, v(0.0, 0.0, -5.0))
+        stage.feast = FEAST
+        stage.has_cake = true
+        stage.reach = 24.0
+        let friends: [(tryouts.stage.Kind, f32, f32); 6] = [(.Rabbit, -5.6, 3.4), (.Bear, 6.4, 0.6), (.Cat, -8.8, -2.6), (.Pig, 3.0, 5.6), (.Duck, 9.0, -3.6), (.Frog, -2.2, 6.6)]
+        for friend in friends {
+            let at = v(friend.1, 0.0, friend.2)
+            stage.friends.push(tryouts.stage.Friend { kind: friend.0, at, yaw: friend.1 * -0.05 })
+        }
+        stage.bumps = [
+            tryouts.stage.Bump { at: v(0.0, 0.0, -8.4), radius: 2.7 },
+            tryouts.stage.Bump { at: v(TABLE.x - 0.9, 0.0, TABLE.z), radius: 0.95 }, tryouts.stage.Bump { at: v(TABLE.x + 0.9, 0.0, TABLE.z), radius: 0.95 },
+        ]
+        for tree in TREES { stage.bumps.push(tryouts.stage.Bump { at: tree, radius: 0.55 }) }
+        for bush in BUSHES { stage.bumps.push(tryouts.stage.Bump { at: bush, radius: 0.8 }) }
+        stage
+    }
+
+    fn step(mut game: Carry, mut stage: tryouts.stage.Stage) -> () {
+        game.since += tryouts.stage.DT
+        for n in 0..2u64 { game.hands_of(mut stage, n) }
+        game.move_big(mut stage)
+        for n in 0..2u64 { game.keep_clear(mut stage, n) }
+        for n in 0..2u64 { game.wait_beside(mut stage, n) }
+        for w in 0..WISHES { if game.wishes[w].is_done { game.enjoy(mut stage, w) } }
+        game.help(mut stage)
+        game.feel(mut stage)
+        if game.wishes[WISHES - 1].seconds > GESTURE_SECONDS { stage.celebrate() }
+    }
+
+    fn draw(game: Carry, stage: tryouts.stage.Stage, mut brush: tryouts.brush.Brush) -> () {
+        tryouts.garden.ground(mut brush, stage.half)
+        brush.thing(.House, v(0.0, 0.0, -8.4))
+        brush.thing(.Table, TABLE)
+        for tree in TREES { brush.thing(.Tree, tree, tree.x, 1.05) }
+        for bush in BUSHES { brush.thing(.Bush, bush, 0.0, 1.05) }
+        for n in 0..MUSHROOMS.len() { brush.thing(.Mushroom, MUSHROOMS[n], n.to_f32(), 0.9) }
+        for side in [-1.0f32, 1.0] { brush.thing(.Lantern, v(side * 3.4, 0.0, -6.4)) }
+        for n in 0..game.items.len() { game.draw_item(mut brush, stage, n) }
+        if stage.party.is_some() { return }
+        for w in 0..WISHES {
+            if !game.is_open(w) { continue }
+            let wish = game.wishes[w]
+            let is_coming = game.items[wish.item].hold == .Held
+            let pulse = if is_coming || game.since > HINT_SECONDS { (stage.seconds * 6.0).sin() * 0.5 + 0.5 } else { 0.0 }
+            brush.thought(game.items[wish.item].thing, tryouts.figures.head_top(friend_of(stage, wish.who)), pulse)
+        }
+    }
+
+    fn hand(game: Carry, stage: tryouts.stage.Stage, player: u64) -> tryouts.devices.Press {
+        let taps = tryouts.hands.tap(stage, player, 0.5)
+        if game.holding[player] is .Some(item) {
+            for w in 0..WISHES {
+                if !game.is_open(w) || game.wishes[w].item != item { continue }
+                let walk = tryouts.hands.toward(stage, player, friend_of(stage, game.wishes[w].who).at, if game.items[item].is_big { 3.0 } else { 1.7 })
+                return tryouts.devices.Press { is_down: walk.run.length() == 0.0 && taps, ..walk }
+            }
+            return tryouts.devices.Press { is_down: taps }
+        }
+        let other = game.holding[1 - player]
+        let choices: Vec<u64> = []
+        for w in 0..WISHES {
+            let item = game.wishes[w].item
+            let is_taken = other == .Some(item) && !game.items[item].is_big
+            if game.is_open(w) && !is_taken { choices.push(item) }
+        }
+        if choices.len() == 0 { return tryouts.devices.Press {} }
+        let goal = choices[player % choices.len()]
+        for item in choices { if other == .Some(item) { goal = item } }
+        let near: f32 = if game.items[goal].is_big { 2.5 } else { 1.2 }
+        let walk = tryouts.hands.toward(stage, player, game.items[goal].at, near)
+        tryouts.devices.Press { is_down: walk.run.length() == 0.0 && taps, ..walk }
+    }
+
+    fn picture(mut brush: tryouts.brush.Brush) -> () {
+        brush.thing(.Sofa, v(-0.55, 0.0, -0.5), 0.2, 0.85)
+        let kid = tryouts.stage.Kid { arms: .Up, yaw: 0.25 }
+        let at = v(0.75, 0.0, 0.75)
+        tryouts.figures.child(mut brush, 0, kid, at)
+        brush.thing(.Cake, tryouts.figures.hands_of(0, at), 0.0, 0.52, (brush.seconds * 3.0).sin() * 0.08)
+        brush.thing(.Balloon, v(-1.6, 0.0, 0.3), 0.0, 1.1, (brush.seconds * 1.7).sin() * 0.08)
+    }
+}
+
+const TREES: [math.Vec3; 4] = [math.Vec3 { x: -13.4, y: 0.0, z: -7.8 }, math.Vec3 { x: 13.4, y: 0.0, z: -7.8 }, math.Vec3 { x: -5.6, y: 0.0, z: -8.0 }, math.Vec3 { x: 11.6, y: 0.0, z: -1.6 }]
+const BUSHES: [math.Vec3; 3] = [math.Vec3 { x: -10.8, y: 0.0, z: -4.0 }, math.Vec3 { x: 5.6, y: 0.0, z: 8.2 }, math.Vec3 { x: -13.8, y: 0.0, z: 4.2 }]
+const MUSHROOMS: [math.Vec3; 5] = [math.Vec3 { x: -14.0, y: 0.0, z: -2.4 }, math.Vec3 { x: 13.9, y: 0.0, z: 3.8 }, math.Vec3 { x: 14.2, y: 0.0, z: 4.5 }, math.Vec3 { x: -4.6, y: 0.0, z: 8.3 }, math.Vec3 { x: 2.4, y: 0.0, z: 8.4 }]
+
+priv fn friend_of(stage: tryouts.stage.Stage, who: u64) -> tryouts.stage.Friend { if who == DRAGON { stage.dragon } else { stage.friends[who] } }
+
+priv fn feel(mut stage: tryouts.stage.Stage, who: u64, mood: tryouts.stage.Mood) {
+    if who == DRAGON { stage.dragon.feel(mood) } else { stage.friends[who].feel(mood) }
+}
+
+priv fn send(mut stage: tryouts.stage.Stage, who: u64, goal: math.Vec3) {
+    if who == DRAGON { stage.dragon.goal = .Some(goal) } else { stage.friends[who].goal = .Some(goal) }
+}
+
+/// The first wishes that have not come true. The last one waits until it is alone.
+priv fn Carry.is_open(game: Carry, w: u64) -> bool {
+    if game.wishes[w].is_done { return false }
+    let before: u64 = 0
+    for n in 0..w { if !game.wishes[n].is_done { before += 1 } }
+    if w == WISHES - 1 { before == 0 } else { before < OPEN }
+}
+
+pub fn Carry.count_done(game: Carry) -> u64 {
+    let count: u64 = 0
+    for wish in game.wishes { if wish.is_done { count += 1 } }
+    count
+}
+
+priv fn Carry.reach(game: Carry, item: u64, reach: f32) -> f32 { if game.items[item].is_big { reach + BIG_REACH } else { reach } }
+
+/// What the button of one child does, and that nobody holds anything after leaving.
+priv fn Carry.hands_of(mut game: Carry, mut stage: tryouts.stage.Stage, n: u64) {
+    let kid = stage.kids[n]
+    if !kid.is_in {
+        game.let_go(mut stage, n)
+        return
+    }
+    if game.holding[n] is .Some(item) {
+        let is_big = game.items[item].is_big
+        stage.kids[n].is_led = is_big
+        stage.kids[n].arms = if is_big { .Ahead } else { .Up }
+        if !is_big { game.items[item].at = tryouts.figures.hands_of(n, kid.at) }
+    }
+    if !kid.pressed { return }
+    stage.answer(n)
+    if game.holding[n] is .Some(item) {
+        for w in 0..WISHES {
+            let is_near = game.is_open(w) && tryouts.stage.flat(friend_of(stage, game.wishes[w].who).at, kid.at) < game.reach(item, GIVE_REACH)
+            if !is_near { continue }
+            if game.wishes[w].item == item { game.fulfil(mut stage, w) } else { game.laugh(mut stage, w) }
+            return
+        }
+        game.let_go(mut stage, n)
+        stage.say(.Drop, kid.at)
+        return
+    }
+    if game.nearest_item(kid.at) is .Some(item) {
+        game.pick(mut stage, n, item)
+        return
+    }
+    for w in 0..WISHES {
+        let who = game.wishes[w].who
+        let is_near = game.is_open(w) && tryouts.stage.flat(friend_of(stage, who).at, kid.at) < GIVE_REACH
+        if is_near { feel(mut stage, who, .Waving) }
+    }
+    // Nothing to do here: the base hops.
+    stage.kids[n].is_answered = false
+}
+
+priv fn Carry.nearest_item(game: Carry, at: math.Vec3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f32 = 1000.0
+    for n in 0..game.items.len() {
+        let item = game.items[n]
+        // The other may help with what is big, but never take away what is small.
+        let is_free = item.hold == .Lying || (item.hold == .Held && item.is_big)
+        let gap = tryouts.stage.flat(item.at, at)
+        if is_free && gap < game.reach(n, PICK_REACH) && gap < least {
+            least = gap
+            best = .Some(n)
+        }
+    }
+    best
+}
+
+priv fn Carry.pick(mut game: Carry, mut stage: tryouts.stage.Stage, n: u64, item: u64) {
+    let is_shared = game.holding[1 - n] == .Some(item)
+    game.side[n] = if is_shared { -game.side[1 - n] } else if stage.kids[n].at.x < game.items[item].at.x { -1.0 } else { 1.0 }
+    game.holding[n] = .Some(item)
+    game.items[item].hold = .Held
+    game.beside[n] = 0.0
+    stage.say(if game.items[item].is_big { .Heave } else { .Pick }, stage.kids[n].at)
+    stage.burst(.Star, game.items[item].at.add(v(0.0, 0.8, 0.0)), 4)
+}
+
+priv fn Carry.let_go(mut game: Carry, mut stage: tryouts.stage.Stage, n: u64) {
+    let .Some(item) = game.holding[n] else { return }
+    let kid = stage.kids[n]
+    game.holding[n] = .None
+    stage.kids[n].is_led = false
+    stage.kids[n].arms = .Down
+    let is_still_held = game.holding[1 - n] == .Some(item)
+    if is_still_held { return }
+    game.items[item].hold = .Lying
+    game.items[item].velocity = math.Vec3.ZERO
+    if game.items[item].is_big { return }
+    let ahead = kid.at.add(v(kid.yaw.sin(), 0.0, kid.yaw.cos()).scale(0.95))
+    let place = stage.beside_bumps(stage.inside(ahead, 0.6), 0.5)
+    game.items[item].at = v(place.x, 0.0, place.z)
+}
+
+priv fn Carry.laugh(mut game: Carry, mut stage: tryouts.stage.Stage, w: u64) {
+    let who = game.wishes[w].who
+    feel(mut stage, who, .Laughing)
+    stage.say(.Laugh, friend_of(stage, who).at)
+}
+
+priv fn Carry.fulfil(mut game: Carry, mut stage: tryouts.stage.Stage, w: u64) {
+    let wish = game.wishes[w]
+    for n in 0..2u64 { if game.holding[n] == .Some(wish.item) { game.let_go(mut stage, n) } }
+    game.items[wish.item].hold = .Given
+    game.wishes[w].is_done = true
+    game.since = 0.0
+    let at = friend_of(stage, wish.who).at
+    stage.say(.Give, at)
+    stage.burst(.Heart, at.add(v(0.0, 1.7, 0.0)), 7)
+    if wish.who == DRAGON { stage.dragon.goal = .None } else { stage.friends[wish.who].goal = .None }
+    feel(mut stage, wish.who, wish.gesture)
+}
+
+/// Big things go where the sticks of those who hold them agree.
+priv fn Carry.move_big(mut game: Carry, mut stage: tryouts.stage.Stage) {
+    for i in 0..game.items.len() {
+        let item = game.items[i]
+        if !item.is_big || item.hold != .Held { continue }
+        let run = math.Vec2.ZERO
+        let count: f32 = 0.0
+        for n in 0..2u64 {
+            if game.holding[n] != .Some(i) { continue }
+            run = run.add(stage.kids[n].run)
+            count += 1.0
+        }
+        let is_shared = count > 1.5
+        let speed = if is_shared { TOGETHER_SPEED * 0.5 } else { ALONE_SPEED }
+        let wanted = stage.softened(item.at, run, HANDLE + tryouts.stage.KID_RADIUS).scale(speed)
+        let blend = tryouts.stage.DT * 6.0
+        item.velocity = item.velocity.lerp(v(wanted.x, 0.0, wanted.y), blend)
+        let moved = stage.beside_bumps(item.at.add(item.velocity.scale(tryouts.stage.DT)), BIG_ROOM)
+        item.at = stage.inside(moved, HANDLE + tryouts.stage.KID_RADIUS)
+        let pace = item.velocity.length()
+        item.wobble = item.wobble.lerp(if is_shared { (pace / TOGETHER_SPEED).min(1.0) } else { 0.0 }, blend)
+        game.items[i] = item
+        game.heave += pace * tryouts.stage.DT
+        if game.heave > (if is_shared { 3.4 } else { 1.3 }) {
+            game.heave = 0.0
+            stage.say(if is_shared { .Boing } else { .Heave }, item.at)
+        }
+        for n in 0..2u64 {
+            if game.holding[n] != .Some(i) { continue }
+            let kid = stage.kids[n]
+            let place = item.at.add(v(game.side[n] * HANDLE, 0.0, 0.1))
+            let next = kid.at.lerp(v(place.x, kid.at.y, place.z), tryouts.stage.DT * 14.0)
+            kid.velocity = v(item.velocity.x, kid.velocity.y, item.velocity.z)
+            kid.at = next
+            kid.yaw = tryouts.stage.turned(kid.yaw, game.side[n] * -1.35, tryouts.stage.DT * 10.0)
+            stage.kids[n] = kid
+        }
+    }
+}
+
+/// Nobody walks through a sofa.
+priv fn Carry.keep_clear(mut game: Carry, mut stage: tryouts.stage.Stage, n: u64) {
+    let kid = stage.kids[n]
+    if !kid.is_in || kid.is_led || kid.bubble.is_some() { return }
+    for i in 0..game.items.len() {
+        let item = game.items[i]
+        // Until it flies to the celebration.
+        let has_gone = item.hold == .Given && game.is_away(i)
+        if !item.is_big || has_gone { continue }
+        let gap = v(kid.at.x - item.at.x, 0.0, kid.at.z - item.at.z)
+        let inner = v(gap.x / 1.75, 0.0, gap.z / 1.15)
+        let distance = inner.length()
+        if distance >= 1.0 { continue }
+        let out = if distance < 0.01 { v(0.0, 0.0, 1.0) } else { inner.scale(1.0 / distance) }
+        kid.at = v(item.at.x + out.x * 1.75, kid.at.y, item.at.z + out.z * 1.15)
+    }
+    stage.kids[n] = kid
+}
+
+priv fn Carry.is_away(game: Carry, item: u64) -> bool {
+    for wish in game.wishes { if wish.item == item && wish.seconds > GESTURE_SECONDS { return true } }
+    false
+}
+
+/// Whoever stands beside the right one with the right thing need not press.
+priv fn Carry.wait_beside(mut game: Carry, mut stage: tryouts.stage.Stage, n: u64) {
+    let .Some(item) = game.holding[n] else {
+        game.beside[n] = 0.0
+        return
+    }
+    let is_beside = false
+    for w in 0..WISHES {
+        if !game.is_open(w) || game.wishes[w].item != item { continue }
+        if tryouts.stage.flat(friend_of(stage, game.wishes[w].who).at, stage.kids[n].at) >= game.reach(item, GIVE_REACH) { continue }
+        is_beside = true
+        game.beside[n] += tryouts.stage.DT
+        if game.beside[n] > PATIENCE {
+            game.fulfil(mut stage, w)
+            return
+        }
+    }
+    if !is_beside { game.beside[n] = 0.0 }
+}
+
+priv fn passes(before: f32, now: f32, moment: f32) -> bool { before < moment && now >= moment }
+
+/// What somebody does with a thing, and then on to the celebration with it.
+priv fn Carry.enjoy(mut game: Carry, mut stage: tryouts.stage.Stage, w: u64) {
+    let before = game.wishes[w].seconds
+    let now = before + tryouts.stage.DT
+    game.wishes[w].seconds = now
+    let wish = game.wishes[w]
+    let at = friend_of(stage, wish.who).at
+    if wish.gesture == .Blowing && w == 0 && passes(before, now, 0.55) { stage.say(.Sneeze, at) }
+    if wish.gesture == .Blowing && w > 0 && passes(before, now, 1.0) {
+        stage.say(.Blow, at)
+        stage.burst(.Flame, game.home_of(stage, w).add(v(0.0, 0.7, 0.0)), 9)
+    }
+    if wish.gesture == .Blowing && passes(before, now, 1.0) { stage.burst(if w == 0 { .Star } else { .Flame }, at.add(v(0.0, 1.2, 0.9)), 6) }
+    if wish.gesture == .Drumming && now < GESTURE_SECONDS && (now * 4.0).floor() != (before * 4.0).floor() {
+        stage.say(.Drum, at)
+        stage.burst(.Note, at.add(v(0.0, 1.8, 0.0)), 1)
+    }
+    if wish.gesture == .Happy && (passes(before, now, 0.1) || passes(before, now, 0.9)) { stage.say(.Boing, at) }
+    if wish.gesture == .Laughing && passes(before, now, 0.2) { stage.say(.Laugh, at) }
+    if wish.gesture == .Dancing && (passes(before, now, 0.4) || passes(before, now, 1.2) || passes(before, now, 2.0)) { stage.burst(.Note, at.add(v(0.0, 1.8, 0.0)), 2) }
+    if passes(before, now, GESTURE_SECONDS) && w < WISHES - 1 { send(mut stage, wish.who, wish.seat) }
+    let has_landed = passes(before, now, GESTURE_SECONDS + FLIGHT_SECONDS) && game.items[wish.item].thing == .Sofa
+    if has_landed { for x in [-0.8f32, 0.8] { stage.bumps.push(tryouts.stage.Bump { at: SOFA.add(v(x, 0.0, 0.0)), radius: 0.9 }) } }
+    let has_arrived = now > GESTURE_SECONDS && friend_of(stage, wish.who).goal.is_none() && wish.who != DRAGON
+    if has_arrived {
+        feel(mut stage, wish.who, wish.after)
+        stage.friends[wish.who].yaw = tryouts.stage.turned(friend_of(stage, wish.who).yaw, 0.0, tryouts.stage.DT * 6.0)
+        // The cat lies on its sofa.
+        if game.items[wish.item].thing == .Sofa { stage.friends[wish.who].at = SOFA.add(v(0.0, 0.78, 0.15)) }
+    }
+}
+
+/// Nobody is ever stuck: first the thing calls, then it comes, and so does whoever wishes for it.
+priv fn Carry.help(mut game: Carry, mut stage: tryouts.stage.Stage) {
+    if game.since < HINT_SECONDS { return }
+    let beat = (game.since / 2.6).floor()
+    let calls = beat != ((game.since - tryouts.stage.DT) / 2.6).floor()
+    for w in 0..WISHES {
+        if !game.is_open(w) { continue }
+        let wish = game.wishes[w]
+        let item = game.items[wish.item]
+        if item.hold == .Lying {
+            if calls {
+                stage.say(.Hint, item.at)
+                stage.burst(.Star, item.at.add(v(0.0, 1.0, 0.0)), 3)
+            }
+            let near = stage.nearest_kid(item.at)
+            let comes = game.since > COME_SECONDS && near.1 > 1.6
+            if comes {
+                let way = stage.kids[near.0].at.sub(item.at)
+                let next = item.at.add(v(way.x, 0.0, way.z).normalize_or_zero().scale(1.5 * tryouts.stage.DT))
+                game.items[wish.item].at = stage.inside(stage.beside_bumps(next, 0.5), if item.is_big { HANDLE + tryouts.stage.KID_RADIUS } else { 0.6 })
+            }
+        } else if game.since > COME_SECONDS {
+            let holder: u64 = if game.holding[0] == .Some(wish.item) { 0 } else { 1 }
+            let from = friend_of(stage, wish.who).at
+            let to = stage.kids[holder].at
+            let is_far = tryouts.stage.flat(from, to) > game.reach(wish.item, GIVE_REACH) - 0.8
+            send(mut stage, wish.who, if is_far { v(to.x, 0.0, to.z) } else { from })
+        }
+    }
+}
+
+/// How everybody feels while nothing special happens. The dragon dares a little more with every gift.
+priv fn Carry.feel(mut game: Carry, mut stage: tryouts.stage.Stage) {
+    let done = game.count_done()
+    let is_busy = [false; 7]
+    for wish in game.wishes {
+        let slot: u64 = if wish.who == DRAGON { 6 } else { wish.who }
+        let has_seat = wish.is_done && (wish.who != DRAGON || wish.seconds < GESTURE_SECONDS)
+        if has_seat { is_busy[slot] = true }
+    }
+    for slot in 0..7u64 {
+        if is_busy[slot] { continue }
+        let who = if slot == 6 { DRAGON } else { slot }
+        let friend = friend_of(stage, who)
+        // A laugh or a wave lasts a moment.
+        let is_passing = (friend.mood == .Laughing || friend.mood == .Waving) && friend.mood_seconds < 1.5
+        if is_passing { continue }
+        let is_wishing = false
+        for w in 0..WISHES { if game.is_open(w) && game.wishes[w].who == who { is_wishing = true } }
+        let is_shy = who == DRAGON && done < 2
+        feel(mut stage, who, if is_shy { .Shy } else if is_wishing { .Wishing } else { .Still })
+        let near = stage.nearest_kid(friend.at)
+        let goal = if near.1 < 6.0 { tryouts.stage.yaw_to(friend.at, stage.kids[near.0].at) } else { 0.0 }
+        // Faces stay in view.
+        let shown = goal.clamp(-1.0, 1.0)
+        if who == DRAGON { stage.dragon.yaw = tryouts.stage.turned(friend.yaw, shown, tryouts.stage.DT * 3.0) } else { stage.friends[who].yaw = tryouts.stage.turned(friend.yaw, shown, tryouts.stage.DT * 3.0) }
+    }
+}
+
+/// Where a thing ends up at the celebration.
+priv fn Carry.home_of(game: Carry, stage: tryouts.stage.Stage, w: u64) -> math.Vec3 {
+    let wish = game.wishes[w]
+    let who = friend_of(stage, wish.who)
+    match game.items[wish.item].thing {
+        .Flower => TABLE.add(v(-1.25, 0.95, 0.3))
+        .Balloon => who.at.add(v(1.10, 0.75, -0.25))
+        .Drum => who.at.add(v(who.yaw.sin() * 0.85, 0.0, who.yaw.cos() * 0.85))
+        .Sofa => SOFA
+        .Hat => tryouts.figures.head_top(who)
+        .Beachball => who.at.add(v(1.0, 0.0, 0.3))
+        .Cake => TABLE.add(v(0.25, 0.95, 0.0))
+        _ => TABLE.add(v(0.25, 1.94, 0.0))
+    }
+}
+
+priv fn Carry.draw_item(game: Carry, mut brush: tryouts.brush.Brush, stage: tryouts.stage.Stage, n: u64) {
+    let item = game.items[n]
+    let seconds = stage.seconds
+    let is_wanted = false
+    for w in 0..WISHES {
+        let wish = game.wishes[w]
+        if wish.item != n { continue }
+        is_wanted = game.is_open(w)
+        if !wish.is_done { continue }
+        let home = game.home_of(stage, w)
+        let who = friend_of(stage, wish.who)
+        let final_size: f32 = if item.thing == .Cake { 0.75 } else if item.thing == .Hat { 0.85 } else { 1.0 }
+        if item.thing == .Hat {
+            let crown = tryouts.figures.crown(who, brush.seconds)
+            let t = (wish.seconds / 0.5).min(1.0)
+            brush.begin()
+            brush.part(.Hat, item.at.lerp(crown.0, t), crown.1, math.Vec3.splat(final_size), math.Vec3.ONE)
+            return
+        }
+        // First beside whoever wished for it, then in an arc to its place.
+        let beside = if item.thing == .Drum || item.thing == .Balloon || item.is_big { if item.is_big { item.at } else { home } } else { who.at.add(v(who.yaw.sin() * 0.9 + 0.4, 0.55, 0.8)) }
+        let first = (wish.seconds / 0.4).min(1.0)
+        let start = if w == WISHES - 1 { 0.3 } else { GESTURE_SECONDS }
+        let t = ((wish.seconds - start) / FLIGHT_SECONDS).clamp(0.0, 1.0)
+        let eased = t * t * (3.0 - 2.0 * t)
+        let at = item.at.lerp(beside, first).lerp(home, eased).add(v(0.0, (t * std.f32.PI).sin() * 2.4, 0.0))
+        let bounce: f32 = if item.thing == .Beachball { (seconds * 4.0).sin().abs() * 0.5 } else { 0.0 }
+        let tilt = if item.thing == .Balloon { (seconds * 1.6).sin() * 0.10 } else { 0.0 }
+        brush.thing(item.thing, at.add(v(0.0, bounce, 0.0)), 0.0, 1.0f32.lerp(final_size, eased), tilt)
+        return
+    }
+    if item.hold == .Held && item.is_big {
+        let lift = 0.32 + (seconds * 13.0).sin().abs() * 0.14 * item.wobble
+        brush.thing(item.thing, item.at.add(v(0.0, lift, 0.0)), 0.0, 1.0, (seconds * 9.0).sin() * 0.11 * item.wobble)
+        return
+    }
+    if item.hold == .Held {
+        brush.thing(item.thing, item.at, 0.0, 1.0, (seconds * 6.0).sin() * 0.07)
+        return
+    }
+    let is_calling = is_wanted && game.since > HINT_SECONDS
+    let hop = if is_calling { (seconds * 7.0).sin().max(0.0) } else { 0.0 }
+    let tilt = if is_calling { (seconds * 14.0).sin() * 0.16 } else if item.thing == .Balloon { (seconds * 1.4).sin() * 0.08 } else { 0.0 }
+    brush.thing(item.thing, item.at.add(v(0.0, hop * 0.45, 0.0)), 0.0, if item.is_big { 1.0 } else { 1.12 }, tilt)
+}

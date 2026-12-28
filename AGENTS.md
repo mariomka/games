@@ -4,7 +4,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 
 Use `sky-post` as the folder, package and code name (`sky_post` in Blood identifiers). Players see **Correo del cielo**. The English name may appear once beside that title in the game's English README.
 
-See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its checks.
+See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its checks. `tryouts` has four small throwaway games for a young child: see [tryouts/AGENTS.md](tryouts/AGENTS.md).
 
 ## Commands
 
@@ -19,6 +19,7 @@ See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its c
 | `just sandbox --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
 | `just sandbox --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |
 | `just sandbox --pads` | Prints what each controller sends whenever it changes: the stick in tenths and what each button does |
+| `just tryouts` | Four small games for a young child, behind one page of pictures |
 | `just types` | Regenerates `engine/mac/types.h` |
 | `just pages` | Build the public site in `build/pages/` without deploying |
 | `just test-pages` | Check the home page of the site in every language |

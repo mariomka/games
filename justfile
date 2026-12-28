@@ -8,6 +8,7 @@ default:
 
 # Each game keeps its own recipes. All recipes run from the workspace root.
 import 'sky-post/justfile'
+import 'tryouts/justfile'
 
 # Install the pinned Blood compiler into ~/.blood
 [group('Workspace')]
@@ -38,7 +39,7 @@ test *target:
 
 # Build all native games and the engine sandbox.
 [group('Workspace')]
-build: _build-sky-post
+build: _build-sky-post _build-tryouts
     blood build sandbox.main -o build/sandbox
 
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N

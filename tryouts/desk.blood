@@ -1,0 +1,244 @@
+/// The window: the page with the pictures, and whichever game somebody chooses there.
+namespace tryouts.desk
+
+const SCRIPT_FRAME: f64 = 1.0 / 60.0
+
+@derive(Copy, Eq)
+enum Task { Count, Show, Play }
+
+pub struct Options {
+    /// Scripted children play: 1, 2 or 0 for people.
+    pub demo: u64 = 0
+    /// They press anything instead of playing well.
+    pub is_wild: bool = false
+    /// When the second scripted child comes and goes, in seconds.
+    pub joins: f32 = 0.0
+    pub leaves: f32 = 100000.0
+    /// Starts this game at once, counted from 0.
+    pub game: Option<u64> = .None
+    /// Where to save pictures, and at which seconds. Then it quits.
+    pub shots: str = ""
+    pub times: Vec<f32> = []
+    pub mute: bool = false
+}
+
+pub struct Desk {
+    options: Options
+    brush: tryouts.brush.Brush
+    sounds: tryouts.sounds.Sounds
+    devices: tryouts.devices.Devices = tryouts.devices.Devices {}
+    rests: engine.joy_con.Rests = engine.joy_con.Rests {}
+    wake: engine.wake.Wake = engine.wake.Wake {}
+    last: u64
+    fullscreen_was_held: bool = false
+    is_closing: bool = false
+    /// What `offer` does with the game it is given, and to which one.
+    task: Task = .Count
+    seen: u64 = 0
+    count: u64 = 0
+    chosen: u64 = 0
+    taken: u64 = 0
+    middle: f32 = 0.0
+}
+
+@derive(Copy)
+struct Tick {
+    input: tryouts.devices.Input
+    elapsed: f64
+    width: f32
+    height: f32
+}
+
+pub fn run(move options: Options) needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    let is_scripted = options.shots.len() > 0
+    if is_scripted { engine.Host.stay_behind() }
+    engine.Host.open("tryouts", engine.WindowSize { width: 1600, height: 900 })?
+    if is_scripted { engine.Host.fix_size(engine.WindowSize { width: 1600, height: 900 }) }
+    let desk = Desk { options, brush: tryouts.brush.Brush.new(tryouts.brush.load()?), sounds: tryouts.sounds.load(), last: std.perf.now_ns() }
+    tryouts.games.all(mut desk)?
+    desk.count = desk.seen
+    let first = desk.options.game
+    if first is .Some(n) {
+        desk.chosen = std.num.min(n, desk.count - 1)
+        desk.start()?
+    }
+    while !desk.is_closing {
+        desk.choose()?
+        if !desk.is_closing { desk.start()? }
+    }
+}
+
+priv fn Desk.start(mut desk: Desk) needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    desk.task = .Play
+    desk.seen = 0
+    tryouts.games.all(mut desk)?
+}
+
+/// Called once for every game of the list, whatever is being done with it.
+pub fn Desk.offer<G: tryouts.game.Game>(mut desk: Desk) needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    let n = desk.seen
+    desk.seen += 1
+    match desk.task {
+        .Count => ()
+        .Show => desk.show_picture<G>(n)
+        .Play => if n == desk.chosen { desk.play<G>()? }
+    }
+}
+
+/// What the devices say, and how long the last frame took.
+priv fn Desk.tick(mut desk: Desk) -> Tick needs { engine.Host } {
+    let now = std.perf.now_ns()
+    let measured = (now - desk.last).to_f64() / 1_000_000_000.0
+    desk.last = now
+    let snapshot = engine.Host.poll()
+    desk.rests.join(mut snapshot, measured)
+    engine.Host.stay_awake(desk.wake.update(snapshot, measured))
+    engine.Host.show_pointer(false)
+    let fullscreen_is_held = snapshot.is_down(engine.input.KEY_F)
+    if fullscreen_is_held && !desk.fullscreen_was_held { engine.Host.toggle_fullscreen() }
+    desk.fullscreen_was_held = fullscreen_is_held
+    if snapshot.close_requested != 0 { desk.is_closing = true }
+    let is_scripted = desk.options.shots.len() > 0
+    Tick {
+        input: desk.devices.update(snapshot, measured), elapsed: if is_scripted { SCRIPT_FRAME } else { measured },
+        width: snapshot.width.to_f32().max(1.0), height: snapshot.height.to_f32().max(1.0),
+    }
+}
+
+priv fn Desk.finish(mut desk: Desk, tick: Tick, moments: [tryouts.stage.Moment], is_party: bool) needs { engine.Host } fails { engine.HostError } {
+    let is_quiet = desk.options.mute || desk.options.shots.len() > 0
+    if !is_quiet {
+        desk.sounds.update(moments, desk.brush.shot.target.x, is_party)
+        desk.sounds.flush()
+    }
+    let feet: [math.Vec3; 2] = [math.Vec3.new(0.0, -50.0, 0.0); 2]
+    let view = engine.look.View { rig: desk.brush.rig, shot: desk.brush.shot, width: tick.width, height: tick.height, seconds: desk.brush.seconds, feet }
+    let _ = engine.Host.draw(tryouts.garden.LIGHT.frame(view), desk.brush.scene)?
+}
+
+/// Saves the next frame if a picture is due at `seconds`.
+priv fn Desk.shoot(mut desk: Desk, seconds: f32, name: str) needs { engine.Host } {
+    let is_due = desk.taken < desk.options.times.len() && seconds >= desk.options.times[desk.taken]
+    if !is_due || desk.options.shots.len() == 0 { return }
+    engine.Host.save_next("${desk.options.shots}/$name-${desk.options.times[desk.taken].to_u64()}.png")
+    desk.taken += 1
+    if desk.taken == desk.options.times.len() { desk.is_closing = true }
+}
+
+priv fn Desk.play<G: tryouts.game.Game>(mut desk: Desk) needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    let play = tryouts.game.Play.new<G>()
+    desk.last = std.perf.now_ns()
+    loop {
+        let tick = desk.tick()
+        let aspect = tick.width / tick.height
+        if tick.input.goes_back { return }
+        let input = desk.hands<G>(play, tick)
+        play.advance(input, aspect, tick.elapsed)
+        // Between two pictures nothing needs drawing.
+        let is_skipping = desk.options.shots.len() > 0 && desk.taken < desk.options.times.len() && play.stage.seconds < desk.options.times[desk.taken]
+        if !is_skipping {
+            desk.brush.clear()
+            desk.brush.rig = play.stage.rig
+            desk.brush.shot = play.stage.shot
+            desk.brush.aspect = aspect
+            desk.brush.seconds = play.stage.seconds
+            tryouts.game.Game.draw(play.game, play.stage, mut desk.brush)
+            desk.brush.grey = 0.0
+            tryouts.garden.company(mut desk.brush, play.stage, play.blend())
+            desk.shoot(play.stage.seconds, "game-${desk.chosen + 1}")
+            desk.finish(tick, play.stage.moments, play.stage.party.is_some())?
+        }
+        play.stage.moments.clear()
+        if desk.is_closing { return }
+        if play.stage.is_over() {
+            if desk.options.demo > 0 {
+                std.sys.Stdio.eprintln("tryouts: game ${desk.chosen + 1} over after ${play.stage.seconds.to_u64()} s")
+                desk.is_closing = true
+            }
+            return
+        }
+    }
+}
+
+priv fn Desk.hands<G: tryouts.game.Game>(desk: Desk, play: tryouts.game.Play<G>, tick: Tick) -> tryouts.devices.Input {
+    if desk.options.demo == 0 { return tick.input }
+    let seconds = play.stage.seconds
+    let has_second = desk.options.demo == 2 && seconds >= desk.options.joins && seconds < desk.options.leaves
+    let input = play.hands([true, has_second])
+    if desk.options.is_wild { for n in 0..2u64 { input.press[n] = tryouts.hands.wild(seconds.to_f64(), n, 7) } }
+    input
+}
+
+/// The page with a picture for each game. Left and right choose, the button starts.
+priv fn Desk.choose(mut desk: Desk) needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    let seconds: f32 = 0.0
+    let was_down: [bool; 2] = [true, true]
+    let was_aside: [bool; 2] = [true, true]
+    let moments: Vec<tryouts.stage.Moment> = []
+    let kids = [tryouts.stage.Kid {}; 2]
+    desk.last = std.perf.now_ns()
+    loop {
+        let tick = desk.tick()
+        if tick.input.goes_back { desk.is_closing = true }
+        if desk.is_closing { return }
+        seconds += tick.elapsed.to_f32()
+        moments.clear()
+        let starts = false
+        for n in 0..2u64 {
+            let press = tick.input.press[n]
+            let is_new = press.is_down && !was_down[n]
+            was_down[n] = press.is_down
+            // The press that lets somebody in starts nothing.
+            let is_known = kids[n].is_in
+            kids[n].is_in = tick.input.is_in[n]
+            starts = starts || (is_new && is_known)
+            let is_aside = press.run.x.abs() > 0.5
+            let moves = is_aside && !was_aside[n] && desk.count > 1
+            was_aside[n] = is_aside
+            if !moves { continue }
+            desk.chosen = (desk.chosen + (if press.run.x > 0.0 { 1 } else { desk.count - 1 })) % desk.count
+            moments.push(tryouts.stage.Moment { sound: .Move, at: math.Vec3.ZERO })
+        }
+        let is_demo = desk.options.demo > 0 && seconds > 1.5
+        let is_starting = starts || is_demo
+        if is_starting { moments.push(tryouts.stage.Moment { sound: .Choose, at: math.Vec3.ZERO }) }
+        desk.brush.clear()
+        desk.brush.rig = engine.camera.Rig { pitch: 0.42, fov_y: 0.50 }
+        desk.brush.shot = engine.camera.Shot { target: math.Vec3.new(0.0, 1.6, 0.0), distance: 21.0 }
+        desk.brush.aspect = tick.width / tick.height
+        desk.brush.seconds = seconds
+        tryouts.garden.ground(mut desk.brush, math.Vec2.new(17.0, 7.0))
+        for n in 0..2u64 {
+            if !kids[n].is_in { continue }
+            let side: f32 = if n == 0 { -1.0 } else { 1.0 }
+            let at = math.Vec3.new(desk.place_of(desk.chosen) + side * (desk.room() * 0.5 - 0.1), 0.0, 3.3)
+            desk.brush.origin = math.Vec3.ZERO
+            tryouts.figures.child(mut desk.brush, n, kids[n], at)
+        }
+        desk.task = .Show
+        desk.seen = 0
+        tryouts.games.all(mut desk)?
+        desk.shoot(seconds, "picker")
+        desk.finish(tick, moments, false)?
+        if is_starting { return }
+    }
+}
+
+/// How much width each picture has, and where it stands.
+priv fn Desk.room(desk: Desk) -> f32 { (17.6 / desk.count.to_f32()).min(8.0) }
+
+priv fn Desk.place_of(desk: Desk, n: u64) -> f32 { (n.to_f32() - (desk.count.to_f32() - 1.0) * 0.5) * desk.room() }
+
+priv fn Desk.show_picture<G: tryouts.game.Game>(mut desk: Desk, n: u64) {
+    let is_chosen = n == desk.chosen
+    let seconds = desk.brush.seconds
+    let lift = if is_chosen { 0.45 + (seconds * 3.0).sin().abs() * 0.18 } else { 0.0 }
+    let size = desk.room() / 4.9 * (if is_chosen { 1.08 } else { 0.90 })
+    desk.brush.origin = math.Vec3.new(desk.place_of(n), lift, 0.0)
+    desk.brush.scale = size
+    if is_chosen { desk.brush.shape(.Tube, math.Vec3.new(0.0, 0.0, 0.0), math.Vec3.new(2.42, 0.22, 1.92), 0xffd23e, 0.35) }
+    desk.brush.shape(.Tube, math.Vec3.new(0.0, 0.02, 0.0), math.Vec3.new(2.2, 0.30, 1.7), 0xfff6e2)
+    desk.brush.shape(.Tube, math.Vec3.new(0.0, 0.30, 0.0), math.Vec3.new(2.0, 0.05, 1.5), 0x8fd05c)
+    desk.brush.origin.y += 0.35 * size
+    tryouts.game.Game.picture<G>(mut desk.brush)
+}

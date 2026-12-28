@@ -1,0 +1,543 @@
+/// Every model of the tryouts, made of rounded parts with their own colours. Things stand on the origin and
+/// face the viewer. Limbs hang from it.
+namespace tryouts.things
+
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Thing {
+    // Plain shapes, white, to colour and stretch. All reach 1 from the middle, except the tube, 1 high.
+    Ball, Block, Cone, Tube, Ring,
+    // What somebody can wish for, carry or give.
+    Balloon, Hat, Flower, Candles, Drum, Sofa, Cake, Present, Beachball, Pot,
+    // The garden.
+    Lawn, Tree, Bush, Rock, Hedge, House, Table, Mushroom, Tuft, Daisy, Lantern,
+    // Small signs that fly about.
+    Heart, Star, Note, Flame, Scrap,
+    // The two children.
+    RoundBody, RoundHead, RoundArm, RoundLeg, TallBody, TallHead, TallArm, TallLeg,
+    // The dragon and the animals.
+    DragonBody, DragonHead, DragonArm, DragonLeg, DragonWing,
+    RabbitBody, RabbitHead, RabbitArm, BearBody, BearHead, BearArm, DuckBody, DuckHead, DuckArm,
+    CatBody, CatHead, CatArm, FrogBody, FrogHead, FrogArm, PigBody, PigHead, PigArm,
+}
+
+pub const COUNT: u64 = 62
+const SIDES: u32 = 20
+
+pub fn rgb(color: u32) -> math.Vec3 {
+    v((color >> 16).to_f32(), ((color >> 8) & 255).to_f32(), (color & 255).to_f32()).scale(1.0 / 255.0)
+}
+
+/// How much a thing shrinks to fill a thought, and how high its middle is before that.
+pub fn fit(thing: Thing) -> (f32, f32) {
+    match thing {
+        .Balloon => (0.72, 1.15)
+        .Hat => (1.15, 0.42)
+        .Flower => (0.95, 0.60)
+        .Candles => (1.10, 0.42)
+        .Drum => (0.95, 0.42)
+        .Sofa => (0.42, 0.75)
+        .Cake => (0.46, 0.85)
+        .Present => (0.95, 0.45)
+        .Beachball => (0.95, 0.45)
+        .Pot => (0.95, 0.45)
+        .Heart | .Star | .Note => (0.62, 0.0)
+        .DragonHead | .RabbitHead | .BearHead | .DuckHead | .CatHead | .FrogHead | .PigHead => (0.85, 0.42)
+        .RoundHead | .TallHead => (0.95, 0.38)
+        _ => (0.7, 0.5)
+    }
+}
+
+pub fn mesh_of(thing: Thing) -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    match thing {
+        .Ball => pen.ball(math.Vec3.ZERO, math.Vec3.ONE, 24)
+        .Block => pen.slab(math.Vec3.ZERO, math.Vec3.ONE, 0.12)
+        .Cone => pen.lathe([(0.0, 1.0), (0.5, 0.5), (1.0, 0.0), (0.0, 0.0)], SIDES)
+        .Tube => pen.lathe([(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)], SIDES)
+        .Ring => ring(mut pen, 0.94, 0.05)
+        .Balloon | .Hat | .Flower | .Candles | .Drum | .Sofa | .Cake | .Present | .Beachball | .Pot => wish(mut pen, thing)
+        .Lawn | .Tree | .Bush | .Rock | .Hedge | .House | .Table | .Mushroom | .Tuft | .Daisy | .Lantern => scenery(mut pen, thing)
+        .Heart | .Star | .Note | .Flame | .Scrap => sign(mut pen, thing)
+        .RoundBody | .RoundHead | .RoundArm | .RoundLeg => round_child(mut pen, thing)
+        .TallBody | .TallHead | .TallArm | .TallLeg => tall_child(mut pen, thing)
+        .DragonBody | .DragonHead | .DragonArm | .DragonLeg | .DragonWing => dragon(mut pen, thing)
+        _ => animal(mut pen, thing)
+    }
+    pen.mesh
+}
+
+/// The same mesh without its colours, for a world that has lost them.
+pub fn greyed(mesh: engine.mesh.Mesh) -> engine.mesh.Mesh {
+    let vertices: Vec<engine.mesh.Vertex> = []
+    for vertex in mesh.vertices {
+        let at = std.simd.f32x4.to_array(vertex.position)
+        let tint = if at[3] < 1.5 { 1.0 } else { engine.shape.packed(grey(unpacked(at[3]))) }
+        vertices.push(engine.mesh.Vertex { position: std.simd.f32x4.from_array([at[0], at[1], at[2], tint]), normal: vertex.normal })
+    }
+    engine.mesh.Mesh { vertices, indices: mesh.indices.clone() }
+}
+
+pub fn grey(color: math.Vec3) -> math.Vec3 { math.Vec3.splat(color.dot(v(0.3, 0.59, 0.11)) * 0.8 + 0.14) }
+
+priv fn unpacked(tint: f32) -> math.Vec3 {
+    let bits = tint.to_u32() - 2
+    v(((bits >> 15) & 255).to_f32() / 255.0, ((bits >> 7) & 255).to_f32() / 255.0, (bits & 127).to_f32() / 127.0)
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// One coloured ball. Parts with other numbers get a line between them.
+priv fn dab(mut pen: engine.shape.Pen, color: u32, part: u64, at: math.Vec3, radii: math.Vec3) {
+    pen.paint(rgb(color))
+    pen.part(part)
+    pen.ball(at, radii, SIDES)
+}
+
+priv fn stick(mut pen: engine.shape.Pen, color: u32, part: u64, from: math.Vec3, to: math.Vec3, thick: f32) {
+    pen.paint(rgb(color))
+    pen.part(part)
+    pen.tube([from, from.lerp(to, 0.5), to], [thick, thick, thick], 10)
+}
+
+priv fn turned(mut pen: engine.shape.Pen, color: u32, part: u64, profile: [(f32, f32)]) {
+    pen.paint(rgb(color))
+    pen.part(part)
+    pen.lathe(profile, SIDES)
+}
+
+priv fn block(mut pen: engine.shape.Pen, color: u32, part: u64, at: math.Vec3, half: math.Vec3, bevel: f32) {
+    pen.paint(rgb(color))
+    pen.part(part)
+    pen.slab(at, half, bevel)
+}
+
+/// Big dark eyes with a glint, and pink cheeks, on the front of a head.
+priv fn face(mut pen: engine.shape.Pen, at: math.Vec3, apart: f32, size: f32) {
+    for side in [-1.0f32, 1.0] {
+        dab(mut pen, 0x2a2233, 5, at.add(v(side * apart, 0.0, 0.0)), v(size * 0.82, size * 1.1, size * 0.5))
+        dab(mut pen, 0xffffff, 6, at.add(v(side * apart + size * 0.22, size * 0.42, size * 0.42)), v(size * 0.34, size * 0.36, size * 0.2))
+        dab(mut pen, 0xf58b86, 7, at.add(v(side * (apart + size * 1.15), -size * 1.35, -size * 0.45)), v(size * 0.75, size * 0.5, size * 0.4))
+    }
+}
+
+priv fn smile(mut pen: engine.shape.Pen, at: math.Vec3, wide: f32) {
+    pen.paint(rgb(0x6a2b35))
+    pen.part(6)
+    pen.tube([at.add(v(-wide, wide * 0.4, -0.02)), at.add(v(-wide * 0.5, 0.0, 0.0)), at.add(v(wide * 0.5, 0.0, 0.0)), at.add(v(wide, wide * 0.4, -0.02))], [0.018, 0.026, 0.026, 0.018], 6)
+}
+
+priv fn ring(mut pen: engine.shape.Pen, radius: f32, thick: f32) {
+    let points: Vec<math.Vec3> = []
+    let radii: Vec<f32> = []
+    for n in 0..33u64 {
+        let angle = n.to_f32() / 32.0 * std.f32.TAU
+        points.push(v(angle.cos() * radius, angle.sin() * radius, 0.0))
+        radii.push(thick)
+    }
+    pen.tube(points, radii, 8)
+}
+
+priv fn wish(mut pen: engine.shape.Pen, thing: Thing) {
+    match thing {
+        .Balloon => {
+            stick(mut pen, 0xfff4dd, 1, v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 0.02)
+            dab(mut pen, 0xf0453f, 2, v(0.0, 1.5, 0.0), v(0.46, 0.54, 0.46))
+            dab(mut pen, 0xd73632, 3, v(0.0, 0.96, 0.0), v(0.09, 0.07, 0.09))
+            dab(mut pen, 0xffb9a8, 2, v(-0.17, 1.72, 0.36), v(0.08, 0.13, 0.05))
+        }
+        .Hat => {
+            turned(mut pen, 0x4f7be8, 1, [(0.0, 0.85), (0.11, 0.60), (0.21, 0.36), (0.32, 0.10), (0.36, 0.0), (0.0, 0.0)])
+            for band in [(0.60f32, 0.115f32), (0.36, 0.22), (0.10, 0.33)] {
+                turned(mut pen, 0xffd84a, 2, [(band.1 - 0.02, band.0 + 0.05), (band.1 + 0.02, band.0), (band.1 + 0.01, band.0 - 0.05)])
+            }
+            dab(mut pen, 0xf5577a, 3, v(0.0, 0.87, 0.0), v(0.12, 0.12, 0.12))
+        }
+        .Flower => {
+            stick(mut pen, 0x4c9a3f, 1, v(0.0, 0.0, 0.0), v(0.0, 0.8, 0.0), 0.045)
+            dab(mut pen, 0x5cb04a, 2, v(0.17, 0.30, 0.0), v(0.18, 0.07, 0.09))
+            dab(mut pen, 0x5cb04a, 2, v(-0.17, 0.42, 0.0), v(0.18, 0.07, 0.09))
+            for n in 0..7u64 {
+                let angle = n.to_f32() / 7.0 * std.f32.TAU
+                dab(mut pen, 0xf06fb2, 3, v(angle.sin() * 0.26, 0.88 + angle.cos() * 0.26, 0.0), v(0.17, 0.17, 0.09))
+            }
+            dab(mut pen, 0xffd23e, 4, v(0.0, 0.88, 0.05), v(0.17, 0.17, 0.12))
+        }
+        .Candles => {
+            let colors: [u32; 3] = [0x59b9f2, 0xffffff, 0xf77f9c]
+            for n in 0..3u64 {
+                let x = (n.to_f32() - 1.0) * 0.27
+                stick(mut pen, colors[n], n + 1, v(x, 0.02, 0.0), v(x, 0.52, 0.0), 0.095)
+                dab(mut pen, 0xffc23a, 4, v(x, 0.74, 0.0), v(0.085, 0.15, 0.085))
+            }
+        }
+        .Drum => {
+            turned(mut pen, 0xe8473f, 1, [(0.42, 0.62), (0.42, 0.12)])
+            turned(mut pen, 0xfff2d8, 2, [(0.0, 0.70), (0.40, 0.70), (0.42, 0.66)])
+            turned(mut pen, 0xffcc44, 3, [(0.42, 0.70), (0.47, 0.67), (0.47, 0.58), (0.42, 0.55)])
+            turned(mut pen, 0xffcc44, 3, [(0.42, 0.20), (0.47, 0.17), (0.47, 0.06), (0.0, 0.04)])
+            stick(mut pen, 0xb8743c, 4, v(-0.35, 0.80, 0.10), v(0.25, 0.88, 0.22), 0.035)
+            stick(mut pen, 0xb8743c, 5, v(0.35, 0.80, -0.05), v(-0.20, 0.90, 0.10), 0.035)
+        }
+        .Sofa => {
+            block(mut pen, 0x8f62c9, 1, v(0.0, 0.50, 0.05), v(1.25, 0.28, 0.55), 0.14)
+            block(mut pen, 0x7b50b5, 2, v(0.0, 1.02, -0.45), v(1.25, 0.62, 0.22), 0.18)
+            for side in [-1.0f32, 1.0] {
+                block(mut pen, 0x7b50b5, 3, v(side * 1.25, 0.72, 0.05), v(0.20, 0.44, 0.60), 0.16)
+                block(mut pen, 0xffd166, 4, v(side * 0.62, 0.98, -0.12), v(0.26, 0.26, 0.10), 0.10)
+                for front in [-0.35f32, 0.45] { stick(mut pen, 0x6b4327, 5, v(side * 1.1, 0.0, front), v(side * 1.1, 0.26, front), 0.08) }
+            }
+        }
+        .Cake => {
+            turned(mut pen, 0xffffff, 1, [(0.0, 0.10), (1.15, 0.10), (1.18, 0.04), (0.0, 0.0)])
+            turned(mut pen, 0xf7b7cf, 2, [(0.0, 0.78), (0.90, 0.78), (0.98, 0.70), (0.98, 0.10)])
+            turned(mut pen, 0xfff3da, 3, [(0.0, 1.32), (0.55, 1.32), (0.62, 1.25), (0.62, 0.76)])
+            for n in 0..12u64 {
+                let angle = n.to_f32() / 12.0 * std.f32.TAU
+                dab(mut pen, 0xffffff, 4, v(angle.sin() * 0.93, 0.74, angle.cos() * 0.93), v(0.14, 0.13, 0.14))
+            }
+            for n in 0..7u64 {
+                let angle = n.to_f32() / 7.0 * std.f32.TAU
+                dab(mut pen, 0xe63b46, 5, v(angle.sin() * 0.46, 1.38, angle.cos() * 0.46), v(0.12, 0.12, 0.12))
+            }
+        }
+        .Present => {
+            block(mut pen, 0x43b8a0, 1, v(0.0, 0.38, 0.0), v(0.44, 0.38, 0.40), 0.05)
+            block(mut pen, 0xffe27a, 2, v(0.0, 0.38, 0.0), v(0.10, 0.395, 0.415), 0.02)
+            block(mut pen, 0xffe27a, 2, v(0.0, 0.38, 0.0), v(0.455, 0.395, 0.10), 0.02)
+            for side in [-1.0f32, 1.0] { dab(mut pen, 0xffd23e, 3, v(side * 0.17, 0.86, 0.0), v(0.18, 0.11, 0.08)) }
+        }
+        .Beachball => {
+            let colors: [u32; 6] = [0xf0453f, 0xffffff, 0xffd23e, 0xffffff, 0x3f9be8, 0xffffff]
+            for n in 0..6u64 {
+                let angle = n.to_f32() / 6.0 * std.f32.TAU
+                dab(mut pen, colors[n], n % 6 + 1, v(angle.sin() * 0.05, 0.45, angle.cos() * 0.05), v(0.42, 0.44, 0.42))
+            }
+        }
+        _ => {
+            turned(mut pen, 0x4d6fb0, 1, [(0.0, 0.62), (0.36, 0.60), (0.44, 0.40), (0.38, 0.12), (0.26, 0.0), (0.0, 0.0)])
+            dab(mut pen, 0xffd23e, 2, v(0.0, 0.70, 0.0), v(0.09, 0.09, 0.09))
+            stick(mut pen, 0x4d6fb0, 3, v(0.36, 0.28, 0.0), v(0.66, 0.52, 0.0), 0.07)
+        }
+    }
+}
+
+priv fn scenery(mut pen: engine.shape.Pen, thing: Thing) {
+    match thing {
+        .Lawn => lawn(mut pen)
+        .Tree => {
+            stick(mut pen, 0x94613a, 1, v(0.0, 0.0, 0.0), v(0.05, 1.6, 0.0), 0.26)
+            dab(mut pen, 0x5fae45, 2, v(0.0, 2.5, 0.0), v(1.25, 1.1, 1.15))
+            dab(mut pen, 0x74c04f, 3, v(-0.65, 2.25, 0.45), v(0.75, 0.65, 0.65))
+            dab(mut pen, 0x6ab84b, 4, v(0.65, 2.9, 0.25), v(0.75, 0.70, 0.65))
+            for spot in [(-0.75f32, 2.35f32, 1.03f32), (0.35, 2.25, 1.10), (0.75, 2.95, 0.86), (-0.15, 3.05, 0.98)] {
+                dab(mut pen, 0xf0523f, 5, v(spot.0, spot.1, spot.2), v(0.14, 0.14, 0.14))
+            }
+        }
+        .Bush => {
+            dab(mut pen, 0x4fa04a, 1, v(0.0, 0.45, 0.0), v(0.80, 0.62, 0.60))
+            dab(mut pen, 0x62b552, 2, v(-0.45, 0.35, 0.25), v(0.52, 0.45, 0.42))
+            dab(mut pen, 0x5bad4e, 3, v(0.48, 0.38, 0.20), v(0.55, 0.48, 0.45))
+        }
+        .Rock => {
+            dab(mut pen, 0xb3adb8, 1, v(0.0, 0.28, 0.0), v(0.70, 0.48, 0.55))
+            dab(mut pen, 0xc4bec7, 2, v(0.45, 0.16, 0.25), v(0.38, 0.28, 0.32))
+        }
+        .Hedge => {
+            for n in 0..4u64 {
+                let x = n.to_f32() * 0.5 - 0.75
+                let color: u32 = if n % 2 == 0 { 0x4c9b48 } else { 0x59aa4e }
+                dab(mut pen, color, 1, v(x, 0.42, 0.0), v(0.42, 0.55 + engine.shape.chance(n) * 0.1, 0.42))
+            }
+            dab(mut pen, 0xfff0f4, 2, v(-0.45, 0.72, 0.36), v(0.09, 0.09, 0.06))
+            dab(mut pen, 0xffd0dc, 2, v(0.38, 0.48, 0.42), v(0.09, 0.09, 0.06))
+        }
+        .House => {
+            // A mound with a round door, where somebody shy can live.
+            dab(mut pen, 0x7cc255, 1, v(0.0, 0.0, -0.4), v(3.1, 2.9, 2.2))
+            pen.place(v(0.0, 1.02, 1.74), math.Quat.from_rotation_x(std.f32.PI * 0.5 - 0.34), math.Vec3.ONE)
+            turned(mut pen, 0xe9d3a6, 2, [(0.0, 0.10), (1.25, 0.10), (1.25, -0.35)])
+            turned(mut pen, 0x5a3b35, 3, [(0.0, 0.16), (1.0, 0.16), (1.0, 0.0)])
+            pen.home()
+            turned(mut pen, 0xd9825b, 4, [(0.0, 3.75), (0.34, 3.75), (0.34, 3.55), (0.26, 3.5), (0.26, 2.4)])
+            for side in [-1.0f32, 1.0] {
+                dab(mut pen, 0xffe9a0, 5, v(side * 1.85, 1.25, 1.0), v(0.36, 0.36, 0.18))
+                dab(mut pen, 0xf06fb2, 6, v(side * 1.55, 0.30, 1.62), v(0.24, 0.22, 0.20))
+                dab(mut pen, 0xffd23e, 6, v(side * 1.98, 0.28, 1.40), v(0.22, 0.20, 0.20))
+            }
+        }
+        .Table => {
+            block(mut pen, 0xfff7ec, 1, v(0.0, 0.86, 0.0), v(1.75, 0.09, 0.95), 0.06)
+            block(mut pen, 0xf0665c, 2, v(0.0, 0.70, 0.0), v(1.78, 0.14, 0.98), 0.05)
+            for x in [-1.45f32, 1.45] { for z in [-0.7f32, 0.7] { stick(mut pen, 0xb07a48, 3, v(x, 0.0, z), v(x, 0.7, z), 0.10) } }
+        }
+        .Mushroom => {
+            stick(mut pen, 0xfff1dc, 1, v(0.0, 0.0, 0.0), v(0.0, 0.34, 0.0), 0.13)
+            turned(mut pen, 0xe5493f, 2, [(0.0, 0.62), (0.22, 0.56), (0.36, 0.40), (0.38, 0.30), (0.0, 0.28)])
+            for spot in [(0.0f32, 0.55f32, 0.20f32), (-0.22, 0.44, 0.24), (0.22, 0.42, 0.26)] { dab(mut pen, 0xffffff, 3, v(spot.0, spot.1, spot.2), v(0.06, 0.06, 0.05)) }
+        }
+        .Tuft => {
+            for n in 0..5u64 {
+                let lean = (n.to_f32() - 2.0) * 0.09
+                pen.paint(rgb(if n % 2 == 0 { 0x6dbb4b } else { 0x5cab45 }))
+                pen.part(1)
+                pen.tube([v(lean * 0.5, 0.0, 0.0), v(lean, 0.18, 0.02), v(lean * 2.0, 0.34, 0.04)], [0.045, 0.035, 0.005], 5)
+            }
+        }
+        .Daisy => {
+            stick(mut pen, 0x5cab45, 1, v(0.0, 0.0, 0.0), v(0.0, 0.16, 0.0), 0.02)
+            for n in 0..6u64 {
+                let angle = n.to_f32() / 6.0 * std.f32.TAU
+                dab(mut pen, 0xffffff, 2, v(angle.sin() * 0.09, 0.19, angle.cos() * 0.09), v(0.065, 0.025, 0.065))
+            }
+            dab(mut pen, 0xffcc33, 3, v(0.0, 0.21, 0.0), v(0.055, 0.035, 0.055))
+        }
+        _ => {
+            stick(mut pen, 0x8a5a3a, 1, v(0.0, 0.0, 0.0), v(0.0, 2.3, 0.0), 0.07)
+            dab(mut pen, 0xffd98a, 2, v(0.0, 2.45, 0.0), v(0.26, 0.30, 0.26))
+        }
+    }
+}
+
+/// A soft meadow in light and dark patches that rises into hills far from the middle.
+priv fn lawn(mut pen: engine.shape.Pen) {
+    let reach: f32 = 64.0
+    let cells: u64 = 96
+    let first = pen.mesh.vertices.len().to_u32()
+    for row in 0..(cells + 1) {
+        for column in 0..(cells + 1) {
+            let x = (column.to_f32() / cells.to_f32() * 2.0 - 1.0) * reach
+            let z = (row.to_f32() / cells.to_f32() * 2.0 - 1.0) * reach
+            let patch = engine.shape.hills(x * 0.28 + 40.0, z * 0.28 + 40.0)
+            pen.paint(rgb(0x86c552).lerp(rgb(0xa5d862), patch))
+            let slope = v(hill(x - 0.5, z) - hill(x + 0.5, z), 1.0, hill(x, z - 0.5) - hill(x, z + 0.5)).normalize_or_zero()
+            let _ = pen.vertex(v(x, hill(x, z), z), slope)
+        }
+    }
+    let wide = (cells + 1).to_u32()
+    for row in 0..cells.to_u32() {
+        for column in 0..cells.to_u32() {
+            let a = first + row * wide + column
+            pen.link_out(a, a + 1, a + wide + 1, math.Vec3.Y)
+            pen.link_out(a, a + wide + 1, a + wide, math.Vec3.Y)
+        }
+    }
+}
+
+priv fn hill(x: f32, z: f32) -> f32 {
+    let far = (v(x * 0.75, 0.0, z).length() - 19.0).max(0.0)
+    let rise = if z > 0.0 { 0.0 } else { (far * 0.16).min(5.0) }
+    rise * engine.shape.hills(x * 0.12 + 20.0, z * 0.12 + 20.0)
+}
+
+priv fn sign(mut pen: engine.shape.Pen, thing: Thing) {
+    match thing {
+        .Heart => {
+            for side in [-1.0f32, 1.0] {
+                pen.place(v(side * 0.27, 0.12, 0.0), math.Quat.from_rotation_z(side * -0.65), math.Vec3.ONE)
+                dab(mut pen, 0xf2486a, 1, v(0.0, 0.0, 0.0), v(0.38, 0.62, 0.24))
+            }
+            pen.home()
+        }
+        .Star => {
+            pen.paint(rgb(0xffd23e))
+            pen.part(1)
+            for n in 0..5u64 {
+                let angle = n.to_f32() / 5.0 * std.f32.TAU
+                let tip = v(angle.sin(), angle.cos(), 0.0)
+                pen.tube([math.Vec3.ZERO, tip.scale(0.45), tip.scale(0.95)], [0.34, 0.26, 0.06], 8)
+            }
+        }
+        .Note => {
+            dab(mut pen, 0x5a4fb0, 1, v(-0.2, -0.5, 0.0), v(0.34, 0.26, 0.2))
+            stick(mut pen, 0x5a4fb0, 1, v(0.08, -0.45, 0.0), v(0.08, 0.7, 0.0), 0.07)
+            stick(mut pen, 0x5a4fb0, 1, v(0.08, 0.7, 0.0), v(0.5, 0.35, 0.0), 0.09)
+        }
+        .Flame => {
+            dab(mut pen, 0xff9d2e, 1, v(0.0, 0.0, 0.0), v(0.5, 0.8, 0.5))
+            dab(mut pen, 0xffe27a, 1, v(0.0, -0.12, 0.30), v(0.3, 0.5, 0.3))
+        }
+        _ => pen.slab(math.Vec3.ZERO, v(0.6, 0.9, 0.1), 0.04)
+    }
+}
+
+/// Short and round, in a yellow raincoat with the ears of a bear on its hood.
+priv fn round_child(mut pen: engine.shape.Pen, thing: Thing) {
+    match thing {
+        .RoundBody => {
+            turned(mut pen, 0xffc62e, 1, [(0.0, 0.98), (0.22, 0.95), (0.38, 0.74), (0.48, 0.42), (0.51, 0.26), (0.0, 0.24)])
+            for y in [0.74f32, 0.55, 0.37] { dab(mut pen, 0xe8542f, 2, v(0.0, y, 0.52 - y * 0.18), v(0.045, 0.045, 0.03)) }
+        }
+        .RoundHead => {
+            dab(mut pen, 0xffc62e, 1, v(0.0, 0.34, -0.05), v(0.45, 0.42, 0.40))
+            for side in [-1.0f32, 1.0] { dab(mut pen, 0xf2a81d, 2, v(side * 0.30, 0.70, -0.05), v(0.15, 0.15, 0.10)) }
+            dab(mut pen, 0x9c6440, 3, v(0.0, 0.31, 0.10), v(0.35, 0.33, 0.30))
+            dab(mut pen, 0x3a251f, 4, v(0.0, 0.53, 0.25), v(0.20, 0.10, 0.12))
+            face(mut pen, v(0.0, 0.33, 0.37), 0.13, 0.075)
+            smile(mut pen, v(0.0, 0.17, 0.375), 0.08)
+        }
+        .RoundArm => {
+            stick(mut pen, 0xffc62e, 1, v(0.0, 0.0, 0.0), v(0.0, -0.30, 0.0), 0.12)
+            dab(mut pen, 0x9c6440, 2, v(0.0, -0.40, 0.0), v(0.11, 0.11, 0.11))
+        }
+        _ => {
+            stick(mut pen, 0xd8423a, 1, v(0.0, 0.0, 0.0), v(0.0, -0.22, 0.0), 0.13)
+            dab(mut pen, 0xd8423a, 1, v(0.0, -0.24, 0.07), v(0.14, 0.09, 0.20))
+        }
+    }
+}
+
+/// Tall and slim, in blue dungarees and with a cloud of red hair.
+priv fn tall_child(mut pen: engine.shape.Pen, thing: Thing) {
+    match thing {
+        .TallBody => {
+            turned(mut pen, 0xf4f0e6, 1, [(0.0, 1.32), (0.16, 1.30), (0.25, 1.14), (0.27, 0.95)])
+            turned(mut pen, 0x2f86d6, 2, [(0.27, 1.00), (0.29, 0.95), (0.31, 0.70), (0.27, 0.52), (0.0, 0.48)])
+            block(mut pen, 0x2f86d6, 2, v(0.0, 1.08, 0.23), v(0.16, 0.13, 0.05), 0.03)
+            for side in [-1.0f32, 1.0] { dab(mut pen, 0xffd23e, 3, v(side * 0.11, 1.17, 0.28), v(0.035, 0.035, 0.02)) }
+        }
+        .TallHead => {
+            dab(mut pen, 0xf4c8a4, 1, v(0.0, 0.32, 0.0), v(0.31, 0.36, 0.30))
+            let curls: [(f32, f32, f32, f32); 10] = [
+                (0.0, 0.70, -0.02, 0.24), (-0.24, 0.62, 0.0, 0.21), (0.24, 0.62, 0.0, 0.21), (-0.38, 0.40, -0.06, 0.20), (0.38, 0.40, -0.06, 0.20),
+                (0.0, 0.45, -0.26, 0.28), (-0.27, 0.22, -0.20, 0.20), (0.27, 0.22, -0.20, 0.20), (-0.12, 0.66, 0.19, 0.13), (0.13, 0.67, 0.18, 0.14),
+            ]
+            for curl in curls { dab(mut pen, 0xd9552b, 2, v(curl.0, curl.1, curl.2), math.Vec3.splat(curl.3)) }
+            face(mut pen, v(0.0, 0.34, 0.27), 0.12, 0.072)
+            smile(mut pen, v(0.0, 0.17, 0.27), 0.08)
+        }
+        .TallArm => {
+            stick(mut pen, 0xf4f0e6, 1, v(0.0, 0.0, 0.0), v(0.0, -0.24, 0.0), 0.095)
+            stick(mut pen, 0xf4c8a4, 2, v(0.0, -0.24, 0.0), v(0.0, -0.50, 0.0), 0.07)
+            dab(mut pen, 0xf4c8a4, 2, v(0.0, -0.55, 0.0), v(0.09, 0.09, 0.09))
+        }
+        _ => {
+            stick(mut pen, 0x2f86d6, 1, v(0.0, 0.0, 0.0), v(0.0, -0.40, 0.0), 0.115)
+            dab(mut pen, 0x3bb273, 2, v(0.0, -0.47, 0.06), v(0.12, 0.08, 0.19))
+        }
+    }
+}
+
+priv fn dragon(mut pen: engine.shape.Pen, thing: Thing) {
+    match thing {
+        .DragonBody => {
+            dab(mut pen, 0x45b98c, 1, v(0.0, 0.72, 0.0), v(0.56, 0.62, 0.50))
+            dab(mut pen, 0xfdeeb8, 2, v(0.0, 0.66, 0.12), v(0.42, 0.50, 0.42))
+            pen.paint(rgb(0x45b98c))
+            pen.part(1)
+            pen.tube([v(0.0, 0.45, -0.30), v(0.25, 0.22, -0.75), v(0.65, 0.22, -0.95), v(0.98, 0.42, -0.85)], [0.30, 0.22, 0.13, 0.04], 12)
+            dab(mut pen, 0xffa63d, 3, v(1.02, 0.48, -0.83), v(0.13, 0.17, 0.10))
+            for n in 0..3u64 { dab(mut pen, 0xffa63d, 3, v(0.0, 1.15 - n.to_f32() * 0.28, -0.38 - n.to_f32() * 0.09), v(0.06, 0.15, 0.15)) }
+        }
+        .DragonHead => {
+            dab(mut pen, 0x45b98c, 1, v(0.0, 0.42, 0.0), v(0.52, 0.46, 0.46))
+            dab(mut pen, 0x62cc9f, 2, v(0.0, 0.26, 0.36), v(0.34, 0.23, 0.26))
+            for side in [-1.0f32, 1.0] {
+                dab(mut pen, 0x2c7f62, 3, v(side * 0.11, 0.36, 0.58), v(0.035, 0.03, 0.03))
+                stick(mut pen, 0xffe6a0, 4, v(side * 0.27, 0.78, -0.08), v(side * 0.36, 1.02, -0.12), 0.075)
+                pen.place(v(side * 0.52, 0.52, -0.08), math.Quat.from_rotation_z(side * -0.9), math.Vec3.ONE)
+                dab(mut pen, 0xffa63d, 3, v(0.0, 0.0, 0.0), v(0.11, 0.24, 0.07))
+                pen.home()
+            }
+            for n in 0..2u64 { dab(mut pen, 0xffa63d, 3, v(0.0, 0.90 - n.to_f32() * 0.16, -0.10 - n.to_f32() * 0.24), v(0.06, 0.15, 0.14)) }
+            face(mut pen, v(0.0, 0.54, 0.40), 0.21, 0.125)
+            smile(mut pen, v(0.0, 0.16, 0.60), 0.13)
+        }
+        .DragonArm => {
+            stick(mut pen, 0x45b98c, 1, v(0.0, 0.0, 0.0), v(0.0, -0.26, 0.05), 0.11)
+            dab(mut pen, 0x45b98c, 1, v(0.0, -0.34, 0.07), v(0.12, 0.12, 0.12))
+        }
+        .DragonLeg => dab(mut pen, 0x3aa67d, 1, v(0.0, -0.10, 0.10), v(0.20, 0.14, 0.27))
+        _ => {
+            dab(mut pen, 0xffa63d, 1, v(0.20, 0.12, 0.0), v(0.26, 0.19, 0.05))
+            dab(mut pen, 0xffbf6b, 2, v(0.36, -0.02, 0.01), v(0.17, 0.13, 0.05))
+        }
+    }
+}
+
+/// The animals share a shape. Fur, belly and what grows on the head tell them apart.
+@derive(Copy)
+struct Coat {
+    fur: u32
+    belly: u32
+    dark: u32
+    /// How wide and how high the body is.
+    girth: f32
+    tall: f32
+}
+
+priv fn animal(mut pen: engine.shape.Pen, thing: Thing) {
+    let coat = match thing {
+        .RabbitBody | .RabbitHead | .RabbitArm => Coat { fur: 0xf3ece6, belly: 0xffffff, dark: 0xf5aebb, girth: 0.36, tall: 0.46 }
+        .BearBody | .BearHead | .BearArm => Coat { fur: 0x9a6138, belly: 0xe2b987, dark: 0x6d4124, girth: 0.52, tall: 0.56 }
+        .DuckBody | .DuckHead | .DuckArm => Coat { fur: 0xffdf4f, belly: 0xfff0a0, dark: 0xff9330, girth: 0.42, tall: 0.42 }
+        .CatBody | .CatHead | .CatArm => Coat { fur: 0x7a7f9c, belly: 0xe9e6f2, dark: 0xf2a0b0, girth: 0.36, tall: 0.48 }
+        .FrogBody | .FrogHead | .FrogArm => Coat { fur: 0x7ec83f, belly: 0xf2f7bb, dark: 0x4d9427, girth: 0.46, tall: 0.40 }
+        _ => Coat { fur: 0xf7a8b4, belly: 0xffd3d8, dark: 0xe37a8e, girth: 0.50, tall: 0.48 }
+    }
+    match thing {
+        .RabbitBody | .BearBody | .DuckBody | .CatBody | .FrogBody | .PigBody => {
+            dab(mut pen, coat.fur, 1, v(0.0, coat.tall + 0.06, 0.0), v(coat.girth, coat.tall, coat.girth * 0.9))
+            dab(mut pen, coat.belly, 2, v(0.0, coat.tall, coat.girth * 0.24), v(coat.girth * 0.72, coat.tall * 0.78, coat.girth * 0.72))
+            let foot = if thing == .DuckBody { coat.dark } else { coat.fur }
+            for side in [-1.0f32, 1.0] { dab(mut pen, foot, 3, v(side * coat.girth * 0.55, 0.08, coat.girth * 0.5), v(0.16, 0.09, 0.22)) }
+            if thing == .RabbitBody { dab(mut pen, 0xffffff, 4, v(0.0, 0.26, -0.38), v(0.16, 0.16, 0.14)) }
+            if thing == .CatBody { pen.paint(rgb(coat.fur)); pen.part(4); pen.tube([v(0.0, 0.2, -0.28), v(0.32, 0.2, -0.55), v(0.55, 0.55, -0.52), v(0.48, 0.90, -0.45)], [0.08, 0.08, 0.08, 0.07], 10) }
+            if thing == .DuckBody { dab(mut pen, coat.fur, 4, v(0.0, 0.50, -0.42), v(0.18, 0.14, 0.22)) }
+        }
+        .RabbitHead | .BearHead | .DuckHead | .CatHead | .FrogHead | .PigHead => {
+            dab(mut pen, coat.fur, 1, v(0.0, 0.32, 0.0), v(0.44, 0.39, 0.39))
+            features(mut pen, thing, coat)
+            if thing != .FrogHead { face(mut pen, v(0.0, 0.40, 0.35), 0.17, 0.095) }
+        }
+        _ => {
+            stick(mut pen, coat.fur, 1, v(0.0, 0.0, 0.0), v(0.0, -0.22, 0.0), 0.10)
+            dab(mut pen, if thing == .FrogArm || thing == .PigArm { coat.dark } else { coat.fur }, 1, v(0.0, -0.30, 0.0), v(0.11, 0.11, 0.11))
+        }
+    }
+}
+
+priv fn features(mut pen: engine.shape.Pen, thing: Thing, coat: Coat) {
+    for side in [-1.0f32, 1.0] {
+        match thing {
+            .RabbitHead => {
+                pen.place(v(side * 0.17, 0.60, -0.02), math.Quat.from_rotation_z(side * -0.16), math.Vec3.ONE)
+                dab(mut pen, coat.fur, 2, v(0.0, 0.34, 0.0), v(0.12, 0.42, 0.08))
+                dab(mut pen, coat.dark, 3, v(0.0, 0.34, 0.05), v(0.065, 0.31, 0.05))
+                pen.home()
+            }
+            .BearHead => {
+                dab(mut pen, coat.fur, 2, v(side * 0.32, 0.66, -0.02), v(0.16, 0.16, 0.10))
+                dab(mut pen, coat.belly, 3, v(side * 0.32, 0.65, 0.05), v(0.09, 0.09, 0.06))
+            }
+            .CatHead => {
+                pen.place(v(side * 0.26, 0.58, 0.0), math.Quat.from_rotation_z(side * -0.25), math.Vec3.ONE)
+                turned(mut pen, coat.fur, 2, [(0.0, 0.34), (0.08, 0.20), (0.17, 0.0), (0.0, 0.0)])
+                pen.home()
+                for up in [-0.03f32, 0.05] { stick(mut pen, 0xffffff, 4, v(side * 0.20, 0.23 + up * 0.5, 0.36), v(side * 0.50, 0.23 + up, 0.32), 0.012) }
+            }
+            .FrogHead => {
+                dab(mut pen, coat.fur, 2, v(side * 0.22, 0.66, 0.08), v(0.19, 0.19, 0.18))
+                dab(mut pen, 0xffffff, 3, v(side * 0.22, 0.67, 0.17), v(0.13, 0.14, 0.12))
+                dab(mut pen, 0x2a2233, 5, v(side * 0.21, 0.67, 0.26), v(0.075, 0.085, 0.05))
+                dab(mut pen, 0xf58b86, 7, v(side * 0.30, 0.28, 0.27), v(0.08, 0.05, 0.05))
+            }
+            .PigHead => dab(mut pen, coat.dark, 2, v(side * 0.29, 0.66, 0.05), v(0.14, 0.15, 0.07))
+            _ => ()
+        }
+    }
+    match thing {
+        .DuckHead => {
+            dab(mut pen, coat.dark, 2, v(0.0, 0.25, 0.44), v(0.20, 0.075, 0.18))
+            dab(mut pen, coat.fur, 3, v(0.0, 0.74, -0.04), v(0.07, 0.14, 0.07))
+        }
+        .PigHead => {
+            dab(mut pen, coat.dark, 2, v(0.0, 0.24, 0.38), v(0.17, 0.13, 0.10))
+            for side in [-1.0f32, 1.0] { dab(mut pen, 0xa84a60, 3, v(side * 0.06, 0.25, 0.47), v(0.028, 0.04, 0.02)) }
+        }
+        .FrogHead => smile(mut pen, v(0.0, 0.22, 0.385), 0.20)
+        _ => {
+            dab(mut pen, if thing == .BearHead { coat.belly } else { coat.belly }, 2, v(0.0, 0.22, 0.30), v(0.18, 0.14, 0.14))
+            dab(mut pen, if thing == .BearHead { 0x4a2a1c } else { coat.dark }, 3, v(0.0, 0.28, 0.43), v(0.06, 0.045, 0.04))
+        }
+    }
+}

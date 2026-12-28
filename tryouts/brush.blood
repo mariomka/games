@@ -1,0 +1,157 @@
+/// Draws things, thoughts and figures. Everything takes a place on the ground and faces the viewer at yaw 0.
+namespace tryouts.brush
+
+/// Outline groups go round. Neighbours in the picture never share one.
+const GROUPS: u64 = 122
+
+/// Every mesh on the GPU, in its colours and in grey.
+pub struct Kit {
+    colored: Vec<u32>
+    grey: Vec<u32>
+}
+
+pub fn load() -> Kit needs { engine.Host } fails { engine.HostError } {
+    let kit = Kit { colored: [], grey: [] }
+    for n in 0..tryouts.things.COUNT {
+        let mesh = tryouts.things.mesh_of(std.arena.Ordinal.of(n))
+        kit.grey.push(engine.Host.upload(tryouts.things.greyed(mesh))?)
+        kit.colored.push(engine.Host.upload(mesh)?)
+    }
+    kit
+}
+
+pub struct Brush {
+    pub scene: engine.render.Scene
+    kit: Kit
+    group: u64 = 0
+    /// How much colour the world has lost, from 0 to 1. Set it before drawing what is grey, and back to 0 after.
+    pub grey: f32 = 0.0
+    /// Moves and shrinks all that is drawn, for the pictures of the picker.
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    pub scale: f32 = 1.0
+    pub rig: engine.camera.Rig = engine.camera.Rig {}
+    pub shot: engine.camera.Shot = engine.camera.Shot { target: math.Vec3.ZERO, distance: 20.0 }
+    pub aspect: f32 = 1.6
+    pub seconds: f32 = 0.0
+    /// Where the thoughts of this frame are, so that none covers another.
+    thoughts: Vec<math.Vec3> = []
+}
+
+pub fn Brush.new(move kit: Kit) -> Brush { Brush { scene: engine.render.Scene.new(), kit } }
+
+/// A brush that draws nowhere anybody sees, for tests.
+pub fn Brush.blind() -> Brush {
+    let ids: Vec<u32> = []
+    for _ in 0..tryouts.things.COUNT { ids.push(1) }
+    Brush.new(Kit { colored: ids.clone(), grey: ids })
+}
+
+pub fn Brush.clear(mut brush: Brush) {
+    brush.scene.clear()
+    brush.thoughts.clear()
+    brush.group = 0
+    brush.grey = 0.0
+    brush.origin = math.Vec3.ZERO
+    brush.scale = 1.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// From here on a new object: a line goes round all its parts together.
+pub fn Brush.begin(mut brush: Brush) { brush.group = (brush.group + 1) % GROUPS }
+
+/// One part of the object begun last. `color` multiplies the colours of the mesh, and `glow` adds light of its own.
+/// What `shows_through` is seen in stripes behind other things.
+pub fn Brush.part(mut brush: Brush, thing: tryouts.things.Thing, at: math.Vec3, turn: math.Quat, size: math.Vec3, color: math.Vec3, glow: f32 = 0.0, has_shadow: bool = true, shows_through: bool = false) {
+    let n = std.arena.Ordinal.index(thing)
+    let place = brush.origin.add(at.scale(brush.scale))
+    let made = engine.render.Instance.at(place, turn, size.scale(brush.scale), color, engine.render.FIRST_GROUP + brush.group)
+        .made_of(if shows_through { engine.render.CAST } else { engine.render.MATTE }, 0.0, 0.0).glowing(glow)
+    if brush.grey > 0.0 {
+        let pale = engine.render.Instance { color: engine.mesh.lanes(tryouts.things.grey(color), 0.0), ..made }
+        let shown = if color == math.Vec3.ONE { made } else { pale }
+        brush.scene.add_between(engine.render.Version { mesh: brush.kit.grey[n], instance: shown }, engine.render.Version { mesh: brush.kit.colored[n], instance: made }, brush.grey, has_shadow)
+    } else if has_shadow {
+        brush.scene.add(brush.kit.colored[n], made)
+    } else {
+        brush.scene.add_unshaded(brush.kit.colored[n], made)
+    }
+}
+
+/// A whole thing that stands or lies somewhere.
+pub fn Brush.thing(mut brush: Brush, thing: tryouts.things.Thing, at: math.Vec3, yaw: f32 = 0.0, size: f32 = 1.0, tilt: f32 = 0.0) {
+    brush.begin()
+    let turn = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_z(tilt))
+    brush.part(thing, at, turn, math.Vec3.splat(size), math.Vec3.ONE)
+}
+
+/// A plain shape in one colour.
+pub fn Brush.shape(mut brush: Brush, shape: tryouts.things.Thing, at: math.Vec3, size: math.Vec3, color: u32, glow: f32 = 0.0) {
+    brush.begin()
+    brush.part(shape, at, math.Quat.IDENTITY, size, tryouts.things.rgb(color), glow)
+}
+
+/// Turned to face the camera, which looks down.
+pub fn Brush.towards_viewer(brush: Brush) -> math.Quat { math.Quat.from_rotation_x(-brush.rig.pitch) }
+
+/// `at`, or the nearest place to it that the picture shows, a little inside its edges.
+pub fn Brush.in_view(brush: Brush, at: math.Vec3, margin: f32) -> math.Vec3 {
+    let eye = brush.rig.eye(brush.shot)
+    let turn = brush.towards_viewer()
+    let right = math.Vec3.X
+    let up = turn.mul_vec3(math.Vec3.Y)
+    let forward = turn.mul_vec3(math.Vec3.NEG_Z)
+    let gap = at.sub(eye)
+    let deep = gap.dot(forward).max(1.0)
+    let tall = (brush.rig.fov_y * 0.5).tan() * deep - margin
+    let wide = (brush.rig.fov_y * 0.5).tan() * deep * brush.aspect - margin
+    let x = gap.dot(right)
+    let y = gap.dot(up)
+    at.add(right.scale(x.clamp(-wide, wide) - x)).add(up.scale(y.clamp(-tall, tall) - y))
+}
+
+/// A thought in a white cloud over somebody whose head is at `head`. It stays in the picture even if they are not.
+/// `pulse` from 0 to 1 makes it swell.
+pub fn Brush.thought(mut brush: Brush, thing: tryouts.things.Thing, head: math.Vec3, pulse: f32 = 0.0) {
+    let turn = brush.towards_viewer()
+    let bob = (brush.seconds * 2.2 + head.x).sin() * 0.07
+    let above = head.add(v(0.45, 1.65 + bob, 0.0))
+    let is_small = brush.scale != 1.0
+    let middle = if is_small { above } else { brush.in_view(above, 1.5) }
+    // At the upper edge it moves aside, off the face below it.
+    let is_lowered = above.y - middle.y > 0.4
+    if is_lowered { middle.x += 1.5 }
+    // Smaller at the edge, where it only tells which way to go.
+    let size = (if middle.sub(above).length() > 0.6 { 0.70 } else { 0.92 }) * (1.0 + pulse * 0.16)
+    for other in brush.thoughts {
+        let is_covered = middle.sub(other).length() < 2.3
+        if is_covered { middle = other.add(turn.mul_vec3(v(0.0, if brush.shot.target.z > other.z { -2.4 } else { 2.4 }, 0.0))) }
+    }
+    brush.thoughts.push(middle)
+    let white = v(1.0, 0.99, 0.96)
+    let lean = turn.mul(math.Quat.from_rotation_z((brush.seconds * 1.3 + head.x).sin() * 0.05))
+    brush.begin()
+    // One cloud of a few balls, flat like a plate.
+    for lump in [(0.0f32, 0.0f32, 1.0f32), (-0.62, -0.18, 0.66), (0.64, -0.16, 0.66), (-0.36, 0.44, 0.62), (0.40, 0.42, 0.62)] {
+        let at = middle.add(turn.mul_vec3(v(lump.0, lump.1, -0.12).scale(size)))
+        brush.part(.Ball, at, turn, v(lump.2, lump.2 * 0.92, 0.10).scale(size), white, 0.05, false)
+    }
+    for step in [(0.34f32, 0.12f32), (0.66, 0.20)] {
+        brush.begin()
+        brush.part(.Ball, head.lerp(middle.add(turn.mul_vec3(v(-0.25, -0.75, 0.0))), step.0), turn, math.Vec3.splat(step.1), white, 0.05, false)
+    }
+    let fit = tryouts.things.fit(thing)
+    let shown = lean.mul(math.Quat.from_rotation_y((brush.seconds * 1.1).sin() * 0.25))
+    let low = shown.mul_vec3(v(0.0, -fit.1 * fit.0 * 1.12 * size, 0.0))
+    brush.begin()
+    brush.part(thing, middle.add(turn.mul_vec3(v(0.0, 0.0, 0.42))).add(low), shown, math.Vec3.splat(fit.0 * 1.12 * size), math.Vec3.ONE, 0.10, false)
+}
+
+/// A soap bubble around whoever is brought back.
+pub fn Brush.bubble(mut brush: Brush, middle: math.Vec3, radius: f32) {
+    let turn = brush.towards_viewer()
+    let front = turn.mul_vec3(v(0.0, 0.0, radius * 0.6))
+    brush.begin()
+    brush.part(.Ring, middle.add(front), turn, v(radius, radius, radius * 0.6), v(0.62, 0.90, 1.0), 0.5, false)
+    brush.part(.Ball, middle.add(front).add(turn.mul_vec3(v(-radius * 0.45, radius * 0.5, 0.0))), turn, v(radius * 0.16, radius * 0.10, 0.05), math.Vec3.ONE, 0.6, false)
+}
