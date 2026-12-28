@@ -18,6 +18,10 @@ const SOFT_EDGE: f32 = 1.3
 const BUBBLE_SECONDS: f32 = 1.3
 /// The celebration, from the last deed until morning comes.
 pub const PARTY_SECONDS: f32 = 17.0
+/// Whatever is this far past the edge of the picture still shows a part of itself.
+const EDGE: f32 = 0.4
+/// How far from whoever presses the answer may come.
+const EARSHOT: f32 = 4.0
 
 /// Something round to walk around.
 @derive(Copy)
@@ -98,7 +102,7 @@ pub struct Toy {
 }
 
 /// What sounds, and where.
-@derive(Copy, Eq, std.arena.Ordinal)
+@derive(Copy, Show, Eq, std.arena.Ordinal)
 pub enum Sound {
     // The heroes.
     SoftStep, TinStep, Hop, Double, Pick, Drop, Heave, Wobble, Bubble, Pop, Join, Leave,
@@ -123,6 +127,23 @@ pub struct Moment {
     pub gain: f32 = 1.0
     /// How much higher or lower than usual, for bars of a xylophone and the like.
     pub rate: f32 = 1.0
+    /// Heard wherever it comes from: a press beside it asked for it, or it belongs to no place.
+    pub is_certain: bool = false
+}
+
+/// How long the same sound stays silent after it was heard, in seconds. A press is always answered.
+priv fn Sound.rest(sound: Sound) -> f32 {
+    match sound {
+        .Clack | .Chime | .Star | .Pop | .Pick | .SoftStep | .TinStep => 0.1
+        .Fill | .Drop | .Chug | .Drum | .Bleat => 0.2
+        .Giggle | .Quack | .Splash => 0.8
+        .Clang | .Peep => 1.2
+        .Laugh | .Cheer => 2.0
+        .Ribbit => 4.0
+        .Buzz | .Hint => 6.0
+        .Toot | .Squeak => 10.0
+        _ => 0.3
+    }
 }
 
 /// A sign that flies and fades.
@@ -155,11 +176,15 @@ pub struct Stage {
     pub reach: f32 = 22.0
     pub rig: engine.camera.Rig = engine.camera.Rig { pitch: 0.55, fov_y: 0.54, min_distance: 21.0, clearance: 2.6, follow_rate: 3.5 }
     pub shot: engine.camera.Shot
+    /// How wide the picture is for its height.
+    pub aspect: f32 = 1.78
     pub seconds: f32 = 0.0
     /// Seconds since the celebration began.
     pub party: Option<f32> = .None
     pub puffs: Vec<Puff> = []
     pub moments: Vec<Moment> = []
+    /// When each sound was last heard.
+    heard: Vec<f32> = []
     /// How much of the tune plays, from 0 to 1.
     pub band: f32 = 0.3
     luck: u64 = 1
@@ -190,7 +215,30 @@ pub fn passes(before: f32, now: f32, moment: f32) -> bool { before < moment && n
 /// Whether it came past any multiple of `every`.
 pub fn ticks(before: f32, now: f32, every: f32) -> bool { (before / every).floor() != (now / every).floor() }
 
-pub fn Stage.say(mut stage: Stage, sound: Sound, at: math.Vec3, gain: f32 = 1.0, rate: f32 = 1.0) { stage.moments.push(Moment { sound, at, gain, rate }) }
+/// A sound of something that is there. It is only heard while the picture shows `at`, unless a press beside it asked.
+pub fn Stage.say(mut stage: Stage, sound: Sound, at: math.Vec3, gain: f32 = 1.0, rate: f32 = 1.0) {
+    let is_answer = false
+    for hero in stage.heroes { is_answer = is_answer || (hero.pressed && flat(hero.at, at) < EARSHOT) }
+    stage.moments.push(Moment { sound, at, gain, rate, is_certain: is_answer })
+}
+
+/// A sound that belongs to no place, such as the fanfare, or that tells about a player who is out of sight.
+pub fn Stage.announce(mut stage: Stage, sound: Sound, at: math.Vec3, gain: f32 = 1.0, rate: f32 = 1.0) { stage.moments.push(Moment { sound, at, gain, rate, is_certain: true }) }
+
+/// Once each frame, after `look`: nobody hears what they cannot see, nor the same thing over and over.
+pub fn Stage.hush(mut stage: Stage) {
+    let count = std.arena.Ordinal.index<Sound>(.End)
+    if stage.heard.len() == 0 { stage.heard = Vec.filled<f32>(count, -100.0) }
+    let kept: Vec<Moment> = []
+    for moment in stage.moments {
+        let kind = std.arena.Ordinal.index(moment.sound)
+        let is_rested = stage.seconds - stage.heard[kind] >= moment.sound.rest()
+        if !moment.is_certain && (!is_rested || !stage.sees(moment.at)) { continue }
+        stage.heard[kind] = stage.seconds
+        kept.push(moment)
+    }
+    stage.moments = kept
+}
 
 /// Always the same numbers in the same game, from 0 to 1.
 pub fn Stage.chance(mut stage: Stage) -> f32 {
@@ -301,7 +349,7 @@ pub fn Stage.spatter(mut stage: Stage, at: math.Vec3, color: math.Vec3, count: u
 pub fn Stage.celebrate(mut stage: Stage) {
     if stage.party.is_some() { return }
     stage.party = .Some(0.0)
-    stage.say(.Fanfare, stage.feast)
+    stage.announce(.Fanfare, stage.feast)
     for n in 0..2u64 {
         stage.heroes[n].is_led = false
         stage.heroes[n].pace = 1.0
@@ -327,12 +375,12 @@ pub fn Stage.listen(mut stage: Stage, input: night_toys.devices.Input) {
                 hero.from = stage.heroes[1 - n].at.add(v(if n == 0 { -7.0 } else { 7.0 }, 6.0, 0.0))
                 hero.at = hero.from
                 hero.bubble = .Some(0.0)
-                stage.say(.Join, hero.from)
+                stage.announce(.Join, hero.from)
             }
         }
         if leaves {
             stage.burst(.Star, hero.at.add(v(0.0, 0.8, 0.0)), 6)
-            stage.say(.Leave, hero.at)
+            stage.announce(.Leave, hero.at)
             hero = Hero { at: v(hero.at.x, 0.0, hero.at.z), yaw: hero.yaw }
         }
         if hero.is_in {
@@ -536,7 +584,7 @@ priv fn Stage.call_back(mut stage: Stage) {
     let left: u64 = if a.is_led { 1 } else if b.is_led { 0 } else if a.lively < b.lively { 0 } else { 1 }
     stage.heroes[left].bubble = .Some(0.0)
     stage.heroes[left].from = stage.heroes[left].at
-    stage.say(.Bubble, stage.heroes[left].at)
+    stage.announce(.Bubble, stage.heroes[left].at)
 }
 
 priv fn Toy.live(mut toy: Toy) {
@@ -593,7 +641,7 @@ priv fn Stage.dance(mut stage: Stage, before: f32) {
         let side = (stage.chance() - 0.5) * 11.0
         stage.confetti(stage.feast.add(v(side, 1.0, 1.0)), 22)
     }
-    if round % 8 == 3 { stage.say(.Cheer, stage.feast) }
+    if round % 8 == 3 { stage.announce(.Cheer, stage.feast) }
     if round % 4 == 1 { stage.burst(.Note, stage.feast.add(v((stage.chance() - 0.5) * 8.0, 2.2, -1.0)), 2) }
 }
 
@@ -612,6 +660,17 @@ pub fn Stage.look(mut stage: Stage, aspect: f32, elapsed: f32) {
         shot = stage.rig.holding(shot, v(a.x, 0.8, a.z), v(b.x, 0.8, b.z), aspect)
     }
     stage.shot = stage.rig.follow(stage.shot, shot, elapsed)
+}
+
+/// Whether the picture shows what stands at `at`.
+pub fn Stage.sees(stage: Stage, at: math.Vec3) -> bool {
+    let eye = stage.rig.eye(stage.shot)
+    let gaze = stage.shot.target.sub(eye)
+    let ahead = gaze.scale(1.0 / gaze.length())
+    let right = v(stage.rig.yaw.cos(), 0.0, -stage.rig.yaw.sin())
+    let gap = at.add(v(0.0, 0.5, 0.0)).sub(eye)
+    let tall = (stage.rig.fov_y * 0.5).tan() * gap.dot(ahead)
+    gap.dot(right).abs() < tall * stage.aspect + EDGE && gap.dot(right.cross(ahead)).abs() < tall + EDGE
 }
 
 /// Where a hero is between the last two steps.
