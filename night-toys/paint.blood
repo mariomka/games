@@ -17,13 +17,17 @@ const ENOUGH: f32 = 0.45
 const FLOW_SECONDS: f32 = 0.65
 /// The watcher can stand by either wing of the butterfly.
 const WATCH: f32 = 3.65
+/// Allow for the runner's last step before the next picture reaches the screen.
+const NEAR: f32 = WATCH - 0.32
 const POP_SECONDS: f32 = 0.44
 const CLOSE: f32 = 24.0
+const PITCH: f32 = 0.80
 /// How fast the pencil draws.
 const PENCIL_SPEED: f32 = 11.5
 /// Without fresh paint in a drawing for this long, the nearest one calls. Later the pencil helps.
 pub const HINT_SECONDS: f32 = 6.0
-const HELP_SECONDS: f32 = 24.0
+const WIDEN_SECONDS: f32 = HINT_SECONDS + 1.0
+const HELP_SECONDS: f32 = 10.0
 const FIREFLY_SECONDS: f32 = 2.6
 /// How many drawings wait for paint at once.
 const OPEN: u64 = 2
@@ -68,7 +72,8 @@ pub fn Theme.drift(theme: Theme) -> f32 {
 pub struct Page {
     pub theme: Theme
     /// The pencil draws the last picture after the little ones have come out to play.
-    pub creatures: Vec<(night_toys.drawings.Creature, math.Vec3)>
+    /// Each has a place in the picture and a clear spot to play beside it.
+    pub creatures: Vec<(night_toys.drawings.Creature, math.Vec3, math.Vec3)>
     pub doodles: Vec<(night_toys.drawings.Doodle, math.Vec3)>
     pub pots: Vec<(math.Vec3, math.Vec3)>
     pub scenery: night_toys.drawings.Scenery
@@ -138,6 +143,7 @@ pub struct Part {
 pub struct Drawing {
     pub creature: night_toys.drawings.Creature
     pub at: math.Vec3
+    perch: math.Vec3
     pub phase: Phase = .Blank
     pub woke: f32 = 0.0
     pub strokes: Vec<night_toys.drawings.Stroke>
@@ -193,6 +199,17 @@ pub struct Duet {
     stroke: u64
 }
 
+/// After the firefly has shown the way, a jump can follow it across the book.
+@derive(Copy)
+struct Glide {
+    who: u64
+    from: math.Vec3
+    to: math.Vec3
+    duration: f32
+    steer: f32 = 0.0
+    age: f32 = 0.0
+}
+
 pub struct Paint {
     pub plan: Plan
     pub page: u64 = 0
@@ -212,6 +229,7 @@ pub struct Paint {
     strokes: u64 = 3
     in_pot: [bool; 2] = [false, false]
     jump: Option<Jump> = .None
+    glide: Option<Glide> = .None
     pub duet: Option<Duet> = .None
     pub prints: Vec<Print> = []
     left_foot: [bool; 2] = [false; 2]
@@ -264,6 +282,7 @@ priv fn Paint.open_page(mut paint: Paint) {
     paint.prints.clear()
     paint.splashes.clear()
     paint.jump = .None
+    paint.glide = .None
     paint.duet = .None
     paint.in_pot = [false; 2]
     for cell in mut paint.cells { cell = Cell {} }
@@ -294,7 +313,7 @@ priv fn Paint.open_page(mut paint: Paint) {
             extent.x = extent.x.max(stroke.from.x.abs()).max(stroke.to.x.abs())
             extent.y = extent.y.max(stroke.from.y.abs()).max(stroke.to.y.abs())
         }
-        paint.drawings.push(Drawing { creature: entry.0, at: entry.1, strokes, length, extent, eyes: outline.eyes, accents: outline.accents, parts })
+        paint.drawings.push(Drawing { creature: entry.0, at: entry.1, perch: entry.2, strokes, length, extent, eyes: outline.eyes, accents: outline.accents, parts })
     }
     // The first ones are there from the start.
     for n in 0..std.num.min(OPEN, paint.drawings.len()) { paint.drawings[n].phase = .Open(0.0) }
@@ -313,7 +332,7 @@ pub fn Paint.cell_at(paint: Paint, at: math.Vec3) -> u64 { slot(at.z, paint.plan
 impl night_toys.mode.Mode for Paint {
     fn stage(mode: Paint) -> night_toys.stage.Stage {
         let stage = night_toys.stage.Stage.new(mode.plan.paper, mode.plan.start)
-        stage.rig.pitch = 0.80
+        stage.rig.pitch = PITCH
         stage.rig.min_distance = CLOSE
         stage.feast = v(0.0, 0.0, mode.plan.paper.y - 1.4)
         // The book draws the pencil on the curve until it joins the party.
@@ -325,6 +344,7 @@ impl night_toys.mode.Mode for Paint {
     fn step(mut mode: Paint, mut stage: night_toys.stage.Stage) -> () {
         mode.idle += night_toys.stage.DT
         mode.prints.retain { foot => stage.seconds - foot.since < PRINT_SECONDS }
+        mode.glide_along(mut stage)
         for n in 0..2u64 { mode.walk(mut stage, n) }
         mode.spread(mut stage)
         mode.live(mut stage)
@@ -350,7 +370,7 @@ impl night_toys.mode.Mode for Paint {
         mode.spread(mut stage)
         mode.live(mut stage)
         let gone = night_toys.stage.eased((seconds - BACK) / 0.8)
-        for being in mut mode.beings { being.size = 1.0 - gone }
+        for being in mut mode.beings { being.size *= 1.0 - gone }
         if night_toys.stage.passes(before, seconds, BACK) {
             stage.bumps.clear()
             for being in mode.beings {
@@ -361,13 +381,25 @@ impl night_toys.mode.Mode for Paint {
         mode.turned = night_toys.stage.eased((seconds - TURN) / TURN_SECONDS)
         // Even a player who stayed at the far edge can dance down to the
         // cover in time for the page to turn.
-        let front = mode.plan.paper.y + 0.75
+        let front = night_toys.looks.paint_models.PAGES.y + night_toys.stage.HERO_RADIUS
         let progress = night_toys.stage.eased((seconds - 3.0) / (TURN - 3.6))
         let limit = (-mode.plan.paper.y).lerp(front, progress)
         for hero in mut stage.heroes {
-            if hero.is_free() { hero.at.z = hero.at.z.max(limit) }
+            if hero.is_in { hero.at.z = hero.at.z.max(limit) }
         }
         if seconds < BACK { return }
+        // Pressing both sticks toward the back can put their feet on the
+        // same spot. Open a little room on the cover before the page lifts.
+        let a = stage.heroes[0]
+        let b = stage.heroes[1]
+        let room = night_toys.stage.eased(seconds - BACK) * 0.97
+        if a.is_free() && b.is_free() && (a.at.x - b.at.x).abs() < 2.0 * room {
+            let outer = stage.half.x - night_toys.stage.HERO_RADIUS - room
+            let middle = ((a.at.x + b.at.x) * 0.5).clamp(-outer, outer)
+            let left: u64 = if a.at.x <= b.at.x { 0 } else { 1 }
+            stage.heroes[left].at.x = middle - room
+            stage.heroes[1 - left].at.x = middle + room
+        }
         if gone >= 1.0 {
             mode.beings.clear()
             mode.solid.clear()
@@ -416,23 +448,45 @@ impl night_toys.mode.Mode for Paint {
     fn clue(mode: Paint) -> night_toys.tale.Clue { .Footprints }
 }
 
-/// The book is seen from higher up than the bedroom. Make room above the
-/// page for the whole bubble from the moment a player joins.
+/// Hold on the finished spread, then come down to the dancers. Give the
+/// turning page a little more room before the last close-up on the cover.
+priv fn party_shot(mut stage: night_toys.stage.Stage, seconds: f32) -> engine.camera.Shot {
+    let corner = v(stage.half.x, 2.8, stage.half.y)
+    let book = engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 }
+    let high = engine.camera.Rig { pitch: PITCH, clearance: 0.62, ..stage.rig }
+    let wide = high.holding(book, corner, v(-corner.x, corner.y, corner.z), stage.aspect)
+    let first = if stage.heroes[0].is_in { stage.heroes[0].at } else { stage.heroes[1].at }
+    let both = stage.count_in() == 2
+    let pair = if both { first.lerp(stage.heroes[1].at, 0.5) } else { first }
+    let apart = night_toys.stage.flat(pair, stage.feast)
+    let centre = pair.lerp(stage.feast, 0.42 * night_toys.stage.eased((apart - 3.5) / 8.0))
+    let dance = v(centre.x, 1.32, centre.z - 0.85)
+    let open = night_toys.stage.eased((seconds - (BACK - 1.5)) / 2.6)
+    let close_again = night_toys.stage.eased((seconds - (TURN + TURN_SECONDS - 0.4)) / 2.05)
+    let turn = open - close_again
+    let close = night_toys.stage.eased((seconds - 1.35) / 2.9) - 0.43 * turn
+    stage.rig.pitch = PITCH.lerp(0.57, close)
+    engine.camera.Shot { target: wide.target.lerp(dance, close), distance: wide.distance.lerp(15.7, close) }
+}
+
+/// Fit both heroes even if they dance apart or a visitor arrives halfway through a turn.
 priv fn frame_arrivals(mut stage: night_toys.stage.Stage) {
-    let rig = engine.camera.Rig { clearance: 0.62, ..stage.rig }
-    let party = stage.party.is_some()
-    if party {
-        let corner = v(stage.half.x, 2.8, stage.half.y)
-        let shot = engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 }
-        stage.party_shot = .Some(rig.holding(shot, corner, v(-corner.x, corner.y, corner.z), stage.aspect))
+    if stage.party is .Some(seconds) {
+        let shot = party_shot(mut stage, seconds)
+        // The pencil, the cheers and the confetti gather here, even when
+        // both players keep exploring the far side of the book.
+        let top = stage.feast.add(v(0.0, 1.8, -0.8))
+        stage.party_shot = .Some(stage.rig.holding(shot, stage.feast, top, stage.aspect))
+        stage.shot = stage.rig.holding(stage.shot, stage.feast, top, stage.aspect)
     }
+    let rig = engine.camera.Rig { clearance: 0.62, ..stage.rig }
     for hero in stage.heroes {
-        if !hero.is_in || hero.bubble.is_none() { continue }
+        if !hero.is_in || (stage.party.is_none() && hero.bubble.is_none()) { continue }
         let top = hero.at.add(v(0.0, 2.95, 0.0))
-        let frame = engine.camera.Shot { target: stage.shot.target, distance: 0.0 }
-        let needed = rig.holding(frame, hero.at, top, stage.aspect).distance
+        if stage.party_shot is .Some(shot) { stage.party_shot = .Some(rig.holding(shot, hero.at, top, stage.aspect)) }
+        let needed = rig.holding(stage.shot, hero.at, top, stage.aspect).distance
         stage.shot.distance = stage.shot.distance.max(needed)
-        stage.rig.min_distance = stage.rig.min_distance.max(needed)
+        if hero.bubble.is_some() { stage.rig.min_distance = stage.rig.min_distance.max(needed) }
     }
 }
 
@@ -519,7 +573,8 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
     }
     mode.in_pot[n] = is_in_pot
     let is_on_paper = hero.at.z < mode.plan.paper.y + 0.3
-    if is_on_paper { mode.daub(stage.seconds, hero.at, BRUSH, mode.pigment[n], n, mode.stroke[n]) }
+    let reach = mode.assistance() * 1.65
+    if is_on_paper { mode.daub(stage.seconds, hero.at, BRUSH + reach, mode.pigment[n], n, mode.stroke[n]) }
     let speed = math.Vec2.new(hero.velocity.x, hero.velocity.z).length()
     mode.dripped[n] += speed * night_toys.stage.DT
     let steps = mode.dripped[n] >= 0.95 && hero.at.y <= 0.0 && is_on_paper
@@ -536,8 +591,9 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         if clear { mode.prints.push(Print { at: foot, yaw: hero.yaw, who: n, pigment: mode.pigment[n], since: stage.seconds }) }
     }
     if !hero.pressed { return }
-    mode.play(mut stage, n)
     let is_on_the_ground = hero.at.y <= 0.0
+    if is_on_the_ground && mode.follow_firefly(mut stage, n) { return }
+    mode.play(mut stage, n)
     if !is_on_the_ground {
         stage.answer(n)
         mode.cue(mut stage, .Pop, hero.at, 0.24)
@@ -545,7 +601,7 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         return
     }
     let jump = Jump { at: hero.at, pigment: mode.pigment[n], who: n, when: stage.seconds }
-    mode.splash(jump.at, SPLASH, jump.pigment, n)
+    mode.splash(jump.at, SPLASH + reach, jump.pigment, n)
     stage.spatter(jump.at, night_toys.looks.light.shown(jump.pigment), 6, 1.0)
     if mode.jump is .Some(first) {
         let together = first.who != n && stage.heroes[first.who].is_free() && stage.seconds - first.when <= TOGETHER_SECONDS
@@ -561,6 +617,70 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         mode.cue(mut stage, .Splat, jump.at, 0.24, rate)
     }
     mode.jump = .Some(jump)
+}
+
+/// The brush widens after the first hint. Fresh progress by either hero brings it back to normal.
+priv fn Paint.assistance(mode: Paint) -> f32 {
+    night_toys.stage.eased((mode.idle - WIDEN_SECONDS) / (HELP_SECONDS - WIDEN_SECONDS))
+}
+
+priv fn Paint.follow_firefly(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) -> bool {
+    if mode.idle < HELP_SECONDS || mode.glide.is_some() { return false }
+    let from = stage.heroes[n].at
+    let .Some(to) = mode.waiting_for(from) else { return false }
+    let gap = night_toys.stage.flat(from, to)
+    if watching(stage, to, NEAR) { return false }
+    // Land at the near edge, leaving the middle clear for the surprise.
+    let edge = to.lerp(from, 2.1 / gap)
+    mode.glide = .Some(Glide { who: n, from, to: edge, duration: 0.45 + gap * 0.075 })
+    stage.heroes[n].is_led = true
+    stage.heroes[n].arms = .Up
+    stage.heroes[n].velocity = math.Vec3.ZERO
+    stage.answer(n)
+    stage.burst(.Star, from, 5)
+    true
+}
+
+priv fn Paint.glide_along(mut mode: Paint, mut stage: night_toys.stage.Stage) {
+    let .Some(ride) = mode.glide else { return }
+    let n = ride.who
+    let hero = stage.heroes[n]
+    if !hero.is_led {
+        // A visitor can leave in the middle of a jump.
+        mode.glide = .None
+        return
+    }
+    let before = ride.age
+    ride.age += night_toys.stage.DT
+    let t = (ride.age / ride.duration).min(1.0)
+    let way = night_toys.stage.yaw_to(ride.from, ride.to)
+    hero.yaw = night_toys.stage.turned(hero.yaw, way, night_toys.stage.DT * 10.0)
+    // A child can still steer the stripe on the way to a safe landing.
+    let side = v(way.cos(), 0.0, -way.sin())
+    let push = hero.run.x * side.x + hero.run.y * side.z
+    ride.steer = ride.steer.lerp(push, night_toys.stage.DT * 6.0)
+    let up = (t * std.f32.PI).sin() * 1.65
+    let along = ride.from.lerp(ride.to, night_toys.stage.eased(t))
+    hero.at = stage.inside(along.add(side.scale(ride.steer * up)), night_toys.stage.HERO_RADIUS)
+    hero.at.y = up
+    mode.daub(stage.seconds, hero.at, 2.35, mode.pigment[n], n, mode.stroke[n])
+    if night_toys.stage.ticks(before, ride.age, 0.13) { stage.burst(.Star, hero.at, 1) }
+    if hero.pressed && t < 1.0 {
+        stage.answer(n)
+        stage.spatter(hero.at, night_toys.looks.light.shown(mode.pigment[n]), 5, 0.9)
+    }
+    if t >= 1.0 {
+        hero.is_led = false
+        hero.arms = .Down
+        hero.at = ride.to
+        hero.landed = 0.0
+        mode.splash(hero.at, SPLASH, mode.pigment[n], n)
+        stage.spatter(hero.at, night_toys.looks.light.shown(mode.pigment[n]), 8, 1.35)
+        mode.glide = .None
+    } else {
+        mode.glide = .Some(ride)
+    }
+    stage.heroes[n] = hero
 }
 
 /// A pair of strokes race along the paper and burst where they meet.
@@ -626,7 +746,7 @@ priv fn Paint.spread(mut mode: Paint, mut stage: night_toys.stage.Stage) {
 /// Even the little doodles wait for somebody to see them. Let a big
 /// drawing take its whole turn before a small one stands up.
 priv fn Paint.pop_up(mut mode: Paint, mut stage: night_toys.stage.Stage) {
-    if mode.chapter is .Bloom(_) || mode.entrance().is_some() || stage.seconds - mode.last_small < POP_SECONDS { return }
+    if mode.chapter is .Bloom(_) || mode.entering() || stage.seconds - mode.last_small < POP_SECONDS { return }
     for n in 0..mode.smalls.len() {
         if mode.smalls[n].since.is_some() { continue }
         let at = mode.smalls[n].at
@@ -645,21 +765,20 @@ priv fn Paint.pop_up(mut mode: Paint, mut stage: night_toys.stage.Stage) {
 }
 
 /// Only one drawing at a time has the stage to itself.
-priv fn Paint.entrance(mode: Paint) -> Option<math.Vec3> {
-    if mode.beings.len() == 0 { return .None }
+priv fn Paint.entering(mode: Paint) -> bool {
+    if mode.beings.len() == 0 { return false }
     let latest = mode.beings[mode.beings.len() - 1]
-    if latest.seconds < night_toys.creatures.entrance(latest.creature) { .Some(latest.at) } else { .None }
+    latest.seconds < night_toys.creatures.entrance(latest.creature)
 }
 
 priv fn Paint.live(mut mode: Paint, mut stage: night_toys.stage.Stage) {
-    let newcomer = mode.entrance()
     for n in 0..mode.beings.len() {
-        let splat = mode.beings[n].step(mut stage, newcomer)
+        let splat = mode.beings[n].step(mut stage)
         if mode.solid[n] is .Some(bump) {
             if bump < stage.bumps.len() {
                 // It grows, so that whoever stands there is only pushed aside.
                 let being = mode.beings[n]
-                let radius = night_toys.creatures.girth(being.creature) * night_toys.stage.eased(being.seconds / 1.2)
+                let radius = night_toys.creatures.girth(being.creature) * being.size * night_toys.stage.eased(being.seconds / 1.2)
                 stage.bumps[bump] = night_toys.stage.Bump { at: v(being.at.x, 0.0, being.at.z), radius: if being.at.y > 0.3 { 0.0 } else { radius } }
             }
         }
@@ -713,11 +832,13 @@ priv fn Paint.grow(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         total += count
         let painted: u64 = 0
         for c in mode.drawings[n].parts[p].cells { if mode.cells[c].is_painted { painted += 1 } }
-        if painted > mode.drawings[n].parts[p].seen && mode.idle < HELP_SECONDS { mode.idle = 0.0 }
+        // Once the brush starts growing, its own paint must not restart the hint.
+        if painted > mode.drawings[n].parts[p].seen && mode.idle < WIDEN_SECONDS { mode.idle = 0.0 }
         mode.drawings[n].parts[p].seen = painted
         covered += painted
     }
-    let needed = ENOUGH - night_toys.stage.eased((waited - 10.0) / 30.0) * 0.25
+    let patience = night_toys.stage.eased((waited - 10.0) / 30.0)
+    let needed = ENOUGH.lerp(0.20, patience).min(ENOUGH.lerp(0.10, mode.assistance()))
     let is_full = covered.to_f32() >= needed * total.to_f32()
     for p in 0..parts {
         if mode.drawings[n].parts[p].flow.is_some() { continue }
@@ -779,6 +900,10 @@ priv fn Drawing.to_show(drawing: Drawing, stage: night_toys.stage.Stage) -> f32 
         let top = at.add(if whale { v(0.0, 6.1, -1.2) } else { v(0.0, 7.7, 0.0) })
         let span = math.Vec3.X.scale(if whale { 3.8 } else { 1.0 })
         shot = rig.holding(shot, top.sub(span), top.add(span), stage.aspect)
+        // The rocket lands to one side of the ink. Include that side of
+        // the flight while the camera is following the players away.
+        let landing = drawing.perch.add(v(0.0, 4.3, -0.75))
+        shot = rig.holding(shot, landing.sub(span), landing.add(span), stage.aspect)
     }
     shot.distance
 }
@@ -794,14 +919,13 @@ priv fn watching(stage: night_toys.stage.Stage, at: math.Vec3, within: f32) -> b
 /// One gets its whole jump before another can spring off the paper.
 priv fn Paint.reveal(mut mode: Paint, mut stage: night_toys.stage.Stage) {
     let distance = CLOSE
-    let can_wake = mode.entrance().is_none() && stage.seconds - mode.last_small >= POP_SECONDS && stage.seconds - mode.last_cue >= 0.34
+    let can_wake = !mode.entering() && stage.seconds - mode.last_small >= POP_SECONDS && stage.seconds - mode.last_cue >= 0.34
     let next: Option<u64> = .None
     for n in 0..mode.drawings.len() {
         let waiting = mode.drawings[n].phase == .Ready
         let duration = night_toys.creatures.entrance(mode.drawings[n].creature)
         let just_woke = mode.drawings[n].phase == .Alive && stage.seconds - mode.drawings[n].woke < duration
-        // A runner can take another step before the next picture reaches the screen.
-        if !just_woke && !(waiting && watching(stage, mode.drawings[n].at, WATCH - 0.32)) { continue }
+        if !just_woke && !(waiting && watching(stage, mode.drawings[n].at, NEAR)) { continue }
         let needed = mode.drawings[n].to_show(stage)
         distance = distance.max(needed + 1.2)
         if waiting && can_wake && next.is_none() && stage.shot.distance >= needed { next = .Some(n) }
@@ -838,7 +962,8 @@ priv fn Paint.awaken(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64)
     let pigments = [mode.drawings[n].parts[0].pigment, mode.drawings[n].parts[1].pigment]
     mode.drawings[n].phase = .Alive
     mode.drawings[n].woke = stage.seconds
-    mode.beings.push(night_toys.creatures.Being.new(creature, at, pigments))
+    let perch = mode.drawings[n].perch
+    mode.beings.push(night_toys.creatures.Being.new(creature, at, pigments, perch))
     let is_solid = night_toys.creatures.girth(creature) > 0.0
     if is_solid { stage.bumps.push(night_toys.stage.Bump { at, radius: 0.0 }) }
     mode.solid.push(if is_solid { .Some(stage.bumps.len() - 1) } else { .None })
@@ -930,7 +1055,8 @@ priv fn Paint.follow_trail(mut mode: Paint, mut stage: night_toys.stage.Stage, a
         let theme = mode.plan.pages[mode.page].theme
         let angle = if theme == .Sky { t * 1.3 } else { t }
         let drifting = home.add(v(angle.sin(), 0.0, angle.cos() * 0.82).scale(theme.drift()))
-        let help = night_toys.stage.eased((mode.idle - HINT_SECONDS) / 8.0)
+        // Picking up one bud should not send all the others back across the book.
+        let help = night_toys.stage.eased((now - HELP_SECONDS) / 8.0)
         // Leave the circle on clear paper and take off before crossing the ink.
         let lure = drifting.lerp(hero.at, night_toys.stage.eased((help - 0.12) / 0.88))
         let rise = night_toys.stage.eased(help / 0.12)
@@ -955,8 +1081,25 @@ priv fn Paint.follow_trail(mut mode: Paint, mut stage: night_toys.stage.Stage, a
     }
 }
 
+priv fn Paint.waiting_for(mode: Paint, from: math.Vec3) -> Option<math.Vec3> {
+    let nearest: Option<math.Vec3> = .None
+    let least: f32 = 1000.0
+    for drawing in mode.drawings {
+        if drawing.phase != .Ready { continue }
+        let gap = night_toys.stage.flat(from, drawing.at)
+        if gap < least {
+            least = gap
+            nearest = .Some(drawing.at)
+        }
+    }
+    nearest
+}
+
 /// Scripted players, the firefly and the pencil agree on what is left to do.
 priv fn Paint.wanted(mode: Paint, from: math.Vec3, friend: Option<math.Vec3> = .None) -> Option<math.Vec3> {
+    if mode.idle > HELP_SECONDS {
+        if mode.waiting_for(from) is .Some(at) { return .Some(at) }
+    }
     let best: Option<math.Vec3> = .None
     let least: f32 = 1000.0
     for spark in mode.sparks {
@@ -1011,16 +1154,25 @@ priv fn Paint.help(mut mode: Paint, mut stage: night_toys.stage.Stage) {
             stage.burst(.Star, at.add(v(0.0, 0.8, 0.0)), 4)
         }
     }
-    let helps = mode.idle > HELP_SECONDS && night_toys.stage.ticks(before, mode.idle, 0.8)
-    if !helps { return }
-    for drawing in mode.drawings { if drawing.phase == .Ready { return } }
-    if mode.wanted(stage.toys[PENCIL].at) is .Some(at) {
-        stage.toys[PENCIL].goal = .Some(at)
-        mode.splash(at, 2.45, mode.pigment[stage.nearest_hero(at).0], 2)
+    if mode.idle < HELP_SECONDS || !(mode.chapter is .Pictures | .Last) { return }
+    for drawing in mode.drawings { if drawing.phase is .Ready | .Drawing(_) { return } }
+    // Let the pencil reach the paper before a spot of colour blooms under the tip.
+    if !night_toys.stage.ticks(before, mode.idle, 0.4) { return }
+    let tip = stage.toys[PENCIL].at
+    let .Some(at) = mode.wanted(tip) else { return }
+    stage.toys[PENCIL].goal = .Some(at)
+    if night_toys.stage.flat(tip, at) < 0.6 {
+        let color = mode.pigment[stage.nearest_hero(at).0]
+        mode.splash(at, 2.85, color, 2)
+        stage.spatter(at, night_toys.looks.light.shown(color), 4, 0.74)
     }
 }
 
 priv fn Paint.firefly(mode: Paint, stage: night_toys.stage.Stage) -> Option<math.Vec3> {
+    if mode.glide is .Some(ride) {
+        let ahead = stage.heroes[ride.who].at.lerp(ride.to, 0.15)
+        return .Some(ahead.add(v(0.0, 2.9, 0.0)))
+    }
     if mode.idle < HINT_SECONDS || stage.party.is_some() { return .None }
     let near = if stage.heroes[0].is_in { 0u64 } else { 1 }
     let from = stage.heroes[near].at
@@ -1036,7 +1188,9 @@ priv fn Paint.finish_page(mut mode: Paint, mut stage: night_toys.stage.Stage, ag
     mode.chapter = .Bloom(now)
     // See the whole painting as the background fills, before the next spread.
     let wide = 10.0 + 80.0 / stage.aspect
-    stage.rig.min_distance = CLOSE.lerp(wide.max(52.0), night_toys.stage.eased((age - 0.66) / 1.45))
+    let show = night_toys.stage.eased((age - 0.66) / 1.45)
+    let return_to_players = night_toys.stage.eased((mode.wipe() - 0.12) / 0.88)
+    stage.rig.min_distance = CLOSE.lerp(wide.max(52.0), show - return_to_players)
     if age < BLOOM_FROM { return }
     let far = (age - BLOOM_FROM) / BLOOM_SECONDS
     let row = (far * mode.rows.to_f32()).to_u64()

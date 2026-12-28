@@ -19,8 +19,12 @@ test "whatever they press first, the level can still be finished" {
     for seed in 1..5u64 { assert night(night_toys.rehearsal.wild(seed, 60.0, seed % 2 == 0), 500.0).is_some() }
 }
 
-test "two random sticks and buttons get all the way to morning" {
-    assert night(night_toys.rehearsal.wild(7, 3600.0, false), 3600.0).is_some()
+test "random sticks and buttons reach morning in under eight minutes, alone and together" {
+    for seed in [7u64, 14] {
+        for alone in [true, false] {
+            assert night(night_toys.rehearsal.wild(seed, 480.0, alone), 480.0).is_some()
+        }
+    }
 }
 
 priv fn ready() -> night_toys.mode.Play<Paint> {
@@ -104,18 +108,74 @@ test "a doodle touched by a distant splash waits for a visit too" {
     assert play.mode.smalls[3].since.is_some()
 }
 
-test "somebody left at the back reaches the cover before the page turns" {
+test "even running to the back together both heroes stay in front of the turning page" {
     let play = ready()
     play.stage.half.y = play.mode.plan.paper.y + 1.6
     play.stage.heroes[0].at = v(14.0, 0.0, -10.0)
+    play.stage.heroes[1].at = v(14.0, 0.0, -8.0)
+    play.stage.heroes[1].is_in = true
     play.stage.celebrate()
-    let back = night_toys.devices.Input {}
-    back.press[0].run = math.Vec2.new(0.0, -1.0)
+    let back = night_toys.devices.Input { is_in: [true, true] }
+    for press in mut back.press { press.run = math.Vec2.new(0.0, -1.0) }
     move_for(mut play, back, TURN)
-    for _ in 0..30u64 {
-        move_for(mut play, back, 0.10)
-        assert play.stage.heroes[0].at.z > night_toys.looks.paint_models.PAGES.y
+    for _ in 0..(TURN_SECONDS * 60.0).to_u64() {
+        move_for(mut play, back, 1.0 / 60.0)
+        let a = play.stage.heroes[0].at
+        let b = play.stage.heroes[1].at
+        assert (a.x - b.x).abs() >= 1.5
+        for at in [a, b] {
+            assert at.z >= night_toys.looks.paint_models.PAGES.y + night_toys.stage.HERO_RADIUS - 0.01
+            assert play.stage.sees(at) && play.stage.sees(at.add(v(0.0, 2.8, 0.0)))
+        }
     }
+}
+
+/// The fraction of the frame taken by the shoulders of a dancing toy.
+priv fn width_in_view(stage: night_toys.stage.Stage, at: math.Vec3) -> f32 {
+    let view = stage.rig.view_projection(stage.shot, stage.aspect)
+    let left = view.mul_vec4(at.add(v(-0.6, 1.5, 0.0)).extend(1.0))
+    let right = view.mul_vec4(at.add(v(0.6, 1.5, 0.0)).extend(1.0))
+    (right.x / right.w - left.x / left.w) * 0.5
+}
+
+test "the celebration shows the whole spread then comes close enough to see both dancers" {
+    let play = ready()
+    let both = night_toys.devices.Input { is_in: [true, true] }
+    play.stage.half.y = play.mode.plan.paper.y + 1.6
+    play.stage.heroes[0].at = v(-1.6, 0.0, 12.0)
+    play.stage.heroes[1].at = v(1.6, 0.0, 12.0)
+    play.stage.heroes[1].is_in = true
+    play.stage.celebrate()
+    move_for(mut play, both, 1.1)
+    let corner = night_toys.looks.paint_models.PAGES
+    for x in [-corner.x, corner.x] {
+        for z in [-corner.y, corner.y] { assert play.stage.sees(v(x, 0.0, z)) }
+    }
+    move_for(mut play, both, 4.8)
+    for hero in play.stage.heroes { assert width_in_view(play.stage, hero.at) > 0.065 }
+    move_for(mut play, both, 6.7)
+    for hero in play.stage.heroes { assert width_in_view(play.stage, hero.at) > 0.038 }
+    move_for(mut play, both, 3.8)
+    for hero in play.stage.heroes { assert width_in_view(play.stage, hero.at) > 0.065 }
+}
+
+test "a visitor who joins during the page turn also lands on the cover" {
+    let play = ready()
+    play.stage.half.y = play.mode.plan.paper.y + 1.6
+    play.stage.heroes[0].at = v(18.5, 0.0, -9.0)
+    play.stage.celebrate()
+    move_for(mut play, night_toys.devices.Input {}, TURN + 0.3)
+    let both = night_toys.devices.Input { is_in: [true, true] }
+    for _ in 0..180u64 {
+        move_for(mut play, both, 1.0 / 60.0)
+        assert play.stage.sees(play.stage.feast)
+        for hero in play.stage.heroes {
+            assert hero.at.z > night_toys.looks.paint_models.PAGES.y
+            assert play.stage.sees(hero.at) && play.stage.sees(hero.at.add(v(0.0, 2.8, 0.0)))
+        }
+    }
+    assert play.stage.heroes[1].is_free()
+    assert (play.stage.heroes[0].at.x - play.stage.heroes[1].at.x).abs() > 1.5
 }
 
 test "the firefly can point out a waiting drawing on the far page without waking it" {
@@ -132,6 +192,17 @@ test "the firefly can point out a waiting drawing on the far page without waking
     assert play.stage.sees(at)
 }
 
+test "a widening brush under a still player never calls the hint again" {
+    let play = ready()
+    let hints: u64 = 0
+    for _ in 0..3600u64 {
+        play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
+        for moment in play.stage.moments { if moment.sound == .Hint { hints += 1 } }
+        play.stage.moments.clear()
+    }
+    assert hints <= 1 && play.mode.count_alive() == 0
+}
+
 test "the helpful pencil steps off the drawing and leaves the surprise for the player" {
     let play = ready()
     play.stage.heroes[0].at = v(-18.5, 0.0, -8.0)
@@ -139,6 +210,46 @@ test "the helpful pencil steps off the drawing and leaves the surprise for the p
     assert play.mode.drawings[0].phase == .Ready || play.mode.drawings[1].phase == .Ready
     assert play.mode.beings.len() == 0
     assert play.stage.toys[PENCIL].at == play.mode.plan.pages[0].pencil
+}
+
+test "the firefly waits for a jump, paints on the way and gives back the controls" {
+    let play = ready()
+    let start = v(-18.5, 0.0, -8.0)
+    play.stage.heroes[0].at = start
+    let input = night_toys.devices.Input {}
+    move_for(mut play, input, HELP_SECONDS + 4.0)
+    let target = if play.mode.drawings[0].phase == .Ready { play.mode.drawings[0].at } else { play.mode.drawings[1].at }
+    assert play.stage.heroes[0].at == start && play.mode.count_alive() == 0
+    let side = v(target.z - start.z, 0.0, start.x - target.x).normalize_or_zero()
+    input.press[0].is_down = true
+    input.press[0].run = flat(side)
+    move_for(mut play, input, 0.27)
+    assert play.mode.glide.is_some() && play.stage.heroes[0].is_led
+    assert play.stage.heroes[0].at.sub(start).dot(side) > 0.18
+    assert play.mode.count_alive() == 0
+    input.press[0].is_down = false
+    input.press[0].run = math.Vec2.ZERO
+    move_for(mut play, input, 4.0)
+    assert play.mode.glide.is_none() && play.stage.heroes[0].is_free()
+    assert play.mode.cells[play.mode.cell_at(start.lerp(target, 0.5))].is_painted
+    assert watching(play.stage, target, WATCH) && play.mode.count_alive() == 1
+}
+
+test "a visitor may leave halfway along the firefly's path" {
+    let play = ready()
+    let both = night_toys.devices.Input { is_in: [true, true] }
+    play.stage.heroes[0].at = v(-18.5, 0.0, -8.0)
+    play.stage.heroes[1].at = v(-16.5, 0.0, -8.0)
+    play.stage.heroes[1].is_in = true
+    move_for(mut play, both, HELP_SECONDS + 4.0)
+    both.press[1].is_down = true
+    move_for(mut play, both, 0.25)
+    assert play.stage.heroes[1].is_led
+    move_for(mut play, night_toys.devices.Input {}, 0.1)
+    assert play.mode.glide.is_none() && !play.stage.heroes[1].is_in
+    assert play.mode.count_alive() == 0
+    move_for(mut play, both, 1.6)
+    assert play.stage.heroes[1].is_free() && play.mode.count_alive() == 0
 }
 
 test "two finished drawings wait for separate turns and a player on either side counts" {
@@ -192,6 +303,8 @@ test "all eighteen pictures wake in view with just one sound each" {
             let input = play.hands([true, together])
             play.advance(input, aspect, 1.0 / 60.0)
             if at_night {
+                // Purposeful play never needs a ride or a wider brush.
+                assert play.mode.glide.is_none() && play.mode.idle <= WIDEN_SECONDS
                 let view = play.stage.rig.view_projection(play.stage.shot, play.stage.aspect)
                 for hero in play.stage.heroes {
                     if !hero.is_in { continue }
@@ -248,7 +361,7 @@ test "all eighteen pictures wake in view with just one sound each" {
         assert play.mode.beings.len() == 0 && play.mode.solid.len() == 0
         assert play.mode.sparks.len() == 0 && play.mode.smalls.len() == 0
         assert play.mode.splashes.len() == 0 && play.mode.prints.len() == 0
-        assert play.mode.duet.is_none() && play.mode.jump.is_none()
+        assert play.mode.duet.is_none() && play.mode.jump.is_none() && play.mode.glide.is_none()
     }
 }
 
@@ -275,6 +388,65 @@ priv fn check_clear(page: Page, at: math.Vec2, radius: f32) {
         // The ink and the little wiggle when it is ready.
         for stroke in night_toys.drawings.strokes(shape) {
             assert distance_to_line(local, stroke.from, stroke.to) > radius + 0.36
+        }
+    }
+}
+
+/// Look down the camera ray to the paper under the centre of each toy.
+/// This catches a flyer that is above empty paper but in front of an illustration.
+priv fn in_picture(being: night_toys.creatures.Being, eye: math.Vec3) -> math.Vec2 {
+    let high: f32 = match being.creature {
+        .Sun | .Kite | .Butterfly => 0.0
+        .Balloon | .Tree | .Flower => 2.5
+        .House | .Rocket | .Octopus => 1.55
+        _ => 0.8
+    }
+    let paper = night_toys.looks.brush.page_height(being.at.x)
+    let at = being.at.add(v(0.0, paper + high * being.size, 0.0))
+    let scale = (eye.y - paper) / (eye.y - at.y)
+    flat(eye.lerp(at, scale))
+}
+
+test "after their entrances the toys play clear of the six pictures and one another" {
+    let play = ready()
+    let eye = play.stage.rig.eye(engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 })
+    for page in play.mode.plan.pages {
+        let toys = [night_toys.creatures.Being.new(item.0, item.1, [RED, BLUE], item.2) for item in page.creatures]
+        let drawings = [night_toys.drawings.outline(item.0) for item in page.creatures]
+        for frame in 0..1800u64 {
+            for toy in mut toys { let _ = toy.step(mut play.stage) }
+            if frame < 420 || frame % 24 != 0 { continue }
+            let places = [in_picture(toy, eye) for toy in toys]
+            for i in 0..places.len() {
+                for j in 0..i { assert places[i].sub(places[j]).length() > 2.2 }
+                for n in 0..drawings.len() {
+                    let local = places[i].sub(flat(page.creatures[n].1))
+                    for part in drawings[n].parts { assert !night_toys.drawings.has(part, local) }
+                }
+            }
+        }
+    }
+}
+
+test "the painted balloon panels meet smoothly along the drawn silhouette" {
+    let stripe = night_toys.looks.models.mesh_of(.BalloonStripe)
+    let curve = night_toys.drawings.balloon_side()
+    let width = stripe.vertices.len() / curve.len()
+    let adjacent = math.Quat.from_rotation_y(std.f32.TAU / night_toys.looks.paint_models.STRIPES.to_f32())
+    for row in 0..curve.len() {
+        let a = stripe.vertices[row * width]
+        let b = stripe.vertices[(row + 1) * width - 1]
+        for (one, other) in [(a.position, b.position), (a.normal, b.normal)] {
+            let from = std.simd.f32x4.to_array(one)
+            let to = std.simd.f32x4.to_array(other)
+            let seam = adjacent.mul_vec3(v(from[0], from[1], from[2]))
+            assert seam.sub(v(to[0], to[1], to[2])).length() < 0.0001
+        }
+        // Every point at this height lies on one circle, even between seams.
+        for column in 0..width {
+            let at = std.simd.f32x4.to_array(stripe.vertices[row * width + column].position)
+            let radius = math.Vec2.new(at[0], at[2]).length()
+            assert (radius - curve[row].x * 0.44).abs() < 0.0001
         }
     }
 }
