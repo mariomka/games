@@ -22,6 +22,7 @@ check:
 [group('Workspace')]
 lint:
     blood lint
+    node sky-post/tools/stray_texts.mjs
     xcrun clang-format --dry-run --Werror {{ shim }}
 
 # Blood 0.0.22 has no formatter, so this only tidies whitespace in .blood files
