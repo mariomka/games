@@ -326,19 +326,25 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         serve = () => {};
         await open(address);
         await until(seen => !seen.message && seen.draws > 10, 40);
-        // Controls is the last row. Hold the paper where the title's first row will be.
+        // Controls is the last row.
         await press("KeyW");
         await press("Space");
-        await until(seen => seen.playing, 5);
-        const hold = () => tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 350, y: 112}]});
+        const controls = await until(seen => seen.playing, 5);
+        const hold = (x, y) => tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x, y}]});
         const lift = () => tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
-        await hold();
+        await hold(560, 33);
+        await tab("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x: 65, y: 33}]});
+        await lift();
+        const swiped = await until(seen => seen.draws > controls.draws + 10, 5);
+        assert.ok(swiped.playing, "swiping across to Back must not tap it");
+        // Hold the paper where the title's first row will be.
+        await hold(350, 112);
         await press("Escape");
         const title = await until(seen => !seen.playing, 5);
         await lift();
         const lifted = await until(seen => seen.draws > title.draws + 5, 5);
         assert.ok(!lifted.playing, "lifting a finger on the new page must not start a game");
-        await hold();
+        await hold(350, 112);
         await lift();
         await until(seen => seen.playing, 5);
         console.log("ok   " + release);

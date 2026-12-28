@@ -95,7 +95,7 @@ export function input(surface, memory, sound, signal, touch) {
     surface.addEventListener("pointermove", e => {
         if (!e.isPrimary) return;
         if (drag && pointerId === e.pointerId) {
-            const dy = (portrait.matches ? -e.clientX : e.clientY) - drag.y;
+            const dy = (portrait.matches ? -e.clientX : e.clientY) - drag.start;
             drag.scrolling ||= Math.abs(dy) > 6;
             if (drag.scrolling) view.scrollTop = drag.top - dy;
             return;
@@ -111,7 +111,7 @@ export function input(surface, memory, sound, signal, touch) {
         pointerId = e.pointerId;
         if (e.pointerType === "touch") surface.setPointerCapture(pointerId);
         if (touch && e.pointerType === "touch" && surface.clientHeight > view.clientHeight) {
-            drag = {y: portrait.matches ? -e.clientX : e.clientY, top: view.scrollTop, scrolling: false};
+            drag = {x, y, start: portrait.matches ? -e.clientX : e.clientY, top: view.scrollTop, scrolling: false};
             return;
         }
         downX = x;
@@ -126,8 +126,8 @@ export function input(surface, memory, sound, signal, touch) {
         if (event.pointerId === pointerId) {
             if (drag && !drag.scrolling && event.type === "pointerup") {
                 point(event);
-                downX = x;
-                downY = y;
+                downX = drag.x;
+                downY = drag.y;
                 clicked = true;
             }
             drag = undefined;
