@@ -26,13 +26,14 @@ encoder=$!
 wait "$encoder"
 encoder=
 
-# The game mixes quietly, with room for its loudest moment. A phone needs more.
-sound="volume=5dB,alimiter=limit=0.84:level=false,aresample=48000:filter_size=64:phase_shift=10"
+# The game mixes quietly, with room for its loudest moment. A phone needs more, and the rope and the
+# landings a little more than the music they play under.
+sound="[1:a]volume=8dB[effects];[2:a]volume=5dB[music];[effects][music]amix=inputs=2:normalize=0,alimiter=limit=0.8:level=false,aresample=48000:filter_size=64:phase_shift=10[mix]"
 
 for pass in 1 2; do
     target="-an -f null -"
-    [ "$pass" = 2 ] && target="-map 1:a -af $sound -c:a aac_at -b:a 320k -ac 2 -movflags +faststart $out/reel.mp4"
-    ffmpeg -v error -y -i "$out/master.mkv" -i "$out/reel.wav" -map 0:v -vf "$props" \
+    [ "$pass" = 2 ] && target="-filter_complex $sound -map [mix] -c:a aac_at -b:a 320k -ac 2 -movflags +faststart $out/reel.mp4"
+    ffmpeg -v error -y -i "$out/master.mkv" -i "$out/reel.wav" -i "$out/music.wav" -map 0:v -vf "$props" \
         -c:v libx264 -preset slow -profile:v high -level:v 4.2 -b:v 27M -maxrate 40M -bufsize 40M \
         -aq-mode 3 -bf 2 -g 60 -flags +cgop $tags -pass "$pass" -passlogfile "$out/pass" $target
 done

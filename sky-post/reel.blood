@@ -8,8 +8,11 @@ const DT: f64 = sky_post.SCRIPT_FRAME
 
 /// One line of a cut: `MAP SCRIPT FROM SKIP SECONDS`, and after them whatever applies of `name`, for the
 /// name of the area, `closing`, for the last phrase of the music from its next bar on, and `signed
-/// SECONDS WIDTH`, for the name of the game over the end, that many screens wide.
-@derive(Copy)
+/// SECONDS LEFT TOP WIDTH`, for the name of the game over the end, placed and sized as parts of the picture.
+///
+/// Under a take, lines of `SECONDS pia|olmo KEYS` say which keys that person holds from then on, any of
+/// `left`, `right`, `up`, `down`, `jump`, `brace` and `greet`. They count from `FROM`, and the first one
+/// takes both carriers from the bot.
 struct Take {
     map: sky_post.maps.Map
     script: sky_post.bot.Script
@@ -21,7 +24,17 @@ struct Take {
     has_name: bool
     is_closing: bool
     signed: f32
-    sign_width: f32
+    /// Left, top and width of the name of the game, as parts of the width and height of the picture.
+    sign: [f32; 3]
+    presses: Vec<Press>
+}
+
+/// What one person holds on the keyboard from a moment on.
+@derive(Copy)
+struct Press {
+    at: f32
+    player: u64
+    keys: [u64; 2]
 }
 
 struct Cut {
@@ -42,20 +55,47 @@ fn read(text: str) -> Cut fails { engine.HostError } {
             cut.tune = .Some(sky_post.maps.music(map, number(words, 2, line)?.to_u64()))
             continue
         }
+        let is_press = word(words, 1) == "pia" || word(words, 1) == "olmo"
+        if is_press {
+            if cut.takes.len() == 0 { fail engine.HostError { message: "keys without a take: $line" } }
+            let last = cut.takes.len() - 1
+            cut.takes[last].presses.push(press(words, line)?)
+            continue
+        }
         let .Some(map) = sky_post.maps.named(words[0]) else { fail engine.HostError { message: "no such map: $line" } }
         let .Some(script) = sky_post.bot.script_named(word(words, 1)) else { fail engine.HostError { message: "no such script: $line" } }
-        let take = Take { map, script, from: number(words, 2, line)?, skip: number(words, 3, line)?, seconds: number(words, 4, line)?, has_name: false, is_closing: false, signed: 0.0, sign_width: 0.0 }
+        let take = Take { map, script, from: number(words, 2, line)?, skip: number(words, 3, line)?, seconds: number(words, 4, line)?, has_name: false, is_closing: false, signed: 0.0, sign: [0.0; 3], presses: [] }
         for n in 5..words.len() {
             if words[n] == "name" { take.has_name = true }
             if words[n] == "closing" { take.is_closing = true }
             if words[n] == "signed" {
                 take.signed = number(words, n + 1, line)?
-                take.sign_width = number(words, n + 2, line)?
+                take.sign = [number(words, n + 2, line)?, number(words, n + 3, line)?, number(words, n + 4, line)?]
             }
         }
         cut.takes.push(take)
     }
     cut
+}
+
+priv fn press(words: [str], line: str) -> Press fails { engine.HostError } {
+    let player: u64 = if words[1] == "pia" { 0 } else { 1 }
+    let hand = if player == 0 { engine.input.LEFT_HAND } else { engine.input.RIGHT_HAND }
+    let keys: [u64; 2] = [0, 0]
+    for n in 2..words.len() {
+        let key = match words[n] {
+            "left" => hand.left
+            "right" => hand.right
+            "up" => hand.up
+            "down" => hand.down
+            "jump" => hand.jump
+            "brace" => hand.brace
+            "greet" => hand.greet
+            _ => fail engine.HostError { message: "no such key: $line" }
+        }
+        keys[key / 64] = keys[key / 64] | (1u64 << (key % 64))
+    }
+    Press { at: number(words, 0, line)?, player, keys }
 }
 
 priv fn word(words: [str], n: u64) -> str { if n < words.len() { words[n].clone() } else { "" } }
@@ -65,10 +105,44 @@ priv fn number(words: [str], n: u64, line: str) -> f32 fails { engine.HostError 
     value.to_f32()
 }
 
-priv fn Take.frames(take: Take) -> u64 { (take.seconds * FPS).round().to_u64() }
+/// The keys both hold `seconds` after `from`, or nothing while the bot still plays.
+fn Take.keys_at(take: Take, seconds: f32) -> Option<[u64; 2]> {
+    let is_theirs = false
+    let held: [[u64; 2]; 2] = [[0, 0], [0, 0]]
+    for press in take.presses {
+        // Half a frame, so that a moment right on a frame is never late.
+        if press.at > seconds + 0.5 / FPS { continue }
+        held[press.player] = press.keys
+        is_theirs = true
+    }
+    if is_theirs { .Some([held[0][0] | held[1][0], held[0][1] | held[1][1]]) } else { .None }
+}
+
+/// Plays one frame, this many after `from`. Whoever works at the computer meanwhile moves nobody.
+priv fn Take.advance(take: Take, mut session: sky_post.session.Session, size: engine.WindowSize, frame: u64) {
+    let snapshot = engine.input.Snapshot { width: size.width, height: size.height }
+    if take.keys_at(frame.to_f32() / FPS) is .Some(keys) {
+        session.bot = .None
+        snapshot.keys = keys
+    }
+    session.advance(snapshot, DT)
+}
+
+/// The first frame after each take. Lengths add up before they are rounded, so cuts keep to the beat.
+fn ends(takes: [Take]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seconds: f64 = 0.0
+    for take in takes {
+        seconds += take.seconds.to_f64()
+        out.push((seconds * FPS.to_f64() + 0.02).to_u64())
+    }
+    out
+}
+
+priv fn Take.skipped(take: Take) -> u64 { (take.skip * FPS).round().to_u64() }
 
 /// A session about to show the first frame of `take`.
-priv fn Take.open(take: Take, snapshot: engine.input.Snapshot) -> sky_post.session.Session {
+priv fn Take.open(take: Take, size: engine.WindowSize) -> sky_post.session.Session {
     let session = sky_post.session.Session.new(true)
     let has_title = take.map == .Islands && take.from < -50.0
     if !has_title {
@@ -78,7 +152,7 @@ priv fn Take.open(take: Take, snapshot: engine.input.Snapshot) -> sky_post.sessi
     }
     // An open letter would push the camera aside.
     if !has_title { for found in mut session.world.letters { found = true } }
-    for _ in 0..(take.skip * FPS).round().to_u64() { session.advance(snapshot, DT) }
+    for frame in 0..take.skipped() { take.advance(mut session, size, frame) }
     let _ = session.take_moments()
     session
 }
@@ -89,7 +163,7 @@ enum Over {
     Nothing
     Title
     Area(sky_post.title.Shown)
-    /// The game's name alone, in the clear sky on the left.
+    /// The game's name alone.
     Name
 }
 
@@ -103,8 +177,8 @@ priv fn Take.over(take: Take, session: sky_post.session.Session, left: u64) -> O
 priv fn Take.page(take: Take, over: Over, session: sky_post.session.Session, art: sky_post.pages.Art, width: f32, height: f32) -> engine.text.Page {
     if over == .Name {
         let page = engine.text.Page.new()
-        let wide = width * take.sign_width
-        page.show(art.logo, engine.text.rgba(width * 0.03, height * 0.04, wide, wide * 0.41667), 0.0)
+        let wide = width * take.sign[2]
+        page.show(art.logo, engine.text.rgba(width * take.sign[0], height * take.sign[1], wide, wide * 0.41667), 0.0)
         return page
     }
     let shown = sky_post.words.shown(session)
@@ -114,30 +188,44 @@ priv fn Take.page(take: Take, over: Over, session: sky_post.session.Session, art
     sky_post.words.page(sky_post.words.Shown { main, advice: .None, banner, ..shown }, art, width, height, mut spots)
 }
 
-/// Films the cut written in the file `cut`: saves every frame to `reel.bgra` in `directory`, which may be a pipe, and the sound to `reel.wav`.
-pub fn record(cut: str, directory: str, kit: sky_post.picture.Kit, art: sky_post.pages.Art, mut sounds: sky_post.sounds.Sounds) needs { engine.Host, std.sys.Fs, std.sys.Stdio } fails { engine.HostError, std.sys.IoError } {
+/// Films the cut written in the file `cut`: saves every frame to `reel.bgra` in `directory`, which may be a pipe,
+/// what they do to `reel.wav` and the music to `music.wav`. Added up they are what the game sounds like.
+pub fn record(cut: str, directory: str, kit: sky_post.picture.Kit, art: sky_post.pages.Art, mut sounds: sky_post.sounds.Sounds, mut music: sky_post.sounds.Sounds) needs { engine.Host, std.sys.Fs, std.sys.Stdio } fails { engine.HostError, std.sys.IoError } {
     let text = std.sys.Fs.read_text(cut) catch { _ => fail engine.HostError { message: "cannot read $cut" } }
     let plan = read(text)?
-    sounds.tune = plan.tune
-    let total: u64 = 0
-    for take in plan.takes { total += take.frames() }
+    music.tune = plan.tune
+    let ends = ends(plan.takes)
+    let total = ends[ends.len() - 1]
     let scene = engine.render.Scene.new()
     let meter = engine.meter.Meter {}
     let track = sky_post.wav.header(total * SAMPLES)
+    let score = sky_post.wav.header(total * SAMPLES)
     let stereo = Vec.filled<f32>(SAMPLES * 2, 0.0)
     let filmed: u64 = 0
-    for take in plan.takes {
-        let session = take.open(engine.Host.poll())
+    for n in 0..plan.takes.len() {
+        let take = plan.takes[n].clone()
+        let first = engine.Host.poll()
+        let size = engine.WindowSize { width: first.width, height: first.height }
+        let session = take.open(size)
+        let frames = ends[n] - filmed
         std.sys.Stdio.eprintln("${filmed.to_f32() / FPS}s  ${sky_post.maps.name(take.map)} from ${take.from}")
-        if take.is_closing { sounds.is_closing = true }
+        if take.is_closing { music.is_closing = true }
         let written: Option<Over> = .None
-        for frame in 0..take.frames() {
+        for frame in 0..frames {
             let snapshot = engine.Host.poll()
-            session.advance(snapshot, DT)
-            sounds.update(session, session.take_moments(), DT.to_f32())
+            take.advance(mut session, size, take.skipped() + frame)
+            let moments = session.take_moments()
+            // Both hear everything, because what they do turns the music down.
+            sounds.update(session, moments, DT.to_f32())
+            sounds.levels.music = 0.0
             sounds.render(mut stereo)
             sky_post.wav.encode(mut track, stereo, (total - filmed) * SAMPLES)
-            let wanted = take.over(session, take.frames() - frame)
+            music.update(session, moments, DT.to_f32())
+            music.levels.effects = 0.0
+            music.levels.ambience = 0.0
+            music.render(mut stereo)
+            sky_post.wav.encode(mut score, stereo, (total - filmed) * SAMPLES)
+            let wanted = take.over(session, frames - frame)
             if written != .Some(wanted) {
                 let is_new = frame > 0 && wanted == .Name
                 if is_new { session.curtain.text = 0.0 }
@@ -148,14 +236,29 @@ pub fn record(cut: str, directory: str, kit: sky_post.picture.Kit, art: sky_post
             engine.Host.save_next("$directory/reel.bgra")
             let _ = engine.Host.draw(sky_post.picture.frame(session, snapshot, meter), scene)?
             filmed += 1
-            let is_second = filmed % FPS.to_u64() == 0
-            if is_second {
-                let bodies = session.world.crew.bodies
-                std.sys.Stdio.eprintln("  ${filmed / FPS.to_u64()} s: ${bodies[0].center.x} ${bodies[1].center.x}")
-            }
+            let is_quarter = filmed % 15 == 0
+            if is_quarter { std.sys.Stdio.eprintln(line_of(session, filmed)) }
         }
     }
-    let file = std.sys.Fs.open(std.path.join(directory, "reel.wav"), .Truncate)?
-    defer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.write_all(file, track.view_of())?
+    write(std.path.join(directory, "reel.wav"), track)?
+    write(std.path.join(directory, "music.wav"), score)?
 }
+
+priv fn write(path: str, sound: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, sound.view_of())?
+}
+
+/// Where both are and whether they stand or hang, to write the next line of keys from.
+priv fn line_of(session: sky_post.session.Session, filmed: u64) -> str {
+    let out = "  ${filmed.to_f32() / FPS}"
+    for i in 0..2u64 {
+        let body = session.world.crew.bodies[i]
+        let how = if body.grounded { "stands" } else if session.world.crew.carriers[i].hanging { "hangs" } else { "flies" }
+        out = "$out  ${if i == 0 { "pia" } else { "olmo" }} ${tenths(body.center.x)} ${tenths(body.center.y)} ${tenths(body.center.z)} $how"
+    }
+    out
+}
+
+priv fn tenths(metres: f32) -> f32 { (metres * 10.0).round() / 10.0 }
