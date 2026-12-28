@@ -1,0 +1,688 @@
+/// Paint the world. The garden lost its colours because the dragon is sad. They come back wherever the children
+/// walk, and whatever they touch wakes up. When most of it is painted, the rest blooms by itself.
+namespace tryouts.paint
+
+const HALF: math.Vec2 = math.Vec2 { x: 27.0, y: 15.0 }
+const CELL: f32 = 0.75
+const COLUMNS: u64 = 72
+const ROWS: u64 = 40
+const BRUSH: f32 = 1.3
+const SPLASH: f32 = 2.5
+const SPLASH_SECONDS: f32 = 0.28
+/// Two who splash close together and almost at once make one of this size, in both their colours.
+const HUGE: f32 = 5.6
+const TOGETHER_SECONDS: f32 = 0.7
+const TOGETHER_REACH: f32 = 3.5
+const PUDDLE: f32 = 1.15
+/// How much has to be painted for the rest to bloom. After `LONG` seconds less and less will do.
+const ENOUGH: f32 = 0.80
+const LONG: f32 = 200.0
+/// Without fresh paint for this long, the nearest sleeping thing wiggles and squeaks.
+const HINT_SECONDS: f32 = 7.0
+const BLOOM_SECONDS: f32 = 5.0
+/// How wide the wave of the bloom is.
+const CREST: f32 = 4.5
+/// From the dragon turning bright to the celebration.
+const JOY_SECONDS: f32 = 2.4
+const TICKLE_SECONDS: f32 = 1.2
+
+const DRAGON: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -5.6 }
+const FEAST: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -6.6 }
+
+/// Paints mix like those of a child: red, yellow and blue from 0 to 1.
+const RED: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+const YELLOW: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+const BLUE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+const ORANGE: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 0.0 }
+const VIOLET: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 1.0 }
+
+const PUDDLES: [(math.Vec3, math.Vec3); 6] = [
+    (math.Vec3 { x: -9.0, y: 0.0, z: 5.5 }, RED), (math.Vec3 { x: 9.5, y: 0.0, z: -3.5 }, VIOLET), (math.Vec3 { x: 19.5, y: 0.0, z: 7.5 }, YELLOW),
+    (math.Vec3 { x: -20.5, y: 0.0, z: -3.0 }, BLUE), (math.Vec3 { x: 6.0, y: 0.0, z: 10.5 }, ORANGE), (math.Vec3 { x: -14.0, y: 0.0, z: 12.0 }, VIOLET),
+]
+const HOUSES: [math.Vec3; 3] = [math.Vec3 { x: -13.5, y: 0.0, z: -11.0 }, math.Vec3 { x: 15.0, y: 0.0, z: -11.0 }, math.Vec3 { x: -22.0, y: 0.0, z: 5.0 }]
+const TREES: [math.Vec3; 11] = [
+    math.Vec3 { x: -24.5, y: 0.0, z: -11.5 }, math.Vec3 { x: -7.5, y: 0.0, z: -12.5 }, math.Vec3 { x: 7.5, y: 0.0, z: -12.0 }, math.Vec3 { x: 24.0, y: 0.0, z: -11.0 },
+    math.Vec3 { x: -14.5, y: 0.0, z: 0.5 }, math.Vec3 { x: 14.5, y: 0.0, z: 1.5 }, math.Vec3 { x: 22.5, y: 0.0, z: -1.5 }, math.Vec3 { x: -5.0, y: 0.0, z: 10.0 },
+    math.Vec3 { x: 13.0, y: 0.0, z: 11.0 }, math.Vec3 { x: 24.5, y: 0.0, z: 12.0 }, math.Vec3 { x: -24.0, y: 0.0, z: 12.0 },
+]
+
+@derive(Copy)
+struct Cell {
+    is_painted: bool = false
+    /// Under a house, where nobody can walk or see.
+    is_hidden: bool = false
+    /// Bloomed by itself, in the green of the meadow.
+    is_meadow: bool = false
+    pigment: math.Vec3 = math.Vec3.ZERO
+    /// The last stroke of each child here. One stroke never mixes twice with the same place.
+    strokes: [u64; 2] = [0, 0]
+    /// When it last changed colour.
+    since: f32 = 0.0
+}
+
+/// Something that stands around and wakes up when the ground under it gets colour.
+@derive(Copy)
+struct Prop {
+    thing: tryouts.things.Thing
+    at: math.Vec3
+    yaw: f32 = 0.0
+    size: f32 = 1.0
+    is_awake: bool = false
+    since: f32 = 0.0
+}
+
+@derive(Copy)
+struct Splash {
+    at: math.Vec3
+    pigment: math.Vec3
+    player: u64
+    stroke: u64
+    radius: f32
+    age: f32 = 0.0
+}
+
+/// The end: the rest gets its colours in a wave that closes in on the dragon and carries the children there.
+@derive(Copy)
+struct Bloom {
+    seconds: f32 = 0.0
+    from: [math.Vec3; 2]
+}
+
+pub struct Paint {
+    cells: Vec<Cell>
+    /// How many can be painted, and how many are.
+    room: u64
+    pub painted: u64 = 0
+    props: Vec<Prop>
+    animals: Vec<Prop>
+    splashes: Vec<Splash> = []
+    pigment: [math.Vec3; 2] = [YELLOW, BLUE]
+    stroke: [u64; 2] = [1, 2]
+    strokes: u64 = 2
+    in_puddle: [bool; 2] = [false, false]
+    /// When and where each last splashed.
+    splashed: [f32; 2] = [-10.0, -10.0]
+    dripped: [f32; 2] = [0.0, 0.0]
+    /// Since there was last fresh paint, and how much of it since the last sound.
+    idle: f32 = 0.0
+    fresh: u64 = 0
+    calling: Option<u64> = .None
+    said: f32 = 0.0
+    tickled: f32 = -10.0
+    bloom: Option<Bloom> = .None
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn is_free(at: math.Vec3) -> bool {
+    if tryouts.stage.flat(at, FEAST) < 5.0 { return false }
+    for house in HOUSES { if tryouts.stage.flat(at, house) < 4.2 { return false } }
+    for tree in TREES { if tryouts.stage.flat(at, tree) < 1.4 { return false } }
+    for puddle in PUDDLES { if tryouts.stage.flat(at, puddle.0) < 2.4 { return false } }
+    true
+}
+
+/// What `garden.ground` has around the garden, and more within it.
+priv fn grown() -> Vec<Prop> {
+    let props: Vec<Prop> = []
+    for n in 0..29u64 {
+        let x = (n.to_f32() / 28.0 * 2.0 - 1.0) * (HALF.x + 0.5)
+        for z in [-HALF.y - 0.75, HALF.y + 0.75] { props.push(Prop { thing: .Hedge, at: v(x, 0.0, z), size: if z > 0.0 { 0.85 } else { 1.15 } }) }
+    }
+    for n in 0..17u64 {
+        let z = (n.to_f32() / 16.0 * 2.0 - 1.0) * (HALF.y + 0.4)
+        for x in [-HALF.x - 0.85, HALF.x + 0.85] { props.push(Prop { thing: .Hedge, at: v(x, 0.0, z), yaw: std.f32.PI * 0.5 }) }
+    }
+    for n in 0..30u64 {
+        let x = (n.to_f32() / 29.0 * 2.0 - 1.0) * (HALF.x + 12.0)
+        let z = -HALF.y - 3.2 - engine.shape.chance(n * 3) * 6.0
+        props.push(Prop { thing: .Tree, at: v(x, 0.0, z), yaw: engine.shape.chance(n) * 6.0, size: 1.0 + engine.shape.chance(n * 7) * 0.7 })
+    }
+    for side in [-1.0f32, 1.0] {
+        for n in 0..7u64 {
+            let out = engine.shape.chance(n * 11 + (if side > 0.0 { 50 } else { 0 })) * 3.0
+            props.push(Prop { thing: .Tree, at: v(side * (HALF.x + 3.4 + out), 0.0, -HALF.y + n.to_f32() * 4.2), yaw: out * 4.0, size: 1.0 + out * 0.15 })
+        }
+    }
+    for house in HOUSES { props.push(Prop { thing: .House, at: house }) }
+    for tree in TREES { props.push(Prop { thing: .Tree, at: tree, yaw: tree.x, size: 1.05 }) }
+    for n in 0..230u64 {
+        let at = v((engine.shape.chance(n * 5 + 1) * 2.0 - 1.0) * (HALF.x - 0.7), 0.0, (engine.shape.chance(n * 5 + 2) * 2.0 - 1.0) * (HALF.y - 0.7))
+        if !is_free(at) { continue }
+        let kind = n % 10
+        let thing: tryouts.things.Thing = if kind < 3 { .Flower } else if kind == 3 { .Mushroom } else if kind == 4 { .Bush } else if kind < 7 { .Daisy } else { .Tuft }
+        let size = 0.95 + engine.shape.chance(n * 9) * 0.45
+        props.push(Prop { thing, at, yaw: if thing == .Flower { (engine.shape.chance(n) - 0.5) * 0.7 } else { engine.shape.chance(n) * 6.0 }, size: if thing == .Bush { size * 0.75 } else { size } })
+    }
+    props
+}
+
+/// Red, yellow and blue as light. Never muddy, because `mixed` leaves no third colour in.
+priv fn shown(pigment: math.Vec3) -> math.Vec3 {
+    let without = tryouts.things.rgb(0xfff6e2).lerp(tryouts.things.rgb(0xffd836), pigment.y).lerp(tryouts.things.rgb(0x3d9cf0).lerp(tryouts.things.rgb(0x5cc84a), pigment.y), pigment.z)
+    let with = tryouts.things.rgb(0xf4557a).lerp(tryouts.things.rgb(0xff9638), pigment.y).lerp(tryouts.things.rgb(0xa766de), pigment.z)
+    without.lerp(with, pigment.x)
+}
+
+/// Both paints together. Of three colours the weakest goes, so that it always stays bright.
+fn mixed(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let sum = a.add(b)
+    let least = sum.x.min(sum.y).min(sum.z)
+    let clear = sum.sub(math.Vec3.splat(least))
+    let most = clear.x.max(clear.y).max(clear.z)
+    if most < 0.01 { return b }
+    clear.scale(1.0 / most)
+}
+
+priv fn middle_of(index: u64) -> math.Vec3 {
+    v(((index % COLUMNS).to_f32() + 0.5) * CELL - HALF.x, 0.0, ((index / COLUMNS).to_f32() + 0.5) * CELL - HALF.y)
+}
+
+/// Which column or row of `count` this is, for places outside too.
+priv fn slot(at: f32, half: f32, count: u64) -> u64 { ((at + half) / CELL).clamp(0.0, (count - 1).to_f32()).to_u64() }
+
+fn cell_at(at: math.Vec3) -> u64 { slot(at.z, HALF.y, ROWS) * COLUMNS + slot(at.x, HALF.x, COLUMNS) }
+
+impl tryouts.game.Game for Paint {
+    fn fresh() -> Paint {
+        let cells = Vec.filled<Cell>(COLUMNS * ROWS, Cell {})
+        let room: u64 = 0
+        for n in 0..cells.len() {
+            for house in HOUSES { if tryouts.stage.flat(middle_of(n), house) < 2.4 { cells[n].is_hidden = true } }
+            if !cells[n].is_hidden { room += 1 }
+        }
+        let animals: Vec<Prop> = []
+        for at in [v(-7.0, 0.0, 1.5), v(16.5, 0.0, -5.5), v(-19.0, 0.0, -8.5), v(10.5, 0.0, 7.0), v(-17.5, 0.0, 8.5), v(22.0, 0.0, 3.0)] { animals.push(Prop { thing: .Star, at }) }
+        Paint { cells, room, props: grown(), animals }
+    }
+
+    fn stage(game: Paint) -> tryouts.stage.Stage {
+        let stage = tryouts.stage.Stage.new(HALF, DRAGON)
+        stage.feast = FEAST
+        stage.reach = 21.0
+        stage.band = 0.25
+        for n in 0..2u64 { stage.kids[n].at = v(if n == 0 { -1.0 } else { 1.0 }, 0.0, -0.8) }
+        // While they are grey, the game draws the dragon and the animals.
+        stage.dragon.is_shown = false
+        stage.dragon.mood = .Shy
+        let kinds: [tryouts.stage.Kind; 6] = [.Rabbit, .Bear, .Cat, .Duck, .Pig, .Frog]
+        for n in 0..6u64 { stage.friends.push(tryouts.stage.Friend { kind: kinds[n], at: game.animals[n].at, mood: .Shy, is_shown: false }) }
+        for house in HOUSES { stage.bumps.push(tryouts.stage.Bump { at: house.add(v(0.0, 0.0, -0.2)), radius: 2.7 }) }
+        for tree in TREES { stage.bumps.push(tryouts.stage.Bump { at: tree, radius: 0.5 }) }
+        // The last one, and it goes when the dragon wakes up.
+        stage.bumps.push(tryouts.stage.Bump { at: DRAGON, radius: 0.6 })
+        stage
+    }
+
+    fn step(mut game: Paint, mut stage: tryouts.stage.Stage) -> () {
+        game.idle += tryouts.stage.DT
+        for n in 0..2u64 { game.walk(mut stage, n) }
+        game.spread(mut stage)
+        game.wake(mut stage)
+        game.follow(mut stage)
+        game.comfort(mut stage)
+        if game.bloom.is_some() {
+            game.blossom(mut stage)
+        } else {
+            game.call(mut stage)
+            let is_enough = game.share() >= enough(stage.seconds)
+            if is_enough { game.start_bloom(mut stage) }
+        }
+        stage.band = 0.25 + (game.share() / enough(stage.seconds)).min(1.0) * 0.75
+    }
+
+    fn draw(game: Paint, stage: tryouts.stage.Stage, mut brush: tryouts.brush.Brush) -> () {
+        let seconds = stage.seconds
+        let is_done = stage.dragon.is_shown
+        brush.grey = if is_done { 0.0 } else { 1.0 }
+        brush.begin()
+        brush.part(.Lawn, math.Vec3.ZERO, math.Quat.IDENTITY, v(1.6, 1.0, 1.6), math.Vec3.ONE)
+        brush.grey = 0.0
+        game.draw_paint(mut brush, stage)
+        for puddle in PUDDLES { draw_puddle(mut brush, puddle.0, shown(puddle.1)) }
+        for n in 0..game.props.len() { game.draw_prop(mut brush, stage, n) }
+        for n in 0..stage.friends.len() {
+            if game.animals[n].is_awake { continue }
+            let is_called = game.calling == .Some(game.props.len() + n)
+            let friend = stage.friends[n]
+            friend.is_shown = true
+            friend.at.y = if is_called { (seconds * 7.0).sin().max(0.0) * 0.4 } else { 0.0 }
+            brush.grey = 1.0
+            tryouts.figures.friend(mut brush, friend)
+        }
+        if !is_done {
+            let dragon = stage.dragon
+            dragon.is_shown = true
+            // Being splashed tickles: for a moment some colour shows.
+            brush.grey = ((seconds - game.tickled) / TICKLE_SECONDS).clamp(0.25, 1.0)
+            tryouts.figures.friend(mut brush, dragon)
+        }
+        brush.grey = 0.0
+        for n in 0..2u64 { if stage.kids[n].is_in && stage.party.is_none() { draw_drop(mut brush, stage.kids[n], shown(game.pigment[n]), n) } }
+    }
+
+    fn hand(game: Paint, stage: tryouts.stage.Stage, player: u64) -> tryouts.devices.Press {
+        let kid = stage.kids[player]
+        let other = stage.kids[1 - player]
+        let best = DRAGON
+        let least: f32 = 1000.0
+        for n in 0..game.cells.len() {
+            if game.cells[n].is_painted || game.cells[n].is_hidden { continue }
+            let at = middle_of(n)
+            let away = if other.is_in { tryouts.stage.flat(at, other.at) * 0.4 } else { 0.0 }
+            let cost = tryouts.stage.flat(at, kid.at) - away
+            if cost < least {
+                least = cost
+                best = at
+            }
+        }
+        let walk = tryouts.hands.toward(stage, player, best, 0.3)
+        tryouts.devices.Press { is_down: tryouts.hands.tap(stage, player, 2.0), ..walk }
+    }
+
+    fn picture(mut brush: tryouts.brush.Brush) -> () {
+        // Grey on the left, and colour behind the child who walks there.
+        brush.shape(.Tube, v(0.0, 0.0, 0.0), v(1.98, 0.03, 1.48), 0xb9b9b9)
+        brush.grey = 1.0
+        brush.thing(.Tree, v(-1.15, 0.0, -0.6), 0.0, 0.62)
+        brush.thing(.Flower, v(-1.35, 0.0, 0.75), 0.0, 0.85)
+        brush.grey = 0.0
+        brush.begin()
+        for n in 0..12u64 {
+            let t = n.to_f32() / 11.0
+            let pigment = if t < 0.35 { BLUE } else if t < 0.65 { mixed(BLUE, YELLOW) } else { YELLOW }
+            brush.part(.Tube, v(1.5 - t * 1.6, 0.03 + n.to_f32() * 0.004, -0.55 + t * 1.2), math.Quat.IDENTITY, v(0.48, 0.03, 0.48), shown(pigment), 0.0, false)
+        }
+        let sway = (brush.seconds * 3.0).sin()
+        brush.thing(.Flower, v(1.45, 0.0, 0.45), 0.0, 1.05, sway * 0.10)
+        brush.thing(.Tree, v(0.75, 0.0, -0.95), 0.0, 0.62, sway * 0.03)
+        let kid = tryouts.stage.Kid { yaw: -0.5, arms: .Up }
+        tryouts.figures.child(mut brush, 0, kid, v(-0.2, (sway * 0.5).max(0.0) * 0.4, 0.65))
+    }
+}
+
+priv fn enough(seconds: f32) -> f32 { ENOUGH - ((seconds - LONG) / 200.0).clamp(0.0, 1.0) * 0.45 }
+
+/// How much of the garden is painted, from 0 to 1.
+pub fn Paint.share(game: Paint) -> f32 { game.painted.to_f32() / game.room.to_f32() }
+
+/// Paints everything within `radius`. A stroke that comes over another paint mixes with it.
+fn Paint.daub(mut game: Paint, seconds: f32, at: math.Vec3, radius: f32, pigment: math.Vec3, player: u64, stroke: u64) {
+    let left = slot(at.x - radius, HALF.x, COLUMNS)
+    let right = slot(at.x + radius, HALF.x, COLUMNS)
+    let back = slot(at.z - radius, HALF.y, ROWS)
+    let front = slot(at.z + radius, HALF.y, ROWS)
+    for row in back..(front + 1) {
+        for column in left..(right + 1) {
+            let n = row * COLUMNS + column
+            // A ragged edge looks more like paint.
+            let is_reached = tryouts.stage.flat(middle_of(n), at) < radius - engine.shape.chance(n) * 0.25
+            let cell = game.cells[n]
+            if !is_reached || cell.is_hidden || cell.strokes[player] == stroke { continue }
+            let is_fresh = !cell.is_painted
+            let next = if is_fresh || cell.is_meadow { pigment } else { mixed(cell.pigment, pigment) }
+            let changes = is_fresh || cell.is_meadow || next.sub(cell.pigment).length() > 0.02
+            cell.strokes[player] = stroke
+            if changes { cell.since = seconds }
+            cell.pigment = next
+            cell.is_painted = true
+            cell.is_meadow = false
+            game.cells[n] = cell
+            if is_fresh {
+                game.painted += 1
+                game.fresh += 1
+                game.idle = 0.0
+            }
+        }
+    }
+}
+
+priv fn Paint.new_stroke(mut game: Paint) -> u64 {
+    game.strokes += 1
+    game.strokes
+}
+
+/// Drops of paint that fly up.
+priv fn drops(mut stage: tryouts.stage.Stage, at: math.Vec3, pigment: math.Vec3, count: u64, force: f32) {
+    for n in 0..count {
+        let angle = (n.to_f32() + stage.chance()) / count.to_f32() * std.f32.TAU
+        let out = (1.2 + stage.chance() * 2.2) * force
+        let velocity = v(angle.sin() * out, (2.2 + stage.chance() * 2.2) * force.min(1.3), angle.cos() * out)
+        let size = 0.10 + stage.chance() * 0.12
+        stage.puffs.push(tryouts.stage.Puff { thing: .Ball, at: at.add(v(0.0, 0.3, 0.0)), velocity, color: shown(pigment), size, life: 0.6 + stage.chance() * 0.4 })
+    }
+}
+
+/// What one child paints by walking, splashing and stepping into puddles.
+priv fn Paint.walk(mut game: Paint, mut stage: tryouts.stage.Stage, n: u64) {
+    let kid = stage.kids[n]
+    let is_painting = kid.is_in && kid.bubble.is_none()
+    if !is_painting { return }
+    let is_in_puddle = false
+    for puddle in PUDDLES {
+        if tryouts.stage.flat(kid.at, puddle.0) > PUDDLE + 0.2 { continue }
+        is_in_puddle = true
+        if game.in_puddle[n] { continue }
+        game.pigment[n] = puddle.1
+        game.stroke[n] = game.new_stroke()
+        stage.say(.Bubble, kid.at)
+        drops(mut stage, puddle.0, puddle.1, 16, 1.3)
+    }
+    game.in_puddle[n] = is_in_puddle
+    game.daub(stage.seconds, kid.at, BRUSH, game.pigment[n], n, game.stroke[n])
+    let speed = math.Vec2.new(kid.velocity.x, kid.velocity.z).length()
+    game.dripped[n] += speed * tryouts.stage.DT
+    if game.dripped[n] > 0.9 {
+        game.dripped[n] = 0.0
+        drops(mut stage, kid.at, game.pigment[n], 2, 0.5)
+    }
+    if !kid.pressed { return }
+    let is_on_the_ground = kid.at.y <= 0.0
+    if !is_on_the_ground {
+        stage.answer(n)
+        stage.say(.Pop, kid.at)
+        drops(mut stage, kid.at, game.pigment[n], 6, 0.8)
+        return
+    }
+    // The base adds the hop.
+    let other = stage.kids[1 - n]
+    let is_shared = other.is_in && stage.seconds - game.splashed[1 - n] < TOGETHER_SECONDS && tryouts.stage.flat(other.at, kid.at) < TOGETHER_REACH
+    let at = if is_shared { kid.at.lerp(other.at, 0.5) } else { kid.at }
+    let pigment = if is_shared { mixed(game.pigment[0], game.pigment[1]) } else { game.pigment[n] }
+    game.splashed[n] = if is_shared { -10.0 } else { stage.seconds }
+    game.splashes.push(Splash { at: v(at.x, 0.0, at.z), pigment, player: n, stroke: game.new_stroke(), radius: if is_shared { HUGE } else { SPLASH } })
+    stage.say(.Drop, kid.at)
+    stage.say(.Pop, kid.at)
+    drops(mut stage, at, pigment, if is_shared { 36 } else { 14 }, if is_shared { 2.0 } else { 1.0 })
+    if is_shared {
+        stage.say(.Boing, at)
+        stage.confetti(at, 20)
+    }
+}
+
+/// Splashes grow, and tiny grey spots between the paint fill by themselves.
+priv fn Paint.spread(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    for i in 0..game.splashes.len() {
+        game.splashes[i].age += tryouts.stage.DT
+        let splash = game.splashes[i]
+        let grown = (splash.age / SPLASH_SECONDS).min(1.0)
+        game.daub(stage.seconds, splash.at, splash.radius * grown.sqrt(), splash.pigment, splash.player, splash.stroke)
+        let hits_dragon = tryouts.stage.flat(splash.at, DRAGON) < splash.radius + 0.8 && !stage.dragon.is_shown && splash.age <= tryouts.stage.DT * 1.5
+        if hits_dragon {
+            game.tickled = stage.seconds
+            stage.dragon.feel(.Laughing)
+            stage.say(.Laugh, DRAGON)
+        }
+    }
+    game.splashes.retain { s => s.age < SPLASH_SECONDS }
+    if game.fresh >= 9 {
+        game.fresh = 0
+        stage.say(.Step, stage.kids[0].at)
+    }
+    let is_time = (stage.seconds * 2.0).floor() != ((stage.seconds - tryouts.stage.DT) * 2.0).floor()
+    if !is_time { return }
+    for row in 1..(ROWS - 1) {
+        for column in 1..(COLUMNS - 1) {
+            let n = row * COLUMNS + column
+            if game.cells[n].is_painted || game.cells[n].is_hidden { continue }
+            let around: u64 = 0
+            for near in [n - 1, n + 1, n - COLUMNS, n + COLUMNS] { if game.cells[near].is_painted || game.cells[near].is_hidden { around += 1 } }
+            let source = if game.cells[n - 1].is_painted { n - 1 } else { n + 1 }
+            let fills = around >= 3 && game.cells[source].is_painted
+            if !fills { continue }
+            game.cells[n].is_painted = true
+            game.cells[n].pigment = game.cells[source].pigment
+            game.cells[n].since = stage.seconds
+            game.painted += 1
+        }
+    }
+}
+
+/// Whatever stands on paint wakes up.
+priv fn Paint.wake(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    let now = stage.seconds
+    game.said += tryouts.stage.DT
+    for n in 0..game.props.len() {
+        let prop = game.props[n]
+        if prop.is_awake { continue }
+        // A house wakes with the ground in front of its door.
+        let at = if prop.thing == .House { prop.at.add(v(0.0, 0.0, 3.0)) } else { prop.at }
+        if !game.cells[cell_at(at)].is_painted { continue }
+        game.props[n].is_awake = true
+        game.props[n].since = now
+        let is_small = prop.thing == .Tuft || prop.thing == .Hedge || prop.thing == .Daisy
+        if is_small || !is_within(at) { continue }
+        let is_big = prop.thing == .House || prop.thing == .Tree
+        let is_quiet = game.said > 0.09
+        if is_quiet || is_big {
+            game.said = 0.0
+            stage.say(if prop.thing == .House { .Give } else if is_big { .Boing } else { .Pick }, prop.at)
+        }
+        stage.burst(.Star, prop.at.add(v(0.0, if is_big { 2.4 } else { 0.8 }, 0.0)), if is_big { 7 } else { 2 })
+    }
+    for n in 0..game.animals.len() {
+        if game.animals[n].is_awake || !game.cells[cell_at(game.animals[n].at)].is_painted { continue }
+        game.animals[n].is_awake = true
+        game.animals[n].since = now
+        stage.friends[n].is_shown = true
+        stage.friends[n].feel(.Happy)
+        stage.say(.Give, game.animals[n].at)
+        stage.say(.Laugh, game.animals[n].at)
+        stage.burst(.Heart, game.animals[n].at.add(v(0.0, 1.6, 0.0)), 6)
+    }
+}
+
+priv fn is_within(at: math.Vec3) -> bool { at.x.abs() <= HALF.x && at.z.abs() <= HALF.y }
+
+/// Animals that are awake jump for joy, dance and come along while a child is near.
+priv fn Paint.follow(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    if game.bloom.is_some() { return }
+    for n in 0..game.animals.len() {
+        let is_busy = !game.animals[n].is_awake || stage.seconds - game.animals[n].since < 2.4
+        if is_busy { continue }
+        let friend = stage.friends[n]
+        let near = stage.nearest_kid(friend.at)
+        let kid = stage.kids[near.0].at
+        let is_following = near.1 > 3.6 && near.1 < 9.0
+        if is_following {
+            // Each on a side of its own, so that they do not pile up.
+            let angle = n.to_f32() * 1.05
+            let goal = stage.inside(kid.add(v(angle.sin() * 2.4, 0.0, angle.cos() * 2.4)), 0.7)
+            stage.friends[n].goal = .Some(v(goal.x, 0.0, goal.z))
+        } else if near.1 < 2.2 {
+            stage.friends[n].goal = .None
+        }
+        if stage.friends[n].goal.is_some() { continue }
+        stage.friends[n].feel(.Dancing)
+        stage.friends[n].yaw = tryouts.stage.turned(friend.yaw, tryouts.stage.yaw_to(friend.at, kid).clamp(-1.0, 1.0), tryouts.stage.DT * 3.0)
+    }
+}
+
+/// The dragon peeps out more the more colour there is.
+priv fn Paint.comfort(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    if stage.dragon.is_shown { return }
+    let is_laughing = stage.seconds - game.tickled < TICKLE_SECONDS
+    if !is_laughing { stage.dragon.feel(if game.bloom.is_some() || game.share() > 0.45 { .Wishing } else if game.share() > 0.2 { .Still } else { .Shy }) }
+    let near = stage.nearest_kid(DRAGON)
+    let goal = tryouts.stage.yaw_to(DRAGON, stage.kids[near.0].at).clamp(-1.0, 1.0)
+    stage.dragon.yaw = tryouts.stage.turned(stage.dragon.yaw, goal, tryouts.stage.DT * 3.0)
+}
+
+/// When nothing new gets painted, the nearest one asleep calls.
+priv fn Paint.call(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    if game.idle < HINT_SECONDS {
+        game.calling = .None
+        return
+    }
+    let beat = (game.idle / 2.4).floor()
+    let is_time = beat != ((game.idle - tryouts.stage.DT) / 2.4).floor() || game.calling.is_none()
+    if !is_time { return }
+    let least: f32 = 1000.0
+    let place = math.Vec3.ZERO
+    for n in 0..(game.props.len() + game.animals.len()) {
+        let prop = if n < game.props.len() { game.props[n] } else { game.animals[n - game.props.len()] }
+        if prop.is_awake || !is_within(prop.at) { continue }
+        let gap = stage.nearest_kid(prop.at).1
+        if gap < least {
+            least = gap
+            place = prop.at
+            game.calling = .Some(n)
+        }
+    }
+    if game.calling.is_none() { return }
+    stage.say(.Hint, place)
+    stage.burst(.Star, place.add(v(0.0, 1.0, 0.0)), 4)
+}
+
+priv fn Paint.start_bloom(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    game.bloom = .Some(Bloom { from: [stage.kids[0].at, stage.kids[1].at] })
+    game.calling = .None
+    stage.say(.Cheer, stage.kids[0].at)
+    stage.say(.Join, stage.kids[0].at)
+}
+
+/// How far from the dragon the wave is.
+priv fn wave(seconds: f32) -> f32 {
+    let t = (seconds / BLOOM_SECONDS).min(1.0)
+    33.0 * (1.0 - t)
+}
+
+priv fn Paint.blossom(mut game: Paint, mut stage: tryouts.stage.Stage) {
+    let bloom = game.bloom ?? Bloom { from: [math.Vec3.ZERO, math.Vec3.ZERO] }
+    let before = bloom.seconds
+    bloom.seconds += tryouts.stage.DT
+    let radius = wave(bloom.seconds)
+    for n in 0..game.cells.len() {
+        let cell = game.cells[n]
+        if cell.is_painted || cell.is_hidden || tryouts.stage.flat(middle_of(n), DRAGON) < radius { continue }
+        game.cells[n] = Cell { is_painted: true, is_meadow: true, since: stage.seconds }
+        game.painted += 1
+    }
+    let is_sounding = (bloom.seconds * 5.0).floor() != (before * 5.0).floor() && before < BLOOM_SECONDS
+    if is_sounding { stage.say(.Pick, stage.kids[0].at) }
+    for n in 0..2u64 {
+        let kid = stage.kids[n]
+        if !kid.is_in || kid.bubble.is_some() {
+            bloom.from[n] = kid.at
+            continue
+        }
+        // The wave takes them along until they stand before the dragon.
+        let gap = v(kid.at.x - DRAGON.x, 0.0, kid.at.z - DRAGON.z)
+        let is_reached = gap.length() >= radius
+        if !is_reached { continue }
+        stage.kids[n].is_led = true
+        stage.kids[n].arms = .Up
+        let place = DRAGON.add(v(if n == 0 { -1.5 } else { 1.5 }, 0.0, 3.0))
+        let way = v(place.x - kid.at.x, 0.0, place.z - kid.at.z)
+        let distance = way.length()
+        let pace = (distance * 5.0).min(10.0)
+        let velocity = if distance < 0.02 { math.Vec3.ZERO } else { way.scale(pace / distance) }
+        let next = stage.beside_bumps(kid.at.add(velocity.scale(tryouts.stage.DT)), tryouts.stage.KID_RADIUS)
+        stage.kids[n].at = next
+        stage.kids[n].velocity = v(velocity.x, kid.velocity.y, velocity.z)
+        let faces = if distance > 0.4 { velocity.x.atan2(velocity.z) } else { 0.0 }
+        stage.kids[n].yaw = tryouts.stage.turned(kid.yaw, faces, tryouts.stage.DT * 8.0)
+    }
+    for n in 0..stage.friends.len() {
+        let is_start = before == 0.0
+        if !is_start { continue }
+        let angle = (n.to_f32() - 2.5) * 0.85
+        stage.friends[n].goal = .Some(DRAGON.add(v(angle.sin() * 4.8, 0.0, 0.4 - angle.cos() * 2.6)))
+    }
+    let is_awake = before < BLOOM_SECONDS && bloom.seconds >= BLOOM_SECONDS
+    if is_awake {
+        stage.dragon.is_shown = true
+        stage.dragon.feel(.Happy)
+        stage.bumps.truncate(stage.bumps.len() - 1)
+        stage.say(.Give, DRAGON)
+        stage.say(.Boing, DRAGON)
+        stage.burst(.Heart, DRAGON.add(v(0.0, 2.0, 0.0)), 14)
+        stage.confetti(DRAGON.add(v(0.0, 1.5, 0.0)), 40)
+    }
+    game.bloom = .Some(bloom)
+    if bloom.seconds > BLOOM_SECONDS + JOY_SECONDS { stage.celebrate() }
+}
+
+/// The painted ground: one flat round dab for each cell, all in a single draw. Neighbours lie at different
+/// heights, so that none flickers through another.
+priv fn Paint.draw_paint(game: Paint, mut brush: tryouts.brush.Brush, stage: tryouts.stage.Stage) {
+    let reach = brush.shot.distance * (brush.rig.fov_y * 0.5).tan() * brush.aspect * 1.5 + 2.0
+    // The wave of the end lifts what is painted too, in all colours.
+    let front = if game.bloom is .Some(bloom) { wave(bloom.seconds) } else { 1000.0 }
+    let rainbow: [math.Vec3; 6] = [RED, ORANGE, YELLOW, mixed(YELLOW, BLUE), BLUE, VIOLET]
+    brush.begin()
+    for n in 0..game.cells.len() {
+        let cell = game.cells[n]
+        let at = middle_of(n)
+        if !cell.is_painted || (at.x - brush.shot.target.x).abs() > reach { continue }
+        let age = stage.seconds - cell.since
+        let luck = engine.shape.chance(n * 3 + 7)
+        // Wet paint is brighter and settles.
+        let wet = (1.0 - age / 0.7).clamp(0.0, 1.0)
+        let grown = (age / 0.16).min(1.0)
+        let color = if cell.is_meadow {
+            let green = tryouts.things.rgb(0x8fce58).lerp(tryouts.things.rgb(0xb4df68), luck)
+            green.lerp(shown(rainbow[(tryouts.stage.flat(at, DRAGON) / 1.6).to_u64() % 6]), (2.2 - age).clamp(0.0, 1.0))
+        } else {
+            shown(cell.pigment).scale(0.95 + luck * 0.07)
+        }
+        let behind = tryouts.stage.flat(at, DRAGON) - front
+        let crest = if front > 0.0 && behind > 0.0 && behind < CREST { (behind / CREST * std.f32.PI).sin() } else { 0.0 }
+        let lit = if crest > 0.0 { color.lerp(shown(rainbow[std.num.min((behind / CREST * 6.0).to_u64(), 5)]), crest.sqrt()) } else { color }
+        let size = (0.60 + luck * 0.16) * grown * (1.0 + wet * 0.18)
+        let level = (n % COLUMNS % 3 + n / COLUMNS % 3 * 3).to_f32() * 0.0022
+        let aside = v((engine.shape.chance(n * 5) - 0.5) * 0.2, 0.0, (engine.shape.chance(n * 5 + 1) - 0.5) * 0.2)
+        brush.part(.Tube, at.add(aside).add(v(0.0, level, 0.0)), math.Quat.IDENTITY, v(size, 0.02 + crest * 0.55, size), lit, wet * 0.35 + crest * 0.30, false)
+    }
+}
+
+priv fn draw_puddle(mut brush: tryouts.brush.Brush, at: math.Vec3, color: math.Vec3) {
+    let seconds = brush.seconds + at.x
+    brush.begin()
+    for lump in [(0.0f32, 0.0f32, 1.0f32), (0.75, 0.25, 0.55), (-0.70, 0.35, 0.60), (-0.35, -0.55, 0.60), (0.45, -0.50, 0.55)] {
+        brush.part(.Tube, at.add(v(lump.0 * PUDDLE, 0.0, lump.1 * PUDDLE)), math.Quat.IDENTITY, v(lump.2 * PUDDLE, 0.10, lump.2 * PUDDLE), color, 0.18, false)
+    }
+    // Fat bubbles that swell and burst.
+    for n in 0..3u64 {
+        let t = (seconds * 0.55 + n.to_f32() * 0.37).fract()
+        let angle = n.to_f32() * 2.1 + (seconds * 0.55 + n.to_f32() * 0.37).floor()
+        let size = 0.30 * t.sqrt()
+        if t > 0.92 { continue }
+        brush.begin()
+        brush.part(.Ball, at.add(v(angle.sin() * 0.6, 0.10, angle.cos() * 0.5)), math.Quat.IDENTITY, v(size, size, size), color, 0.30, false)
+    }
+}
+
+/// Everybody carries their paint over the head, so that all see who paints what.
+priv fn draw_drop(mut brush: tryouts.brush.Brush, kid: tryouts.stage.Kid, color: math.Vec3, player: u64) {
+    if kid.bubble.is_some() { return }
+    let bob = (brush.seconds * 4.0 + player.to_f32()).sin() * 0.05
+    let at = tryouts.figures.hands_of(player, kid.at).add(v(0.0, 0.32 + bob, 0.0))
+    brush.begin()
+    brush.part(.Ball, at, math.Quat.IDENTITY, v(0.23, 0.22, 0.23), color, 0.30, false)
+    brush.part(.Cone, at.add(v(0.0, 0.08, 0.0)), math.Quat.IDENTITY, v(0.21, 0.38, 0.21), color, 0.30, false)
+}
+
+priv fn Paint.draw_prop(game: Paint, mut brush: tryouts.brush.Brush, stage: tryouts.stage.Stage, n: u64) {
+    let prop = game.props[n]
+    let is_flower = prop.thing == .Flower
+    let is_called = game.calling == .Some(n)
+    if !prop.is_awake {
+        brush.grey = 1.0
+        let shake = if is_called { (stage.seconds * 14.0).sin() * 0.18 } else { 0.0 }
+        let hop = if is_called { (stage.seconds * 7.0).sin().max(0.0) * 0.4 } else { 0.0 }
+        // Flowers hang their heads until there is colour.
+        brush.thing(prop.thing, prop.at.add(v(0.0, hop, 0.0)), prop.yaw, if is_flower { prop.size * 0.62 } else { prop.size }, if is_flower { 0.5 + shake } else { shake })
+        brush.grey = 0.0
+        return
+    }
+    let age = stage.seconds - prop.since
+    let is_rooted = prop.thing == .Hedge || prop.thing == .House
+    // It springs up and swings until it rests.
+    let spring = (-age * 3.2).exp() * (age * 15.0).sin()
+    let size = prop.size * (1.0 + spring * (if is_rooted { 0.10 } else { 0.38 }))
+    let opened = if is_flower { size * (0.62 + 0.53 * (age / 0.25).min(1.0)) } else { size }
+    let sway = if is_rooted { 0.0 } else { (stage.seconds * 2.6 + prop.at.x).sin() * (if is_flower { 0.12 } else { 0.025 }) }
+    brush.thing(prop.thing, prop.at, prop.yaw, opened, sway)
+}
