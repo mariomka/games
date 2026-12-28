@@ -23,6 +23,7 @@ async function prepare(chapter, visit) {
     const {openGame} = await import("./game.mjs");
     window.game = await openGame(document.querySelector("canvas"), {
         mode: 1, onlyShots: true, chapter, visit,
+        choice: {automatic: () => navigator.languages, follow: (_, slots) => slots},
     });
     window.frames = 0;
 }

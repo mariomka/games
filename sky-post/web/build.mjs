@@ -5,7 +5,8 @@ import { panoramaId } from "./pictures.mjs";
 const texts = readFileSync("build/page-texts.json", "utf8").trim();
 // Whoever reads the page without running it, such as a search engine, gets the first language.
 const [original] = JSON.parse(texts);
-const speak = readFileSync(new URL("./speak.js", import.meta.url), "utf8").replace("TEXTS", () => texts);
+const speak = readFileSync("engine/web/language.js", "utf8")
+    + readFileSync(new URL("./speak.js", import.meta.url), "utf8").replace("TEXTS", () => texts);
 function write(html) {
     return html
         .replace(/{{(\w+)}}/g, (_, name) => {

@@ -112,7 +112,7 @@ try {
     const [{isPhone}, {openGame}] = await Promise.all([import("./display.mjs"), import("./game.mjs")]);
     lifetime.signal.throwIfAborted();
     document.body.classList.toggle("phone", isPhone(navigator.maxTouchPoints, screen.width, screen.height));
-    game = await openGame(canvas, {mode, progress, lifetime, speak: page.speak});
+    game = await openGame(canvas, {mode, progress, lifetime, speak: page.speak, choice: page.choice});
 } catch (error) {
     failed(error);
 }

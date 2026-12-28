@@ -16,7 +16,7 @@ export const languages = {
     },
 };
 
-// `save` is where the game keeps its records in localStorage. See `home-language.js`.
+// `save` is where the game keeps its records in localStorage. See `engine/web/language.js`.
 export const games = [{
     folder: "sky-post",
     recipe: "web",

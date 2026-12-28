@@ -1,25 +1,11 @@
 // What the page around the game says. The build puts this and the texts of `languages/` inside
-// index.html, so the page is in the player's language before anything else arrives.
+// index.html, after the rule of `engine/web/language.js`, so the page is in the player's language
+// before anything else arrives. With the first frame the game takes over.
 const page = (all => {
     const get = selector => document.querySelector(selector);
     const find = tag => all.find(say => say.tag === tag);
 
-    // The game reads the same line of its first record. See `save.blood`.
-    function chosen() {
-        try {
-            const [record] = JSON.parse(localStorage.getItem("correo-del-cielo.v1"));
-            return find(record.match(/^language (\S+)$/m)?.[1]);
-        } catch {}
-    }
-    // The rule of `sky_post.languages.preferred`, which takes over with the first frame.
-    function preferred(tags) {
-        for (const tag of tags) {
-            const say = find(tag.toLowerCase().split(/[-_]/)[0]);
-            if (say) return say;
-        }
-        return find("en");
-    }
-
+    const choice = siteLanguage(all.map(say => say.tag), ["correo-del-cielo.v1"]);
     let say;
     function speak(tag) {
         say = find(tag);
@@ -40,6 +26,10 @@ const page = (all => {
             button.setAttribute("aria-label", say["buttons." + button.dataset.action]);
         }
     }
-    speak((chosen() ?? preferred(navigator.languages ?? [])).tag);
-    return {speak, get say() { return say; }};
+    speak(choice.pick());
+    // Going forward again can bring the game as it was left, before a choice on the list of games.
+    addEventListener("pageshow", event => {
+        if (event.persisted && choice.pick() !== say.tag) location.reload();
+    });
+    return {speak, choice, get say() { return say; }};
 })(TEXTS);

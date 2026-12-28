@@ -11,6 +11,7 @@ import { controllers } from "../../engine/web/controllers.mjs";
 import { Fingers } from "../../engine/web/touch.mjs";
 import "../../engine/web/tests/controllers.test.mjs";
 import "../../engine/web/tests/display.test.mjs";
+import "../../engine/web/tests/language.test.mjs";
 import "../../engine/web/tests/page.test.mjs";
 import "../../engine/web/tests/touch.test.mjs";
 import { shader } from "../../engine/web/tools/shader.mjs";
@@ -86,8 +87,8 @@ assert.deepEqual(separate.load(), ["", ""]);
 
 // The page picks its language before the game is there, by the rule of `sky_post.languages.preferred`.
 const languages = JSON.parse(readFileSync("build/page-texts.json", "utf8"));
-const speakSource = readFileSync("sky-post/web/speak.js", "utf8").replace("TEXTS", JSON.stringify(languages));
-function openPage(preferred, record) {
+const speakSource = readFileSync("engine/web/language.js", "utf8") + readFileSync("sky-post/web/speak.js", "utf8").replace("TEXTS", JSON.stringify(languages));
+function openPage(preferred, record, list) {
     const nodes = new Map();
     const node = name => {
         if (!nodes.has(name)) nodes.set(name, {dataset: {}, src: "v-1/art/title-logo.webp",
@@ -96,9 +97,12 @@ function openPage(preferred, record) {
     };
     const move = Object.assign(node("move"), {dataset: {action: "move"}});
     const document = {documentElement: {}, querySelector: node, querySelectorAll: () => [move]};
-    const localStorage = {getItem: () => record === undefined ? null : JSON.stringify([record, "story"])};
-    const page = runInNewContext(speakSource + "\npage", {document, localStorage, navigator: {languages: preferred}});
-    return {page, document, node};
+    const kept = {"games.language": list, "correo-del-cielo.v1": record === undefined ? undefined : JSON.stringify([record, "story"])};
+    const localStorage = {getItem: key => kept[key] ?? null};
+    const listeners = {}, location = {reloads: 0, reload() { this.reloads++; }};
+    const page = runInNewContext(speakSource + "\npage", {document, localStorage, location, navigator: {languages: preferred},
+        addEventListener: (name, listener) => { listeners[name] = listener; }});
+    return {page, document, node, kept, location, comeBack: () => listeners.pageshow({persisted: true})};
 }
 const picks = [
     [["es"], "es"], [["es-MX"], "es"], [["es-419", "en"], "es"], [["ES_ar"], "es"], [["en"], "en"], [["en-GB", "es"], "en"],
@@ -108,6 +112,15 @@ for (const [preferred, tag] of picks) assert.equal(openPage(preferred).page.say.
 assert.equal(openPage(["en"], letter + "language es\n").page.say.tag, "es", "the choice goes before the browser");
 assert.equal(openPage(["es"], letter + "language en\n").page.say.tag, "en");
 assert.equal(openPage(["es"], letter).page.say.tag, "es", "a save from before there were languages");
+{
+    const {page, kept, location, comeBack} = openPage(["es"], letter, '{"tag":"en"}');
+    assert.equal(page.say.tag, "en", "the choice made on the list of games");
+    comeBack();
+    assert.equal(location.reloads, 0);
+    kept["games.language"] = '{"tag":"es"}';
+    comeBack();
+    assert.equal(location.reloads, 1, "the list has changed since");
+}
 assert.equal(openPage(["es"], letter + "language xx\n").page.say.tag, "es", "a language we no longer have");
 {
     const {page, document, node} = openPage(["es"]);

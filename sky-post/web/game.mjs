@@ -6,6 +6,7 @@ import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
 import { drawingSize, isPhone } from "./display.mjs";
 
+const SAVE = "correo-del-cielo.v1";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 // How long the browser may take to give a GPU back, and how often it is asked in a row.
 const CONNECT_MS = 6000, TRIES = 3;
@@ -30,10 +31,10 @@ async function downloadWasm(listen, progress) {
     return new Response(stream, {headers: response.headers});
 }
 
-function start(wasm, mode, chapter, visit, load) {
+function start(wasm, mode, chapter, visit, load, tags) {
     const encoder = new TextEncoder();
     const saved = mode ? ["", ""] : load();
-    const [progress, story, languages] = [...saved, navigator.languages.join(",")].map(text => encoder.encode(text));
+    const [progress, story, languages] = [...saved, tags.join(",")].map(text => encoder.encode(text));
     const size = progress.length + story.length + languages.length;
     const at = size ? wasm.blood_alloc(size, 16) : 0;
     const bytes = new Uint8Array(wasm.memory.buffer, at, size);
@@ -47,7 +48,7 @@ function start(wasm, mode, chapter, visit, load) {
 }
 
 export async function openGame(canvas, options) {
-    const {mode = 0, progress = () => {}, speak = () => {}, onlyShots = false, chapter = 0, visit = -1} = options;
+    const {mode = 0, progress = () => {}, speak = () => {}, choice, onlyShots = false, chapter = 0, visit = -1} = options;
     if (!navigator.gpu) throw Error("This browser has no WebGPU");
     const events = options.lifetime ?? new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
@@ -65,7 +66,7 @@ export async function openGame(canvas, options) {
     const paint = painter(phone);
     const art = pictures(paint);
     const listen = {signal: events.signal};
-    const {load, save, conflict} = saveSlots("correo-del-cielo.v1", 8);
+    const {load, save, conflict} = choice.follow(SAVE, saveSlots(SAVE, 8));
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     // The page can give up before there is a game, even while the GPU is still on its way.
     events.signal.addEventListener("abort", () => {
@@ -163,7 +164,7 @@ export async function openGame(canvas, options) {
     }
     wasm = new WebAssembly.Instance(module, {env}).exports;
     wasm.__wasm_call_ctors?.();
-    game = start(wasm, mode, chapter, visit, load);
+    game = start(wasm, mode, chapter, visit, load, choice.automatic());
     window.addEventListener("storage", event => {
         missed = conflict(event);
         if (!missed) return;

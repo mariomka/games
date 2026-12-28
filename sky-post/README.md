@@ -57,7 +57,7 @@ Hold the phone sideways. If the screen stays in portrait, keep the top of the ph
 
 ## Language
 
-The game speaks English and Spanish. It follows the languages of your browser or your Mac, and uses English if it has none of them. To change it at any time, choose **Options → Language**. The choice is kept with your saved game.
+The game speaks English and Spanish. It follows the languages of your browser or your Mac, and uses English if it has none of them. To change it at any time, choose **Options → Language**. In the browser, **Automatic** follows the language picked on the list of games, if any. The choice is kept with your saved game.
 
 ## Maps
 

@@ -44,7 +44,7 @@ export function home(languages, games, font, icon) {
     const spoken = Object.fromEntries(tags.map(tag =>
         [tag, {title: languages[tag].title, description: languages[tag].description}]));
     const saves = games.map(game => game.save).filter(Boolean);
-    const script = read("./home-language.js").replace("LANGUAGES", () => json(spoken)).replace("SAVES", () => json(saves));
+    const script = read("../engine/web/language.js") + read("./home-language.js").replace("LANGUAGES", () => json(spoken)).replace("SAVES", () => json(saves));
     const buttons = tags.map(tag => `<button type="button" lang="${tag}">${text(languages, tag, "name")}</button>`).join("");
 
     const cards = body.replace(/<!-- game -->([\s\S]*?)<!-- end -->/, (_, card) => games.map(game =>

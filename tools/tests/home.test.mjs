@@ -70,7 +70,7 @@ const picks = [
 for (const [preferred, tag] of picks) assert.equal(openPage(preferred).lang, tag, preferred);
 
 const [{save}] = games;
-assert.ok(readFileSync("sky-post/web/game.mjs", "utf8").includes(`saveSlots("${save}"`), "the save of the game has moved");
+assert.ok(readFileSync("sky-post/web/game.mjs", "utf8").includes(`SAVE = "${save}"`), "the save of the game has moved");
 const playIn = (memory, tag) => memory.set(save, JSON.stringify([
     "correo-del-cielo 1\nplace 4790\n" + (tag ? `language ${tag}\n` : ""), "story"]));
 
