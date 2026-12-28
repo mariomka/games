@@ -1,0 +1,84 @@
+/// Counts what a level says. Run `just night-toys-noise`. Each cell is how often a sound is heard in a minute, and after
+/// the slash how many of those come from outside the picture.
+namespace night_toys.noise
+
+const FRAME: f64 = 1.0 / 60.0
+const ASPECT: f32 = 1.78
+/// The same sound again within this many frames is one sound, as in `sounds.blood`.
+const REST: u64 = 4
+/// Who plays: somebody who only looks, somebody who presses anything, one and two who play well.
+@derive(Copy, Eq)
+enum Who { Idle, Wild, Alone, Together }
+
+struct Count {
+    heard: Vec<u64>
+    hidden: Vec<u64>
+    minutes: f32
+}
+
+priv fn listen<G: night_toys.mode.Mode>(move mode: G, who: Who) -> Count {
+    let play = night_toys.mode.Play.new(move mode)
+    let kinds = night_toys.sounds.kinds()
+    let count = Count { heard: Vec.filled<u64>(kinds, 0), hidden: Vec.filled<u64>(kinds, 0), minutes: 0.0 }
+    let last = Vec.filled<u64>(kinds, 0)
+    let limit: f32 = if who is .Idle | .Wild { 120.0 } else { 400.0 }
+    let frame: u64 = REST
+    while play.part != .Morning && play.stage.party.is_none() && play.stage.seconds < limit {
+        let input = play.hands([true, who == .Together])
+        if who == .Idle { input.press[0] = night_toys.devices.Press {} }
+        if who == .Wild { input.press[0] = night_toys.hands.wild(play.stage.seconds.to_f64(), 0, 5) }
+        let is_night = play.part == .Night
+        play.advance(input, ASPECT, FRAME)
+        frame += 1
+        for moment in play.stage.moments {
+            let kind = std.arena.Ordinal.index(moment.sound)
+            if !is_night || frame - last[kind] < REST { continue }
+            last[kind] = frame
+            count.heard[kind] += 1
+            if !play.stage.sees(moment.at) { count.hidden[kind] += 1 }
+        }
+        play.stage.moments.clear()
+    }
+    count.minutes = play.stage.seconds / 60.0
+    count
+}
+
+priv fn report(name: str, counts: [Count]) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: idle, wild, alone, together")
+    let total = ""
+    for count in counts { total = "$total  ${cell(sum(count.heard), sum(count.hidden), count.minutes)}" }
+    std.sys.Stdio.eprintln("  all:$total")
+    for kind in 0..night_toys.sounds.kinds() {
+        let cells = ""
+        let is_heard = false
+        for count in counts {
+            is_heard = is_heard || count.heard[kind] > 0
+            cells = "$cells  ${cell(count.heard[kind], count.hidden[kind], count.minutes)}"
+        }
+        let sound: night_toys.stage.Sound = std.arena.Ordinal.of(kind)
+        if is_heard { std.sys.Stdio.eprintln("  $sound:$cells") }
+    }
+}
+
+priv fn sum(counts: [u64]) -> u64 {
+    let all: u64 = 0
+    for count in counts { all += count }
+    all
+}
+
+priv fn cell(heard: u64, hidden: u64, minutes: f32) -> str { "${tenths(heard, minutes)}/${tenths(hidden, minutes)}" }
+
+priv fn tenths(count: u64, minutes: f32) -> f32 { (count.to_f32() / minutes * 10.0).round() / 10.0 }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let all: [Who; 4] = [.Idle, .Wild, .Alone, .Together]
+    let carry: Vec<Count> = []
+    let paint: Vec<Count> = []
+    for who in all {
+        carry.push(listen(night_toys.carry.Carry.of(night_toys.bedroom.plan()), who))
+        paint.push(listen(night_toys.paint.Paint.of(night_toys.first_page.plan()), who))
+    }
+    report("Carry", carry)
+    report("Paint", paint)
+    0
+}
