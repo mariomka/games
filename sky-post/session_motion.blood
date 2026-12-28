@@ -1,0 +1,111 @@
+/// A trapped rope can pull a carrier through the gap in a single step when it opens.
+/// Spread that correction over the picture alone, while the next steps carry on.
+namespace sky_post.session
+
+const CORRECTION: f32 = 0.5
+const GLIDE_SECONDS: f32 = 0.2
+/// Take the second quarter of the glide to rise past the paddle, then
+/// leave a little room above it before heading back towards the bank.
+const RISE_SHARE: f32 = 0.25
+const RETURN_AT: f32 = 0.6
+
+@derive(Copy)
+struct Glide {
+    start: math.Vec3 = math.Vec3.ZERO
+    from: math.Vec3 = math.Vec3.ZERO
+    to: math.Vec3 = math.Vec3.ZERO
+    left: f32 = 0.0
+    active: bool = false
+    rim: Option<u64> = .None
+}
+
+/// A descending paddle can still be touching the carrier's head at the old position.
+priv fn overhead(world: sky_post.world.World, at: math.Vec3) -> Option<u64> {
+    if world.route.map != .Islands { return .None }
+    let size = sky_post.crew.TUNING
+    for n in 0..sky_post.level.PADDLES * sky_post.level.WHEELS.len() {
+        let box = world.solids[world.first_moving + n]
+        let across = at.x < box.max.x + size.radius && at.x > box.min.x - size.radius
+        let touching = box.min.y > at.y && box.min.y < at.y + size.half_height() + 0.05
+        if across && touching && box.min.z < at.z && at.z < box.max.z { return .Some(world.first_moving + n) }
+    }
+    .None
+}
+
+/// There is less than a carrier's width between the tread and the bank.
+/// Slip out below it, climb past its end, then come back over it before
+/// moving onto the bank. Follow the moving faces throughout the climb.
+priv fn around(start: math.Vec3, end: math.Vec3, deck: math.Aabb, t: f32) -> math.Vec3 {
+    let size = sky_post.crew.TUNING
+    let below = deck.min.y - size.half_height()
+    let above = deck.max.y + size.half_height()
+    // Moving away from the camera already looks like rising.
+    let edge = deck.min.z - size.radius
+    let out = sky_post.film.smooth(0.0, 0.3, t)
+    // Keep rising at the same pace past the top so the feet reach bank
+    // height in time for the partner to let go.
+    let up = ((t - RISE_SHARE) / RISE_SHARE).max(0.0)
+    let back = ((t - RETURN_AT) / (1.0 - RETURN_AT)).max(0.0)
+    let settle = sky_post.film.smooth(0.75, 1.0, t)
+    let pos = start.lerp(end, settle)
+    pos.z = start.z.lerp(edge, out).lerp(end.z, back)
+    pos.y = below.lerp(above, up).min(end.y).lerp(end.y, settle)
+    pos
+}
+
+fn Glide.step(mut glide: Glide, before: math.Vec3, center: math.Vec3, world: sky_post.world.World) {
+    if glide.left <= 0.0 {
+        let travel = center.sub(before)
+        let distance_sq = travel.length_sq()
+        // The pull can begin with a smaller shove under the paddle.
+        let radius = sky_post.crew.TUNING.radius
+        let rising = travel.y > 0.0 && distance_sq > radius * radius
+        glide.rim = if rising { overhead(world, before) } else { .None }
+        glide.active = glide.rim.is_some() || distance_sq > CORRECTION * CORRECTION
+        if !glide.active { return }
+        glide.start = before
+        glide.to = before
+        glide.left = GLIDE_SECONDS
+    }
+    glide.from = glide.to
+    // Letting go as the gap opens can leave the carrier pinched for longer.
+    // Follow the rise or fall at the edge until there is room to come back.
+    let returning = GLIDE_SECONDS * (1.0 - RETURN_AT)
+    let next = (glide.left - sky_post.world.DT).max(0.0)
+    let at_edge = glide.rim.is_some() && glide.left >= returning && next < returning
+    let blocked = at_edge && world.solids.any(|box| engine.physics.capsule_box(center, sky_post.crew.TUNING, box) is .Some(hit) && hit.depth > 0.001)
+    glide.left = if blocked { returning } else { next }
+    let t = 1.0 - glide.left / GLIDE_SECONDS
+    glide.to = if glide.rim is .Some(n) {
+        around(glide.start, center, world.solids[n], t)
+    } else { glide.start.lerp(center, sky_post.film.smooth(0.0, 1.0, t)) }
+}
+
+/// The deck moves even during a step. Clear the interpolated picture against
+/// its drawn faces, using a spare capsule so the world never feels the push.
+fn Glide.at(glide: Glide, world: sky_post.world.World, blend: f32) -> math.Vec3 {
+    let at = glide.from.lerp(glide.to, blend)
+    let body = [engine.physics.Body { center: at }]
+    engine.physics.collide(mut body, world.solids, sky_post.crew.TUNING)
+    engine.physics.collide(mut body, world.crew.props, sky_post.crew.TUNING)
+    body[0].center
+}
+
+pub fn Session.gliding(session: Session) -> bool { session.stage == .Playing && (session.glides[0].active || session.glides[1].active) }
+
+/// Sound still uses the original shot, including while the picture catches up.
+pub fn Session.shown_shot(session: Session) -> engine.camera.Shot {
+    if session.stage != .Playing { return session.shot }
+    engine.camera.Shot { target: session.shot.target.add(session.film.offset), ..session.shot }
+}
+
+/// One pair of centres for the models, their shadows and everything tied to them.
+pub fn Session.shown_centers(session: Session) -> [math.Vec3; 2] {
+    let centers = session.blended_centers()
+    if !session.gliding() { return centers }
+    for i in 0..2u64 {
+        let glide = session.glides[i]
+        if glide.active { centers[i] = glide.at(session.world, session.clock.blend()) }
+    }
+    centers
+}

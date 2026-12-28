@@ -215,15 +215,16 @@ pub fn load(paint: Paint, only: Option<sky_post.maps.Map> = .None) -> Kit needs 
 
 pub fn frame(session: sky_post.session.Session, snapshot: engine.input.Snapshot, meter: engine.meter.Meter) -> engine.render.Frame {
     let centers = session.shown_centers()
+    let shot = session.shown_shot()
     let down = math.Vec3.new(0.0, -0.85, 0.0)
-    let x = session.shot.target.x
+    let x = shot.target.x
     let usual = sky_post.maps.look(session.world, x, session.shot.distance)
     let look = if session.is_at_dawn() { sky_post.looks.dawn() } else { usual }
     let gust = if session.world.gust_at(x).is_some() { session.world.gust_strength() * 1.8 } else { 0.0 }
     let windy = engine.look.Look { wind: look.wind + gust, ..look }
     windy.frame(engine.look.View {
         rig: session.rig,
-        shot: engine.camera.Shot { target: session.shot.target.add(sky_post.storm.kick(session.world)), ..session.shot },
+        shot: engine.camera.Shot { target: shot.target.add(sky_post.storm.kick(session.world)), ..shot },
         width: snapshot.width.to_f32(),
         height: snapshot.height.to_f32(),
         seconds: session.clock_seconds,
@@ -297,7 +298,8 @@ pub fn draw(mut scene: engine.render.Scene, session: sky_post.session.Session, k
     if has_islands && kit.islands is .Some(islands) { easel.machines(mut scene, world, session.blend_seconds(), kit, islands) }
     easel.finds(mut scene, world, centers, kit)
     if has_islands && kit.islands is .Some(islands) {
-        easel.group = sky_post.wonders.draw(mut scene, world, islands.wonders, easel.time, x, easel.group)
+        let lower: Option<f32> = if session.gliding() { .Some(centers[0].y.min(centers[1].y)) } else { .None }
+        easel.group = sky_post.wonders.draw(mut scene, world, islands.wonders, easel.time, x, easel.group, lower)
         easel.group = islands.rigging.draw(mut scene, world, islands.wonders.bell.near, x, easel.group)
     } else { easel.group = kit.maps.draw(mut scene, session, x, easel.group) }
     easel.air(mut scene, session, kit)
@@ -324,27 +326,35 @@ priv fn against_dusk(color: math.Vec3, x: f32) -> math.Vec3 {
 /// The rope as people see it: the simulated one, with its ends led to belts and hands.
 pub fn led(session: sky_post.session.Session, centers: [math.Vec3; 2]) -> Vec<math.Vec3> {
     let world = session.world
-    let points = world.crew.rope.curve(centers[0], centers[1], world.solids)
     let first = session.actors[0].ties(centers[0])
     let last = session.actors[1].ties(centers[1])
-    let shift_first = first[1].sub(centers[0])
-    let shift_last = last[1].sub(centers[1])
-    // Shifted less and less up to the first bend, so a taut rope stays straight.
-    let bends = world.crew.rope.pivots(centers[0], centers[1])
-    let reach_first = bends[0].distance(centers[0]).max(0.3)
-    let reach_last = bends[1].distance(centers[1]).max(0.3)
     let out: Vec<math.Vec3> = [first[0]]
     for point in session.actors[0].tail(centers[0]) { out.push(point) }
-    for point in points {
-        let near_first = (1.0 - point.distance(centers[0]) / reach_first).max(0.0)
-        let near_last = (1.0 - point.distance(centers[1]) / reach_last).max(0.0)
-        out.push(point.add(shift_first.scale(near_first)).add(shift_last.scale(near_last)))
+    let taut = world.crew.rope.tension(centers[0], centers[1]) > 0.0
+    if session.gliding() && taut && !world.crew.is_carried {
+        // The spring samples have already reached the other side. Lead the
+        // taut strand between the visible hands and clear the lip below.
+        out.push(first[1])
+        out.push(last[1])
+    } else {
+        let points = world.crew.rope.curve(centers[0], centers[1], world.solids)
+        let shift_first = first[1].sub(centers[0])
+        let shift_last = last[1].sub(centers[1])
+        // Shifted less and less up to the first bend, so a taut rope stays straight.
+        let bends = world.crew.rope.pivots(centers[0], centers[1])
+        let reach_first = bends[0].distance(centers[0]).max(0.3)
+        let reach_last = bends[1].distance(centers[1]).max(0.3)
+        for point in points {
+            let near_first = (1.0 - point.distance(centers[0]) / reach_first).max(0.0)
+            let near_last = (1.0 - point.distance(centers[1]) / reach_last).max(0.0)
+            out.push(point.add(shift_first.scale(near_first)).add(shift_last.scale(near_last)))
+        }
     }
     let tail = session.actors[1].tail(centers[1])
     for n in 0..tail.len() { out.push(tail[tail.len() - 1 - n]) }
     out.push(last[0])
     // Resting on a lip need not snap the loose coils straight.
-    let is_free = world.crew.rope.tension(centers[0], centers[1]) == 0.0 && (!world.crew.is_carried || sky_post.maps.hoist_of(world).is_some())
+    let is_free = !taut && (!world.crew.is_carried || sky_post.maps.hoist_of(world).is_some())
     let strand = if is_free { rounded(eased(rested(evened(out, 36), centers, world.solids), 7)) } else { out }
     let cleared = sky_post.bends.cleared(move strand, world.solids)
     if world.route.map == .Desert { [sky_post.desert.on_top(point) for point in cleared] } else { cleared }

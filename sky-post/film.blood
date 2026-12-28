@@ -136,6 +136,10 @@ pub struct Film {
     hold: f32 = 0.0
     /// How fast each part of the shot moves now. Springs move it, so its speed never jumps.
     speed: math.Vec3 = math.Vec3.ZERO
+    /// Follow the part of a pull that is still being drawn separately. The sound
+    /// listener stays with the original shot, even after the carriers catch up.
+    pub offset: math.Vec3 = math.Vec3.ZERO
+    offset_speed: math.Vec3 = math.Vec3.ZERO
     zoom: f32 = 0.0
     yaw_speed: f32 = 0.0
     /// Whether someone came back at a checkpoint since the last shot.
@@ -172,6 +176,7 @@ pub struct Film {
 @derive(Copy)
 pub struct Take {
     pub centers: [math.Vec3; 2]
+    pub offset: math.Vec3 = math.Vec3.ZERO
     pub aspect: f32
     pub dt: f32
     /// Time in this area, or a negative number for no look around.
@@ -183,6 +188,7 @@ pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.worl
     film.drift = math.Vec3.ZERO
     film.paces = [world.crew.bodies[0].velocity.x, world.crew.bodies[1].velocity.x]
     film.speed = math.Vec3.ZERO
+    film.clear_offset()
     film.zoom = 0.0
     film.yaw_speed = 0.0
     film.pitch_speed = 0.0
@@ -238,6 +244,7 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     // A view shows the checkpoint before it too, so it glides back there with them. A long one may not.
     let is_out = film.has_respawn && last.holding(shot, take.centers[0], take.centers[1], take.aspect).distance > shot.distance * CUT_AWAY
     let is_far = is_out || shot.target.distance(goal.target) > if film.has_respawn && !is_held { CUT_BACK } else { CUT }
+    if film.has_respawn { film.clear_offset() }
     film.has_respawn = false
     if is_far { return film.cut(mut rig, world, take) }
     let is_airborne = !bodies[0].grounded || !bodies[1].grounded
@@ -255,6 +262,7 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     let usual_lift = calm_lift.lerp(SETTLES, calm)
     let along = usual_along + (HURRY - usual_along) * film.urgency
     let lift = usual_lift + (HURRY - usual_lift) * film.urgency
+    film.follow_offset(take, along, lift)
     let room = slackened(film.room, goal.distance, SLACK_ROOM)
     film.room = film.room.lerp(room, 1.0 - (-(if room > film.room { BACKS } else { NEARS }) * take.dt).exp())
     film.aim = math.Vec3.new(slackened(film.aim.x, goal.target.x, SLACK), slackened(film.aim.y, goal.target.y, SLACK), goal.target.z)
@@ -270,6 +278,22 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     // Pushed back by who is about to leave, it goes on from there at that speed.
     if kept.distance > next.distance { film.zoom = film.zoom.max((kept.distance - shot.distance) / take.dt.max(0.001)) }
     kept
+}
+
+priv fn Film.clear_offset(mut film: Film) {
+    film.offset = math.Vec3.ZERO
+    film.offset_speed = math.Vec3.ZERO
+}
+
+/// Give the difference between the two shots the same springs as the shot itself.
+priv fn Film.follow_offset(mut film: Film, take: Take, along: f32, lift: f32) {
+    if take.offset == math.Vec3.ZERO && film.offset == math.Vec3.ZERO && film.offset_speed == math.Vec3.ZERO { return }
+    film.offset = math.Vec3.new(
+        spring(film.offset.x, take.offset.x, mut film.offset_speed.x, along, take.dt),
+        spring(film.offset.y, take.offset.y, mut film.offset_speed.y, lift, take.dt),
+        spring(film.offset.z, take.offset.z, mut film.offset_speed.z, along, take.dt),
+    )
+    if take.offset == math.Vec3.ZERO && film.offset.length_sq() + film.offset_speed.length_sq() < 0.00000001 { film.clear_offset() }
 }
 
 /// Whether a view starts or ends, or leaps to another place.

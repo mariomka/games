@@ -163,6 +163,7 @@ pub struct Session {
     takeoff_rig: engine.camera.Rig
     moments: Vec<sky_post.crew.Moment>
     previous: [math.Vec3; 2]
+    glides: [Glide; 2] = [Glide {}; 2]
     latches: [engine.input.JumpLatch; 2]
     seats: engine.input.Seats
     pub antics: sky_post.antics.Antics = sky_post.antics.Antics {}
@@ -224,6 +225,7 @@ pub fn Session.begin(mut session: Session) {
 fn Session.show_map(mut session: Session) { if sky_post.maps.arrival(session.world).is_some() { session.take_off() } }
 
 fn Session.start_playing(mut session: Session) {
+    session.glides = [Glide {}; 2]
     session.stage = .Playing
     session.stage_seconds = 0.0
     session.menu.place = .Closed
@@ -233,6 +235,7 @@ fn Session.start_playing(mut session: Session) {
 
 /// Moves the game to the start of another map, with what was saved of it.
 pub fn Session.go_to(mut session: Session, map: sky_post.maps.Map) {
+    session.glides = [Glide {}; 2]
     let settings = session.menu.settings
     session.shelf[sky_post.maps.chapter(session.world.route.map)] = session.progress
     session.progress = sky_post.save.Progress { settings, ..session.shelf[sky_post.maps.chapter(map)] }
@@ -360,6 +363,7 @@ pub fn Session.join(mut session: Session, x: f32) {
 
 /// Puts both where the map ends, as if they had just got there.
 pub fn Session.finish_map(mut session: Session) {
+    session.glides = [Glide {}; 2]
     session.world.checkpoint = session.world.route.checkpoints.len() - 1
     let places = session.world.route.checkpoints[session.world.checkpoint].places
     for i in 0..2u64 { session.world.crew.place(i, places[i]) }
@@ -588,6 +592,7 @@ priv fn Session.take_off(mut session: Session) {
 }
 
 fn Session.take_off_from(mut session: Session, shot: engine.camera.Shot, rig: engine.camera.Rig) {
+    session.glides = [Glide {}; 2]
     session.shot = shot
     session.rig = rig
     session.takeoff = shot
@@ -690,7 +695,7 @@ fn Session.settle_on(mut session: Session, wanted: sky_post.words.Hint, is_urgen
 
 /// The name of the area shows where it covers nobody.
 priv fn Session.name_area(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
-    let view = session.rig.view_projection(session.shot, aspect)
+    let view = session.rig.view_projection(session.shown_shot(), aspect)
     let people: Vec<sky_post.title.Box> = [in_picture(view, shown[0], aspect), in_picture(view, shown[1], aspect)]
     for wheel in sky_post.maps.wheels(session.world, shown) { people.push(in_picture(view, wheel, aspect)) }
     let has_letter = sky_post.words.open_letter(session.world).is_some()
@@ -753,7 +758,7 @@ priv fn behind_advice(world: sky_post.world.World, view: math.Mat4, strip: f32, 
 
 /// Advice makes room when someone is low in the picture, and comes back once they are well above.
 priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
-    let view = session.rig.view_projection(session.shot, aspect)
+    let view = session.rig.view_projection(session.shown_shot(), aspect)
     let lowest: f32 = 0.0
     let highest: f32 = 1.0
     let is_blocked = false
@@ -929,11 +934,17 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     session.progress.settings = session.menu.settings
 
     let aspect = snapshot.width.to_f32() / snapshot.height.to_f32()
-    let shown = session.shown_centers()
     let news = session.world.take_moments()
     for moment in session.antic_news { news.push(moment) }
     session.antic_news = []
-    for moment in news { if moment is .Respawned(_) { session.film.has_respawn = true } }
+    // Both a fall and a companion rejoining give the new place immediately.
+    for moment in news {
+        if moment is .Respawned(_) {
+            session.glides = [Glide {}; 2]
+            session.film.has_respawn = true
+        }
+    }
+    let shown = session.shown_centers()
     session.shoot(aspect, moving_dt)
     if session.stage == .Playing { session.name_area(shown, aspect, moving_dt) }
     session.look_down(shown, aspect, moving_dt)
@@ -1019,7 +1030,12 @@ pub fn opening_rig(seconds: f32) -> engine.camera.Rig {
 priv fn Session.take_of(session: Session, aspect: f32, dt: f32) -> sky_post.film.Take {
     // The first area already had the opening flight.
     let has_vista = session.area > 0 && session.stage == .Playing && session.has_walked_in
-    sky_post.film.Take { centers: session.shown_centers(), aspect, dt, vista: if has_vista { session.area_seconds } else { -1.0 } }
+    let centers = session.blended_centers()
+    let offset = if session.gliding() {
+        let shown = session.shown_centers()
+        shown[0].sub(centers[0]).add(shown[1].sub(centers[1])).scale(0.5)
+    } else { math.Vec3.ZERO }
+    sky_post.film.Take { centers, offset, aspect, dt, vista: if has_vista { session.area_seconds } else { -1.0 } }
 }
 
 priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
@@ -1060,7 +1076,7 @@ priv fn Session.shoot(mut session: Session, aspect: f32, dt: f32) {
 }
 
 /// Carrier centres blended between the last two steps, so motion is smooth at any refresh rate.
-pub fn Session.shown_centers(session: Session) -> [math.Vec3; 2] {
+fn Session.blended_centers(session: Session) -> [math.Vec3; 2] {
     let blend = session.clock.blend()
     [
         session.previous[0].lerp(session.world.crew.bodies[0].center, blend),
@@ -1121,6 +1137,7 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
     if session.stage == .Playing { session.play_antics(intents) }
     for i in 0..2u64 {
         let center = session.world.crew.bodies[i].center
+        if session.stage == .Playing { session.glides[i].step(session.previous[i], center, session.world) }
         if session.previous[i].distance(center) > TELEPORT { session.previous[i] = center }
     }
 }

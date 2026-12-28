@@ -1,0 +1,93 @@
+namespace sky_post.session
+
+priv fn pulling() -> engine.input.Snapshot {
+    let haul = engine.input.Snapshot { width: 1280, height: 720 }
+    haul.keys[0] = (1 << engine.input.LEFT_HAND.brace) | (1 << engine.input.LEFT_HAND.jump)
+    haul
+}
+
+/// One has reached the bank. The other is a paddle below the one moving down past it.
+priv fn below_paddle(w: u64, stop: u64, phase: u64) -> Session {
+    let session = Session.new(false)
+    session.start_at(stop)
+    let wheel = sky_post.level.WHEELS[w]
+    session.world.seconds = wheel.period * phase.to_f32() / 120.0
+    let deck = wheel.paddle(2, session.world.seconds)
+    session.world.crew.place(0, session.world.route.checkpoints[stop + 1].places[0])
+    session.world.crew.place(1, math.Vec3.new(deck.center().x, deck.max.y + 0.85, 0.5))
+    session
+}
+
+test "a rider squeezed below either mill rises smoothly while the rope still pulls at once" {
+    let haul = pulling()
+    for (w, stop) in [(0u64, 13u64), (1, 25)] {
+        let session = below_paddle(w, stop, 20)
+        let level = session.world.route.checkpoints[stop + 1].places[0].y
+        let last = session.world.crew.bodies[1].center
+        let pulled: Option<u64> = .None
+        for n in 0..720u64 {
+            let before = session.world.crew.bodies[1].center
+            session.advance(haul, 1.0 / 120.0)
+            let after = session.world.crew.bodies[1].center
+            let shown = session.shown_centers()[1]
+            if pulled.is_none() && after.distance(before) > 0.5 { pulled = .Some(n) }
+            // Going round the end of the tread takes more travel in depth than in height.
+            assert shown.distance(last) < 0.5
+            assert (shown.y - last.y).abs() < 0.35
+            assert !session.world.solids.any(|box| engine.physics.crosses(last, shown, box))
+            if pulled is .Some(at) && n > at {
+                assert !session.world.solids.any(|box| engine.physics.capsule_box(shown, sky_post.crew.TUNING, box) is .Some(hit) && hit.depth > 0.02)
+                // At exactly 120 Hz the ordinary frame blend shows the previous step.
+                if n >= at + 24 { assert shown == before }
+                // The person pulling can let go when the rider's feet reach the bank.
+                if before.y >= level { assert shown.y >= level }
+                if n == at + 6 {
+                    let line = sky_post.picture.led(session, session.shown_centers())
+                    assert line[line.len() - 1] == session.actors[1].ties(shown)[0]
+                    let frame = sky_post.picture.frame(session, haul, engine.meter.Meter {})
+                    let foot = std.simd.f32x4.to_array(frame.players[1])
+                    assert foot[1] == shown.y - 0.85
+                    assert std.simd.f32x4.to_array(frame.eye)[1] < session.rig.eye(session.shot).y
+                }
+            }
+            last = shown
+        }
+        assert pulled.is_some() && session.world.checkpoint == stop + 1 && session.world.falls == 0
+    }
+}
+
+test "a pause freezes the pull and a rejoin discards it immediately" {
+    let session = below_paddle(1, 25, 20)
+    let still = engine.input.Snapshot { width: 1280, height: 720 }
+    let haul = pulling()
+    for _ in 0..180u64 { session.advance(haul, 1.0 / 60.0) }
+    let paused = session.shown_centers()
+    assert paused[1].distance(session.world.crew.bodies[1].center) > 0.5
+    session.menu.open(.Pause)
+    session.advance(still, 0.2)
+    assert session.shown_centers() == paused
+    session.menu.place = .Closed
+    assert session.world.fetch(1)
+    session.advance(still, 1.0 / 120.0)
+    assert session.shown_centers() == session.previous
+    let frame = sky_post.picture.frame(session, still, engine.meter.Meter {})
+    assert std.simd.f32x4.to_array(frame.eye)[1] == session.rig.eye(session.shot).y
+}
+
+test "letting go with the rider still wedged keeps the drawing clear until the deck passes" {
+    let session = below_paddle(0, 13, 21)
+    let haul = pulling()
+    let still = engine.input.Snapshot { width: 1280, height: 720 }
+    for _ in 0..391u64 { session.advance(haul, 1.0 / 120.0) }
+    let wedged = false
+    for _ in 0..80u64 {
+        session.advance(still, 1.0 / 120.0)
+        let actual = session.world.crew.bodies[1].center
+        let drawn = session.shown_centers()[1]
+        for box in session.world.solids {
+            if engine.physics.capsule_box(actual, sky_post.crew.TUNING, box) is .Some(hit) && hit.depth > 0.1 { wedged = true }
+            assert !(engine.physics.capsule_box(drawn, sky_post.crew.TUNING, box) is .Some(hit) && hit.depth > 0.02)
+        }
+    }
+    assert wedged && session.shown_centers() == session.previous
+}
