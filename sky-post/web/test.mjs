@@ -313,6 +313,16 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             step();
             assert.equal(game.sky_touch(handle), 2, "stick drift stole the seat");
             drift = 0;
+            // Hold the landscape back while the player presses Pause.
+            assert.equal(game.sky_present(handle, 1), 1);
+            fingers.start(1, "pause");
+            fingers.end(1);
+            assert.equal(game.sky_tick(handle, 1 / 60), 0, "Pause was lost while waiting for the landscape");
+            assert.match(page, /Pausa/);
+            assert.equal(game.sky_touch(handle), 0);
+            assert.equal(step(), 0, "the arrival of the landscape unpaused play");
+            tap = targets.get("Seguir jugando");
+            assert.equal(step(), 1);
             fingers.start(1, "pause");
             fingers.end(1);
             step();
