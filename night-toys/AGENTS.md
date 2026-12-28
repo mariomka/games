@@ -14,6 +14,7 @@ Two games for a five-year-old in a bedroom at night, where the toys wake up. Cop
 | `just night-toys --level 1 --demo 2 --frames 1800` | Prints the frame times |
 | `just night-toys-audition DIR` | Writes every sound, and both levels as two scripted players hear them, as WAV files. Prints how loud each is |
 | `just night-toys-noise` | Counts how often each sound is heard in a minute, by name, when nobody plays, at random, alone and together |
+| `just night-toys-pace` | How many seconds each level lasts for those who play well and for eight who press anything, with the longest pause in which nothing came true |
 | `just test night-toys/carry_tests.blood` | The tests of one mode. `paint_tests.blood` has the other and `base_tests.blood` the base |
 
 ## Rules of the game
@@ -42,6 +43,7 @@ A level asks for shared things like this:
 - **Silence.** `Stage.hush` drops the sounds of what the picture does not show and those that repeat too soon (`Sound.rest`). The answer to a press beside it is always heard. Use `stage.announce` for what belongs to no place, such as the ending. `stage.sees(at)` tells a mode whether the picture shows a place, with the picture of the last frame. What nobody has touched should stay silent: `just night-toys-noise` counts it.
 - **Music.** `stage.band`, from 0 to 1, says how many instruments play.
 - **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. The mood of a whole level is what `Mode.light` returns.
+- **Help.** It grows while nothing comes true (`Carry.help_given`), and whoever plays well never sees it. Check both with `just night-toys-pace` after changing where things are.
 - **Night.** `looks/room.blood` draws the bedroom dark and makes lamps stronger. Whatever a level draws after `room.floor` gets `brush.lift`, a little light of its own, so that it stands out. Set it to 0 for scenery that should stay in the dark, and put it back.
 - **Whoever plays, behind things.** They hide behind what is in front of them, like everything else. Set `brush.clears_heroes = true` while drawing something tall enough to cover them whole, and back to `false` after: it opens a soft window over them. Clouds of thought shrink by themselves.
 - **Camera.** `stage.rig` in `Mode.stage`. A steeper `pitch` fills the picture with the floor, a flatter one shows the wall.
