@@ -108,16 +108,27 @@ async function slowly(name) {
     await wait(1500);
 }
 
+// Chrome would otherwise take the language of the machine. The save has none, so the browser decides.
+const SAID = {
+    es: {retry: "Volver a intentar", reload: "Volver a cargar", stopped: "El juego se ha parado.",
+        saved: "El juego se ha parado. Tu partida está guardada.",
+        notOpened: "No se pudo abrir el correo. Comprueba la conexión e inténtalo de nuevo."},
+    en: {retry: "Try again", reload: "Reload", stopped: "The game has stopped.",
+        saved: "The game has stopped. Your progress is saved.",
+        notOpened: "The mail couldn’t be opened. Check your connection and try again."},
+};
+
+// In Spanish unless they say otherwise.
 const faults = {
-    "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
+    "Wasm missing at startup": {language: "en", opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
     "Wasm arrives slowly": {loads: 45, minimum: 25, click: true, serve: name => name === "game.wasm" ? "trickle" : undefined},
     "Wasm stops mid-download": {opening: true, stalled: true, serve: name => name === "game.wasm" ? "partial" : undefined},
     "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
     "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
     "Retry script stalls": {loads: 15, serve: name => name === "retry.js" ? "stall" : undefined},
-    "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
+    "GPU never opens": {language: "en", opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
-    "Frame throws during play": {frame: true},
+    "Frame throws during play": {language: "en", frame: true},
     "Another tab is saving": {saving: true},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
@@ -142,7 +153,7 @@ const faults = {
     "tab hidden in the middle": {during: () => { setTimeout(() => probe.hide(true), 200); setTimeout(() => probe.hide(false), 7000); }},
     "pictures gone for good": {serve: name => name.endsWith(".webp") ? "gone" : undefined, ends: true, limit: 60},
     "GPU gone for good": {during: () => { trouble.hangs = 100; probe.devices.at(-1).destroy(); }, ends: true, limit: 60},
-    "every GPU gets stuck": {during: () => { trouble.stuckQueues = true; }, ends: true, limit: 60},
+    "every GPU gets stuck": {language: "en", during: () => { trouble.stuckQueues = true; }, ends: true, limit: 60},
 };
 const abandoned = "Stalled pictures of an abandoned map";
 const back = "Back after reloading from pause";
@@ -156,10 +167,18 @@ if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === aban
 
 await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
+    const userAgent = await evaluate(() => navigator.userAgent);
+    let said, language;
+    async function browseIn(tag) {
+        language = tag;
+        said = SAID[tag];
+        await tab("Emulation.setUserAgentOverride", {userAgent, acceptLanguage: tag});
+    }
+    await browseIn("es");
     const HEADER = "correo-del-cielo 1\n";
-    const book = JSON.stringify([...MAPS.map((_, n) => HEADER + (n ? "" : "letters 5\nlanguage es\n")), HEADER + "map islands\nbegun 1\nseen 1\n"]);
+    const book = JSON.stringify([...MAPS.map((_, n) => HEADER + (n ? "" : "letters 5\n")), HEADER + "map islands\nbegun 1\nseen 1\n"]);
     await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + sabotage + ")(); if (!localStorage.length) localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(book) + ")"});
-    const see = () => evaluate(() => ({state: probe.state, playing: history.state?.playing, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
+    const see = () => evaluate(() => ({language: document.documentElement.lang, state: probe.state, playing: history.state?.playing, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
         button: document.querySelector("a").hidden ? "" : document.querySelector("a").textContent, href: document.querySelector("a").href, notice: !document.querySelector("#wait").hidden}));
     const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyA: "a", KeyS: "s", KeyD: "d", KeyF: "f", KeyW: "w"};
     async function press(code, held = 60) {
@@ -171,7 +190,10 @@ await withChrome(async ({tab, evaluate, open, events}) => {
     async function until(test, seconds, act = () => wait(50)) {
         for (const end = Date.now() + seconds * 1000; Date.now() < end;) {
             const seen = await see();
-            if (test(seen)) return seen;
+            if (test(seen)) {
+                assert.equal(seen.language, language);
+                return seen;
+            }
             await act();
         }
         const {data} = await tab("Page.captureScreenshot", {format: "png"});
@@ -196,8 +218,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         } else await open(address);
         if (script) await tab("Page.removeScriptToEvaluateOnNewDocument", script);
         const seen = await until(seen => seen.button, 35);
-        assert.equal(seen.button, "Volver a intentar");
-        if (fault.serve && !fault.stalled) assert.equal(seen.message, "No se pudo abrir el correo. Comprueba la conexión e inténtalo de nuevo.");
+        assert.equal(seen.button, said.retry);
+        if (fault.serve && !fault.stalled) assert.equal(seen.message, said.notOpened);
         await retryWithEnter();
     }
 
@@ -217,6 +239,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         try {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
+            await browseIn(fault.language ?? "es");
             if (fault.loads) {
                 serve = fault.serve;
                 const from = Date.now();
@@ -245,8 +268,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
                 });
                 const seen = await until(seen => seen.button, 5);
                 assert.ok(seen.log.includes("Drawing failed inside sky_tick"));
-                assert.equal(seen.message, "El juego se ha parado. Tu partida está guardada.");
-                assert.equal(seen.button, "Volver a cargar");
+                assert.equal(seen.message, said.saved);
+                assert.equal(seen.button, said.reload);
                 assert.deepEqual(await evaluate(() => probe.errors), []);
                 await retryWithEnter();
                 console.log("ok   " + name);
@@ -288,7 +311,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
                     await until(seen => seen.button || seen.draws > before + 3, 10);
                 }
                 const seen = await until(seen => seen.button, 10);
-                assert.equal(seen.message, "El juego se ha parado.");
+                assert.equal(seen.message, said.stopped);
                 assert.ok(await evaluate(() => document.fullscreenElement.contains(document.querySelector("main"))),
                     "the retry link is behind the full-screen canvas");
                 assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));
@@ -324,8 +347,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             if (fault.waiting) assert.ok(isTold, "the fault never happened");
             if (fault.waits) assert.ok(hasWaited && served > 10, "nothing was slow: " + served);
             if (fault.ends) {
-                assert.equal(seen.button, "Volver a cargar", JSON.stringify(seen));
-                assert.match(seen.message, /Tu partida está guardada/);
+                assert.equal(seen.button, said.reload, JSON.stringify(seen));
+                assert.equal(seen.message, said.saved);
                 if (pictures) {
                     const {data} = await tab("Page.captureScreenshot", {format: "png"});
                     writeFileSync(join(pictures, name.replaceAll(" ", "-") + ".png"), Buffer.from(data, "base64"));
@@ -348,6 +371,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             console.log("FAIL " + name + "\n     " + error.message.slice(0, 700));
         }
     }
+    await browseIn("es");
     const switching = "six maps in a row on a slow network";
     if (!only || only === switching) {
         await start(address);
