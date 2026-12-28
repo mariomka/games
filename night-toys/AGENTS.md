@@ -12,6 +12,7 @@ Two games for a five-year-old in a bedroom at night, where the toys wake up. Cop
 | `just night-toys --level 1 --demo 2` | Two scripted players play that level. `--demo 1` for one, `--wild` for random presses, `--joins S --leaves S` for a second one who comes and goes. `--mute` silences it. Level 1 is Carry, level 2 is Paint |
 | `just night-toys --level 1 --demo 2 --shots DIR --times 14,40` | Saves a picture at each of those seconds, off screen, and quits. `DIR` must exist. The first 10 seconds are bedtime. Without `--level`, pictures of the first page |
 | `just night-toys --level 1 --demo 2 --frames 1800` | Prints the frame times |
+| `just night-toys-audition DIR` | Writes every sound, and both levels as two scripted players hear them, as WAV files. Prints how loud each is |
 | `just test night-toys/carry_tests.blood` | The tests of one mode. `paint_tests.blood` has the other and `base_tests.blood` the base |
 
 ## Rules of the game
@@ -36,9 +37,11 @@ A level asks for shared things like this:
 
 - **A toy.** Put a `night_toys.stage.Toy` in the plan. `toy.feel(mood)` changes its face and moves, `goal` makes it walk. `looks/figures.blood` draws it. A new kind of toy is a shared change.
 - **A model.** Add it to your own model file with `looks/shapes.blood`, whose `Clay` makes soft shapes, and draw it with `brush.thing(.Name, at, yaw, size)`.
-- **A sound.** `stage.say(.Name, at, gain, rate)`. The names are in `stage.Sound`. Add a name there and it stays silent until `sounds.blood` plays it, so tell whoever owns the shared part what it should sound like.
+- **A sound.** `stage.say(.Name, at, gain, rate)`. The names are in `stage.Sound`. Every name needs its sound in `clips.blood` (`Take.play`, and `loudness` if it is not an ordinary one). A level may add the sounds of its own names there. The audition prints how loud it came out.
 - **Music.** `stage.band`, from 0 to 1, says how many instruments play.
 - **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. The mood of a whole level is what `Mode.light` returns.
+- **What a hero holds or wears.** Set `brush.is_star = true` while drawing it and back to `false` after. Otherwise the hero behind shows through it in stripes, as through a wall.
+- **Camera.** `stage.rig` in `Mode.stage`. A steeper `pitch` fills the picture with the floor, a flatter one shows the wall.
 - **Signs.** `stage.burst`, `confetti`, `dust` and `spatter`.
 - **Engine.** Ask. `sky-post` must look the same afterwards.
 

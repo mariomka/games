@@ -1,12 +1,95 @@
+/// Plays the sounds and the music, and keeps both soft.
 namespace night_toys.sounds
 
+/// Which music plays, and how many of its instruments, from 0 to 1.
 @derive(Copy)
 pub enum Tune { Quiet, Carry(f32), Paint(f32), Party }
 
-pub struct Sounds { mixer: engine.mixer.Mixer }
+/// The same sound waits this many updates, or two at once would be twice as loud.
+const REST: u64 = 4
 
-pub fn load() -> Sounds { Sounds { mixer: engine.mixer.Mixer.new() } }
+pub struct Sounds {
+    mixer: engine.mixer.Mixer
+    clips: Vec<u64>
+    tiptoe: Vec<u64>
+    drawn: Vec<u64>
+    party: u64
+    is_party: bool = false
+    /// How many sounds there have been, so that no two steps are alike.
+    count: u64 = 0
+    /// When each was last heard, in updates.
+    now: u64 = REST
+    last: Vec<u64>
+    pub levels: engine.mixer.Levels = engine.mixer.Levels { music: 0.80, effects: 0.85 }
+}
 
-pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], middle: f32, tune: Tune) { }
+pub fn load() -> Sounds {
+    let mixer = engine.mixer.Mixer.new()
+    let clips: Vec<u64> = []
+    for n in 0..kinds() { clips.push(mixer.add(night_toys.clips.make(std.arena.Ordinal.of(n)))) }
+    let band = night_toys.instruments.Band.new()
+    let tiptoe: Vec<u64> = []
+    let drawn: Vec<u64> = []
+    for n in 0..night_toys.airs.LAYERS {
+        tiptoe.push(mixer.add(night_toys.airs.layer(band, .Tiptoe, n)))
+        drawn.push(mixer.add(night_toys.airs.layer(band, .Drawn, n)))
+    }
+    let party = mixer.add(night_toys.airs.party(band))
+    Sounds { mixer, clips, tiptoe, drawn, party, last: Vec.filled<u64>(kinds(), 0) }
+}
 
-pub fn Sounds.flush(mut sounds: Sounds) needs { engine.Host } { }
+pub fn kinds() -> u64 { std.arena.Ordinal.index<night_toys.stage.Sound>(.End) }
+
+/// `middle` is where the camera looks.
+pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], middle: f32, tune: Tune) {
+    sounds.now += 1
+    for moment in moments {
+        let kind = std.arena.Ordinal.index(moment.sound)
+        if sounds.now - sounds.last[kind] < REST { continue }
+        sounds.last[kind] = sounds.now
+        sounds.count += 1
+        let pan = ((moment.at.x - middle) / 14.0).clamp(-0.6, 0.6)
+        let rate = moment.rate * (0.96 + engine.shape.chance(sounds.count * 37) * 0.08)
+        sounds.mixer.play(sounds.clips[kind], engine.mixer.Play { gain: moment.gain, pan, rate })
+        let is_foreground = moment.sound is .Give | .Fanfare
+        if is_foreground { sounds.mixer.duck_for(0.9) }
+    }
+    let carry: f32 = if tune is .Carry(band) { band } else { 0.0 }
+    let paint: f32 = if tune is .Paint(band) { band } else { 0.0 }
+    for n in 0..night_toys.airs.LAYERS {
+        sounds.mixer.loop_sound(sounds.tiptoe[n], engine.mixer.Play { bus: .Music, gain: share(carry, n) })
+        sounds.mixer.loop_sound(sounds.drawn[n], engine.mixer.Play { bus: .Music, gain: share(paint, n) })
+    }
+    let is_party = tune is .Party
+    if is_party && !sounds.is_party { sounds.mixer.play(sounds.party, engine.mixer.Play { bus: .Music, gain: PARTY_GAIN, delay: 0.7 }) }
+    // Whoever goes back to the pictures does not take it along.
+    if !is_party && sounds.is_party { sounds.mixer.release_music(0.5) }
+    sounds.is_party = is_party
+}
+
+const PARTY_GAIN: f32 = 0.9
+
+/// The gain of one layer. While anything plays none is ever quite silent, so that all start together and stay in time.
+priv fn share(band: f32, n: u64) -> f32 {
+    if band <= 0.0 { return 0.0 }
+    (band * night_toys.airs.LAYERS.to_f32() - n.to_f32()).clamp(0.001, 1.0)
+}
+
+pub fn Sounds.render(mut sounds: Sounds, mut out: [f32]) { sounds.mixer.render(sounds.levels, mut out) }
+
+pub fn Sounds.flush(mut sounds: Sounds) needs { engine.Host } {
+    let room = match engine.Host.audio_room() {
+        .None => {
+            sounds.mixer.disconnected()
+            return
+        }
+        .Some(frames) => frames * 2
+    }
+    let buffer = [0.0f32; 2048]
+    while room > 0 {
+        let count = std.num.min(room, buffer.len())
+        sounds.render(mut buffer[0..count])
+        engine.Host.write_audio(buffer[0..count])
+        room -= count
+    }
+}

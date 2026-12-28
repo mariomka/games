@@ -1,0 +1,105 @@
+/// A small band: a guitar, a wooden mallet, a music box and an accordion. Each open note is made once, and a tune is
+/// written into a clip with them.
+namespace night_toys.instruments
+
+const TURN: f32 = 2.0 * std.f32.PI
+
+@derive(Copy, Eq)
+pub enum Voice { Guitar, Mallet, Bell, Reed }
+
+pub struct Band {
+    bass: Vec<f32>
+    treble: Vec<f32>
+    mallet: Vec<f32>
+    bell: Vec<f32>
+    low_reed: Vec<f32>
+    reed: Vec<f32>
+}
+
+pub fn Band.new() -> Band {
+    Band { bass: string(47), treble: string(64), mallet: struck(67, false), bell: struck(79, true), low_reed: breath(54), reed: breath(66) }
+}
+
+/// Writes a note into `out`. What rings on past the end is heard at the start when `wraps`, so that the clip can repeat.
+pub fn Band.note(band: Band, mut out: Vec<f32>, voice: Voice, key: u32, at: f32, seconds: f32, gain: f32, wraps: bool) {
+    match voice {
+        .Guitar if key < 56 => write(mut out, band.bass, 47, key, at, seconds, gain, wraps)
+        .Guitar => write(mut out, band.treble, 64, key, at, seconds, gain, wraps)
+        .Mallet => write(mut out, band.mallet, 67, key, at, seconds, gain, wraps)
+        .Bell => write(mut out, band.bell, 79, key, at, seconds, gain, wraps)
+        .Reed if key < 60 => write(mut out, band.low_reed, 54, key, at, seconds, gain, wraps)
+        .Reed => write(mut out, band.reed, 66, key, at, seconds, gain, wraps)
+    }
+}
+
+const RELEASE: f32 = 0.12
+
+priv fn write(mut out: Vec<f32>, open: Vec<f32>, open_key: u32, key: u32, at: f32, seconds: f32, gain: f32, wraps: bool) {
+    let speed = engine.sound.pitch(key) / engine.sound.pitch(open_key)
+    let start = (at * engine.sound.RATE).to_u64()
+    let longest = (open.len() - 2).to_f32() / speed
+    let count = longest.min((seconds + RELEASE) * engine.sound.RATE).to_u64()
+    for i in 0..count {
+        let place = start + i
+        if place >= out.len() && !wraps { break }
+        let from = i.to_f32() * speed
+        let whole = from.to_u64()
+        let sample = open[whole].lerp(open[whole + 1], from - whole.to_f32())
+        let left = (count - i).to_f32() / (RELEASE * engine.sound.RATE)
+        out[place % out.len()] += sample * gain * left.min(1.0)
+    }
+}
+
+/// Slightly stiff strings. The finger leaves a little noise and sets the body ringing.
+priv fn string(key: u32) -> Vec<f32> {
+    let samples = Vec.filled<f32>(132300, 0.0)
+    let hz = engine.sound.pitch(key)
+    let seed: u32 = 0xA721_0853 + key
+    let rub: f32 = 0.0
+    for i in 0..samples.len() {
+        let t = i.to_f32() / engine.sound.RATE
+        let pick = (-t * 58.0).exp()
+        let p = TURN * (hz * t + 0.014 * (1.0 - pick))
+        let core = p.sin() * 0.52 + (p * 2.0003 + 0.12).sin() * 0.24 * (-t * 1.8).exp()
+        let bright = (p * 3.001).sin() * 0.15 + (p * 4.003).sin() * 0.044 + (p * 6.01).sin() * 0.042
+        rub = rub.lerp(engine.sound.noise(mut seed), 0.32)
+        let body = (TURN * 106.0 * t).sin() * 0.062 + (TURN * 207.0 * t).sin() * 0.044
+        let tone = core * (-t * 2.5).exp() + bright * (-t * 9.0).exp() + body * (-t * 23.0).exp()
+        samples[i] = (tone + rub * pick * 0.16) * (t * 285.0).min(1.0)
+    }
+    samples
+}
+
+/// Felt on a tuned wooden bar, or the long, beating after-ring of a brass bell.
+priv fn struck(key: u32, brass: bool) -> Vec<f32> {
+    let samples = Vec.filled<f32>(132300, 0.0)
+    let hz = engine.sound.pitch(key)
+    for i in 0..samples.len() {
+        let t = i.to_f32() / engine.sound.RATE
+        let p = TURN * hz * t
+        if brass {
+            let body = p.sin() * 0.32 + (p * 1.0021).sin() * 0.13 + (p * 2.005).sin() * 0.13
+            let lip = (p * 2.69).sin() * 0.12 + (p * 4.04).sin() * 0.07 + (p * 5.43).sin() * 0.042
+            samples[i] = (body * (-t * 1.9).exp() + lip * (-t * 5.8).exp()) * (t * 210.0).min(1.0)
+        } else {
+            let body = p.sin() * 0.64 * (-t * 3.8).exp()
+            let strike = (p * 3.98).sin() * 0.16 * (-t * 16.0).exp() + (p * 9.7).sin() * 0.043 * (-t * 39.0).exp()
+            samples[i] = (body + strike) * (t * 155.0).min(1.0)
+        }
+    }
+    samples
+}
+
+/// Two reeds a few cents apart, with a slow swell.
+priv fn breath(key: u32) -> Vec<f32> {
+    let samples = Vec.filled<f32>(176400, 0.0)
+    let hz = engine.sound.pitch(key)
+    for i in 0..samples.len() {
+        let t = i.to_f32() / engine.sound.RATE
+        let p = TURN * (hz * t).fract()
+        let neighbour = p + TURN * hz * 0.004 * t
+        let body = p.sin() * 0.29 + neighbour.sin() * 0.13 + (2.0 * p).sin() * 0.115 + (3.0 * p).sin() * 0.06 + (4.0 * neighbour).sin() * 0.025
+        samples[i] = body * (t * 7.0).min(1.0) * (0.85 + 0.12 * (TURN * 0.68 * t).sin()) * ((4.0 - t) * 3.0).min(1.0)
+    }
+    samples
+}
