@@ -1,6 +1,6 @@
 /// Bakes what a map draws into the boxes of `sky_post.bulk`: the drawn faces that somebody can get to
 /// are cut into small cells, hollow things are filled, and the cells are joined into as few boxes as
-/// possible. Where the way already has its own solids, and where the bot walks, nothing is added.
+/// possible. Where the way already has its own solids, and where scripted people go, nothing is added.
 namespace sky_post.bulk_bake
 
 const CELL: f32 = 0.5
@@ -8,13 +8,23 @@ const CELL: f32 = 0.5
 const TRIM: f32 = 0.35
 /// The same along the way, where people land on edges and catch hold of them.
 const LIP: f32 = 1.0
+/// And in front, where whoever hangs is hauled up along the wall past its sills.
+const FRONT: f32 = 0.9
 /// On every floor this much from the middle of the way stays as it was: the companion walks straight there.
-const LANE: f32 = 3.2
+const LANE: f32 = 2.6
 const HEADROOM: f32 = 2.2
+/// People float higher on the moon, and the arms of its cranes hang over the way.
+const MOON_HEADROOM: f32 = 10.0
+/// The way to a stamp in the winter that no scripted person takes, from here on.
+const BEHIND_BENCH: math.Vec3 = math.Vec3 { x: 241.0, y: 8.87, z: -12.47 }
+/// How far quicksand goes down.
+const SAND_DEEP: f32 = 3.0
 /// A face this near the middle of a cell takes it.
 const TOUCH: f32 = 0.3
 /// A thing that reaches less far than this into a cell in front of its bulk leaves it free.
 const SLIVER: f32 = 0.10
+/// A box that makes less than this many cubic metres with all it touches hides nobody and only trips people.
+const CRUMB: f32 = 0.06
 /// How near a cell the middle of somebody on the way may pass.
 const WAY_ROOM: f32 = 0.45
 /// Cells of the widest box.
@@ -58,6 +68,8 @@ struct Room {
     near: Set<Cell>
     way: Set<Cell>
     known: Vec<math.Aabb>
+    is_desert: bool
+    headroom: f32
 }
 
 priv fn keep_clear(mut way: Set<Cell>, at: math.Vec3) {
@@ -67,7 +79,7 @@ priv fn keep_clear(mut way: Set<Cell>, at: math.Vec3) {
     for x in from.x..to.x + 1 { for y in from.y..to.y + 1 { for z in from.z..to.z + 1 { let _ = way.insert(Cell { x, y, z }) } } }
 }
 
-priv fn room(survey: sky_post.ghosts.Survey, walked: [math.Vec3]) -> Room {
+priv fn room(map: sky_post.maps.Map, survey: sky_post.ghosts.Survey, walked: [math.Vec3]) -> Room {
     let near = Set.new<Cell>()
     let way = Set.new<Cell>()
     for place in survey.reach.places {
@@ -76,7 +88,8 @@ priv fn room(survey: sky_post.ghosts.Survey, walked: [math.Vec3]) -> Room {
         if place.way == sky_post.ghosts.ROUTE { keep_clear(mut way, place.at) }
     }
     for place in walked { keep_clear(mut way, place) }
-    Room { near, way, known: survey.known.clone() }
+    if map == .Winter { for n in 0..15u64 { keep_clear(mut way, BEHIND_BENCH.add(math.Vec3.X.scale(n.to_f32() * 0.5))) } }
+    Room { near, way, known: survey.known.clone(), is_desert: map == .Desert, headroom: if map == .Moon { MOON_HEADROOM } else { HEADROOM } }
 }
 
 priv fn Room.allows(room: Room, cell: Cell) -> bool {
@@ -84,11 +97,23 @@ priv fn Room.allows(room: Room, cell: Cell) -> bool {
     if !room.near.contains(block(middle)) || room.way.contains(cell) { return false }
     for box in room.known {
         let is_in_lane = middle.z.abs() < LANE && middle.z > box.min.z && middle.z < box.max.z && middle.x > box.min.x - LIP && middle.x < box.max.x + LIP
-        if is_in_lane && middle.y > box.max.y && middle.y < box.max.y + HEADROOM { return false }
+        if is_in_lane && middle.y > box.max.y && middle.y < box.max.y + room.headroom { return false }
         let off = middle.sub(middle.clamp(box.min, box.max))
-        if off.x * off.x / (LIP * LIP) + (off.y * off.y + off.z * off.z) / (TRIM * TRIM) < 1.0 { return false }
+        let aside = off.z / if off.z > 0.0 && box.max.z > 0.0 { FRONT } else { TRIM }
+        if off.x * off.x / (LIP * LIP) + off.y * off.y / (TRIM * TRIM) + aside * aside < 1.0 { return false }
     }
-    true
+    !(room.is_desert && is_sand(middle))
+}
+
+/// Sand gives way and bears people by its own rules, right up to its sides.
+priv fn is_sand(at: math.Vec3) -> bool {
+    for sink in sky_post.desert.SINKS { if at.x > sink.0 - LIP && at.x < sink.1 + LIP && at.y < sky_post.desert.FINE_SAND + LIP && at.z.abs() < sky_post.dunes.WIDE + LIP { return true } }
+    let within = at.z.clamp(-sky_post.dunes.WIDE, sky_post.dunes.WIDE)
+    let .Some(reach) = sky_post.dunes.reach_at(at.x, within) else { return false }
+    let over = at.y - reach.height(at.x)
+    let is_in_sand = (at.z - within).abs() < LIP && over > -SAND_DEEP && over < TRIM
+    let is_over_sand = at.z.abs() < LANE && over > 0.0 && over < HEADROOM
+    is_in_sand || is_over_sand
 }
 
 /// The cells one thing goes through, with its inside filled from front to back.
@@ -229,12 +254,29 @@ priv fn Clay.boxes(clay: Clay) -> Vec<[i64; 6]> {
         out.push(box)
     }
     out.sort_by { (a: [i64; 6], b: [i64; 6]) -> Ordering => ranked(a[0], a[1], a[2]).cmp(ranked(b[0], b[1], b[2])) }
-    out
+    [box for box in out if around(box, out) >= CRUMB]
+}
+
+/// Cubic metres of a box and all it touches.
+priv fn around(box: [i64; 6], all: [[i64; 6]]) -> f32 {
+    let sum: f32 = 0.0
+    for other in all { if are_touching(box, other) { sum += volume(other) } }
+    sum
+}
+
+priv fn volume(box: [i64; 6]) -> f32 {
+    let grain = sky_post.bulk.GRAIN
+    ((box[3] - box[0]) * (box[4] - box[1]) * (box[5] - box[2])).to_f32() * grain * grain * grain
+}
+
+priv fn are_touching(a: [i64; 6], b: [i64; 6]) -> bool {
+    for k in 0..3u64 { if a[k] > b[k + 3] + 1 || b[k] > a[k + 3] + 1 { return false } }
+    true
 }
 
 priv fn bake(map: sky_post.maps.Map) -> Vec<[i64; 6]> needs { std.tasks.Tasks } fails { engine.HostError } {
     let survey = sky_post.ghosts.survey(map, false)?
-    let room = room(survey, sky_post.footprints.on(map))
+    let room = room(map, survey, sky_post.footprints.on(map))
     let ghosts = Set.new<u64>()
     for ghost in survey.ghosts() { let _ = ghosts.insert(ghost.thing) }
     let things = [n for n in 0..survey.things.len() if ghosts.contains(n)]
