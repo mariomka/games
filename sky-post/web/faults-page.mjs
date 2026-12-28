@@ -22,7 +22,19 @@ const server = createServer(async (request, response) => {
     if (verdict === "gone" || !/^[\w./-]+$/.test(name) || name.includes("..")) return response.writeHead(404).end();
     try {
         const data = readFileSync(join(root, name));
-        response.writeHead(200, {"Content-Type": types[extname(name)] ?? "application/octet-stream", "Cache-Control": "no-store"}).end(data);
+        response.writeHead(200, {"Content-Type": types[extname(name)] ?? "application/octet-stream", "Cache-Control": "no-store"});
+        if (verdict === "trickle" || verdict === "partial") {
+            // Spread a real download over 28 s, longer than the 25 s without progress allowed at startup.
+            const chunk = Math.ceil(data.length / 15);
+            for (let at = 0; at < data.length; at += chunk) {
+                if (at) await wait(2000);
+                if (response.destroyed) return;
+                response.write(data.subarray(at, at + chunk));
+                if (verdict === "partial") { server.emit("stalled"); return; }
+            }
+            return response.end();
+        }
+        response.end(data);
     } catch { response.writeHead(404).end(); }
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -90,9 +102,11 @@ async function slowly(name) {
 
 const faults = {
     "Wasm missing at startup": {opening: true, serve: name => name === "game.wasm" ? "gone" : undefined},
+    "Wasm arrives slowly": {loads: 45, minimum: 25, serve: name => name === "game.wasm" ? "trickle" : undefined},
+    "Wasm stops mid-download": {opening: true, stalled: true, serve: name => name === "game.wasm" ? "partial" : undefined},
     "Game module missing at startup": {opening: true, serve: name => name === "game.mjs" ? "gone" : undefined},
     "Entry script stalls": {opening: true, stalled: true, serve: name => name === "main.mjs" ? "stall" : undefined},
-    "Retry script stalls": {retry: true, serve: name => name === "retry.js" ? "stall" : undefined},
+    "Retry script stalls": {loads: 15, serve: name => name === "retry.js" ? "stall" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
     "Another tab is saving": {saving: true},
@@ -189,10 +203,13 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         try {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
-            if (fault.retry) {
+            if (fault.loads) {
                 serve = fault.serve;
+                const from = Date.now();
                 await open(address);
-                await until(seen => !seen.message && seen.draws > 15, 15);
+                const seen = await until(seen => seen.button || !seen.message && seen.draws > 15, fault.loads);
+                assert.equal(seen.button, "", seen.message);
+                if (fault.minimum) assert.ok(Date.now() - from > fault.minimum * 1000);
                 console.log("ok   " + name);
                 continue;
             }

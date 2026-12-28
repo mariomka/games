@@ -18,6 +18,18 @@ function within(promise, ms, what) {
     return Promise.race([promise, end]).finally(() => clearTimeout(timer));
 }
 
+// Keep compiling as the bytes arrive. Only a gap in the stream counts towards a stalled startup.
+async function downloadWasm(listen, progress) {
+    const response = await fetchFile("game.wasm", listen);
+    const stream = response.body.pipeThrough(new TransformStream({
+        transform(bytes, out) {
+            progress();
+            out.enqueue(bytes);
+        },
+    }));
+    return new Response(stream, {headers: response.headers});
+}
+
 function start(wasm, mode, chapter, visit, load) {
     if (mode) return wasm.sky_start(mode, 0, 0, 0, 0, chapter, visit);
     const encoder = new TextEncoder();
@@ -104,7 +116,7 @@ export async function openGame(canvas, options) {
     }
 
     const [module] = await Promise.all([
-        WebAssembly.compileStreaming(fetchFile("game.wasm", listen)), connect(), code,
+        WebAssembly.compileStreaming(downloadWasm(listen, progress)), connect(), code,
         document.fonts.load("900 24px Nunito"), document.fonts.load("700 24px Kalam"),
     ]);
     events.signal.throwIfAborted();

@@ -38,7 +38,7 @@ function failed(error) {
 }
 
 function progress(value) {
-    bar.value = value;
+    if (value !== undefined) bar.value = value;
     still = 0;
 }
 

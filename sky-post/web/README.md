@@ -95,7 +95,7 @@ just web-shots build/compare/chrome winter 100
   | Picture of a page of text | After 2 s the page shows without it, and gets it later |
   | GPU that finishes its frames | After 5 s it is replaced by a new one, like one that was lost or ran out of memory |
   | New GPU | Three tries of 6 s. From then on, if two maps were in memory, only one at a time |
-  | Anything else | After 20 s without progress towards the map, or 25 s without a frame, the player gets a message and a button to load the page again. The game is saved in the frame where anything changes |
+  | Anything else | After 20 s without progress towards the map, or 25 s without startup progress or a frame, the player gets a message and a button to load the page again. New Wasm bytes count as progress. The game is saved in the frame where anything changes |
 
   After 1.5 s a line at the bottom says that the map is on its way. It stays hidden while a menu is open.
 - The [Blood shader package](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/shader) starts with WGSL. The native shader is Metal source in a Blood string. `engine/web/tools/shader.mjs` extracts the shared arithmetic for noise, snow, ice, bare rock, woven bridges, underwater light and the aurora. It translates only the small subset used by those helpers. Bindings, entry points and effects specific to each API stay separate. Both the build and `just test-web` reject changes to the native shader until the WebGPU code has been compared and the leading digest in `engine/web/scene.wgsl` updated. The build checks material numbers against `engine/render.blood` as well. Desktop uses standard 4× MSAA, a 4096² shadow map and RGBA16Float glow buffers.
