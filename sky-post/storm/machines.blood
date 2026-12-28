@@ -699,8 +699,9 @@ priv fn Storm.haul(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aab
     let is_waiting_there = (before - home).abs() < 0.002
     let goal = if storm.closed[CRANE + n] { CRANE_SPEED[n] } else if is_empty && is_called { if is_waiting_there { 0.0 } else { FETCH_SPEED * back } } else if is_out && !is_waiting_there { DRIFT_SPEED * back } else { 0.0 }
     // Empty, it swings aside for whoever hangs under it.
-    let is_in_their_way = is_empty && storm.is_someone_under(crew, solids, n)
-    if is_in_their_way { goal = if before < 0.5 { FETCH_SPEED } else { -FETCH_SPEED } }
+    let aside = if is_empty { storm.step_aside(crew, solids, n) } else { 0.0 }
+    let is_in_their_way = aside != 0.0
+    if is_in_their_way { goal = aside }
     if n == 1 && storm.is_net_in_the_way(crew, solids, goal) { goal = 0.0; storm.crane_speed[n] = 0.0 }
     storm.crane_speed[n] = nearer(storm.crane_speed[n], goal, MOTOR * dt)
     if n == 1 && storm.closed[CRANE + n] && storm.hop_over_net(crew, solids) is .Some(speed) { storm.crane_speed[n] = speed }
@@ -713,17 +714,24 @@ priv fn Storm.haul(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aab
     if n == 1 && storm.net_gone < 1.0 && (storm.net_gone > 0.0 || storm.is_past_net(crew, solids)) { storm.net_gone = nearer(storm.net_gone, 1.0, dt / SINK_SECONDS) }
 }
 
-/// Whether someone is below a pallet or so close beside it that it keeps them from climbing.
-priv fn Storm.is_someone_under(storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], n: u64) -> bool {
+/// Leave room beside an empty pallet for someone to climb. Driving it towards
+/// the middle of its travel can squeeze a climber against the opposite deck.
+priv fn Storm.step_aside(mut storm: Storm, crew: sky_post.crew.Crew, solids: [math.Aabb], n: u64) -> f32 {
     let first = storm.first + pallet_index(n)
     let from = solids[first].min
     let to = solids[first + PALLET_TREADS - 1].max
     for body in crew.bodies {
         let at = body.center
         let is_beside = at.x > from.x - 0.7 && at.x < to.x + 0.7 && at.z > from.z - RADIUS && at.z < to.z + RADIUS
-        if is_beside && !body.grounded && at.y < to.y - 0.2 { return true }
+        if !is_beside || body.grounded || at.y >= to.y - 0.2 { continue }
+        if at.x > to.x || at.x < from.x {
+            let away = if at.x > to.x { -FETCH_SPEED } else { FETCH_SPEED }
+            if storm.crane_speed[n] * away < 0.0 { storm.crane_speed[n] = 0.0 }
+            return away
+        }
+        return if storm.along[n] < 0.5 { FETCH_SPEED } else { -FETCH_SPEED }
     }
-    false
+    0.0
 }
 
 pub fn is_on_perch(at: math.Vec3) -> bool {
