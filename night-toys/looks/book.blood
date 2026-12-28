@@ -39,9 +39,14 @@ priv fn Leaf.new(turned: f32) -> Leaf {
     for n in 0..(STRIPS + 1) {
         let part = n.to_f32() / STRIPS.to_f32()
         // The outer edge goes first, as a hand would lift it.
-        let lean = (turned * 1.35 - 0.35 * (1.0 - part)).clamp(0.0, 1.0) * std.f32.PI
+        let turn = (turned * 1.35 - 0.35 * (1.0 - part)).clamp(0.0, 1.0)
+        let x = n.to_f32() * wide
+        let rise = night_toys.looks.brush.page_height(x + wide) - night_toys.looks.brush.page_height(x)
+        let rest = (rise / wide).atan()
+        let lean = rest.lerp(std.f32.PI - rest, turn)
+        let length = wide / rest.cos()
         edges.push(Spot { at, lean })
-        at = at.add(v(lean.cos() * wide, lean.sin() * wide, 0.0))
+        at = at.add(v(lean.cos() * length, lean.sin() * length, 0.0))
     }
     Leaf { edges, is_turning: turned > 0.0 && turned < 1.0 }
 }
@@ -64,10 +69,11 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Pain
     brush.is_on_pages = true
     let is_turned = mode.turned >= 1.0
     let leaf = Leaf.new(mode.turned)
-    if leaf.is_turning { turning(mut brush, leaf) }
-    if is_turned {
-        next_page(mut brush)
-        return
+    if mode.turned > 0.30 { next_page(mut brush, mode.plan.pages[0], leaf.is_turning) }
+    if is_turned { return }
+    if leaf.is_turning {
+        brush.clears_heroes = true
+        turning(mut brush, leaf)
     }
     brush.dullness = 1.0
     brush.has_shadow = false
@@ -112,25 +118,38 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Pain
 }
 
 /// A thin layer of colour inside the ink. Its strips lie along the fold, including on a turning page.
+priv fn bands(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, at: math.Vec3, strips: [night_toys.drawings.Band], lift: f32, tint: math.Vec3, ratio: f32) {
+    let width = night_toys.drawings.WIDTH
+    brush.glow = 0.12 * (1.0 - ratio)
+    for band in strips {
+        let z = (band.front + band.back) * 0.5
+        let length = (band.front - band.back) * 0.5 * ratio
+        let spot = leaf.spot(at.x + band.x - width * 0.5, at.z + z, lift)
+        brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
+        let across = if leaf.is_turning { width } else { width / spot.lean.cos() }
+        brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(across * 1.03, 1.0, length), tint)
+    }
+    brush.glow = 0.0
+}
+
 priv fn colour(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, drawing: night_toys.paint.Drawing, at: math.Vec3, fade: f32) {
-    for index in 0..2u64 {
-        let p = 1 - index
-        let ratio = drawing.parts[p].fill_ratio()
-        if ratio <= 0.0 { continue }
-        let pigment = night_toys.looks.light.shown(drawing.parts[p].pigment)
-        let tint = pigment.lerp(PAPER, fade * 0.39)
-        let lift = 0.046 + index.to_f32() * 0.011
-        let width = night_toys.drawings.WIDTH
-        brush.glow = 0.12 * (1.0 - ratio)
-        for band in drawing.parts[p].bands {
-            let z = (band.front + band.back) * 0.5
-            let length = (band.front - band.back) * 0.5 * ratio
-            let spot = leaf.spot(at.x + band.x - width * 0.5, at.z + z, lift)
-            brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
-            let across = if leaf.is_turning { width } else { width / spot.lean.cos() }
-            brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(across * 1.03, 1.0, length), tint)
+    let front = drawing.parts[0].fill_ratio()
+    let back = drawing.parts[1].fill_ratio()
+    if front <= 0.0 && back <= 0.0 { return }
+    let (a, b) = night_toys.looks.beings.colours(drawing.creature, drawing.parts[0].pigment, drawing.parts[1].pigment)
+    if back > 0.0 { bands(mut brush, leaf, at, drawing.parts[1].bands, 0.046, b.lerp(PAPER, fade * 0.34), back) }
+    if front > 0.0 { bands(mut brush, leaf, at, drawing.parts[0].bands, 0.057, a.lerp(PAPER, fade * 0.34), front) }
+    // The last bit of paint blooms into spots, warm windows, rosy cheeks...
+    let bloom = night_toys.stage.eased((front.min(back) - 0.44) / 0.56)
+    if bloom <= 0.0 { return }
+    for accent in drawing.accents {
+        let tint = match accent.shade {
+            .Solid(hex) => night_toys.looks.shapes.rgb(hex)
+            .Front => a
+            .Back => b
+            .Highlight => b.lerp(PAPER, 0.51)
         }
-        brush.glow = 0.0
+        bands(mut brush, leaf, at, accent.bands, 0.066, tint.lerp(PAPER, fade * 0.25), bloom)
     }
 }
 
@@ -156,16 +175,18 @@ priv fn picture(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, drawing: ni
         let color = ink.lerp(night_toys.looks.shapes.rgb(0xffc241), shine)
         line(mut brush, leaf, at, stroke.from, stroke.to, stroke.weight * (1.0 + pulse * 0.34 + shine * 0.6 - fade * 0.18), color)
     }
-    if far > drawing.length {
-        for eye in drawing.eyes {
-            let spot = leaf.spot(at.x + eye.x, at.z + eye.y, 0.085)
-            brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
-            brush.part(.Ball, math.Vec3.ZERO, math.Quat.IDENTITY, v(0.134, 0.016, 0.179), ink)
-            brush.ball(0xffffff, v(-0.027, 0.02, -0.058), v(0.041, 0.010, 0.046))
-        }
-    }
+    if far > drawing.length { eyes(mut brush, leaf, at, drawing.eyes, ink) }
     brush.dullness = 0.0
     brush.has_shadow = true
+}
+
+priv fn eyes(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, at: math.Vec3, marks: [math.Vec2], ink: math.Vec3) {
+    for eye in marks {
+        let spot = leaf.spot(at.x + eye.x, at.z + eye.y, 0.085)
+        brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
+        brush.part(.Ball, math.Vec3.ZERO, math.Quat.IDENTITY, v(0.134, 0.016, 0.179), ink)
+        brush.ball(0xffffff, v(-0.027, 0.02, -0.058), v(0.041, 0.010, 0.046))
+    }
 }
 
 priv fn line(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, at: math.Vec3, from: math.Vec2, to: math.Vec2, thick: f32, color: math.Vec3, lift: f32 = 0.075) {
@@ -230,10 +251,10 @@ priv fn table(mut brush: night_toys.looks.brush.Brush) {
 
 /// The sheet in the air.
 priv fn turning(mut brush: night_toys.looks.brush.Brush, leaf: Leaf) {
-    let wide = night_toys.looks.paint_models.PAGES.x / STRIPS.to_f32()
     brush.dullness = 1.0
     for n in 0..STRIPS {
         let edge = leaf.edges[n]
+        let wide = leaf.edges[n + 1].at.sub(edge.at).length()
         brush.place = night_toys.looks.brush.Place { at: edge.at, turn: about_z(edge.lean) }
         brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(wide * 1.02, 1.0, night_toys.looks.paint_models.PAGES.y), PAPER)
     }
@@ -241,13 +262,29 @@ priv fn turning(mut brush: night_toys.looks.brush.Brush, leaf: Leaf) {
 }
 
 /// What waits behind the page: more to paint, some other night.
-priv fn next_page(mut brush: night_toys.looks.brush.Brush) {
+priv fn next_page(mut brush: night_toys.looks.brush.Brush, page: night_toys.paint.Page, right_only: bool) {
     let leaf = Leaf.new(0.0)
-    for drawing in [(night_toys.drawings.Creature.Whale, -10.0f32, 0.0f32), (.Balloon, 9.6, -0.6)] {
-        brush.has_shadow = false
-        for stroke in night_toys.drawings.strokes(night_toys.drawings.outline(drawing.0)) { line(mut brush, leaf, v(drawing.1, 0.0, drawing.2), stroke.from, stroke.to, stroke.weight, INK) }
-        brush.has_shadow = true
+    brush.dullness = 1.0
+    brush.has_shadow = false
+    for piece in page.scenery {
+        for n in 1..piece.len() {
+            if right_only && piece[n].x <= 0.0 { continue }
+            line(mut brush, leaf, math.Vec3.ZERO, piece[n - 1], piece[n], 0.82, INK)
+        }
     }
+    for n in 0..2u64 {
+        let (creature, at) = page.creatures[n]
+        if right_only && at.x < 0.0 { continue }
+        let shape = night_toys.drawings.outline(creature)
+        for stroke in night_toys.drawings.strokes(shape) { line(mut brush, leaf, at, stroke.from, stroke.to, stroke.weight, INK) }
+        eyes(mut brush, leaf, at, shape.eyes, INK)
+    }
+    for little in page.doodles {
+        if right_only && little.1.x < 0.0 { continue }
+        for stroke in night_toys.drawings.small_strokes(little.0) { line(mut brush, leaf, little.1, stroke.from, stroke.to, stroke.weight, INK) }
+    }
+    brush.dullness = 0.0
+    brush.has_shadow = true
 }
 
 /// A small drawing: flat until there is paint under it, and then a little toy that stands up.
