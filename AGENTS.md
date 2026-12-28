@@ -21,6 +21,7 @@ See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its c
 | `just sandbox --pads` | Prints what each controller sends whenever it changes: the stick in tenths and what each button does |
 | `just types` | Regenerates `engine/mac/types.h` |
 | `just pages` | Build the public site in `build/pages/` without deploying |
+| `just test-pages` | Check the home page of the site in every language |
 | `just serve-web` | Serve `build/web/` on loopback |
 
 ## Rules
