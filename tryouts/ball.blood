@@ -1,0 +1,954 @@
+/// Growing ball. Each child rolls a ball of dough. What is smaller than it sticks to it, it grows in steps, and
+/// when it is huge it becomes the cake of the dragon.
+namespace tryouts.ball
+
+const HALF: math.Vec2 = math.Vec2 { x: 19.0, y: 11.5 }
+const TABLE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -8.0 }
+const TABLE_SIZE: f32 = 1.3
+const HOUSE: math.Vec3 = math.Vec3 { x: -13.6, y: 0.0, z: -10.4 }
+
+/// The ball at each step of its growth. The last one is the cake.
+const RADII: [f32; 7] = [0.62, 0.88, 1.18, 1.52, 1.90, 2.25, 2.65]
+/// How much dough each step takes. A thing of the size that has just opened counts one, a smaller one less.
+const DOUGH: [f32; 7] = [0.0, 15.0, 33.0, 50.0, 64.0, 74.0, 75.0]
+const SMALL_DOUGH: f32 = 0.2
+const HUGE: u64 = 6
+/// Only the sheep opens the last step.
+const SHEEP_TIER: u64 = 5
+/// How many of each size lie in the garden, and below how many new ones come up.
+const COUNTS: [u64; 6] = [30, 20, 11, 7, 5, 1]
+const LEAST: u64 = 4
+
+const PUSH_SPEED: f32 = 4.0
+/// Room for a child between the ball and the hedge, so that no corner holds it.
+const KID_ROOM: f32 = 1.0
+const SHOVE_SPEED: f32 = 11.5
+/// How much of a push moves what is too big.
+const YIELD: f32 = 0.4
+const FREE_SECONDS: f32 = 0.45
+/// How far the camera starts, to show the dragon and its wish.
+const FIRST_LOOK: f32 = 31.0
+/// A ball that nobody pushes comes to a child after this long.
+const PATIENCE: f32 = 1.1
+const HINT_SECONDS: f32 = 7.0
+const COME_SECONDS: f32 = 16.0
+const GRAVITY: f32 = 20.0
+/// How many things a ball shows. Older small ones sink into the dough.
+const SHOWN: u64 = 64
+const LANDS: f32 = 1.0
+const TURNS_CAKE: f32 = 2.1
+const FINALE_LOOK: f32 = 38.0
+const PARTY: f32 = 3.6
+
+@derive(Copy, Eq)
+enum Loot { Berry, Sweet, Flower, Hat, Mushroom, Candles, Bucket, Beachball, Present, Drum, Chair, Bush, Rock, Sofa, Tree, Lantern, Sheep }
+
+@derive(Copy)
+struct Item {
+    loot: Loot
+    tier: u64
+    at: math.Vec3
+    yaw: f32
+    /// From 1 to 0 after something bumps it, and since it came up or last called.
+    wobble: f32 = 0.0
+    age: f32 = 10.0
+}
+
+/// Something that sticks to a ball: which way out from the middle, seen by the ball, and where it comes from.
+@derive(Copy)
+struct Stuck {
+    loot: Loot
+    tier: u64
+    way: math.Vec3
+    from: math.Vec3
+    age: f32 = 0.0
+}
+
+struct Dough {
+    is_there: bool = false
+    at: math.Vec3 = math.Vec3.ZERO
+    velocity: math.Vec3 = math.Vec3.ZERO
+    turn: math.Quat = math.Quat.IDENTITY
+    dough: f32 = 0.0
+    radius: f32 = 0.62
+    stuck: Vec<Stuck> = []
+    has_sheep: bool = false
+    /// Since it came, since it last swelled, since it last landed and since anybody pushed it.
+    age: f32 = 0.0
+    swelled: f32 = 10.0
+    landed: f32 = 10.0
+    alone: f32 = 0.0
+    has_shaken: bool = true
+}
+
+pub struct Ball {
+    items: Vec<Item>
+    balls: [Dough; 2]
+    /// Which ball each child pushes, which way, and since they let go of it.
+    pushes: [Option<u64>; 2] = [.None, .None]
+    way: [math.Vec2; 2] = [math.Vec2 { x: 0.0, y: -1.0 }, math.Vec2 { x: 0.0, y: -1.0 }]
+    free: [f32; 2] = [1.0, 1.0]
+    /// On which side of the ball each child is, as an angle.
+    stand: [f32; 2] = [0.0, 0.0]
+    has_come: [bool; 2] = [false, false]
+    /// Since anything last stuck, and since the last squeak.
+    since: f32 = 0.0
+    quiet: f32 = 1.0
+    luck: u64 = 1
+    sheep_goal: math.Vec3 = math.Vec3.ZERO
+    /// Which ball is on its way to the table, since when and from where.
+    finale: Option<f32> = .None
+    cake: u64 = 0
+    from: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn level(at: math.Vec3) -> math.Vec3 { v(at.x, 0.0, at.z) }
+
+priv fn loots(tier: u64) -> [Loot; 4] {
+    match tier {
+        0 => [.Berry, .Sweet, .Flower, .Berry]
+        1 => [.Hat, .Mushroom, .Flower, .Candles]
+        2 => [.Bucket, .Beachball, .Present, .Drum]
+        3 => [.Chair, .Bush, .Rock, .Chair]
+        4 => [.Sofa, .Tree, .Lantern, .Tree]
+        _ => [.Sheep, .Sheep, .Sheep, .Sheep]
+    }
+}
+
+/// How far a thing reaches along the ground.
+priv fn room_of(tier: u64) -> f32 { ([0.20f32, 0.32, 0.46, 0.62, 0.95, 0.75])[tier] }
+
+priv fn level_of(dough: f32) -> u64 {
+    let step: u64 = 0
+    for n in 0..DOUGH.len() { if dough >= DOUGH[n] - 0.001 { step = n } }
+    step
+}
+
+priv fn Dough.level(ball: Dough) -> u64 { level_of(ball.dough) }
+priv fn Dough.middle(ball: Dough) -> math.Vec3 { ball.at.add(v(0.0, ball.radius, 0.0)) }
+
+priv fn Ball.chance(mut game: Ball) -> f32 {
+    game.luck += 1
+    engine.shape.chance(game.luck * 6151)
+}
+
+/// A place in the garden away from what lies there, from the balls and from the table.
+priv fn Ball.free_place(mut game: Ball, tier: u64) -> math.Vec3 {
+    let best = v(0.0, 0.0, 3.0)
+    let most: f32 = -100.0
+    for _ in 0..14u64 {
+        let wide = ([13.0f32, 15.0, 17.0, 17.0, 16.6, 14.0])[tier]
+        let x = (game.chance() * 2.0 - 1.0) * wide
+        let z = -6.0 + game.chance() * 15.6
+        let at = v(x, 0.0, z)
+        let room = tryouts.stage.flat(at, TABLE) - 5.0
+        room = room.min(tryouts.stage.flat(at, HOUSE) - 4.4)
+        for item in game.items { room = room.min(tryouts.stage.flat(at, item.at) - room_of(item.tier) - room_of(tier)) }
+        for ball in game.balls { if ball.is_there { room = room.min(tryouts.stage.flat(at, ball.at) - ball.radius - 5.0) } }
+        // What is big starts far from the children.
+        if tier > 2 { room = room.min(tryouts.stage.flat(at, v(0.0, 0.0, 5.0)) - 5.5) }
+        if room > most {
+            most = room
+            best = at
+        }
+        if most > 1.1 { break }
+    }
+    best
+}
+
+priv fn Ball.plant(mut game: Ball, tier: u64, age: f32) {
+    let loot = loots(tier)[(game.chance() * 3.99).to_u64()]
+    let at = game.free_place(tier)
+    let yaw = (game.chance() - 0.5) * 0.9
+    game.items.push(Item { loot, tier, at, yaw, age })
+}
+
+impl tryouts.game.Game for Ball {
+    fn fresh() -> Ball {
+        let game = Ball { items: [], balls: [Dough {}, Dough {}] }
+        // The biggest first: they need most room.
+        for n in 0..COUNTS.len() {
+            let tier = COUNTS.len() - 1 - n
+            for _ in 0..COUNTS[tier] { game.plant(tier, 10.0) }
+        }
+        game.sheep_goal = game.items[0].at
+        game
+    }
+
+    fn stage(game: Ball) -> tryouts.stage.Stage {
+        let stage = tryouts.stage.Stage.new(HALF, v(-5.0, 0.0, -9.2))
+        stage.feast = TABLE.add(v(0.0, 0.0, 1.0))
+        stage.has_cake = true
+        stage.reach = 27.0
+        stage.kids[0].at = v(-2.2, 0.0, 6.0)
+        stage.kids[1].at = v(2.2, 0.0, 6.0)
+        let friends: [(tryouts.stage.Kind, f32); 4] = [(.Rabbit, 5.2), (.Pig, 7.4), (.Frog, 9.6), (.Cat, -7.4)]
+        for friend in friends { stage.friends.push(tryouts.stage.Friend { kind: friend.0, at: v(friend.1, 0.0, -10.2) }) }
+        stage.bumps = [tryouts.stage.Bump { at: TABLE.add(v(-1.3, 0.0, 0.0)), radius: 1.3 }, tryouts.stage.Bump { at: TABLE.add(v(1.3, 0.0, 0.0)), radius: 1.3 }, tryouts.stage.Bump { at: HOUSE, radius: 2.9 }]
+        stage.rig.min_distance = FIRST_LOOK
+        stage
+    }
+
+    fn step(mut game: Ball, mut stage: tryouts.stage.Stage) -> () {
+        if game.finale.is_some() {
+            game.finish(mut stage)
+            return
+        }
+        game.since += tryouts.stage.DT
+        game.quiet += tryouts.stage.DT
+        for n in 0..2u64 { game.come(mut stage, n) }
+        for n in 0..2u64 { game.answer(mut stage, n) }
+        for b in 0..2u64 { if game.balls[b].is_there { game.roll(mut stage, b) } }
+        game.meet(mut stage)
+        for b in 0..2u64 { if game.balls[b].is_there { game.gather(mut stage, b) } }
+        for n in 0..2u64 { game.place(mut stage, n) }
+        game.live(mut stage)
+        game.help(mut stage)
+        let widest: f32 = RADII[0]
+        for ball in game.balls { if ball.is_there { widest = widest.max(ball.radius) } }
+        if stage.seconds > 3.0 { stage.rig.min_distance = stage.rig.min_distance.lerp(distance_for(widest), tryouts.stage.DT * 1.2) }
+        stage.rig.clearance = 2.0 + widest
+        for b in 0..2u64 {
+            let ball = game.balls[b]
+            let arrives = ball.is_there && ball.level() == HUGE && tryouts.stage.flat(ball.at, TABLE) < ball.radius + 3.2
+            if arrives && game.finale.is_none() { game.serve(mut stage, b) }
+        }
+    }
+
+    fn draw(game: Ball, stage: tryouts.stage.Stage, mut brush: tryouts.brush.Brush) -> () {
+        tryouts.garden.ground(mut brush, stage.half)
+        brush.thing(.House, HOUSE, 0.3)
+        let is_huge = game.is_huge()
+        let is_calling = is_huge && game.finale.is_none()
+        let hop = if is_calling { (stage.seconds * 6.0).sin().max(0.0) * 0.22 } else { 0.0 }
+        let table = TABLE.add(v(0.0, hop, 0.0))
+        brush.thing(.Table, table, 0.0, TABLE_SIZE)
+        brush.shape(.Tube, table.add(v(0.0, 0.95 * TABLE_SIZE, 0.0)), v(1.95, 0.09, 1.20), 0xffffff, if is_calling { 0.4 } else { 0.0 })
+        for item in game.items { draw_item(mut brush, item, stage.seconds) }
+        if game.finale is .Some(seconds) {
+            let shown = seconds + (stage.party ?? 0.0)
+            if shown >= TURNS_CAKE { draw_cake(mut brush, game.balls[game.cake].stuck, shown - TURNS_CAKE, stage.seconds) } else { draw_ball(mut brush, game.balls[game.cake], game.cake, stage.seconds, (shown - LANDS).max(0.0) * 9.0) }
+        } else {
+            for b in 0..2u64 { if game.balls[b].is_there { draw_ball(mut brush, game.balls[b], b, stage.seconds, 0.0) } }
+        }
+        let wishes = stage.party.is_none() && game.finale.is_none() && (is_huge || stage.seconds < 9.0)
+        if wishes { brush.thought(.Cake, tryouts.figures.head_top(stage.dragon), if is_huge { (stage.seconds * 6.0).sin() * 0.5 + 0.5 } else { 0.0 }) }
+    }
+
+    fn hand(game: Ball, stage: tryouts.stage.Stage, player: u64) -> tryouts.devices.Press {
+        let .Some(b) = game.pushes[player] else {
+            let mine: u64 = if game.balls[player].is_there { player } else { 1 - player }
+            return tryouts.hands.toward(stage, player, game.balls[mine].at, 0.3)
+        }
+        let ball = game.balls[b]
+        let step = ball.level()
+        if step == HUGE { return tryouts.devices.Press { run: game.steer(stage, b, TABLE, 1000) } }
+        let other = game.balls[1 - b]
+        let joins = player == 1 && other.is_there && step >= 2 && other.level() < HUGE
+        if joins { return tryouts.devices.Press { run: game.steer(stage, b, other.at, 1000) } }
+        let best: Option<u64> = .None
+        let least: f32 = 1000.0
+        for n in 0..game.items.len() {
+            let gap = tryouts.stage.flat(game.items[n].at, ball.at)
+            if game.items[n].tier == step && gap < least {
+                least = gap
+                best = .Some(n)
+            }
+        }
+        let .Some(goal) = best else { return tryouts.devices.Press { is_down: tryouts.hands.tap(stage, player, 1.0) } }
+        let run = game.steer(stage, b, game.items[goal].at, goal)
+        tryouts.devices.Press { run, is_down: least > 6.0 && tryouts.hands.tap(stage, player, 3.0) }
+    }
+
+    fn picture(mut brush: tryouts.brush.Brush) -> () {
+        let turn = brush.seconds * 1.1
+        let ball = Dough { is_there: true, at: v(0.45, 0.0, -0.1), radius: 1.15, turn: math.Quat.from_rotation_z(-turn) }
+        let shown: [(Loot, u64, f32, f32); 9] = [(.Hat, 1, 0.3, 0.5), (.Berry, 0, 1.1, 0.8), (.Bucket, 2, 1.7, 0.2), (.Sweet, 0, 2.4, 0.9), (.Flower, 1, 3.0, 0.4), (.Beachball, 2, 3.8, 0.3), (.Berry, 0, 4.4, 0.9), (.Mushroom, 1, 5.0, 0.5), (.Chair, 3, 5.7, 0.1)]
+        for one in shown { ball.stuck.push(Stuck { loot: one.0, tier: one.1, way: v(one.2.sin(), one.2.cos(), one.3).normalize_or_zero(), from: math.Vec3.ZERO, age: 1.0 }) }
+        draw_ball(mut brush, ball, 0, brush.seconds, 0.0)
+        draw_sheep(mut brush, v(0.45, 2.30 + (brush.seconds * 5.0).sin().abs() * 0.10, -0.1), 0.35, 0.75, brush.seconds * 9.0)
+        let kid = tryouts.stage.Kid { arms: .Ahead, yaw: 1.25, stride: brush.seconds * 7.0, velocity: v(3.0, 0.0, 0.0) }
+        tryouts.figures.child(mut brush, 0, kid, v(-1.25, 0.0, 0.35))
+    }
+}
+
+/// The sheep on top of the last ball needs more room.
+priv fn distance_for(radius: f32) -> f32 { 15.5 + radius * 5.6 + (radius - RADII[SHEEP_TIER]).max(0.0) * 14.0 }
+
+pub fn Ball.is_huge(game: Ball) -> bool {
+    for ball in game.balls { if ball.is_there && ball.level() == HUGE { return true } }
+    false
+}
+
+/// Which way to roll towards `goal`, round the table, the house and what is still too big.
+priv fn Ball.steer(game: Ball, stage: tryouts.stage.Stage, b: u64, goal: math.Vec3, aim: u64) -> math.Vec2 {
+    let ball = game.balls[b]
+    let gap = math.Vec2.new(goal.x - ball.at.x, goal.z - ball.at.z)
+    let distance = gap.length()
+    let way = gap.normalize_or_zero()
+    let blocks = if ball.level() == HUGE { [] } else { stage.obstacles() }
+    for n in 0..game.items.len() {
+        let item = game.items[n]
+        if n != aim && item.tier > ball.level() { blocks.push(tryouts.stage.Bump { at: item.at, radius: room_of(item.tier) }) }
+    }
+    let nearest: f32 = 1000.0
+    let turned = way
+    for block in blocks {
+        let to = math.Vec2.new(block.at.x - ball.at.x, block.at.z - ball.at.z)
+        let ahead = to.dot(way)
+        let aside = to.x * way.y - to.y * way.x
+        let wide = block.radius + ball.radius + 0.15
+        let is_in_the_way = ahead > 0.0 && ahead < distance && ahead < wide + 1.0 && aside.abs() < wide && ahead < nearest
+        if !is_in_the_way { continue }
+        nearest = ahead
+        let side: f32 = if aside > 0.0 { 1.0 } else { -1.0 }
+        turned = way.add(math.Vec2.new(-way.y, way.x).scale(side * 2.2)).normalize_or_zero()
+    }
+    turned
+}
+
+/// Whoever comes in gets a ball of their own while the balls are small, or helps with the one there is.
+priv fn Ball.come(mut game: Ball, mut stage: tryouts.stage.Stage, n: u64) {
+    let kid = stage.kids[n]
+    game.free[n] += tryouts.stage.DT
+    let is_away = !kid.is_in || kid.bubble.is_some()
+    if is_away {
+        game.pushes[n] = .None
+        stage.kids[n].is_led = false
+        stage.kids[n].arms = .Down
+        stage.kids[n].pace = 1.0
+        if !kid.is_in { game.has_come[n] = false }
+        return
+    }
+    if !game.has_come[n] {
+        game.has_come[n] = true
+        let other = game.balls[1 - n]
+        let is_early = !other.is_there || other.level() == 0
+        if is_early && !game.balls[n].is_there {
+            let side: f32 = if n == 0 { -1.0 } else { 1.0 }
+            let at = stage.beside_bumps(stage.inside(level(kid.at).add(v(side * 0.8, 0.0, -0.9)), RADII[0] + KID_ROOM), RADII[0])
+            game.balls[n] = Dough { is_there: true, at }
+            stage.burst(.Star, at.add(v(0.0, 0.8, 0.0)), 5)
+            stage.say(.Pop, at)
+        }
+    }
+    if game.pushes[n].is_some() { return }
+    stage.kids[n].pace = 1.25
+    if game.free[n] < FREE_SECONDS { return }
+    for b in 0..2u64 {
+        let ball = game.balls[b]
+        let is_near = ball.is_there && tryouts.stage.flat(ball.at, kid.at) < ball.radius + KID_ROOM + 0.15
+        if !is_near { continue }
+        game.pushes[n] = .Some(b)
+        let out = math.Vec2.new(ball.at.x - kid.at.x, ball.at.z - kid.at.z).normalize_or_zero()
+        game.way[n] = if out.length() > 0.5 { out } else { math.Vec2.new(0.0, -1.0) }
+        game.stand[n] = (-game.way[n].x).atan2(-game.way[n].y)
+        return
+    }
+}
+
+/// The button: a big shove where the stick points, or a bounce that shakes things loose nearby.
+priv fn Ball.answer(mut game: Ball, mut stage: tryouts.stage.Stage, n: u64) {
+    let kid = stage.kids[n]
+    if !kid.pressed { return }
+    let .Some(b) = game.pushes[n] else {
+        // The base hops, and the ball comes back.
+        for b in 0..2u64 { if game.balls[b].alone > FREE_SECONDS { game.balls[b].alone = PATIENCE } }
+        return
+    }
+    stage.answer(n)
+    let at = game.balls[b].at
+    stage.say(.Boing, at)
+    stage.kids[n].velocity.y = 3.4
+    if at.y > 0.4 { return }
+    let is_steering = kid.run.length() > 0.2
+    if !is_steering {
+        game.balls[b].velocity.y = 6.2
+        game.balls[b].has_shaken = false
+        return
+    }
+    let way = kid.run.normalize_or_zero()
+    game.balls[b].velocity = v(way.x * SHOVE_SPEED, 2.6, way.y * SHOVE_SPEED)
+    stage.burst(.Star, at.add(v(-way.x * 0.6, 0.6, -way.y * 0.6)), 4)
+    for k in 0..2u64 {
+        if game.pushes[k] != .Some(b) { continue }
+        game.pushes[k] = .None
+        game.free[k] = 0.0
+        stage.kids[k].is_led = false
+        stage.kids[k].arms = .Down
+    }
+}
+
+priv fn Ball.roll(mut game: Ball, mut stage: tryouts.stage.Stage, b: u64) {
+    let dt = tryouts.stage.DT
+    let at = game.balls[b].at
+    let speed = game.balls[b].velocity
+    let radius = game.balls[b].radius
+    game.balls[b].age += dt
+    game.balls[b].swelled += dt
+    game.balls[b].landed += dt
+    let step = game.balls[b].level()
+    game.balls[b].radius = radius.lerp(RADII[step], dt * 7.0)
+
+    // Whoever does not steer does not slow the other down.
+    let run = math.Vec2.ZERO
+    let hands: u64 = 0
+    let steering: f32 = 0.0
+    for n in 0..2u64 {
+        if game.pushes[n] != .Some(b) { continue }
+        hands += 1
+        if stage.kids[n].run.length() < 0.15 { continue }
+        run = run.add(stage.kids[n].run)
+        steering += 1.0
+    }
+    game.balls[b].alone = if hands > 0 { 0.0 } else { game.balls[b].alone + dt }
+    let pace = PUSH_SPEED + step.to_f32() * 0.35
+    if steering > 1.5 { pace *= 1.4 }
+    let wanted = stage.softened(at, run.scale(1.0 / steering.max(1.0)), radius + KID_ROOM).scale(pace)
+    let rate: f32 = if hands == 0 { 1.9 } else if steering > 0.5 { 6.0 } else { 3.0 }
+    let near = stage.nearest_kid(at)
+    let comes = hands == 0 && game.balls[b].alone > PATIENCE && near.1 < 900.0
+    if comes {
+        let way = level(stage.kids[near.0].at.sub(at)).normalize_or_zero().scale(8.0)
+        wanted = math.Vec2.new(way.x, way.z)
+        rate = 3.0
+    }
+    let blend = (dt * rate).min(1.0)
+    speed.x = speed.x.lerp(wanted.x, blend)
+    speed.z = speed.z.lerp(wanted.y, blend)
+
+    let is_up = at.y > 0.0 || speed.y > 0.0
+    if is_up { speed.y -= GRAVITY * dt }
+    let next = at.add(speed.scale(dt))
+    if is_up && next.y <= 0.0 {
+        next.y = 0.0
+        speed.y = 0.0
+        game.balls[b].landed = 0.0
+        stage.say(.Drop, at)
+    }
+
+    let free = stage.beside_bumps(next, radius)
+    let has_bumped = tryouts.stage.flat(free, next) > 0.001
+    if has_bumped { game.greet(mut stage, free, radius) }
+    // Things that are too big wobble, squeak and give way a little, so that nothing ever walls a ball in.
+    for n in 0..game.items.len() {
+        let item = game.items[n]
+        let reach = radius + room_of(item.tier)
+        let gap = v(free.x - item.at.x, 0.0, free.z - item.at.z)
+        let distance = gap.length()
+        let blocks = item.tier > step && distance < reach
+        if !blocks { continue }
+        let out = if distance < 0.001 { math.Vec3.Z } else { gap.scale(1.0 / distance) }
+        let given = item.at.sub(out.scale((reach - distance) * YIELD))
+        game.items[n].at = level(stage.beside_bumps(stage.inside(given, 1.5), room_of(item.tier)))
+        free = v(item.at.x + out.x * reach, free.y, item.at.z + out.z * reach)
+        if item.wobble < 0.35 {
+            game.items[n].wobble = 1.0
+            stage.say(if item.loot == .Sheep { .Laugh } else { .Hint }, item.at)
+        }
+    }
+    free = stage.inside(free, radius + KID_ROOM)
+    let pushed = level(free.sub(next))
+    if pushed.length() > 0.0001 {
+        let out = pushed.normalize_or_zero()
+        let into = speed.x * out.x + speed.z * out.z
+        if into < 0.0 { speed = speed.sub(out.scale(into * 1.45)) }
+    }
+    let moved = level(free.sub(at))
+    let long = moved.length()
+    if long > 0.00001 {
+        let axis = v(moved.z / long, 0.0, -moved.x / long)
+        game.balls[b].turn = math.Quat.from_axis_angle(axis, long / radius).mul(game.balls[b].turn)
+    }
+    game.balls[b].at = free
+    game.balls[b].velocity = speed
+    for n in 0..game.balls[b].stuck.len() { game.balls[b].stuck[n].age += dt }
+}
+
+/// The dragon and the animals laugh when a ball bumps them.
+priv fn Ball.greet(mut game: Ball, mut stage: tryouts.stage.Stage, at: math.Vec3, radius: f32) {
+    let is_near = tryouts.stage.flat(stage.dragon.at, at) < radius + 0.7
+    if is_near && stage.dragon.mood != .Laughing {
+        stage.dragon.feel(.Laughing)
+        stage.say(.Laugh, stage.dragon.at)
+    }
+    for friend in mut stage.friends {
+        if tryouts.stage.flat(friend.at, at) < radius + 0.7 { friend.feel(.Laughing) }
+    }
+}
+
+/// Two balls that touch become one. Near each other they already lean that way.
+priv fn Ball.meet(mut game: Ball, mut stage: tryouts.stage.Stage) {
+    let has_both = game.balls[0].is_there && game.balls[1].is_there
+    if !has_both { return }
+    let gap = level(game.balls[1].at.sub(game.balls[0].at))
+    let distance = gap.length()
+    let touch = game.balls[0].radius + game.balls[1].radius
+    let way = if distance < 0.001 { math.Vec3.X } else { gap.scale(1.0 / distance) }
+    let is_new = game.balls[0].age < 2.5 || game.balls[1].age < 2.5
+    if is_new {
+        if distance < touch {
+            game.balls[0].at = game.balls[0].at.sub(way.scale((touch - distance) * 0.5))
+            game.balls[1].at = game.balls[1].at.add(way.scale((touch - distance) * 0.5))
+        }
+        return
+    }
+    if distance > touch {
+        let pull = (1.0 - (distance - touch) / 2.2).clamp(0.0, 1.0) * 5.0 * tryouts.stage.DT
+        game.balls[0].velocity = game.balls[0].velocity.add(way.scale(pull))
+        game.balls[1].velocity = game.balls[1].velocity.sub(way.scale(pull))
+        return
+    }
+    let into: u64 = if game.balls[0].dough >= game.balls[1].dough { 0 } else { 1 }
+    game.join(into)
+    let at = game.balls[into].middle()
+    stage.say(.Give, at)
+    stage.say(.Boing, at)
+    stage.burst(.Heart, at, 10)
+    stage.confetti(at, 16)
+}
+
+/// The other ball goes into this one with all it carries, and that is at least a step of growth.
+priv fn Ball.join(mut game: Ball, into: u64) {
+    let gone = std.mem.replace(mut game.balls[1 - into], Dough {})
+    let turn = game.balls[into].turn.inverse()
+    for one in gone.stuck {
+        let out = gone.turn.mul_vec3(one.way)
+        game.balls[into].stuck.push(Stuck { way: turn.mul_vec3(out), from: gone.middle().add(out.scale(gone.radius)), age: 0.0, ..one })
+    }
+    let has_sheep = game.balls[into].has_sheep || gone.has_sheep
+    let step = game.balls[into].level()
+    let next = if step + 1 < DOUGH.len() { DOUGH[step + 1] } else { DOUGH[step] }
+    let dough = (game.balls[into].dough + gone.dough).max(next)
+    game.balls[into].has_sheep = has_sheep
+    game.balls[into].dough = if has_sheep { DOUGH[HUGE] } else { dough.min(DOUGH[HUGE] - 0.1) }
+    game.balls[into].swelled = 0.0
+    game.since = 0.0
+    for n in 0..2u64 { if game.pushes[n] == .Some(1 - into) { game.pushes[n] = .Some(into) } }
+    game.sink(into)
+}
+
+/// What sticks. A bounce also shakes loose what lies around.
+priv fn Ball.gather(mut game: Ball, mut stage: tryouts.stage.Stage, b: u64) {
+    let step = game.balls[b].level()
+    let at = game.balls[b].at
+    let radius = game.balls[b].radius
+    let shakes = game.balls[b].landed < 0.02 && !game.balls[b].has_shaken
+    if shakes {
+        game.balls[b].has_shaken = true
+        stage.burst(.Star, at.add(v(0.0, 0.3, 0.0)), 5)
+    }
+    let n: u64 = 0
+    while n < game.items.len() {
+        let item = game.items[n]
+        let gap = tryouts.stage.flat(item.at, at) - radius - room_of(item.tier) * 0.7
+        let is_shaken = shakes && gap < 1.7
+        if item.tier > step {
+            if is_shaken { game.items[n].wobble = 1.0 }
+            n += 1
+            continue
+        }
+        let sticks = gap < 0.0 || is_shaken
+        if !sticks {
+            n += 1
+            continue
+        }
+        let _ = game.items.swap_remove(n) catch { std.NotFound { .. } => item }
+        game.stick(mut stage, b, item)
+        if game.balls[b].level() > step { return }
+    }
+}
+
+priv fn Ball.stick(mut game: Ball, mut stage: tryouts.stage.Stage, b: u64, item: Item) {
+    let step = game.balls[b].level()
+    let middle = game.balls[b].middle()
+    let first = item.at.add(v(0.0, room_of(item.tier), 0.0)).sub(middle).normalize_or_zero()
+    let inverse = game.balls[b].turn.inverse()
+    // Of a few places around where it touched, the one with most room.
+    let best = first
+    let most: f32 = -1.0
+    for _ in 0..7u64 {
+        let nudge = v(game.chance() - 0.5, game.chance() - 0.5, game.chance() - 0.5).scale(1.5)
+        let way = inverse.mul_vec3(first.add(nudge).normalize_or_zero())
+        let room: f32 = 10.0
+        for one in game.balls[b].stuck { room = room.min(one.way.sub(way).length() - room_of(one.tier) * 0.3) }
+        if room > most {
+            most = room
+            best = way
+        }
+    }
+    game.balls[b].stuck.push(Stuck { loot: item.loot, tier: item.tier, way: best, from: item.at })
+    game.sink(b)
+    let dough = game.balls[b].dough + (if item.tier == step { 1.0 } else { SMALL_DOUGH })
+    if item.loot == .Sheep { game.balls[b].has_sheep = true }
+    game.balls[b].dough = if game.balls[b].has_sheep { DOUGH[HUGE] } else { dough.min(DOUGH[HUGE] - 0.1) }
+    game.since = 0.0
+    let now = game.balls[b].level()
+    if now == step {
+        game.balls[b].swelled = 0.35
+        stage.say(.Pick, item.at)
+        stage.burst(.Star, item.at.add(v(0.0, 0.5, 0.0)), 2)
+        return
+    }
+    game.balls[b].swelled = 0.0
+    stage.say(if now == HUGE { .Cheer } else { .Give }, item.at)
+    stage.burst(.Star, middle, 10)
+    if now >= SHEEP_TIER { stage.confetti(middle, 24) }
+    if item.loot == .Sheep { stage.say(.Laugh, item.at) }
+    // What has just opened calls once.
+    for n in 0..game.items.len() { if game.items[n].tier == now { game.items[n].age = 0.0 } }
+}
+
+/// The oldest small things sink into the dough when there are too many.
+priv fn Ball.sink(mut game: Ball, b: u64) {
+    while game.balls[b].stuck.len() > SHOWN {
+        let least: u64 = 100
+        let which: u64 = 0
+        for n in 0..game.balls[b].stuck.len() {
+            if game.balls[b].stuck[n].tier < least {
+                least = game.balls[b].stuck[n].tier
+                which = n
+            }
+        }
+        let _ = game.balls[b].stuck.remove(which) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// Whoever pushes a ball runs behind it.
+priv fn Ball.place(mut game: Ball, mut stage: tryouts.stage.Stage, n: u64) {
+    let .Some(b) = game.pushes[n] else { return }
+    let dt = tryouts.stage.DT
+    let ball_at = game.balls[b].at
+    let radius = game.balls[b].radius
+    let speed = level(game.balls[b].velocity)
+    let is_shared = game.pushes[1 - n] == .Some(b)
+    let kid = stage.kids[n]
+    let own = kid.run
+    let goal = if is_shared && speed.length() > 0.8 { math.Vec2.new(speed.x, speed.z) } else { own }
+    let angle = game.way[n].x.atan2(game.way[n].y)
+    if goal.length() > 0.15 { angle = tryouts.stage.turned(angle, goal.x.atan2(goal.y), dt * 9.0) }
+    game.way[n] = math.Vec2.new(angle.sin(), angle.cos())
+    // Two stand side by side.
+    let apart = if is_shared { 0.62 / radius.max(0.9) + 0.12 } else { 0.0 }
+    let around = angle + std.f32.PI + (if n == 0 { apart } else { -apart })
+    // Behind a big ball nobody would see them, so there they run beside it.
+    let front: f32 = if n == 1 && is_shared { 0.62 } else { 0.05 }
+    if radius > 1.0 && around.cos() < front {
+        let side = if angle.sin().abs() > 0.35 { -angle.sin() } else if is_shared { if n == 0 { -1.0 } else { 1.0 } } else { game.stand[n].sin() }
+        around = (if side < 0.0 { -1.0 } else { 1.0 }) * front.acos()
+    }
+    game.stand[n] = tryouts.stage.turned(game.stand[n], around, dt * 9.0)
+    let reach = radius * 0.92 + 0.42
+    let place = v(ball_at.x + game.stand[n].sin() * reach, kid.at.y, ball_at.z + game.stand[n].cos() * reach)
+    let before = kid.at
+    let next = kid.at.lerp(place, (dt * 16.0).min(1.0))
+    kid.at = v(next.x, kid.at.y, next.z)
+    kid.velocity = v((kid.at.x - before.x) / dt, kid.velocity.y, (kid.at.z - before.z) / dt)
+    kid.yaw = tryouts.stage.turned(kid.yaw, angle, dt * 14.0)
+    kid.is_led = true
+    kid.arms = .Ahead
+    kid.pace = 1.0
+    stage.kids[n] = kid
+}
+
+/// Which way the sheep trots from a ball that is big enough for it. It is slower, so this is only for fun.
+priv fn Ball.chased(game: Ball, at: math.Vec3) -> Option<math.Vec3> {
+    if game.since > COME_SECONDS { return .None }
+    for ball in game.balls {
+        let is_after = ball.is_there && ball.level() == SHEEP_TIER && tryouts.stage.flat(ball.at, at) < ball.radius + 4.5
+        if is_after { return .Some(level(at.sub(ball.at)).normalize_or_zero()) }
+    }
+    .None
+}
+
+/// What lies in the garden settles down, new things come up and the sheep strolls.
+priv fn Ball.live(mut game: Ball, mut stage: tryouts.stage.Stage) {
+    let dt = tryouts.stage.DT
+    let counts = [0u64; 6]
+    for n in 0..game.items.len() {
+        game.items[n].wobble = (game.items[n].wobble - dt * 1.4).max(0.0)
+        game.items[n].age += dt
+        counts[game.items[n].tier] += 1
+        if game.items[n].loot != .Sheep { continue }
+        let runs = game.chased(game.items[n].at)
+        if runs is .Some(away) {
+            let place = stage.beside_bumps(stage.inside(game.items[n].at.add(away.scale(dt * 3.2)), 1.6), 0.8)
+            game.items[n].at = place
+            game.items[n].yaw = tryouts.stage.turned(game.items[n].yaw, away.x.atan2(away.z), dt * 8.0)
+            game.sheep_goal = place
+            continue
+        }
+        let gap = level(game.sheep_goal.sub(game.items[n].at))
+        if gap.length() < 0.2 {
+            if (stage.seconds / 5.0).floor() != ((stage.seconds - dt) / 5.0).floor() { game.sheep_goal = game.free_place(SHEEP_TIER) }
+            continue
+        }
+        game.items[n].at = game.items[n].at.add(gap.normalize_or_zero().scale(dt * 0.9))
+        game.items[n].yaw = tryouts.stage.turned(game.items[n].yaw, gap.x.atan2(gap.z), dt * 4.0)
+    }
+    for tier in 0..SHEEP_TIER {
+        if counts[tier] < LEAST {
+            game.plant(tier, 0.0)
+            stage.say(.Pop, game.items[game.items.len() - 1].at)
+        }
+    }
+    for friend in mut stage.friends { if friend.mood == .Laughing && friend.mood_seconds > 1.5 { friend.feel(.Still) } }
+    let is_laughing = stage.dragon.mood == .Laughing && stage.dragon.mood_seconds < 1.5
+    if !is_laughing { stage.dragon.feel(if game.is_huge() { .Happy } else { .Wishing }) }
+    if stage.dragon.mood == .Happy && stage.dragon.mood_seconds > 2.4 { stage.dragon.mood_seconds = 0.0 }
+}
+
+/// Nobody is ever stuck: first the next thing calls, then it comes hopping.
+priv fn Ball.help(mut game: Ball, mut stage: tryouts.stage.Stage) {
+    if game.since < HINT_SECONDS { return }
+    let calls = (game.since / 2.4).floor() != ((game.since - tryouts.stage.DT) / 2.4).floor()
+    for b in 0..2u64 {
+        if !game.balls[b].is_there { continue }
+        let step = game.balls[b].level()
+        let at = game.balls[b].at
+        if step == HUGE {
+            if calls {
+                stage.say(.Hint, TABLE)
+                stage.burst(.Heart, TABLE.add(v(0.0, 1.8, 0.0)), 3)
+            }
+            // The ball feels like going there by itself.
+            if game.since > COME_SECONDS {
+                let way = level(TABLE.sub(at)).normalize_or_zero()
+                game.balls[b].at = game.balls[b].at.add(way.scale(1.3 * tryouts.stage.DT))
+            }
+            continue
+        }
+        let best: Option<u64> = .None
+        let least: f32 = 1000.0
+        for n in 0..game.items.len() {
+            let gap = tryouts.stage.flat(game.items[n].at, at)
+            if game.items[n].tier == step && gap < least {
+                least = gap
+                best = .Some(n)
+            }
+        }
+        let .Some(n) = best else { continue }
+        if calls {
+            game.items[n].age = 0.0
+            stage.say(.Hint, game.items[n].at)
+            stage.burst(.Star, game.items[n].at.add(v(0.0, 1.0, 0.0)), 3)
+        }
+        if game.since > COME_SECONDS {
+            let way = level(at.sub(game.items[n].at)).normalize_or_zero()
+            game.items[n].at = game.items[n].at.add(way.scale(2.4 * tryouts.stage.DT))
+            game.items[n].age = game.items[n].age.min(0.5)
+        }
+    }
+}
+
+/// The huge ball jumps onto the table.
+priv fn Ball.serve(mut game: Ball, mut stage: tryouts.stage.Stage, b: u64) {
+    if game.balls[1 - b].is_there { game.join(b) }
+    game.finale = .Some(0.0)
+    game.cake = b
+    game.from = game.balls[b].at
+    for n in 0..2u64 {
+        game.pushes[n] = .None
+        stage.kids[n].is_led = false
+        stage.kids[n].arms = .Up
+        stage.kids[n].pace = 1.0
+    }
+    stage.say(.Boing, game.from)
+    stage.say(.Cheer, game.from)
+}
+
+priv fn Ball.finish(mut game: Ball, mut stage: tryouts.stage.Stage) {
+    let before = game.finale ?? 0.0
+    let now = before + tryouts.stage.DT
+    game.finale = .Some(now)
+    let b = game.cake
+    stage.rig.min_distance = stage.rig.min_distance.lerp(FINALE_LOOK, tryouts.stage.DT * 3.0)
+    let top = TABLE.add(v(0.0, 1.0 * TABLE_SIZE, 0.0))
+    let t = (now / LANDS).min(1.0)
+    let at = game.from.lerp(top, t * t * (3.0 - 2.0 * t))
+    game.balls[b].at = at.add(v(0.0, (t * std.f32.PI).sin() * 2.6, 0.0))
+    game.balls[b].swelled += tryouts.stage.DT
+    for n in 0..game.balls[b].stuck.len() { game.balls[b].stuck[n].age += tryouts.stage.DT }
+    if before < LANDS && now >= LANDS {
+        game.balls[b].swelled = 0.0
+        stage.say(.Drum, top)
+        stage.say(.Bubble, top)
+    }
+    if before < TURNS_CAKE && now >= TURNS_CAKE {
+        stage.say(.Pop, top)
+        stage.say(.Give, top)
+        stage.confetti(top.add(v(0.0, 2.0, 0.0)), 60)
+        stage.burst(.Star, top.add(v(0.0, 2.5, 0.0)), 14)
+    }
+    if now >= PARTY { stage.celebrate() }
+}
+
+/// A ball of dough with its spots, what sticks to it, and the sheep that runs on top.
+priv fn draw_ball(mut brush: tryouts.brush.Brush, ball: Dough, n: u64, seconds: f32, spin: f32) {
+    let swell = if ball.swelled < 0.9 { (ball.swelled * 16.0).sin() * (1.0 - ball.swelled / 0.9) * 0.15 } else { 0.0 }
+    let landing = (1.0 - ball.landed / 0.25).clamp(0.0, 1.0) * 0.20
+    let squash = v(1.0 - swell * 0.5 + landing * 0.5, 1.0 + swell - landing, 1.0 - swell * 0.5 + landing * 0.5)
+    let radius = ball.radius
+    let middle = ball.at.add(v(0.0, radius * squash.y, 0.0))
+    let turn = math.Quat.from_rotation_y(spin).mul(ball.turn)
+    brush.begin()
+    brush.part(.Ball, middle, math.Quat.IDENTITY, squash.scale(radius), tryouts.things.rgb(if n == 0 { 0xffe2ad } else { 0xffb9c9 }))
+    for one in SPOTS {
+        let way = turn.mul_vec3(one.normalize_or_zero())
+        let place = middle.add(v(way.x * squash.x, way.y * squash.y, way.z * squash.z).scale(radius * 0.93))
+        brush.part(.Ball, place, math.Quat.from_rotation_arc(math.Vec3.Y, way), v(0.30, 0.10, 0.30).scale(radius), tryouts.things.rgb(if n == 0 { 0xf0bd72 } else { 0xf58aa8 }))
+    }
+    let has_sheep = false
+    for one in ball.stuck {
+        if one.loot == .Sheep {
+            has_sheep = true
+            continue
+        }
+        let way = turn.mul_vec3(one.way)
+        let place = middle.add(v(way.x * squash.x, way.y * squash.y, way.z * squash.z).scale(radius * 0.94))
+        let t = (one.age / 0.25).min(1.0)
+        brush.begin()
+        draw_loot(mut brush, one.loot, one.from.lerp(place, t), math.Quat.from_rotation_arc(math.Vec3.Y, way), size_of(one.tier) * (1.0 + (1.0 - t) * 0.3))
+    }
+    if !has_sheep { return }
+    let pace = level(ball.velocity).length()
+    let hop = (seconds * (3.0 + pace * 1.6)).sin().abs() * (0.10 + pace * 0.04)
+    draw_sheep(mut brush, middle.add(v(0.0, radius * squash.y + hop, 0.0)), (seconds * 0.9).sin() * 0.5, 1.15, seconds * (4.0 + pace * 3.0))
+}
+
+const SPOTS: [math.Vec3; 8] = [
+    math.Vec3 { x: 1.0, y: 0.2, z: 0.3 }, math.Vec3 { x: -1.0, y: -0.3, z: 0.4 }, math.Vec3 { x: 0.1, y: 1.0, z: 0.5 }, math.Vec3 { x: 0.2, y: -1.0, z: 0.1 },
+    math.Vec3 { x: 0.4, y: 0.1, z: 1.0 }, math.Vec3 { x: -0.3, y: 0.4, z: -1.0 }, math.Vec3 { x: -0.8, y: 0.8, z: 0.1 }, math.Vec3 { x: 0.7, y: -0.6, z: -0.7 },
+]
+
+priv fn size_of(tier: u64) -> f32 { ([1.0f32, 1.0, 1.0, 0.95, 0.72, 1.0])[tier] }
+
+priv fn draw_item(mut brush: tryouts.brush.Brush, item: Item, seconds: f32) {
+    let grown = (item.age / 0.3).clamp(0.0, 1.0)
+    let hop = if item.age < 2.0 { (item.age * 9.0).sin().abs() * (1.0 - item.age / 2.0) * 0.55 } else { 0.0 }
+    let at = item.at.add(v(0.0, hop, 0.0))
+    let tilt = (item.wobble * 22.0).sin() * item.wobble * 0.30
+    if item.loot == .Sheep {
+        draw_sheep(mut brush, at, item.yaw * 0.6 + tilt, 1.15, seconds * 5.0)
+        return
+    }
+    let calls = if item.age < 2.0 { (item.age * 18.0).sin() * 0.14 } else { 0.0 }
+    brush.begin()
+    draw_loot(mut brush, item.loot, at, math.Quat.from_rotation_y(item.yaw).mul(math.Quat.from_rotation_z(tilt + calls)), size_of(item.tier) * (0.4 + grown * 0.6))
+}
+
+priv fn bit(mut brush: tryouts.brush.Brush, shape: tryouts.things.Thing, base: math.Vec3, turn: math.Quat, scale: f32, at: math.Vec3, size: math.Vec3, color: u32) {
+    brush.part(shape, base.add(turn.mul_vec3(at.scale(scale))), turn, size.scale(scale), tryouts.things.rgb(color))
+}
+
+/// One thing with its foot at `at`, standing along `turn`.
+priv fn draw_loot(mut brush: tryouts.brush.Brush, loot: Loot, at: math.Vec3, turn: math.Quat, scale: f32) {
+    let whole: (tryouts.things.Thing, f32) = match loot {
+        .Flower => (.Flower, 0.72)
+        .Hat => (.Hat, 0.95)
+        .Mushroom => (.Mushroom, 1.0)
+        .Candles => (.Candles, 0.8)
+        .Beachball => (.Beachball, 1.05)
+        .Present => (.Present, 1.0)
+        .Drum => (.Drum, 1.0)
+        .Bush => (.Bush, 0.85)
+        .Rock => (.Rock, 0.95)
+        .Sofa => (.Sofa, 1.05)
+        .Tree => (.Tree, 1.0)
+        .Lantern => (.Lantern, 1.25)
+        .Berry => {
+            bit(mut brush, .Ball, at, turn, scale, v(0.0, 0.20, 0.0), v(0.21, 0.20, 0.21), 0xe8323f)
+            bit(mut brush, .Ball, at, turn, scale, v(0.10, 0.40, 0.0), v(0.13, 0.05, 0.08), 0x4fae45)
+            bit(mut brush, .Ball, at, turn, scale, v(-0.10, 0.40, 0.0), v(0.13, 0.05, 0.08), 0x4fae45)
+            return
+        }
+        .Sweet => {
+            bit(mut brush, .Ball, at, turn, scale, v(0.0, 0.20, 0.0), v(0.20, 0.19, 0.19), 0x4fa8f0)
+            bit(mut brush, .Ball, at, turn, scale, v(0.0, 0.20, 0.0), v(0.07, 0.20, 0.20), 0xffffff)
+            for side in [-1.0f32, 1.0] { bit(mut brush, .Ball, at, turn, scale, v(side * 0.28, 0.20, 0.0), v(0.10, 0.15, 0.08), 0xffd23e) }
+            return
+        }
+        .Bucket => {
+            bit(mut brush, .Tube, at, turn, scale, math.Vec3.ZERO, v(0.34, 0.52, 0.34), 0x3f8fe8)
+            bit(mut brush, .Tube, at, turn, scale, v(0.0, 0.50, 0.0), v(0.42, 0.10, 0.42), 0xffd23e)
+            bit(mut brush, .Tube, at, turn, scale, v(0.0, 0.58, 0.0), v(0.33, 0.04, 0.33), 0xe9c88a)
+            return
+        }
+        _ => {
+            bit(mut brush, .Block, at, turn, scale, v(0.0, 0.55, 0.0), v(0.46, 0.08, 0.42), 0xf0823c)
+            bit(mut brush, .Block, at, turn, scale, v(0.0, 1.05, -0.36), v(0.46, 0.44, 0.08), 0xff9d52)
+            for x in [-0.36f32, 0.36] { for z in [-0.32f32, 0.32] { bit(mut brush, .Tube, at, turn, scale, v(x, 0.0, z), v(0.07, 0.52, 0.07), 0x9a5a30) } }
+            return
+        }
+    }
+    brush.part(whole.0, at, turn, math.Vec3.splat(whole.1 * scale), math.Vec3.ONE)
+}
+
+/// Always upright, with legs that trot.
+priv fn draw_sheep(mut brush: tryouts.brush.Brush, at: math.Vec3, yaw: f32, scale: f32, stride: f32) {
+    let turn = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_z(stride.sin() * 0.05))
+    brush.begin()
+    for leg in [(-0.26f32, -0.28f32, 0.0f32), (0.26, -0.28, 3.1), (-0.26, 0.28, 3.1), (0.26, 0.28, 0.0)] {
+        bit(mut brush, .Tube, at, turn, scale, v(leg.0, 0.0, leg.1 + (stride + leg.2).sin() * 0.10), v(0.09, 0.40, 0.09), 0x4a3f4c)
+    }
+    bit(mut brush, .Ball, at, turn, scale, v(0.0, 0.68, 0.0), v(0.52, 0.42, 0.60), 0xffffff)
+    for lump in [(-0.36f32, 0.84f32, 0.20f32), (0.36, 0.84, 0.20), (-0.36, 0.80, -0.25), (0.36, 0.80, -0.25), (0.0, 1.02, -0.10), (0.0, 0.78, -0.52)] {
+        bit(mut brush, .Ball, at, turn, scale, v(lump.0, lump.1, lump.2), v(0.27, 0.25, 0.27), 0xfdf6ee)
+    }
+    // The head is another object, so a line goes round it.
+    brush.begin()
+    bit(mut brush, .Ball, at, turn, scale, v(0.0, 0.98, 0.62), v(0.25, 0.30, 0.24), 0x5a4c5c)
+    bit(mut brush, .Ball, at, turn, scale, v(0.0, 1.26, 0.55), v(0.24, 0.15, 0.20), 0xffffff)
+    for side in [-1.0f32, 1.0] {
+        bit(mut brush, .Ball, at, turn, scale, v(side * 0.32, 1.06, 0.55), v(0.15, 0.07, 0.08), 0x5a4c5c)
+        bit(mut brush, .Ball, at, turn, scale, v(side * 0.11, 1.05, 0.82), v(0.085, 0.10, 0.05), 0xffffff)
+        bit(mut brush, .Ball, at, turn, scale, v(side * 0.11, 1.05, 0.865), v(0.045, 0.06, 0.03), 0x2a2233)
+    }
+}
+
+/// Radius, foot and height of each layer of the cake.
+const LAYERS: [(f32, f32, f32); 3] = [(1.70, 0.0, 0.85), (1.20, 0.85, 0.70), (0.74, 1.55, 0.55)]
+
+/// Three layers with everything that stuck to the ball, and the sheep on top.
+priv fn draw_cake(mut brush: tryouts.brush.Brush, stuck: [Stuck], age: f32, seconds: f32) {
+    let grown = 1.0 + (if age < 0.9 { (age * 15.0).sin() * (1.0 - age / 0.9) * 0.22 } else { 0.0 })
+    let base = TABLE.add(v(0.0, 1.02 * TABLE_SIZE, 0.0))
+    let colors: [u32; 3] = [0xf9b4cb, 0xfff0cf, 0xf9b4cb]
+    for n in 0..3u64 {
+        let layer = LAYERS[n]
+        brush.shape(.Tube, base.add(v(0.0, layer.1 * grown, 0.0)), v(layer.0, layer.2 * grown, layer.0), colors[n])
+        for k in 0..(16 - n * 4) {
+            let angle = k.to_f32() / (16 - n * 4).to_f32() * std.f32.TAU
+            brush.shape(.Ball, base.add(v(angle.sin() * layer.0, (layer.1 + layer.2) * grown, angle.cos() * layer.0)), v(0.20, 0.16, 0.20), 0xffffff)
+        }
+    }
+    let counts = [0u64; 6]
+    for one in stuck {
+        let k = counts[one.tier]
+        counts[one.tier] += 1
+        // By the golden angle nothing hides the next, and most of it is in front.
+        let turn = (k.to_f32() * 0.618 + one.tier.to_f32() * 0.17).fract()
+        let angle = (turn - 0.5) * 4.6
+        let is_on_ledge = one.tier >= 2
+        if one.tier == SHEEP_TIER { continue }
+        if is_on_ledge {
+            if k >= 9 { continue }
+            let low = one.tier >= 3
+            let spread = ((k.to_f32() + 0.5) / 9.0 - 0.5) * 5.4 + (if one.tier == 4 { 0.3 } else { 0.0 })
+            let out: f32 = if low { 1.46 } else { 0.98 }
+            let high: f32 = if low { 0.85 } else { 1.55 }
+            brush.begin()
+            draw_loot(mut brush, one.loot, base.add(v(spread.sin() * out, high * grown, spread.cos() * out)), math.Quat.from_rotation_y(spread), if one.tier == 4 { 0.24 } else if low { 0.42 } else { 0.46 })
+            continue
+        }
+        let layer = LAYERS[k % 3]
+        let high = layer.1 + layer.2 * (0.25 + (k.to_f32() * 0.37).fract() * 0.45)
+        let way = v(angle.sin(), 0.0, angle.cos())
+        brush.begin()
+        draw_loot(mut brush, one.loot, base.add(way.scale(layer.0 - 0.05)).add(v(0.0, high * grown, 0.0)), math.Quat.from_rotation_arc(math.Vec3.Y, way), 0.8)
+    }
+    let top = base.add(v(0.0, 2.10 * grown, 0.0))
+    for side in [-1.0f32, 1.0] { brush.thing(.Candles, top.add(v(side * 0.50, 0.0, 0.20)), side * 0.6, 0.52) }
+    draw_sheep(mut brush, top.add(v(0.0, (seconds * 6.3).sin().abs() * 0.22, 0.0)), (seconds * 3.1).sin() * 0.5, 0.72, seconds * 9.0)
+}
