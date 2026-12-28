@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw what people can play with, for the page that asks who plays, and its icon, with rsvg-convert.
+"""Draw what people can play with, for the page that asks who plays, its icon and that of the languages, with rsvg-convert.
 
     python3 sky-post/tools/draw_devices.py
 
@@ -97,9 +97,9 @@ def turned(x, y, angle):
     return f'<g transform="rotate({angle} {x} {y})">' + path(f"M{x} {y + 13} V{y - 11} M{x - 10} {y - 1} L{x} {y - 13} L{x + 10} {y - 1}", width=6) + "</g>"
 
 
-def arrows():
+def arrows(jump):
     marks = turned(239, 64, 0) + turned(165, 138, -90) + turned(239, 138, 180) + turned(313, 138, 90)
-    return keys("", ("", "", ""), "Intro", 116) + marks
+    return keys("", ("", "", ""), jump, 116) + marks
 
 
 PICTURES = {
@@ -107,7 +107,9 @@ PICTURES = {
     "device-joy-right": lambda: joy_con(206, 360, ("Y", "X", "A", "B"), 420, "+"),
     "device-pad": pad,
     "device-keys-left": lambda: keys("W", ("A", "S", "D"), "Espacio", 116),
-    "device-keys-right": arrows,
+    "device-keys-right": lambda: arrows("Intro"),
+    "device-keys-left-en": lambda: keys("W", ("A", "S", "D"), "Space", 116),
+    "device-keys-right-en": lambda: arrows("Enter"),
 }
 
 for name, draw in PICTURES.items():
@@ -122,3 +124,8 @@ def person(x, coat, shade):
 
 icon = f'<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">{person(56, "#f78c73", "#2f3f74")}{person(136, "#3fb8b0", "#2f3f74")}</svg>'
 subprocess.run(["rsvg-convert", "-o", ART / "icon-players.png"], input=icon.encode(), check=True)
+
+lines = path("M96 26 V166 M28 96 H164 M40 60 Q96 84 152 60 M40 132 Q96 108 152 132", width=7)
+globe = disc(96, 96, 70, "#3fb8b0", width=10) + path("M96 26 Q50 96 96 166 Q142 96 96 26 Z", "#8fdcd3", width=7) + lines
+icon = f'<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">{globe}</svg>'
+subprocess.run(["rsvg-convert", "-o", ART / "icon-language.png"], input=icon.encode(), check=True)
