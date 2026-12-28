@@ -1,0 +1,263 @@
+/// Bakes what a map draws into the boxes of `sky_post.bulk`: the drawn faces that somebody can get to
+/// are cut into small cells, hollow things are filled, and the cells are joined into as few boxes as
+/// possible. Where the way already has its own solids, and where the bot walks, nothing is added.
+namespace sky_post.bulk_bake
+
+const CELL: f32 = 0.5
+/// Cells closer than this to what already stops people add nothing but trouble: eaves, moss, planks.
+const TRIM: f32 = 0.35
+/// The same along the way, where people land on edges and catch hold of them.
+const LIP: f32 = 1.0
+/// On every floor this much from the middle of the way stays as it was: the companion walks straight there.
+const LANE: f32 = 3.2
+const HEADROOM: f32 = 2.2
+/// A face this near the middle of a cell takes it.
+const TOUCH: f32 = 0.3
+/// A thing that reaches less far than this into a cell in front of its bulk leaves it free.
+const SLIVER: f32 = 0.10
+/// How near a cell the middle of somebody on the way may pass.
+const WAY_ROOM: f32 = 0.45
+/// Cells of the widest box.
+const WIDEST: i64 = 12
+
+@derive(Copy, Eq, Hash)
+struct Cell { x: i64, y: i64, z: i64 }
+
+/// How much of a cell is taken. A filled one has no face of its own.
+@derive(Copy)
+struct Taken { low: math.Vec3, high: math.Vec3, is_filled: bool }
+
+struct Clay {
+    index: Map<Cell, u64> = Map.new<Cell, u64>()
+    cells: Vec<Cell> = []
+    taken: Vec<Taken> = []
+}
+
+priv fn cell_at(point: math.Vec3) -> Cell { Cell { x: (point.x / CELL).floor().to_i64(), y: (point.y / CELL).floor().to_i64(), z: (point.z / CELL).floor().to_i64() } }
+
+/// Nearness goes by blocks of this many metres, so that what is baked ends in few places.
+const BLOCK: f32 = 2.0
+
+priv fn block(point: math.Vec3) -> Cell { Cell { x: (point.x / BLOCK).floor().to_i64(), y: (point.y / BLOCK).floor().to_i64(), z: (point.z / BLOCK).floor().to_i64() } }
+
+priv fn corner(cell: Cell) -> math.Vec3 { math.Vec3.new(cell.x.to_f32(), cell.y.to_f32(), cell.z.to_f32()).scale(CELL) }
+
+priv fn Clay.add(mut clay: Clay, cell: Cell, taken: Taken) {
+    let .Some(n) = clay.index.lookup(cell) else {
+        clay.index.insert(cell, clay.cells.len())
+        clay.cells.push(cell)
+        clay.taken.push(taken)
+        return
+    }
+    let old = clay.taken[n]
+    clay.taken[n] = Taken { low: old.low.min(taken.low), high: old.high.max(taken.high), is_filled: old.is_filled && taken.is_filled }
+}
+
+/// Where cells may be: near people, away from what already stops them and from the way itself.
+struct Room {
+    near: Set<Cell>
+    way: Set<Cell>
+    known: Vec<math.Aabb>
+}
+
+priv fn keep_clear(mut way: Set<Cell>, at: math.Vec3) {
+    let reach = math.Vec3.new(WAY_ROOM, WAY_ROOM + 0.45, WAY_ROOM)
+    let from = cell_at(at.sub(reach))
+    let to = cell_at(at.add(reach))
+    for x in from.x..to.x + 1 { for y in from.y..to.y + 1 { for z in from.z..to.z + 1 { let _ = way.insert(Cell { x, y, z }) } } }
+}
+
+priv fn room(survey: sky_post.ghosts.Survey, walked: [math.Vec3]) -> Room {
+    let near = Set.new<Cell>()
+    let way = Set.new<Cell>()
+    for place in survey.reach.places {
+        let home = block(place.at)
+        for x in -1..2i64 { for y in -1..2i64 { for z in -1..2i64 { let _ = near.insert(Cell { x: home.x + x, y: home.y + y, z: home.z + z }) } } }
+        if place.way == sky_post.ghosts.ROUTE { keep_clear(mut way, place.at) }
+    }
+    for place in walked { keep_clear(mut way, place) }
+    Room { near, way, known: survey.known.clone() }
+}
+
+priv fn Room.allows(room: Room, cell: Cell) -> bool {
+    let middle = corner(cell).add(math.Vec3.splat(CELL * 0.5))
+    if !room.near.contains(block(middle)) || room.way.contains(cell) { return false }
+    for box in room.known {
+        let is_in_lane = middle.z.abs() < LANE && middle.z > box.min.z && middle.z < box.max.z && middle.x > box.min.x - LIP && middle.x < box.max.x + LIP
+        if is_in_lane && middle.y > box.max.y && middle.y < box.max.y + HEADROOM { return false }
+        let off = middle.sub(middle.clamp(box.min, box.max))
+        if off.x * off.x / (LIP * LIP) + (off.y * off.y + off.z * off.z) / (TRIM * TRIM) < 1.0 { return false }
+    }
+    true
+}
+
+/// The cells one thing goes through, with its inside filled from front to back.
+priv fn shaped(thing: sky_post.ghosts.Thing, mesh: engine.mesh.Mesh, room: Room) -> Clay {
+    let clay = Clay {}
+    let points = thing.corners(mesh)
+    let verdicts = Map.new<Cell, bool>()
+    let n: u64 = 0
+    while n < mesh.indices.len() {
+        let a = points[mesh.indices[n].to_u64()]
+        let b = points[mesh.indices[n + 1].to_u64()]
+        let c = points[mesh.indices[n + 2].to_u64()]
+        n += 3
+        let low = a.min(b).min(c)
+        let high = a.max(b).max(c)
+        let from = cell_at(low)
+        let to = cell_at(high)
+        for x in from.x..to.x + 1 {
+            for y in from.y..to.y + 1 {
+                for z in from.z..to.z + 1 {
+                    let cell = Cell { x, y, z }
+                    if verdicts.lookup(cell) == .Some(false) { continue }
+                    let start = corner(cell)
+                    if sky_post.ghosts.distance_sq(start.add(math.Vec3.splat(CELL * 0.5)), a, b, c) > TOUCH * TOUCH { continue }
+                    if !verdicts.contains(cell) {
+                        let is_allowed = room.allows(cell)
+                        verdicts.insert(cell, is_allowed)
+                        if !is_allowed { continue }
+                    }
+                    clay.add(cell, Taken { low: low.max(start), high: high.min(start.add(math.Vec3.splat(CELL))), is_filled: false })
+                }
+            }
+        }
+    }
+    let last = Map.new<(i64, i64), (i64, i64)>()
+    for cell in clay.cells {
+        let row = last.lookup((cell.x, cell.y)) ?? (cell.z, cell.z)
+        last.insert((cell.x, cell.y), (std.num.min(row.0, cell.z), std.num.max(row.1, cell.z)))
+    }
+    let count = clay.cells.len()
+    for k in 0..count {
+        let cell = clay.cells[k]
+        let row = last.lookup((cell.x, cell.y)) ?? (cell.z, cell.z)
+        if row.0 != cell.z || row.1 - row.0 < 2 { continue }
+        let is_open = for z in row.0..row.1 { if room.way.contains(Cell { z, ..cell }) { break true } } else { false }
+        if is_open { continue }
+        for z in row.0 + 1..row.1 {
+            let inner = Cell { z, ..cell }
+            if clay.index.contains(inner) || !room.allows(inner) { continue }
+            let start = corner(inner)
+            clay.add(inner, Taken { low: start, high: start.add(math.Vec3.splat(CELL)), is_filled: true })
+        }
+    }
+    clay
+}
+
+priv fn stepped(cell: Cell, axis: u64, by: i64) -> Cell {
+    match axis {
+        0 => Cell { x: cell.x + by, ..cell }
+        1 => Cell { y: cell.y + by, ..cell }
+        _ => Cell { z: cell.z + by, ..cell }
+    }
+}
+
+priv fn along(point: math.Vec3, axis: u64) -> f32 { if axis == 0 { point.x } else if axis == 1 { point.y } else { point.z } }
+
+/// Whether a cell only holds a sliver of something whose bulk is in the next one: a sill, a rib, a rounding.
+priv fn Clay.is_sliver(clay: Clay, n: u64) -> bool {
+    let cell = clay.cells[n]
+    let taken = clay.taken[n]
+    if taken.is_filled { return false }
+    let start = corner(cell)
+    for axis in 0..3u64 {
+        let is_before = clay.index.contains(stepped(cell, axis, -1))
+        let is_after = clay.index.contains(stepped(cell, axis, 1))
+        if is_before && !is_after && along(taken.high, axis) - along(start, axis) < SLIVER { return true }
+        if is_after && !is_before && along(start, axis) + CELL - along(taken.low, axis) < SLIVER { return true }
+    }
+    false
+}
+
+priv fn grown(from: Cell, to: Cell, axis: u64) -> (Cell, Cell) {
+    match axis {
+        0 => (Cell { x: to.x + 1, ..from }, Cell { x: to.x + 1, ..to })
+        1 => (Cell { y: to.y + 1, ..from }, Cell { y: to.y + 1, ..to })
+        _ => (Cell { z: to.z + 1, ..from }, Cell { z: to.z + 1, ..to })
+    }
+}
+
+priv fn Clay.is_free(clay: Clay, used: [bool], from: Cell, to: Cell) -> bool {
+    for x in from.x..to.x + 1 {
+        for y in from.y..to.y + 1 {
+            for z in from.z..to.z + 1 {
+                let .Some(n) = clay.index.lookup(Cell { x, y, z }) else { return false }
+                if used[n] { return false }
+            }
+        }
+    }
+    true
+}
+
+/// One number that sorts by the first, then the second, then the third.
+priv fn ranked(a: i64, b: i64, c: i64) -> i64 { (a * 65536 + b) * 65536 + c }
+
+/// Joins the cells into boxes, each no larger than what is drawn in it.
+priv fn Clay.boxes(clay: Clay) -> Vec<[i64; 6]> {
+    let used = Vec.filled<bool>(clay.cells.len(), false)
+    for n in 0..clay.cells.len() { used[n] = clay.is_sliver(n) }
+    let order: Vec<Cell> = clay.cells.clone()
+    order.sort_by { (a: Cell, b: Cell) -> Ordering => ranked(a.x, a.z, a.y).cmp(ranked(b.x, b.z, b.y)) }
+    let out: Vec<[i64; 6]> = []
+    for seed in order {
+        let .Some(first) = clay.index.lookup(seed) else { continue }
+        if used[first] { continue }
+        let to = seed
+        for axis in [1u64, 0, 2] {
+            loop {
+                let next = grown(seed, to, axis)
+                let is_wide = axis == 0 && next.1.x - seed.x >= WIDEST
+                if is_wide || !clay.is_free(used, next.0, next.1) { break }
+                to = next.1
+            }
+        }
+        let low = math.Vec3.splat(1.0e9)
+        let high = math.Vec3.splat(-1.0e9)
+        for x in seed.x..to.x + 1 { for y in seed.y..to.y + 1 { for z in seed.z..to.z + 1 {
+            if clay.index.lookup(Cell { x, y, z }) is .Some(n) {
+                used[n] = true
+                low = low.min(clay.taken[n].low)
+                high = high.max(clay.taken[n].high)
+            }
+        } } }
+        let grain = sky_post.bulk.GRAIN
+        let box: [i64; 6] = [
+            (low.x / grain).round().to_i64(), (low.y / grain).round().to_i64(), (low.z / grain).round().to_i64(),
+            (high.x / grain).round().to_i64(), (high.y / grain).round().to_i64(), (high.z / grain).round().to_i64(),
+        ]
+        out.push(box)
+    }
+    out.sort_by { (a: [i64; 6], b: [i64; 6]) -> Ordering => ranked(a[0], a[1], a[2]).cmp(ranked(b[0], b[1], b[2])) }
+    out
+}
+
+priv fn bake(map: sky_post.maps.Map) -> Vec<[i64; 6]> needs { std.tasks.Tasks } fails { engine.HostError } {
+    let survey = sky_post.ghosts.survey(map, false)?
+    let room = room(survey, sky_post.footprints.on(map))
+    let ghosts = Set.new<u64>()
+    for ghost in survey.ghosts() { let _ = ghosts.insert(ghost.thing) }
+    let things = [n for n in 0..survey.things.len() if ghosts.contains(n)]
+    let parts = std.tasks.par_map_dynamic(things, 1) { n => shaped(survey.things[n], survey.meshes[survey.things[n].mesh.to_u64() - 1], room) }
+    let clay = Clay {}
+    for part in parts { for n in 0..part.cells.len() { clay.add(part.cells[n], part.taken[n]) } }
+    clay.boxes()
+}
+
+/// Writes `sky-post/bulk/MAP.blood` for each map named.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        for name in std.os.args() {
+            let .Some(map) = sky_post.maps.named(name) else { return 2 }
+            let start = std.perf.now_ns()
+            let boxes = bake(map) catch { engine.HostError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+            let upper = match map { .Islands => "ISLANDS", .Roofs => "ROOFS", .Winter => "WINTER", .Storm => "STORM", .Moon => "MOON", .Desert => "DESERT", .Sea => "SEA", .Forest => "FOREST" }
+            let text = "/// Baked by `just bulk` from what the map draws. Do not edit.\nnamespace sky_post.bulk\n\nconst $upper: [[i16; 6]; ${boxes.len()}] = [\n"
+            for box in boxes { text.push("    [${box[0]}, ${box[1]}, ${box[2]}, ${box[3]}, ${box[4]}, ${box[5]}],\n") }
+            text.push("]\n")
+            std.sys.write_text("sky-post/bulk/$name.blood", text) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot write $path"); return 1 } }
+            std.sys.Stdio.eprintln("$name ${boxes.len()} boxes in ${(std.perf.now_ns() - start) / 1000000} ms")
+        }
+    }
+    0
+}

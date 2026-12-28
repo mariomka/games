@@ -1,0 +1,84 @@
+/// Where scripted people of every kind go when they play a map properly: together, and each of them next to
+/// the companion. `sky_post.bulk_bake` leaves all of it free.
+namespace sky_post.footprints
+
+const SEEDS: u64 = 3
+/// Normal, slow and clumsy. Those who mash go anywhere.
+const MANNERS: u64 = 3
+const PATIENCE: f32 = 1300.0
+
+@derive(Copy)
+struct Trip { hero: Option<u64>, manner: u64, seed: u64 }
+
+/// Plays to the end. What somebody did in the air counts once they are back on their feet, and not if they fell.
+priv fn follow(mut world: sky_post.world.World, trip: Trip, play: (sky_post.world.World) -> [engine.input.Intent; 2]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let open: [Vec<math.Vec3>; 2] = [[], []]
+    let mate = sky_post.companion.Companion { seat: if trip.hero == .Some(0) { 1 } else { 0 } }
+    while !world.delivered && world.seconds < PATIENCE {
+        let intents = play(world)
+        if trip.hero is .Some(h) { intents[1 - h] = mate.play(mut world, intents[h]) }
+        world.step(intents)
+        let has_fallen = world.take_moments().any(|moment| moment is .Respawned(_))
+        for i in 0..2u64 {
+            if has_fallen { open[i] = [] }
+            let body = world.crew.bodies[i]
+            if open[i].len() == 0 || open[i][open[i].len() - 1].distance(body.center) > 0.1 { open[i].push(body.center) }
+            if !body.grounded { continue }
+            for place in open[i] { out.push(place) }
+            open[i] = []
+        }
+    }
+    out
+}
+
+priv fn go(map: sky_post.maps.Map, trip: Trip) -> Vec<math.Vec3> {
+    let world = sky_post.world.World.on(map)
+    world.has_bulk = false
+    let bot = sky_post.bot.Bot { seat: trip.hero }
+    let seeds = [trip.seed, trip.seed + 100]
+    match map {
+        .Forest => {
+            let manner = sky_post.forest_sweep.MANNERS[trip.manner]
+            let hands = [sky_post.forest_sweep.Hands.new(manner, seeds[0]), sky_post.forest_sweep.Hands.new(manner, seeds[1])]
+            let ticks: u64 = 0
+            follow(mut world, trip) { now =>
+                let able = bot.play(now)
+                ticks += 1
+                [hands[0].play(able[0], ticks), hands[1].play(able[1], ticks)]
+            }
+        }
+        .Moon => {
+            let manner = sky_post.moon_sweep.MANNERS[trip.manner]
+            let hands = [sky_post.moon_sweep.Hands { seat: 0, manner, seed: seeds[0] }, sky_post.moon_sweep.Hands { seat: 1, manner, seed: seeds[1] }]
+            follow(mut world, trip) { now =>
+                let able = bot.play(now)
+                [hands[0].play(able[0]), hands[1].play(able[1])]
+            }
+        }
+        .Sea => {
+            let manner = [sky_post.sea.sweep.Manner.Normal, .Slow, .Clumsy][trip.manner]
+            let people = [sky_post.sea.sweep.Person.new(0, manner, seeds[0]), sky_post.sea.sweep.Person.new(1, manner, seeds[1])]
+            follow(mut world, trip) { now => [people[0].play(now), people[1].play(now)] }
+        }
+        .Storm => {
+            let manner = [sky_post.storm.crowd.Manner.Normal, .Slow, .Clumsy][trip.manner]
+            let leads = trip.hero.is_some()
+            let people = [sky_post.storm.crowd.Person.new(0, .Motor, manner, leads, seeds[0]), sky_post.storm.crowd.Person.new(1, .Live, manner, leads, seeds[1])]
+            follow(mut world, trip) { now => [people[0].play(now), people[1].play(now)] }
+        }
+        _ => {
+            let people = sky_post.start_sweep.people(map, trip.manner, trip.hero, trip.seed)
+            follow(mut world, trip) { now => people.play(now) }
+        }
+    }
+}
+
+pub fn on(map: sky_post.maps.Map) -> Vec<math.Vec3> needs { std.tasks.Tasks } {
+    let trips: Vec<Trip> = []
+    for hero in [Option<u64>.None, .Some(0), .Some(1)] { for manner in 0..MANNERS { for seed in 1..SEEDS + 1 { trips.push(Trip { hero, manner, seed }) } } }
+    let out: Vec<math.Vec3> = []
+    let walks = std.tasks.par_map_dynamic(trips, 1) { trip => go(map, trip) }
+    for walk in walks { for place in walk { out.push(place) } }
+    out
+}

@@ -1,0 +1,81 @@
+/// What the scenery fills: houses, attics, trees, rocks and hills that nobody has to touch but nobody
+/// may pass through. The boxes in `bulk/` are baked from what each map draws, so run `just bulk` after
+/// moving scenery. They push bodies out and are never ground: whoever comes down on one slides off it
+/// towards the way. The rope, the camera and scrambling know nothing of them.
+namespace sky_post.bulk
+
+/// A box is its low x, y and z and then its high ones, each in this part of a metre. They are sorted by the first.
+pub const GRAIN: f32 = 0.05
+/// No box is wider than this, so the ones near a body lie together in the table.
+pub const WIDEST: f32 = 6.0
+
+/// How fast somebody slides off, and how fast they may still go along the way meanwhile. Nobody gains
+/// ground on a roof.
+const SLIDE: f32 = 6.0
+const DRIFT: f32 = 2.0
+/// Whoever touches scenery in the air for this long is wedged, and has fallen.
+pub const SNAG_SECONDS: f32 = 1.2
+/// Seconds in the air that one second on the rope counts for.
+pub const ROPE_PATIENCE: f32 = 0.2
+/// Feet on real ground pass over what is no higher than this.
+const TRIFLE: f32 = 0.12
+
+pub fn solid(box: [i16; 6]) -> math.Aabb {
+    math.Aabb.new(
+        math.Vec3.new(box[0].to_f32(), box[1].to_f32(), box[2].to_f32()).scale(GRAIN),
+        math.Vec3.new(box[3].to_f32(), box[4].to_f32(), box[5].to_f32()).scale(GRAIN),
+    )
+}
+
+/// The first box that begins at `x` or later.
+priv fn first_from(all: [[i16; 6]], x: f32) -> u64 {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle][0].to_f32() * GRAIN < x { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Moves a body out of the scenery of a map. Returns whether it touched any.
+pub fn meet(mut body: engine.physics.Body, map: sky_post.maps.Map) -> bool {
+    match map {
+        .Islands => leave(mut body, ISLANDS)
+        .Roofs => leave(mut body, ROOFS)
+        .Winter => leave(mut body, WINTER)
+        .Storm => leave(mut body, STORM)
+        .Moon => leave(mut body, MOON)
+        .Desert => leave(mut body, DESERT)
+        .Sea => leave(mut body, SEA)
+        .Forest => leave(mut body, FOREST)
+    }
+}
+
+fn leave(mut body: engine.physics.Body, all: [[i16; 6]]) -> bool {
+    let size = sky_post.crew.TUNING
+    let feet = body.center.y - size.half_height()
+    let has_touched = false
+    let n = first_from(all, body.center.x - WIDEST - size.radius)
+    while n < all.len() && all[n][0].to_f32() * GRAIN < body.center.x + size.radius {
+        let box = solid(all[n])
+        n += 1
+        let is_underfoot = body.grounded && box.max.y < feet + TRIFLE
+        if is_underfoot { continue }
+        let .Some(contact) = engine.physics.capsule_box(body.center, size, box) else { continue }
+        has_touched = true
+        let is_on_top = contact.normal.y > engine.physics.GROUND_NORMAL_Y
+        let flat = math.Vec3 { y: 0.0, ..contact.normal }.normalize_or_zero()
+        // Boots on the ground are stopped, never lifted.
+        let normal = if body.grounded && flat != math.Vec3.ZERO { flat } else { contact.normal }
+        body.center = body.center.add(normal.scale(contact.depth))
+        let into = body.velocity.dot(normal)
+        if into < 0.0 { body.velocity = body.velocity.sub(normal.scale(into)) }
+        if is_on_top && !body.grounded {
+            let toward: f32 = if box.center().z > 0.0 { -1.0 } else { 1.0 }
+            body.velocity.z = toward * SLIDE
+            body.velocity.x = body.velocity.x.clamp(-DRIFT, DRIFT)
+        }
+    }
+    has_touched
+}

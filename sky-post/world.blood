@@ -63,6 +63,10 @@ pub struct World {
     /// Every time a fall took both back, for the sweeps.
     pub returns: Vec<Return> = []
     suspended: f32 = 0.0
+    /// How long each has been against scenery without ground under them.
+    pub snagged: [f32; 2] = [0.0, 0.0]
+    /// Only the tool that bakes the scenery plays without it.
+    pub has_bulk: bool = true
     dropping: [f32; 2] = [0.0, 0.0]
     /// What happened since the last `take_moments`.
     moments: Vec<sky_post.crew.Moment>
@@ -189,6 +193,7 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
         world.crew.step(mine, [world.solids[n] for n in near], DT, mut world.moments)
         sky_post.bends.renumber(mut world.crew.rope.bends, near, true)
     } else if world.route.map == .Sea { sky_post.sea.swim(mut world, mine) } else { world.crew.step(mine, world.solids, DT, mut world.moments) }
+    if world.has_bulk { world.meet_scenery() }
     sky_post.maps.after(mut world, mine)
     if sky_post.maps.mark_stages(world) is .Some(stages) { for n in 0..stages.len() { world.glows[n].step(stages[n], DT) } }
     if has_machines {
@@ -210,6 +215,28 @@ pub fn World.step(mut world: World, intents: [engine.input.Intent; 2]) {
         world.reactions.ring_posts(world.crew, mut world.moments)
     }
 }
+
+/// Scenery stops whoever leaves the way. Real ground has the last word, so nobody is pressed into it.
+priv fn World.meet_scenery(mut world: World) {
+    if world.crew.is_carried { return }
+    for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        let has_touched = sky_post.bulk.meet(mut body, world.route.map)
+        if has_touched {
+            let bodies: [engine.physics.Body; 1] = [body]
+            engine.physics.collide(mut bodies, world.solids, sky_post.crew.TUNING)
+            engine.physics.collide(mut bodies, world.crew.props, sky_post.crew.TUNING)
+            world.crew.bodies[i] = bodies[0]
+        }
+        if world.crew.bodies[i].grounded { world.snagged[i] = 0.0 }
+        if !has_touched { continue }
+        // On the rope there is time to be pulled up along a wall.
+        world.snagged[i] += if world.crew.carriers[i].hanging { DT * sky_post.bulk.ROPE_PATIENCE } else { DT }
+    }
+}
+
+/// Whether somebody lies wedged in the scenery and has to come back like after any fall.
+pub fn World.is_snagged(world: World, i: u64) -> bool { world.snagged[i] >= sky_post.bulk.SNAG_SECONDS }
 
 /// Further along the way than the longest rope can take anybody.
 const NEARBY: f32 = 16.0
@@ -524,12 +551,13 @@ priv fn World.rescue(mut world: World) {
     if caught { world.suspended += DT }
     let stranded = world.suspended >= sky_post.tuning.STRANDED_SECONDS
     for i in 0..2u64 {
-        let has_fallen = world.crew.bodies[i].center.y < world.fall_limit()
+        let has_fallen = world.crew.bodies[i].center.y < world.fall_limit() || world.is_snagged(i)
         let lost = world.lost_grip(i)
         if !stranded && !has_fallen && !lost { continue }
         let beside = if world.takes_both_back(i) { Option<math.Vec3>.None } else { world.place_beside_partner(i) }
         world.suspended = 0.0
         world.dropping = [0.0, 0.0]
+        world.snagged = [0.0, 0.0]
         if beside is .Some(place) {
             world.falls += 1
             world.moments.push(.Respawned(i))
