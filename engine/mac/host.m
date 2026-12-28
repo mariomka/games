@@ -126,11 +126,19 @@ static NSString *text(const uint8_t *bytes, size_t length) {
 
 void engine_host_write(const Label *labels, size_t labelCount, const uint8_t *words, size_t wordsLength);
 
-uint64_t engine_host_error(uint8_t *out, size_t capacity) {
-    NSData *utf8 = [lastError dataUsingEncoding:NSUTF8StringEncoding];
+static uint64_t copyText(NSString *string, uint8_t *out, size_t capacity) {
+    NSData *utf8 = [string dataUsingEncoding:NSUTF8StringEncoding];
     NSUInteger length = MIN(utf8.length, capacity);
     [utf8 getBytes:out length:length];
     return length;
+}
+
+uint64_t engine_host_error(uint8_t *out, size_t capacity) { return copyText(lastError, out, capacity); }
+
+uint64_t engine_host_languages(uint8_t *out, size_t capacity) {
+    @autoreleasepool {
+        return copyText([NSLocale.preferredLanguages componentsJoinedByString:@","], out, capacity);
+    }
 }
 
 @interface WindowEvents : NSObject <NSWindowDelegate>
@@ -324,6 +332,8 @@ static BOOL makePipelines(id<MTLLibrary> library, NSError **error) {
 }
 
 void engine_host_stay_behind(void) { staysBehind = YES; }
+
+void engine_host_rename(const uint8_t *title, size_t length) { window.title = text(title, length); }
 
 // Image 0 is transparent. A missing image or an id belonging only to a page reads it too.
 static BOOL startPaints(void) {
