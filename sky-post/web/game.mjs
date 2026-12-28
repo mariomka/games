@@ -211,6 +211,19 @@ export async function openGame(canvas, options) {
         paint.tend(seconds);
         coming.step(seconds, haste);
     }
+    // If a host call throws, Blood cannot release the borrowed game. Even sky_close would trap.
+    // Keep the save status of the last completed frame and let the browser reclaim that instance.
+    let isSaved = false;
+    function frame(draw, value) {
+        try {
+            const state = draw(game, value);
+            isSaved = wasm.sky_saved(game) === 1;
+            return state;
+        } catch (error) {
+            game = undefined;
+            throw error;
+        }
+    }
     // The session, controller seats, mixer and saves belong to Blood, outside the device. The game
     // goes on without a landscape and gets it back like any other map that is late.
     async function reconnect() {
@@ -236,15 +249,15 @@ export async function openGame(canvas, options) {
             if (events.signal.aborted) return 0;
         }
         if (events.signal.aborted) return 0;
-        wasm.sky_present(game, 1);
+        frame(wasm.sky_present, 1);
         return 0;
     }
     // Scripted pictures wait for all of it.
     async function settle(state) {
         await all(() => !coming.isComing);
-        if (!events.signal.aborted && !lost) wasm.sky_present(game, 0);
+        if (!events.signal.aborted && !lost) frame(wasm.sky_present, 0);
         await all(() => art.missing === 0);
-        if (!events.signal.aborted && !lost) wasm.sky_present(game, 0);
+        if (!events.signal.aborted && !lost) frame(wasm.sky_present, 0);
         return state;
     }
     function tick(seconds) {
@@ -252,7 +265,7 @@ export async function openGame(canvas, options) {
         if (sizeChanged) resize();
         shot = undefined;
         tend(Math.min(0.1, seconds));
-        const state = wasm.sky_tick(game, seconds);
+        const state = frame(wasm.sky_tick, seconds);
         if (touch) {
             keys.panel.show(wasm.sky_touch(game));
             const height = wasm.sky_paper(game);
@@ -267,7 +280,7 @@ export async function openGame(canvas, options) {
         // The GPU does not finish its frames. Start over with a new one.
         recover: () => { lost = true; },
         get isWaiting() { return coming.isUrgent; }, get hasMenu() { return wasm.sky_paper(game) !== 0; },
-        get isSaved() { return wasm.sky_saved(game) === 1; },
+        get isSaved() { return isSaved; },
         get queue() { return device?.queue; }, get shot() { return shot; },
     };
 }

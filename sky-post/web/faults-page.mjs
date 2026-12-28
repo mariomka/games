@@ -83,7 +83,11 @@ function sabotage() {
         const instance = new Real(module, {env: {...env,
             sky_want(map, isNow) { if (map >= 0) wanted = map; probe.wanted = [map, isNow]; want(map, isNow); },
             sky_show() { probe.shown = wanted; show(); },
-            engine_host_draw(...args) { probe.draws++; return draw(...args); },
+            engine_host_draw(...args) {
+                if (trouble.frame) throw Error("Drawing failed inside sky_tick");
+                probe.draws++;
+                return draw(...args);
+            },
         }});
         const exports = {...instance.exports};
         exports.sky_start = (...args) => probe.handle = instance.exports.sky_start(...args);
@@ -109,6 +113,7 @@ const faults = {
     "Retry script stalls": {loads: 15, serve: name => name === "retry.js" ? "stall" : undefined},
     "GPU never opens": {opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
+    "Frame throws during play": {frame: true},
     "Another tab is saving": {saving: true},
     "nothing": {},
     "build worker never answers": {during: () => { trouble.mute = "build"; }},
@@ -188,6 +193,10 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         const seen = await until(seen => seen.button, 35);
         assert.equal(seen.button, "Volver a intentar");
         if (fault.serve && !fault.stalled) assert.equal(seen.message, "No se pudo abrir el correo. Comprueba la conexión e inténtalo de nuevo.");
+        await retryWithEnter();
+    }
+
+    async function retryWithEnter() {
         assert.ok(await evaluate(() => document.activeElement === document.querySelector("a")));
         serve = () => {};
         const loaded = once(events, "Page.loadEventFired", {signal: AbortSignal.timeout(6000)});
@@ -210,6 +219,23 @@ await withChrome(async ({tab, evaluate, open, events}) => {
                 const seen = await until(seen => seen.button || !seen.message && seen.draws > 15, fault.loads);
                 assert.equal(seen.button, "", seen.message);
                 if (fault.minimum) assert.ok(Date.now() - from > fault.minimum * 1000);
+                console.log("ok   " + name);
+                continue;
+            }
+            if (fault.frame) {
+                await start(address);
+                await evaluate(() => {
+                    probe.errors = [];
+                    window.addEventListener("error", event => probe.errors.push(event.error?.stack ?? event.message));
+                    window.addEventListener("unhandledrejection", event => probe.errors.push(String(event.reason)));
+                    trouble.frame = true;
+                });
+                const seen = await until(seen => seen.button, 5);
+                assert.ok(seen.log.includes("Drawing failed inside sky_tick"));
+                assert.equal(seen.message, "El juego se ha parado. Tu partida está guardada.");
+                assert.equal(seen.button, "Volver a cargar");
+                assert.deepEqual(await evaluate(() => probe.errors), []);
+                await retryWithEnter();
                 console.log("ok   " + name);
                 continue;
             }
