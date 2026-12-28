@@ -1,0 +1,396 @@
+/// Finds scenery that somebody can fall through: what a map really draws, next to where people get to.
+namespace sky_post.ghosts
+
+/// What a map uploads and keeps, instead of a GPU.
+pub struct Studio {
+    pub meshes: Vec<engine.mesh.Mesh> = []
+    pub batches: Vec<Vec<engine.render.Instance>> = []
+    images: u32 = 0
+}
+
+/// Remembers the scenery instead of drawing it.
+pub layer Recorder(studio: view std.sync.Mutex<Studio>): engine.Host {
+    fn stay_behind() -> () { () }
+    fn open(title: str, size: engine.WindowSize) -> () { () }
+    fn upload(mesh: engine.mesh.Mesh) -> u32 {
+        studio.with { mut kept =>
+            kept.meshes.push(mesh.clone())
+            kept.meshes.len().to_u32()
+        }
+    }
+    fn keep(instances: [engine.render.Instance]) -> u32 {
+        studio.with { mut kept =>
+            kept.batches.push(instances.to_vec())
+            kept.batches.len().to_u32()
+        }
+    }
+    fn load_image(path: str) -> u32 {
+        studio.with { mut kept =>
+            kept.images += 1
+            kept.images
+        }
+    }
+    fn load_page(path: str) -> u32 { 0 }
+    fn poll() -> engine.input.Snapshot { engine.input.Snapshot {} }
+    fn draw(frame: engine.render.Frame, scene: engine.render.Scene) -> engine.render.Timing { engine.render.Timing {} }
+    fn write(page: engine.text.Page) -> () { () }
+    fn audio_room() -> Option<u64> { .None }
+    fn write_audio(samples: [f32]) -> () { () }
+    fn toggle_fullscreen() -> () { () }
+    fn stay_awake(is_wanted: bool) -> () { () }
+    fn show_pointer(is_wanted: bool) -> () { () }
+    fn fix_size(size: engine.WindowSize) -> () { () }
+    fn save_next(path: str) -> () { () }
+}
+
+/// One drawn thing. The same thing drawn again in the same place has the same key.
+@derive(Copy, Eq, Hash)
+struct Key { mesh: u32, at: [i64; 3], turn: [i64; 4], size: [i64; 3] }
+
+pub struct Thing {
+    mesh: u32
+    instance: engine.render.Instance
+    /// At how many different moments it stood exactly there, from the first to the last of them.
+    seen: u64
+    first: u64
+    last: u64
+}
+
+/// Whether it was there every time somebody looked that way. What turns, travels, opens or breaks is not.
+priv fn Thing.lasts(thing: Thing, mesh: engine.mesh.Mesh, eyes: [math.Vec3]) -> bool {
+    if thing.seen < 3 { return false }
+    // Many meshes are made in place, so where they are placed says nothing.
+    let low = math.Vec3.splat(1.0e9)
+    let high = math.Vec3.splat(-1.0e9)
+    for vertex in mesh.vertices {
+        low = low.min(vec(vertex.position))
+        high = high.max(vec(vertex.position))
+    }
+    let is_pond = high.y - low.y < 0.05 && std.simd.f32x4.to_array(thing.instance.extra)[0].to_u64() == engine.render.GLOSS
+    if is_pond { return false }
+    let at = thing.placed(low.add(high).scale(0.5))
+    let due: u64 = 0
+    for eye in eyes { if (eye.x - at.x).abs() < SURE && (eye.y - at.y).abs() < SURE_UP { due += 1 } }
+    let span = thing.last - thing.first + 1
+    thing.seen >= 3 && thing.seen == span && thing.seen >= due
+}
+
+priv fn Thing.placed(thing: Thing, point: math.Vec3) -> math.Vec3 {
+    let turn = std.simd.f32x4.to_array(thing.instance.rotation)
+    let spin = math.Quat { x: turn[0], y: turn[1], z: turn[2], w: turn[3] }
+    vec(thing.instance.placement).add(spin.mul_vec3(point.mul(vec(thing.instance.scale))))
+}
+
+pub fn Thing.corners(thing: Thing, mesh: engine.mesh.Mesh) -> Vec<math.Vec3> { [thing.placed(vec(vertex.position)) for vertex in mesh.vertices] }
+
+pub struct Scenery {
+    things: Vec<Thing> = []
+    index: Map<Key, u64> = Map.new<Key, u64>()
+    looks: u64 = 0
+}
+
+priv fn fine(value: f32) -> i64 { (value * 500.0).round().to_i64() }
+
+priv fn key_of(mesh: u32, instance: engine.render.Instance) -> Key {
+    let at = std.simd.f32x4.to_array(instance.placement)
+    let turn = std.simd.f32x4.to_array(instance.rotation)
+    let size = std.simd.f32x4.to_array(instance.scale)
+    Key { mesh, at: [fine(at[0]), fine(at[1]), fine(at[2])], turn: [fine(turn[0]), fine(turn[1]), fine(turn[2]), fine(turn[3])], size: [fine(size[0]), fine(size[1]), fine(size[2])] }
+}
+
+/// What stops nobody: plants, clouds, water and light, sand far below the way, ropes, and the carriers themselves.
+const SOFT: [u64; 12] = [
+    engine.render.GRASS, engine.render.CARD, engine.render.BLADES, engine.render.CLOUD, engine.render.PUFF, engine.render.WATER,
+    engine.render.GLOW, engine.render.WOVEN, engine.render.BARE, engine.render.FAR, engine.render.ROPE, engine.render.CAST,
+]
+
+priv fn looks_solid(instance: engine.render.Instance) -> bool {
+    let material = std.simd.f32x4.to_array(instance.extra)[0].to_u64()
+    !instance.has_holes() && !SOFT.any(|soft| soft == material)
+}
+
+priv fn Scenery.see(mut scenery: Scenery, scene: engine.render.Scene, batches: [Vec<engine.render.Instance>]) {
+    scenery.looks += 1
+    for draw in scene.draws {
+        for n in draw.first.to_u64()..(draw.first + draw.count).to_u64() {
+            let instance = if draw.batch == 0 { scene.instances[n] } else { batches[draw.batch.to_u64() - 1][n] }
+            if !looks_solid(instance) { continue }
+            let key = key_of(draw.mesh, instance)
+            if scenery.index.lookup(key) is .Some(old) {
+                if scenery.things[old].last != scenery.looks { scenery.things[old].seen += 1 }
+                scenery.things[old].last = scenery.looks
+                continue
+            }
+            scenery.index.insert(key, scenery.things.len())
+            scenery.things.push(Thing { mesh: draw.mesh, instance, seen: 1, first: scenery.looks, last: scenery.looks })
+        }
+    }
+}
+
+/// Where the middle of somebody has been, and how they got there.
+@derive(Copy)
+pub struct Place { at: math.Vec3, seconds: f32, who: u64, way: u64 }
+
+@derive(Copy, Eq, Hash)
+struct Cell { x: i64, y: i64, z: i64 }
+
+pub struct Reach {
+    places: Vec<Place> = []
+    seen: Set<Cell> = Set.new<Cell>()
+    cells: Map<Cell, u64> = Map.new<Cell, u64>()
+    lists: Vec<Vec<u64>> = []
+    steps: u64 = 0
+}
+
+const GRAIN: f32 = 0.12
+
+priv fn cell(at: math.Vec3, size: f32) -> Cell { Cell { x: (at.x / size).floor().to_i64(), y: (at.y / size).floor().to_i64(), z: (at.z / size).floor().to_i64() } }
+
+priv fn Reach.note(mut reach: Reach, place: Place) {
+    if !reach.seen.insert(cell(place.at, GRAIN)) { return }
+    let home = cell(place.at, 1.0)
+    let n = reach.places.len()
+    if reach.cells.lookup(home) is .Some(list) { reach.lists[list].push(n) } else {
+        reach.cells.insert(home, reach.lists.len())
+        reach.lists.push([n])
+    }
+    reach.places.push(place)
+}
+
+/// What the other one does meanwhile.
+@derive(Copy, Eq)
+enum Mate { Same, Idle, Braces }
+
+@derive(Copy)
+struct Way { run: math.Vec2, jumps: bool, mate: Mate }
+
+priv fn ways() -> Vec<Way> {
+    let out: Vec<Way> = []
+    for run in [(0.0f32, -1.0f32), (0.71, -0.71), (-0.71, -0.71), (0.0, 1.0), (1.0, 0.0), (-1.0, 0.0)] {
+        for mate in [Mate.Same, Mate.Idle, Mate.Braces] { out.push(Way { run: math.Vec2.new(run.0, run.1), jumps: true, mate }) }
+    }
+    for mate in [Mate.Same, Mate.Idle, Mate.Braces] { out.push(Way { run: math.Vec2.new(0.0, -1.0), jumps: false, mate }) }
+    out
+}
+
+const LONGEST: f32 = 5.0
+/// In place of a way, for where the bot itself goes.
+pub const ROUTE: u64 = 99
+
+/// Somebody goes off the way from this moment on, until they are brought back.
+priv fn Reach.stray(mut reach: Reach, start: sky_post.world.World, i: u64, n: u64, way: Way) {
+    let world = start.clone()
+    let _ = world.take_moments()
+    let until = world.seconds + LONGEST
+    let holds = [false, false]
+    while world.seconds < until && !world.delivered {
+        let intents = [engine.input.Intent {}; 2]
+        for p in 0..2u64 {
+            let goes = p == i || way.mate == .Same
+            if goes {
+                holds[p] = way.jumps && !(world.crew.bodies[p].grounded && holds[p])
+                intents[p] = engine.input.Intent { run: way.run, jump_held: holds[p] }
+            } else if way.mate == .Braces { intents[p] = engine.input.Intent { brace_held: true } }
+        }
+        world.step(intents)
+        reach.steps += 1
+        let is_back = world.take_moments().any(|moment| moment is .Respawned(_))
+        if is_back { return }
+        for p in 0..2u64 { reach.note(Place { at: world.crew.bodies[p].center, seconds: start.seconds, who: i, way: n }) }
+    }
+}
+
+/// How far from the middle of somebody a drawn face has to be. Their shoulders are 0.4 away.
+const DEEP: f32 = 0.15
+
+pub fn distance_sq(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return ap.length_sq() }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return bp.length_sq() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return p.sub(a.add(ab.scale(d1 / (d1 - d3)))).length_sq() }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return cp.length_sq() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return p.sub(a.add(ac.scale(d2 / (d2 - d6)))).length_sq() }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { return p.sub(b.add(c.sub(b).scale((d4 - d3) / ((d4 - d3) + (d5 - d6))))).length_sq() }
+    let all = va + vb + vc
+    if all.abs() < 0.0000001 { return ap.length_sq() }
+    p.sub(a.add(ab.scale(vb / all)).add(ac.scale(vc / all))).length_sq()
+}
+
+pub struct Ghost { thing: u64, mesh: u32, at: math.Vec3, from: math.Vec3, to: math.Vec3, places: u64, first: Place, material: u64 }
+
+priv fn vec(lanes: simd<f32, 4>) -> math.Vec3 {
+    let all = std.simd.f32x4.to_array(lanes)
+    math.Vec3.new(all[0], all[1], all[2])
+}
+
+/// Whoever goes through a thing, if anybody does.
+priv fn Reach.through(reach: Reach, n: u64, thing: Thing, mesh: engine.mesh.Mesh) -> Option<Ghost> {
+    let at = vec(thing.instance.placement)
+    let points = thing.corners(mesh)
+    let from = math.Vec3.splat(1.0e9)
+    let to = math.Vec3.splat(-1.0e9)
+    for point in points { from = from.min(point); to = to.max(point) }
+    let grow = math.Vec3.new(DEEP, DEEP + 0.45, DEEP)
+    let hit = Set.new<u64>()
+    let first: Option<Place> = .None
+    let corner: u64 = 0
+    while corner < mesh.indices.len() {
+        let a = points[mesh.indices[corner].to_u64()]
+        let b = points[mesh.indices[corner + 1].to_u64()]
+        let c = points[mesh.indices[corner + 2].to_u64()]
+        corner += 3
+        let low = a.min(b).min(c).sub(grow)
+        let high = a.max(b).max(c).add(grow)
+        let first_cell = cell(low, 1.0)
+        let last_cell = cell(high, 1.0)
+        if last_cell.x - first_cell.x > 200 { continue }
+        for x in first_cell.x..last_cell.x + 1 {
+            for y in first_cell.y..last_cell.y + 1 {
+                for z in first_cell.z..last_cell.z + 1 {
+                    let .Some(list) = reach.cells.lookup(Cell { x, y, z }) else { continue }
+                    for p in reach.lists[list] {
+                        let place = reach.places[p]
+                        let is_near = place.at.x > low.x && place.at.x < high.x && place.at.y > low.y && place.at.y < high.y && place.at.z > low.z && place.at.z < high.z
+                        if !is_near || hit.contains(p) { continue }
+                        for s in 0..7u64 {
+                            let point = place.at.add(math.Vec3.Y.scale(-0.45 + s.to_f32() * 0.15))
+                            if distance_sq(point, a, b, c) >= DEEP * DEEP { continue }
+                            let _ = hit.insert(p)
+                            if first.is_none() { first = .Some(place) }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(place) = first else { return .None }
+    .Some(Ghost { thing: n, mesh: thing.mesh, at, from, to, places: hit.len(), first: place, material: std.simd.f32x4.to_array(thing.instance.extra)[0].to_u64() })
+}
+
+priv fn tenths(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+priv fn told(at: math.Vec3) -> str { "(${tenths(at.x)} ${tenths(at.y)} ${tenths(at.z)})" }
+
+/// Seconds between two moments from which somebody strays.
+const EVERY: f32 = 1.0
+const LIMIT: f32 = 900.0
+/// Moments that one worker takes.
+const SHARE: u64 = 6
+
+priv fn wander(starts: [sky_post.world.World]) -> Reach {
+    let reach = Reach {}
+    let all = ways()
+    for world in starts {
+        for n in 0..all.len() { for i in 0..2u64 { if i == 0 || all[n].mate != .Same { reach.stray(world, i, n, all[n]) } } }
+    }
+    reach
+}
+
+/// What a map draws and where people get to on it.
+pub struct Survey {
+    pub meshes: Vec<engine.mesh.Mesh> = []
+    pub things: Vec<Thing> = []
+    pub reach: Reach = Reach {}
+    /// What stopped bodies before there was any bulk, as the map begins.
+    pub known: Vec<math.Aabb> = []
+    pub is_finished: bool = false
+}
+
+/// Things further than this from the middle of the picture may be left out of it.
+const SURE: f32 = 26.0
+const SURE_UP: f32 = 14.0
+
+/// The bot plays the map, and everybody strays from there on. `has_bulk` tells whether the baked scenery stops them.
+pub fn survey(map: sky_post.maps.Map, has_bulk: bool) -> Survey needs { std.tasks.Tasks } fails { engine.HostError } {
+    let studio = std.sync.Mutex.new(Studio {})
+    let scenery = Scenery {}
+    let out = Survey {}
+    let shares: Vec<Vec<sky_post.world.World>> = []
+    let eyes: Vec<math.Vec3> = []
+    try {
+        provide { Recorder(studio) } {
+            let paint = sky_post.picture.load_paint()?
+            let kit = sky_post.picture.load(paint, .Some(map))?
+            let batches = studio.with { mut kept => kept.batches.clone() }
+            let session = sky_post.session.Session.new(false)
+            session.go_to(map)
+            session.begin()
+            let scene = engine.render.Scene.new()
+            let world = sky_post.world.World.on(map)
+            world.has_bulk = has_bulk
+            for solid in world.solids { out.known.push(solid) }
+            for prop in world.crew.props { out.known.push(prop) }
+            let bot = sky_post.bot.Bot {}
+            let next: f32 = 0.0
+            let share: Vec<sky_post.world.World> = []
+            while !world.delivered && world.seconds < LIMIT {
+                if world.seconds >= next {
+                    next += EVERY
+                    session.world = world.clone()
+                    session.clock_seconds = world.seconds
+                    session.shot.target = world.crew.bodies[0].center
+                    eyes.push(session.shot.target)
+                    sky_post.picture.draw(mut scene, session, kit)
+                    scenery.see(scene, batches)
+                    share.push(world.clone())
+                    if share.len() == SHARE { shares.push(std.mem.take(mut share)) }
+                }
+                world.step(bot.play(world))
+                for p in 0..2u64 { out.reach.note(Place { at: world.crew.bodies[p].center, seconds: world.seconds, who: p, way: ROUTE }) }
+            }
+            shares.push(move share)
+            out.is_finished = world.delivered
+        }
+    } catch { e => { let _ = std.sync.Mutex.into_inner(move studio); fail e } }
+    out.meshes = std.sync.Mutex.into_inner(move studio).meshes
+    for thing in scenery.things { if thing.lasts(out.meshes[thing.mesh.to_u64() - 1], eyes) { out.things.push(thing.clone()) } }
+    let parts = std.tasks.par_map_dynamic(shares, 1) { share => wander(share) }
+    for part in parts {
+        out.reach.steps += part.steps
+        for place in part.places { out.reach.note(place) }
+    }
+    out
+}
+
+/// Everything in a map that somebody goes through, the worst first.
+pub fn Survey.ghosts(survey: Survey) -> Vec<Ghost> needs { std.tasks.Tasks } {
+    let ghosts: Vec<Ghost> = []
+    let found = std.tasks.par_map_dynamic([n for n in 0..survey.things.len()], 16) { n => survey.reach.through(n, survey.things[n], survey.meshes[survey.things[n].mesh.to_u64() - 1]) }
+    for one in found { if one is .Some(ghost) { ghosts.push(ghost) } }
+    ghosts.sort_by { (a: Ghost, b: Ghost) -> Ordering => b.places.cmp(a.places) }
+    ghosts
+}
+
+/// Lists for one map what somebody can go through: `ghosts MAP`, and `ghosts MAP bare` without the baked scenery.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 { return 2 }
+    let .Some(map) = sky_post.maps.named(args[0]) else { return 2 }
+    let start = std.perf.now_ns()
+    provide { std.tasks.PoolTasks } {
+        let found = survey(map, args.len() < 2) catch { engine.HostError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+        let ghosts = found.ghosts()
+        let name = sky_post.maps.name(map)
+        let sum: u64 = 0
+        for ghost in ghosts {
+            sum += ghost.places
+            std.sys.Stdio.eprintln("$name mesh ${ghost.mesh} made ${ghost.material} at ${told(ghost.at)} box ${told(ghost.from)} ${told(ghost.to)} places ${ghost.places} e.g. ${told(ghost.first.at)} t ${tenths(ghost.first.seconds)} who ${ghost.first.who} way ${ghost.first.way}")
+        }
+        std.sys.Stdio.eprintln("TOTAL $name pieces ${ghosts.len()} places $sum of ${found.reach.places.len()} steps ${found.reach.steps} lasting ${found.things.len()} finished ${found.is_finished} in ${(std.perf.now_ns() - start) / 1000000} ms")
+    }
+    0
+}
