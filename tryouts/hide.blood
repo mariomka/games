@@ -1,0 +1,905 @@
+/// Hide and seek. The guests of a surprise party hide from the dragon and the children find them. Halfway
+/// the children hide and the dragon looks for them.
+namespace tryouts.hide
+
+const HALF: math.Vec2 = math.Vec2 { x: 13.0, y: 8.0 }
+const FEAST: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -3.4 }
+/// Where the dragon waits, in the middle of its guests.
+const NEST: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -6.3 }
+const GUESTS: u64 = 10
+const SPOTS: u64 = 16
+/// After this many the dragon looks for the children.
+const TURN_AFTER: u64 = 5
+/// How many call for attention at once.
+const LOUD: u64 = 2
+
+const PRESS_REACH: f32 = 2.4
+const CATCH_REACH: f32 = 2.2
+/// Giggles begin this far away and grow.
+const HEAR_REACH: f32 = 7.0
+const THUMP_SECONDS: f32 = 2.4
+const LEAP_SECONDS: f32 = 0.65
+const POP_SECONDS: f32 = 1.7
+/// Whoever stands beside somebody hidden for this long need not press.
+const PATIENCE: f32 = 4.5
+const HINT_SECONDS: f32 = 13.0
+/// Without finding anybody for this long, somebody comes to hide nearer.
+const COME_SECONDS: f32 = 45.0
+const SHAKE_SECONDS: f32 = 0.7
+const COUNT_SECONDS: f32 = 4.5
+/// How long the dragon waits for a child who does not hide, with and without another who did.
+const WAIT_SECONDS: f32 = 22.0
+const WAIT_BESIDE_SECONDS: f32 = 9.0
+/// A child who runs from the dragon is found by then all the same.
+const CHASE_SECONDS: f32 = 8.0
+const DECOYS: u64 = 3
+
+@derive(Copy, Eq)
+enum Cover { Bush, Barrel, Leaves, Hat, Tree, Box }
+
+@derive(Copy)
+struct Spot {
+    cover: Cover
+    at: math.Vec3
+    /// Counts down while it shakes.
+    shake: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+enum State {
+    /// Before anybody hides.
+    Waiting,
+    Running, Hidden, Popping, Leaving, Seated,
+}
+
+@derive(Copy)
+struct Guest {
+    state: State = .Waiting
+    seconds: f32 = 0.0
+    spot: u64
+    /// Hides again once after being found.
+    runs: bool = false
+    from: math.Vec3 = math.Vec3.ZERO
+    giggle: f32 = 0.0
+    beside: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+enum Phase { Scatter, Seek, Count, Hunt, Found }
+
+@derive(Copy, Eq)
+enum Critter { Butterfly, Frog }
+
+@derive(Copy)
+struct Visitor {
+    critter: Critter
+    at: math.Vec3
+    way: f32
+    age: f32 = 0.0
+}
+
+pub struct Hide {
+    spots: [Spot; 16]
+    guests: [Guest; 10]
+    phase: Phase = .Scatter
+    seconds: f32 = 0.0
+    /// Since somebody was last found.
+    since: f32 = 0.0
+    had_turn: bool = false
+    visitors: Vec<Visitor> = []
+    surprises: u64 = 0
+    /// Where each child hides, and whether the dragon has found them.
+    hiding: [Option<u64>; 2] = [.None, .None]
+    is_caught: [bool; 2] = [false, false]
+    first_hid: f32 = 0.0
+    /// Where the dragon looks: how many wrong places so far, which one now, and for how long.
+    looked: u64 = 0
+    was_looked_in: [bool; 16] = [false; 16]
+    looking: Option<u64> = .None
+    look_seconds: f32 = 0.0
+    chase: f32 = 0.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// In the order in which they call for attention: from obvious to clever.
+const WHO: [(tryouts.stage.Kind, f32); 10] = [
+    (.Rabbit, 1.0), (.Bear, 1.0), (.Duck, 1.0), (.Cat, 1.0), (.Pig, 1.0), (.Frog, 0.85), (.Rabbit, 0.68), (.Bear, 0.68), (.Duck, 0.68), (.Pig, 0.68),
+]
+
+impl tryouts.game.Game for Hide {
+    fn fresh() -> Hide {
+        Hide {
+            spots: [
+                Spot { cover: .Bush, at: v(-4.4, 0.0, 1.8) }, Spot { cover: .Barrel, at: v(4.8, 0.0, 1.4) },
+                Spot { cover: .Leaves, at: v(-0.6, 0.0, -1.8) }, Spot { cover: .Hat, at: v(8.4, 0.0, 4.8) },
+                Spot { cover: .Tree, at: v(-8.4, 0.0, -2.0) }, Spot { cover: .Bush, at: v(10.2, 0.0, -0.4) },
+                Spot { cover: .Box, at: v(-9.6, 0.0, 4.6) }, Spot { cover: .Leaves, at: v(4.4, 0.0, 6.2) },
+                Spot { cover: .Bush, at: v(-5.4, 0.0, 6.4) }, Spot { cover: .Barrel, at: v(-11.6, 0.0, 1.2) },
+                Spot { cover: .Tree, at: v(7.6, 0.0, -3.0) }, Spot { cover: .Bush, at: v(-11.8, 0.0, -4.4) },
+                Spot { cover: .Leaves, at: v(11.4, 0.0, -4.6) }, Spot { cover: .Bush, at: v(-0.4, 0.0, 6.8) },
+                Spot { cover: .Barrel, at: v(11.8, 0.0, 3.0) }, Spot { cover: .Box, at: v(3.6, 0.0, -2.6) },
+            ],
+            guests: [
+                Guest { spot: 0 }, Guest { spot: 1 }, Guest { spot: 2, runs: true }, Guest { spot: 4 }, Guest { spot: 5, runs: true },
+                Guest { spot: 3 }, Guest { spot: 6, runs: true }, Guest { spot: 7 }, Guest { spot: 14, runs: true }, Guest { spot: 11, runs: true },
+            ],
+        }
+    }
+
+    fn stage(game: Hide) -> tryouts.stage.Stage {
+        // The dragon comes from outside the picture.
+        let stage = tryouts.stage.Stage.new(HALF, v(12.4, 0.0, -6.6))
+        stage.feast = FEAST
+        stage.reach = 23.0
+        stage.dragon.is_solid = false
+        for n in 0..GUESTS {
+            let who = WHO[n]
+            stage.friends.push(tryouts.stage.Friend { kind: who.0, size: who.1, at: seat(n), is_solid: false })
+        }
+        // One for each hiding place, in the same order.
+        for spot in game.spots { stage.bumps.push(tryouts.stage.Bump { at: spot.at, radius: spot.cover.radius() }) }
+        stage
+    }
+
+    fn step(mut game: Hide, mut stage: tryouts.stage.Stage) -> () {
+        game.seconds += tryouts.stage.DT
+        for s in 0..SPOTS { game.spots[s].shake = (game.spots[s].shake - tryouts.stage.DT).max(0.0) }
+        for visitor in mut game.visitors { visitor.age += tryouts.stage.DT }
+        game.visitors.retain { visitor => visitor.age < 4.0 }
+        game.sneak(mut stage)
+        for n in 0..GUESTS { game.live(mut stage, n) }
+        for n in 0..2u64 { game.child(mut stage, n) }
+        match game.phase {
+            .Scatter => game.scatter(mut stage)
+            .Seek => game.seek(mut stage)
+            .Count => game.count(mut stage)
+            .Hunt => game.hunt(mut stage)
+            .Found => game.go_home(mut stage)
+        }
+    }
+
+    fn draw(game: Hide, stage: tryouts.stage.Stage, mut brush: tryouts.brush.Brush) -> () {
+        tryouts.garden.ground(mut brush, stage.half)
+        for s in 0..SPOTS {
+            let is_cleared = stage.party.is_some() && is_at_feast(game.spots[s].at)
+            if !is_cleared { game.draw_spot(mut brush, stage, s) }
+        }
+        for n in 0..GUESTS { game.draw_place(mut brush, stage, n) }
+        for visitor in game.visitors { draw_visitor(mut brush, visitor) }
+        if stage.party.is_some() { return }
+        if game.phase == .Count {
+            for n in 0..2u64 {
+                let is_choosing = stage.kids[n].is_in && game.hiding[n].is_none()
+                if is_choosing { brush.thought(.Bush, stage.kids[n].at.add(v(0.0, 1.9, 0.0)), (stage.seconds * 5.0).sin() * 0.5 + 0.5) }
+            }
+        }
+        let shows_way = game.phase == .Seek && game.since > HINT_SECONDS
+        if !shows_way { return }
+        for n in 0..GUESTS {
+            let is_calling = game.guests[n].state == .Hidden && game.is_loud(n)
+            if is_calling { brush.thought(head_of(WHO[n].0), game.top(n), (stage.seconds * 6.0).sin() * 0.5 + 0.5) }
+        }
+    }
+
+    fn hand(game: Hide, stage: tryouts.stage.Stage, player: u64) -> tryouts.devices.Press {
+        let taps = tryouts.hands.tap(stage, player, 0.6)
+        if game.phase == .Count || game.phase == .Hunt {
+            if game.hiding[player].is_some() { return tryouts.devices.Press { is_down: tryouts.hands.tap(stage, player, 2.5) } }
+            if game.is_caught[player] { return tryouts.devices.Press {} }
+            return walk_and_press(stage, player, game.spots[if player == 0 { 8u64 } else { 7u64 }].at, 2.0, taps)
+        }
+        if game.phase != .Seek { return tryouts.devices.Press {} }
+        let choices: Vec<u64> = []
+        for n in 0..GUESTS {
+            let is_out = game.guests[n].state == .Running
+            let is_calling = game.guests[n].state == .Hidden && game.is_loud(n)
+            if is_out || is_calling { choices.push(n) }
+        }
+        if choices.len() == 0 { return tryouts.devices.Press {} }
+        let goal = choices[player % choices.len()]
+        let guest = game.guests[goal]
+        let at = if guest.state == .Running { stage.friends[goal].at } else { game.spots[guest.spot].at }
+        // Somebody on the run is only watched, as a child would at first.
+        if guest.state == .Running { return walk_and_press(stage, player, at, 2.8, false) }
+        walk_and_press(stage, player, at, 2.0, taps)
+    }
+
+    fn picture(mut brush: tryouts.brush.Brush) -> () {
+        let peek = ((brush.seconds * 1.6).sin() * 1.6).clamp(-0.6, 1.0)
+        let rabbit = tryouts.stage.Friend { kind: .Rabbit, at: v(-0.65, 0.36 + peek * 0.28, -0.2), mood: .Shy }
+        tryouts.figures.friend(mut brush, rabbit)
+        brush.thing(.Bush, v(-0.65, 0.0, 0.0), 0.0, 1.5, (brush.seconds * 22.0).sin() * 0.02)
+        let kid = tryouts.stage.Kid { arms: .Ahead, yaw: -0.7 }
+        tryouts.figures.child(mut brush, 0, kid, v(1.0, 0.0, 1.0))
+        let cat = tryouts.stage.Friend { kind: .Cat, at: v(1.35, 0.62 - peek * 0.25, -1.1), mood: .Shy }
+        tryouts.figures.friend(mut brush, cat)
+        barrel(mut brush, v(1.35, 0.0, -1.1), 0.0)
+    }
+}
+
+priv fn walk_and_press(stage: tryouts.stage.Stage, player: u64, goal: math.Vec3, near: f32, taps: bool) -> tryouts.devices.Press {
+    let walk = tryouts.hands.toward(stage, player, goal, near)
+    tryouts.devices.Press { is_down: walk.run.length() == 0.0 && taps, ..walk }
+}
+
+// Who and where.
+
+/// The guests stand in a row at the back, half on each side of the dragon.
+priv fn seat(n: u64) -> math.Vec3 {
+    let step = (n / 2).to_f32()
+    let side: f32 = if n % 2 == 0 { -1.0 } else { 1.0 }
+    v(side * (1.75 + step * 1.12), 0.12, -6.7)
+}
+
+priv fn is_at_feast(at: math.Vec3) -> bool { tryouts.stage.flat(at, FEAST) < 5.2 }
+
+priv fn Cover.radius(cover: Cover) -> f32 {
+    match cover {
+        .Bush => 1.0
+        .Barrel => 0.75
+        .Leaves => 1.1
+        .Hat => 0.95
+        .Tree => 0.5
+        .Box => 0.9
+    }
+}
+
+/// How high it hides whoever is inside.
+priv fn Cover.height(cover: Cover) -> f32 {
+    match cover {
+        .Bush => 1.55
+        .Barrel => 1.6
+        .Leaves => 1.15
+        .Hat => 2.2
+        .Tree => 3.75
+        .Box => 1.45
+    }
+}
+
+/// From the feet to the tips of the ears.
+priv fn tip(n: u64) -> f32 {
+    let tall: f32 = match WHO[n].0 {
+        .Rabbit => 2.12
+        .Bear => 1.84
+        .Duck => 1.60
+        .Cat => 1.78
+        .Frog => 1.53
+        .Pig => 1.66
+        .Dragon => 2.2
+    }
+    tall * WHO[n].1
+}
+
+priv fn voice_of(n: u64) -> tryouts.stage.Sound {
+    match WHO[n].0 {
+        .Rabbit | .Dragon => .Squeak
+        .Bear => .Growl
+        .Duck => .Quack
+        .Cat => .Meow
+        .Frog => .Croak
+        .Pig => .Oink
+    }
+}
+
+priv fn head_of(kind: tryouts.stage.Kind) -> tryouts.things.Thing {
+    match kind {
+        .Dragon => .DragonHead
+        .Rabbit => .RabbitHead
+        .Bear => .BearHead
+        .Duck => .DuckHead
+        .Cat => .CatHead
+        .Frog => .FrogHead
+        .Pig => .PigHead
+    }
+}
+
+/// Over a hiding place, for a thought.
+priv fn Hide.top(game: Hide, n: u64) -> math.Vec3 {
+    let spot = game.spots[game.guests[n].spot]
+    spot.at.add(v(0.0, spot.cover.height() + 0.4, 0.0))
+}
+
+pub fn Hide.count_found(game: Hide) -> u64 {
+    let count: u64 = 0
+    for guest in game.guests { if guest.state == .Leaving || guest.state == .Seated { count += 1 } }
+    count
+}
+
+/// The first ones that hide show themselves more.
+priv fn Hide.is_loud(game: Hide, n: u64) -> bool {
+    let before: u64 = 0
+    for other in 0..n { if game.guests[other].state == .Hidden || game.guests[other].state == .Running { before += 1 } }
+    before < LOUD
+}
+
+priv fn Hide.guest_in(game: Hide, s: u64) -> Option<u64> {
+    for n in 0..GUESTS { if game.guests[n].state == .Hidden && game.guests[n].spot == s { return .Some(n) } }
+    .None
+}
+
+priv fn Hide.is_free(game: Hide, s: u64) -> bool {
+    for guest in game.guests { if guest.spot == s && (guest.state == .Hidden || guest.state == .Running) { return false } }
+    // Only small ones fit under the hat.
+    game.spots[s].cover != .Hat
+}
+
+/// The hiding place that a press at `at` reaches. One with somebody inside goes first.
+priv fn Hide.spot_near(game: Hide, at: math.Vec3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f32 = 1000.0
+    for s in 0..SPOTS {
+        let gap = tryouts.stage.flat(game.spots[s].at, at)
+        if gap > PRESS_REACH { continue }
+        let weight = if game.guest_in(s).is_some() { gap - 10.0 } else { gap }
+        if weight < least {
+            least = weight
+            best = .Some(s)
+        }
+    }
+    best
+}
+
+/// Where somebody runs to from `at`: towards the child who did not flush them out, or else not too far.
+priv fn Hide.next_spot(game: Hide, stage: tryouts.stage.Stage, at: math.Vec3, finder: u64) -> u64 {
+    let other = stage.kids[1 - finder]
+    let best: u64 = 8
+    let least: f32 = 1000.0
+    for s in 0..SPOTS {
+        if !game.is_free(s) { continue }
+        let place = game.spots[s].at
+        let way = tryouts.stage.flat(place, at)
+        if way < 3.5 { continue }
+        let weight = if other.is_in { tryouts.stage.flat(place, other.at) } else { (way - 8.0).abs() }
+        if weight < least {
+            least = weight
+            best = s
+        }
+    }
+    best
+}
+
+priv fn Hide.go(mut game: Hide, n: u64, state: State) {
+    game.guests[n].state = state
+    game.guests[n].seconds = 0.0
+}
+
+priv fn Hide.enter(mut game: Hide, phase: Phase) {
+    game.phase = phase
+    game.seconds = 0.0
+}
+
+priv fn Hide.shake(mut game: Hide, s: u64) { game.spots[s].shake = SHAKE_SECONDS }
+
+priv fn passes(before: f32, now: f32, moment: f32) -> bool { before < moment && now >= moment }
+
+/// True once in every `every` seconds.
+priv fn beats(seconds: f32, every: f32) -> bool { (seconds / every).floor() != ((seconds - tryouts.stage.DT) / every).floor() }
+
+// The guests.
+
+/// The hat walks about while the frog is under it, and stops when somebody is near.
+priv fn Hide.sneak(mut game: Hide, mut stage: tryouts.stage.Stage) {
+    let s: u64 = 3
+    let is_sneaking = game.phase == .Seek && game.guest_in(s).is_some() && stage.nearest_kid(game.spots[s].at).1 > 3.2
+    if !is_sneaking { return }
+    game.spots[s].at.x = 8.4 + (stage.seconds * 0.45).sin() * 1.7
+    stage.bumps[s].at = game.spots[s].at
+}
+
+priv fn Hide.live(mut game: Hide, mut stage: tryouts.stage.Stage, n: u64) {
+    let before = game.guests[n].seconds
+    let now = before + tryouts.stage.DT
+    game.guests[n].seconds = now
+    let guest = game.guests[n]
+    match guest.state {
+        .Waiting => ()
+        .Running => {
+            let at = stage.friends[n].at
+            if beats(now, 0.22) { stage.burst(.Star, at.add(v(0.0, 0.3, 0.0)), 1) }
+            if game.phase == .Seek && beats(now, 1.1) { stage.say(.Laugh, at, 0.6) }
+            let has_arrived = stage.friends[n].goal.is_none()
+            if !has_arrived { return }
+            game.shake(guest.spot)
+            stage.say(.Drop, at, 0.7)
+            game.guests[n].giggle = 0.0
+            game.guests[n].beside = 0.0
+            game.go(n, .Hidden)
+        }
+        .Hidden => game.lurk(mut stage, n)
+        .Popping => {
+            let spot = game.spots[guest.spot]
+            let t = (now / LEAP_SECONDS).min(1.0)
+            let landing = stage.inside(v(spot.at.x + 0.4, 0.0, spot.at.z + spot.cover.radius() + 0.75), 0.5)
+            stage.friends[n].at = guest.from.lerp(landing, t).add(v(0.0, (t * std.f32.PI).sin() * 1.7, 0.0))
+            stage.friends[n].yaw = t * std.f32.TAU
+            if passes(before, now, 0.12) { stage.say(voice_of(n), spot.at) }
+            if passes(before, now, LEAP_SECONDS) {
+                stage.friends[n].feel(.Laughing)
+                stage.friends[n].yaw = 0.0
+                stage.say(.Laugh, landing)
+            }
+            if now < POP_SECONDS { return }
+            if guest.runs {
+                let finder = stage.nearest_kid(landing).0
+                game.guests[n].runs = false
+                game.run_to(mut stage, n, game.next_spot(stage, landing, finder))
+                return
+            }
+            stage.friends[n].goal = .Some(seat(n))
+            stage.say(.Give, landing)
+            stage.burst(.Heart, landing.add(v(0.0, 1.4, 0.0)), 5)
+            game.go(n, .Leaving)
+        }
+        .Leaving => {
+            if stage.friends[n].goal.is_some() { return }
+            stage.friends[n].at = seat(n)
+            stage.friends[n].feel(.Waving)
+            stage.say(voice_of(n), seat(n), 0.7)
+            stage.burst(.Star, seat(n).add(v(0.0, 1.6, 0.0)), 6)
+            if game.phase == .Seek {
+                stage.dragon.feel(.Happy)
+                stage.say(.Boing, stage.dragon.at, 0.5)
+            }
+            game.go(n, .Seated)
+        }
+        .Seated => {
+            stage.friends[n].yaw = tryouts.stage.turned(stage.friends[n].yaw, 0.0, tryouts.stage.DT * 6.0)
+            if now > 2.5 { stage.friends[n].feel(if n % 3 == 0 { .Dancing } else { .Still }) }
+        }
+    }
+}
+
+priv fn Hide.run_to(mut game: Hide, mut stage: tryouts.stage.Stage, n: u64, s: u64) {
+    game.guests[n].spot = s
+    stage.friends[n].goal = .Some(game.spots[s].at)
+    game.go(n, .Running)
+}
+
+/// Somebody in a hiding place: how much of them shows, and how they giggle.
+priv fn Hide.lurk(mut game: Hide, mut stage: tryouts.stage.Stage, n: u64) {
+    let guest = game.guests[n]
+    let spot = game.spots[guest.spot]
+    let is_seeking = game.phase == .Seek
+    let near = stage.nearest_kid(spot.at)
+    let excited = if is_seeking { (1.0 - (near.1 - 1.8) / (HEAR_REACH - 1.8)).clamp(0.0, 1.0) } else { 0.0 }
+    let is_loud = is_seeking && game.is_loud(n)
+    let is_calling = is_loud && game.since > HINT_SECONDS
+    let wave = (stage.seconds * 1.5 + n.to_f32() * 1.9).sin()
+    let peek = if is_calling { 0.95 + wave * 0.2 } else if is_loud { 0.66 + wave * 0.36 } else { 0.26 + wave * 0.10 }
+    // Close by, they duck and tremble.
+    let trembling = (stage.seconds * 34.0).sin() * 0.05 * excited
+    let shown = peek.lerp(0.48, excited * excited) + trembling
+    let at = spot.at.add(v(0.0, spot.cover.height() - tip(n) + shown, -0.12))
+    // Under the hat only the feet show.
+    if spot.cover == .Hat { at = spot.at }
+    stage.friends[n].at = stage.friends[n].at.lerp(at, tryouts.stage.DT * 10.0)
+    stage.friends[n].yaw = 0.0
+    stage.friends[n].feel(if is_calling { .Waving } else { .Shy })
+    if !is_seeking { return }
+    game.guests[n].giggle += tryouts.stage.DT
+    let every = 6.5f32.lerp(0.9, excited)
+    let may_giggle = is_loud || excited > 0.0
+    if may_giggle && game.guests[n].giggle > every {
+        game.guests[n].giggle = 0.0
+        game.shake(guest.spot)
+        stage.say(.Laugh, spot.at, 0.10 + excited * 0.75)
+        if excited > 0.3 { stage.burst(.Note, spot.at.add(v(0.0, spot.cover.height(), 0.3)), 1 + (excited * 2.0).to_u64()) }
+    }
+    let is_beside = near.1 < PRESS_REACH && stage.kids[near.0].bubble.is_none()
+    game.guests[n].beside = if is_beside { guest.beside + tryouts.stage.DT } else { 0.0 }
+    if game.guests[n].beside > PATIENCE { game.pop(mut stage, n) }
+}
+
+priv fn Hide.pop(mut game: Hide, mut stage: tryouts.stage.Stage, n: u64) {
+    let at = stage.friends[n].at
+    game.since = 0.0
+    game.guests[n].from = at
+    game.shake(game.guests[n].spot)
+    stage.friends[n].goal = .None
+    stage.friends[n].feel(.Happy)
+    stage.say(.Pop, at)
+    stage.confetti(at.add(v(0.0, 1.0, 0.0)), 16)
+    game.go(n, .Popping)
+}
+
+// The children.
+
+priv fn Hide.child(mut game: Hide, mut stage: tryouts.stage.Stage, n: u64) {
+    let kid = stage.kids[n]
+    if !kid.is_in {
+        game.hiding[n] = .None
+        game.is_caught[n] = false
+        stage.kids[n].at.y = 0.0
+        return
+    }
+    if game.hiding[n] is .Some(s) {
+        let spot = game.spots[s]
+        let tall: f32 = if n == 0 { 1.70 } else { 2.24 }
+        let aside: f32 = if game.hiding[1 - n] == .Some(s) { n.to_f32() * 0.8 - 0.4 } else { 0.0 }
+        let high = if spot.cover == .Hat { 0.0 } else { spot.cover.height() - tall + 0.35 }
+        let goal = spot.at.add(v(aside, high, -0.1))
+        stage.kids[n].at = kid.at.lerp(goal, tryouts.stage.DT * 9.0)
+        stage.kids[n].velocity = math.Vec3.ZERO
+        stage.kids[n].yaw = tryouts.stage.turned(kid.yaw, 0.0, tryouts.stage.DT * 9.0)
+        let rustles = kid.run.length() > 0.3 && beats(stage.seconds, 0.5)
+        if rustles {
+            game.shake(s)
+            stage.say(.Step, spot.at)
+        }
+        if kid.pressed {
+            stage.answer(n)
+            game.shake(s)
+            stage.say(.Laugh, spot.at, 0.7)
+            stage.burst(.Note, spot.at.add(v(0.0, spot.cover.height() + 0.3, 0.2)), 2)
+        }
+        return
+    }
+    if !kid.pressed { return }
+    let may_hide = (game.phase == .Count || game.phase == .Hunt) && !game.is_caught[n]
+    if may_hide && game.spot_near(kid.at) is .Some(s) {
+        stage.answer(n)
+        if game.first_hid == 0.0 { game.first_hid = game.seconds }
+        game.hiding[n] = .Some(s)
+        stage.kids[n].is_led = true
+        game.shake(s)
+        stage.say(.Boing, kid.at)
+        stage.burst(.Star, game.spots[s].at.add(v(0.0, 1.2, 0.0)), 6)
+        return
+    }
+    if game.phase == .Seek {
+        for g in 0..GUESTS {
+            let is_caught = game.guests[g].state == .Running && tryouts.stage.flat(stage.friends[g].at, kid.at) < CATCH_REACH
+            if !is_caught { continue }
+            stage.answer(n)
+            // Found where it is, so it leaps from there.
+            game.catch(mut stage, g)
+            return
+        }
+    }
+    if game.spot_near(kid.at) is .Some(s) {
+        stage.answer(n)
+        game.shake(s)
+        let found: Option<u64> = if game.phase == .Seek { game.guest_in(s) } else { .None }
+        if found is .Some(g) { game.pop(mut stage, g) } else { game.surprise(mut stage, s) }
+        return
+    }
+    let is_beside_dragon = tryouts.stage.flat(stage.dragon.at, kid.at) < 2.2 && (game.phase == .Seek || game.phase == .Found)
+    if is_beside_dragon {
+        stage.answer(n)
+        stage.dragon.feel(.Laughing)
+        stage.say(.Laugh, stage.dragon.at)
+        stage.burst(.Heart, stage.dragon.at.add(v(0.0, 2.0, 0.0)), 2)
+    }
+}
+
+priv fn Hide.catch(mut game: Hide, mut stage: tryouts.stage.Stage, g: u64) {
+    let at = stage.friends[g].at
+    game.since = 0.0
+    stage.friends[g].goal = .Some(seat(g))
+    stage.say(voice_of(g), at)
+    stage.say(.Give, at)
+    stage.confetti(at.add(v(0.0, 1.0, 0.0)), 16)
+    stage.burst(.Heart, at.add(v(0.0, 1.4, 0.0)), 5)
+    game.go(g, .Leaving)
+}
+
+/// What comes out of a place where nobody hides.
+priv fn Hide.surprise(mut game: Hide, mut stage: tryouts.stage.Stage, s: u64) {
+    let spot = game.spots[s]
+    let at = spot.at.add(v(0.0, spot.cover.height(), 0.3))
+    let way: f32 = if stage.chance() < 0.5 { -1.0 } else { 1.0 }
+    let is_crowded = game.visitors.len() > 5
+    let turn = if is_crowded { 2 } else { game.surprises % 3 }
+    game.surprises += 1
+    match turn {
+        0 => {
+            game.visitors.push(Visitor { critter: .Butterfly, at, way })
+            game.visitors.push(Visitor { critter: .Butterfly, at, way: -way * 0.6 })
+            stage.say(.Hint, at)
+        }
+        1 => {
+            game.visitors.push(Visitor { critter: .Frog, at: v(at.x, 0.0, spot.at.z + spot.cover.radius() + 0.4), way })
+            stage.say(.Croak, at)
+        }
+        _ => {
+            stage.confetti(at, 26)
+            stage.say(.Sneeze, at)
+        }
+    }
+}
+
+// What happens when.
+
+priv fn Hide.scatter(mut game: Hide, mut stage: tryouts.stage.Stage) {
+    let now = game.seconds
+    for moment in [0.7f32, 1.3, 1.9] {
+        if !passes(now - tryouts.stage.DT, now, moment) { continue }
+        stage.say(.Drum, NEST)
+        for n in 0..GUESTS {
+            stage.friends[n].mood = .Happy
+            stage.friends[n].mood_seconds = 0.0
+        }
+    }
+    for n in 0..GUESTS {
+        let leaves = game.guests[n].state == .Waiting && now > THUMP_SECONDS + n.to_f32() * 0.12
+        if !leaves { continue }
+        stage.say(if n % 3 == 0 { .Laugh } else { voice_of(n) }, seat(n), 0.5)
+        game.run_to(mut stage, n, game.guests[n].spot)
+    }
+    if passes(now - tryouts.stage.DT, now, THUMP_SECONDS + 1.0) { stage.dragon.goal = .Some(NEST) }
+    if stage.dragon.is_walking && beats(now, 0.5) { stage.say(.Drum, stage.dragon.at, 0.6) }
+    let all_hidden = true
+    for guest in game.guests { if guest.state != .Hidden { all_hidden = false } }
+    if !all_hidden || stage.dragon.goal.is_some() { return }
+    stage.dragon.feel(.Shy)
+    game.since = 0.0
+    game.enter(.Seek)
+}
+
+priv fn Hide.seek(mut game: Hide, mut stage: tryouts.stage.Stage) {
+    game.since += tryouts.stage.DT
+    stage.dragon.yaw = tryouts.stage.turned(stage.dragon.yaw, 0.0, tryouts.stage.DT * 5.0)
+    if stage.dragon.mood != .Shy && stage.dragon.mood_seconds > 2.2 { stage.dragon.feel(.Shy) }
+    let seated: u64 = 0
+    for guest in game.guests { if guest.state == .Seated { seated += 1 } }
+    if seated == GUESTS {
+        // Room for the table and the dance.
+        stage.bumps.retain { bump => !is_at_feast(bump.at) }
+        for spot in game.spots { if is_at_feast(spot.at) { stage.confetti(spot.at.add(v(0.0, 0.8, 0.0)), 20) } }
+        stage.celebrate()
+        return
+    }
+    let is_turn = seated >= TURN_AFTER && !game.had_turn
+    if is_turn {
+        game.had_turn = true
+        game.first_hid = 0.0
+        stage.dragon.goal = .Some(v(0.0, 0.0, -4.4))
+        stage.dragon.feel(.Shy)
+        stage.say(.Join, stage.dragon.at)
+        game.enter(.Count)
+        return
+    }
+    if game.since > HINT_SECONDS && beats(game.since, 2.6) {
+        for n in 0..GUESTS {
+            if game.guests[n].state != .Hidden || !game.is_loud(n) { continue }
+            game.shake(game.guests[n].spot)
+            stage.say(voice_of(n), game.spots[game.guests[n].spot].at, 0.6)
+        }
+    }
+    if game.since < COME_SECONDS { return }
+    game.since = HINT_SECONDS
+    for n in 0..GUESTS {
+        if game.guests[n].state != .Hidden { continue }
+        let at = game.spots[game.guests[n].spot].at
+        let child = stage.kids[stage.nearest_kid(at).0].at
+        let best = game.guests[n].spot
+        for s in 0..SPOTS { if game.is_free(s) && tryouts.stage.flat(game.spots[s].at, child) < tryouts.stage.flat(game.spots[best].at, child) { best = s } }
+        if best != game.guests[n].spot { game.run_to(mut stage, n, best) }
+        return
+    }
+}
+
+/// The dragon covers its eyes and counts while the children hide.
+priv fn Hide.count(mut game: Hide, mut stage: tryouts.stage.Stage) {
+    if stage.dragon.goal.is_none() {
+        stage.dragon.yaw = tryouts.stage.turned(stage.dragon.yaw, 0.0, tryouts.stage.DT * 6.0)
+        stage.dragon.feel(.Shy)
+    }
+    if beats(game.seconds, 1.0) {
+        stage.say(.Drum, stage.dragon.at, 0.7)
+        stage.burst(.Note, stage.dragon.at.add(v(0.0, 2.1, 0.0)), 1)
+        // Every place invites, in turn.
+        for s in 0..SPOTS { if (s + game.seconds.to_u64()) % 3 == 0 { game.shake(s) } }
+    }
+    let hidden: u64 = 0
+    for n in 0..2u64 { if stage.kids[n].is_in && game.hiding[n].is_some() { hidden += 1 } }
+    let all_hide = hidden > 0 && hidden == stage.count_in()
+    let is_enough = game.seconds > WAIT_SECONDS || (hidden > 0 && game.seconds > game.first_hid + WAIT_BESIDE_SECONDS)
+    let is_ready = game.seconds > COUNT_SECONDS && (is_enough || (all_hide && game.seconds > game.first_hid + 1.2))
+    if !is_ready { return }
+    stage.say(.Join, stage.dragon.at)
+    game.looked = 0
+    game.was_looked_in = [false; 16]
+    game.looking = .None
+    game.chase = 0.0
+    game.enter(.Hunt)
+}
+
+/// A wrong place for the dragon to look in, not far from it.
+priv fn Hide.wrong_spot(game: Hide, at: math.Vec3) -> u64 {
+    let best: u64 = 2
+    let least: f32 = 1000.0
+    for s in 0..SPOTS {
+        let is_taken = game.hiding[0] == .Some(s) || game.hiding[1] == .Some(s) || !game.is_free(s) || game.was_looked_in[s]
+        let gap = tryouts.stage.flat(game.spots[s].at, at)
+        if is_taken || gap < 2.6 || gap >= least { continue }
+        least = gap
+        best = s
+    }
+    best
+}
+
+priv fn Hide.hunt(mut game: Hide, mut stage: tryouts.stage.Stage) {
+    if stage.dragon.is_walking && beats(game.seconds, 0.45) { stage.say(.Drum, stage.dragon.at, 0.45) }
+    if game.looked < DECOYS {
+        let s = if game.looking is .Some(now) { now } else { game.wrong_spot(stage.dragon.at) }
+        if game.looking.is_none() {
+            game.looking = .Some(s)
+            game.was_looked_in[s] = true
+            game.look_seconds = 0.0
+            stage.dragon.goal = .Some(game.beside(stage, s))
+        }
+        if stage.dragon.goal.is_some() { return }
+        let before = game.look_seconds
+        game.look_seconds += tryouts.stage.DT
+        stage.dragon.yaw = tryouts.stage.turned(stage.dragon.yaw, if game.look_seconds < 1.0 { std.f32.PI } else { 0.0 }, tryouts.stage.DT * 8.0)
+        if before == 0.0 { stage.dragon.feel(.Blowing) }
+        if passes(before, game.look_seconds, 1.0) {
+            game.shake(s)
+            game.surprise(mut stage, s)
+            stage.dragon.feel(.Laughing)
+        }
+        if game.look_seconds < 2.4 { return }
+        game.looked += 1
+        game.looking = .None
+        return
+    }
+    let target: Option<u64> = .None
+    // Whoever hides comes first, so that the other can still find a place.
+    for n in 0..2u64 { if stage.kids[n].is_in && !game.is_caught[n] && target.is_none() { target = .Some(n) } }
+    for n in 0..2u64 { if stage.kids[n].is_in && !game.is_caught[n] && game.hiding[n].is_some() && game.hiding[1 - n].is_none() { target = .Some(n) } }
+    let .Some(n) = target else {
+        game.look_seconds += tryouts.stage.DT
+        if game.look_seconds < 1.8 { return }
+        stage.dragon.goal = .Some(NEST)
+        game.enter(.Found)
+        return
+    }
+    let place = if game.hiding[n] is .Some(s) { game.beside(stage, s) } else { stage.kids[n].at }
+    let gap = tryouts.stage.flat(stage.dragon.at, place)
+    game.chase += tryouts.stage.DT
+    let is_there = gap < (if game.hiding[n].is_some() { 0.2 } else { 1.5 }) || (game.hiding[n].is_none() && game.chase > CHASE_SECONDS)
+    if !is_there {
+        stage.dragon.goal = .Some(v(place.x, 0.0, place.z))
+        game.look_seconds = 0.0
+        return
+    }
+    stage.dragon.goal = .None
+    let before = game.look_seconds
+    game.look_seconds += tryouts.stage.DT
+    stage.dragon.yaw = tryouts.stage.turned(stage.dragon.yaw, tryouts.stage.yaw_to(stage.dragon.at, stage.kids[n].at), tryouts.stage.DT * 8.0)
+    if before == 0.0 { stage.dragon.feel(.Wishing) }
+    if game.look_seconds < 0.9 { return }
+    game.reveal(mut stage, n)
+}
+
+/// In front of a hiding place and a little to the side, so that both can be seen.
+priv fn Hide.beside(game: Hide, stage: tryouts.stage.Stage, s: u64) -> math.Vec3 {
+    let spot = game.spots[s]
+    let side: f32 = if spot.at.x > 0.0 { -1.0 } else { 1.0 }
+    stage.inside(spot.at.add(v(side * 1.3, 0.0, spot.cover.radius() + 0.3)), 0.7)
+}
+
+/// The dragon finds a child, and both find it very funny.
+priv fn Hide.reveal(mut game: Hide, mut stage: tryouts.stage.Stage, n: u64) {
+    let at = stage.kids[n].at
+    if game.hiding[n] is .Some(s) {
+        let spot = game.spots[s]
+        game.shake(s)
+        // It leaps out in front, and the base lets it fall.
+        stage.kids[n].at = stage.inside(v(spot.at.x, (at.y + 0.8).max(0.6), spot.at.z + spot.cover.radius() + tryouts.stage.KID_RADIUS), tryouts.stage.KID_RADIUS)
+    }
+    game.hiding[n] = .None
+    game.is_caught[n] = true
+    game.look_seconds = 0.0
+    game.chase = 0.0
+    stage.kids[n].is_led = false
+    stage.kids[n].velocity = v(0.0, 6.0, 0.0)
+    stage.dragon.feel(.Laughing)
+    stage.dragon.mood_seconds = 0.0
+    stage.say(.Pop, at)
+    stage.say(.Laugh, stage.dragon.at)
+    stage.say(.Cheer, at)
+    stage.confetti(stage.kids[n].at.add(v(0.0, 1.2, 0.0)), 34)
+    stage.burst(.Heart, stage.dragon.at.add(v(0.0, 2.0, 0.0)), 6)
+}
+
+/// The dragon goes back to its guests, and the rest of them are looked for.
+priv fn Hide.go_home(mut game: Hide, mut stage: tryouts.stage.Stage) {
+    if stage.dragon.goal.is_some() { return }
+    game.is_caught = [false, false]
+    stage.dragon.feel(.Shy)
+    game.since = 0.0
+    game.enter(.Seek)
+}
+
+// How it looks.
+
+const CUSHIONS: [u32; 5] = [0xf0665c, 0xffd23e, 0x4fb0f0, 0x74cf6a, 0xf06fb2]
+
+/// A cushion for each guest, with a hat that waits for its owner.
+priv fn Hide.draw_place(game: Hide, mut brush: tryouts.brush.Brush, stage: tryouts.stage.Stage, n: u64) {
+    let state = game.guests[n].state
+    let at = seat(n)
+    if stage.party.is_none() { brush.shape(.Tube, v(at.x, 0.0, at.z), v(0.50, 0.13, 0.46), CUSHIONS[n % 5]) }
+    let size = 0.85 * WHO[n].1
+    if state == .Seated || state == .Waiting {
+        let crown = tryouts.figures.crown(stage.friends[n], brush.seconds)
+        brush.begin()
+        brush.part(.Hat, crown.0, crown.1, math.Vec3.splat(size), math.Vec3.ONE)
+        return
+    }
+    brush.thing(.Hat, at, 0.0, size)
+}
+
+priv fn Hide.draw_spot(game: Hide, mut brush: tryouts.brush.Brush, stage: tryouts.stage.Stage, s: u64) {
+    let spot = game.spots[s]
+    let shake = spot.shake / SHAKE_SECONDS
+    let tilt = (stage.seconds * 30.0).sin() * 0.13 * shake
+    let swell = 1.0 + (stage.seconds * 21.0).sin() * 0.06 * shake
+    match spot.cover {
+        .Bush => brush.thing(.Bush, spot.at, 0.0, 1.5 * swell, tilt)
+        .Barrel => barrel(mut brush, spot.at, tilt)
+        .Leaves => leaves(mut brush, spot.at, swell, s)
+        .Tree => brush.thing(.Tree, spot.at, 0.0, 1.05, tilt * 0.5)
+        .Box => brush.thing(.Present, spot.at, 0.0, 1.9 * swell, tilt)
+        .Hat => {
+            // It lifts to show the feet of whoever is under it.
+            let has_guest = game.guest_in(s).is_some() || game.hiding[0] == .Some(s) || game.hiding[1] == .Some(s)
+            let lift = if has_guest { 0.22 + (stage.seconds * 5.0).sin().abs() * 0.16 } else { 0.0 }
+            brush.thing(.Hat, spot.at.add(v(0.0, lift + shake * 0.35, 0.0)), 0.0, 2.7, tilt + (if has_guest { (stage.seconds * 5.0).sin() * 0.05 } else { 0.0 }))
+        }
+    }
+}
+
+priv fn barrel(mut brush: tryouts.brush.Brush, at: math.Vec3, tilt: f32) {
+    let turn = math.Quat.from_rotation_z(tilt)
+    brush.begin()
+    brush.part(.Tube, at, turn, v(0.70, 1.32, 0.70), tryouts.things.rgb(0xb87840))
+    brush.part(.Ball, at.add(v(0.0, 0.62, 0.0)), turn, v(0.82, 0.70, 0.82), tryouts.things.rgb(0xc88a4c))
+    for y in [0.24f32, 0.94] { brush.part(.Tube, at.add(turn.mul_vec3(v(0.0, y, 0.0))), turn, v(0.80, 0.13, 0.80), tryouts.things.rgb(0x5f6f86)) }
+    brush.part(.Tube, at.add(turn.mul_vec3(v(0.0, 1.30, 0.0))), turn, v(0.76, 0.12, 0.76), tryouts.things.rgb(0x9a6032))
+    brush.part(.Tube, at.add(turn.mul_vec3(v(0.0, 1.36, 0.0))), turn, v(0.62, 0.08, 0.62), tryouts.things.rgb(0x4a2c1c))
+}
+
+priv fn leaves(mut brush: tryouts.brush.Brush, at: math.Vec3, swell: f32, seed: u64) {
+    let colors: [u32; 4] = [0xf08a30, 0xffc23a, 0xdc5a30, 0xe8a23c]
+    brush.begin()
+    brush.part(.Ball, at, math.Quat.IDENTITY, v(1.25 * swell, 1.05 * swell, 1.05), tryouts.things.rgb(0xd9792c))
+    for n in 0..26u64 {
+        let around = n.to_f32() * 2.4
+        let up = engine.shape.chance(seed * 40 + n)
+        let out = (1.0 - up * up).sqrt()
+        let place = at.add(v(around.sin() * out * 1.25 * swell, up * 1.05 * swell + 0.04, around.cos() * out * 1.05))
+        let turn = math.Quat.from_rotation_y(around).mul(math.Quat.from_rotation_x(1.1 - up)).mul(math.Quat.from_rotation_z(around * 3.0))
+        brush.part(.Ball, place, turn, v(0.30, 0.19, 0.07), tryouts.things.rgb(colors[n % 4]))
+    }
+}
+
+priv fn draw_visitor(mut brush: tryouts.brush.Brush, visitor: Visitor) {
+    let t = visitor.age
+    match visitor.critter {
+        .Butterfly => {
+            let at = visitor.at.add(v(visitor.way * t * 1.1 + (t * 3.0).sin() * 0.4, t * 0.9 + (t * 7.0).sin() * 0.12, t * 0.35))
+            let size = (t * 4.0).min(1.0) * ((4.0 - t) * 2.0).min(1.0)
+            let flap = (t * 22.0).sin() * 0.8
+            brush.begin()
+            brush.part(.Ball, at, brush.towards_viewer(), v(0.05, 0.22, 0.05).scale(size), tryouts.things.rgb(0x3a2b4a), 0.0, false)
+            for side in [-1.0f32, 1.0] {
+                let turn = brush.towards_viewer().mul(math.Quat.from_rotation_y(side * flap))
+                let color = tryouts.things.rgb(if visitor.way > 0.0 { 0xff8a3c } else { 0x5fa8f5 })
+                brush.part(.Ball, at.add(turn.mul_vec3(v(side * 0.22, 0.12, 0.0).scale(size))), turn, v(0.22, 0.24, 0.03).scale(size), color, 0.1, false)
+                brush.part(.Ball, at.add(turn.mul_vec3(v(side * 0.17, -0.13, 0.0).scale(size))), turn, v(0.16, 0.16, 0.03).scale(size), color, 0.1, false)
+            }
+        }
+        .Frog => {
+            let hop = (t / 0.55).fract()
+            let run = (t / 0.55).floor() + (hop * 1.5).min(1.0)
+            let height = ((hop * 1.5).min(1.0) * std.f32.PI).sin() * 0.7
+            let size = 0.42 * ((4.0 - t) * 2.0).min(1.0)
+            let frog = tryouts.stage.Friend { kind: .Frog, size, at: visitor.at.add(v(visitor.way * run * 0.7, height, run * 0.12)), yaw: visitor.way * 0.9 }
+            tryouts.figures.friend(mut brush, frog)
+        }
+    }
+}
