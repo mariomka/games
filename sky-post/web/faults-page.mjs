@@ -124,7 +124,8 @@ const faults = {
 const back = "Back after reloading from pause";
 const styles = "Phone stylesheet missing";
 const release = "Finger lifted after leaving controls";
-const phones = [back, styles, release];
+const doubleTap = "Double tap while the seat picker loads";
+const phones = [back, styles, release, doubleTap];
 if (only) assert.ok(faults[only] || only.startsWith("six maps") || phones.includes(only),
     "Choose one of: " + [...Object.keys(faults), ...phones].join(", "));
 
@@ -370,6 +371,33 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         const [{frame}] = await left;
         assert.equal(frame.url, address + "?previous");
         console.log("ok   " + back);
+    }
+    if (!only || only === doubleTap) {
+        const solo = book.replace("letters 5", "place 800\\nsolo 1\\nletters 5");
+        const seed = await tab("Page.addScriptToEvaluateOnNewDocument",
+            {source: "localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(solo) + ")"});
+        let delayed = 0;
+        serve = async name => {
+            if (!name.startsWith("art/device-")) return;
+            delayed++;
+            await wait(2600);
+        };
+        await open(address);
+        await tab("Page.removeScriptToEvaluateOnNewDocument", seed);
+        await until(seen => !seen.message && seen.draws > 10, 40);
+        // Continue and the solo carrier card share this point on the small screen.
+        const tap = async () => {
+            await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 350, y: 112}]});
+            await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        };
+        await tap();
+        await until(seen => seen.playing && delayed, 5);
+        await tap();
+        await wait(3000);
+        assert.equal((await see()).state, 0, "a second tap on Continue picked an invisible seat");
+        await tap();
+        await until(seen => seen.state === 1, 5);
+        console.log("ok   " + doubleTap);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
 });

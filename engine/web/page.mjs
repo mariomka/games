@@ -290,5 +290,5 @@ export function page(canvas, memory, pictures, upload, button, view) {
         waiting = {labels, words, count, visible};
         refresh();
     }
-    return {write, refresh};
+    return {write, refresh, get isWaiting() { return !!waiting; }};
 }

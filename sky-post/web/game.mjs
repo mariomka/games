@@ -122,7 +122,8 @@ export async function openGame(canvas, options) {
             art.begin(plan);
         },
         sky_expect: (at, count) => art.expect(new Uint32Array(memory(), at, count)),
-        engine_host_poll: keys.poll, engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
+        engine_host_poll(at) { keys.poll(at, !sheet.isWaiting); },
+        engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
         engine_host_write: sheet.write,
         engine_host_draw(...args) {

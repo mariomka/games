@@ -145,7 +145,13 @@ export function input(surface, memory, sound, signal, touch) {
         wheel += e.deltaY / (e.deltaMode === 0 ? 80 : 1);
     }, {signal, passive: false});
 
-    function poll(at) {
+    function poll(at, canPoint = true) {
+        // While a page is waiting for its pictures, the new hit targets are invisible.
+        if (!canPoint) {
+            drag = undefined;
+            down = clicked = moved = false;
+            wheel = 0;
+        }
         const data = new DataView(memory(), at, Snapshot.bytes);
         pads.poll(data, document.hasFocus(), panel?.fingers);
         const held = keys | pressed;
