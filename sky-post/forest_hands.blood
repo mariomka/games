@@ -75,6 +75,19 @@ priv fn planted_at(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engin
     if is_at(body, x, z, within) { HOLDING } else { walks_round(world, i, x, z) }
 }
 
+/// Leave enough line to load the sling, even when both reached the same end of a mark.
+priv fn on_prints(world: sky_post.world.World, i: u64, mark: sky_post.marks.Mark, goal: math.Vec2) -> engine.input.Intent {
+    let you = world.crew.bodies[1 - i].center
+    let ahead = goal.x > you.x
+    let edge = if ahead { mark.to + sky_post.marks.SLACK } else { mark.from - sky_post.marks.SLACK }
+    let end = if ahead { edge - SNUG } else { edge + SNUG }
+    let near = (goal.x - you.x).abs() <= sky_post.sling.NEAREST
+    let wish = planted_at(world, i, if near { end } else { goal.x }, goal.y)
+    let me = world.crew.bodies[i]
+    if !wish.brace_held || !me.grounded || slung_here(world).is_some() { return wish }
+    walks_round(world, i, if mark.holds(feet(me)) { edge } else { goal.x }, goal.y)
+}
+
 /// Past the partner, when they stand right in the way.
 priv fn walks_round(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
     let me = world.crew.bodies[i].center
@@ -693,16 +706,24 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     if !is_slung_from(mine) || mark_under(world, person).is_none() { return .None }
     let .Some(mark) = mark_at(mine) else { return .None }
     let place = PLACES[mine]
-    if you.center.x < place.to - 3.0 {
+    let next = PLACES[mine + 1]
+    let slope = (next.z - you.center.z) / (aim_on(next) - you.center.x)
+    let is_behind = you.center.x < place.to - 3.0
+    // A small cap may not have room for the companion to stand behind the person.
+    let room_ahead = mark.to - you.center.x > you.center.x - mark.from
+    let cramped = you.center.x - mark.from < sky_post.sling.NEAREST
+    if is_behind || (cramped && room_ahead) {
         let front = within(mark, place.to - BRINK, you.center.z)
-        return .Some(planted_at(world, seat, front.x, front.y))
+        if cramped && front.x - you.center.x < sky_post.sling.NEAREST + SNUG {
+            let room = mark.wide + sky_post.marks.SLACK - SNUG
+            front.y = (you.center.z + slope * (front.x - you.center.x)).clamp(mark.z - room, mark.z + room)
+        }
+        return .Some(on_prints(world, seat, mark, front))
     }
     // Near enough to clear the gap, and not too near to be thrown over them.
-    let next = PLACES[mine + 1]
     let x = (aim_on(next) - FLIGHT).clamp(you.center.x - APART, you.center.x - CLOSEST).max(place.from + 0.6)
-    let slope = (next.z - you.center.z) / (aim_on(next) - you.center.x)
     let spot = within(mark, x, you.center.z - slope * (you.center.x - x))
-    let intent = planted_at(world, seat, spot.x, spot.y)
+    let intent = on_prints(world, seat, mark, spot)
     .Some(if intent.brace_held && is_cued(world, seat) { RESTING } else { intent })
 }
 
