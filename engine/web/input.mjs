@@ -23,6 +23,8 @@ export function input(surface, memory, sound, signal, touch) {
         const value = height + "px";
         const changed = surface.style.minHeight !== value;
         if (changed) {
+            // A tap on scrollable paper only counts on release, on that same page.
+            drag = undefined;
             surface.style.minHeight = value;
             view.scrollTop = 0;
         }

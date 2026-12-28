@@ -123,8 +123,10 @@ const faults = {
 };
 const back = "Back after reloading from pause";
 const styles = "Phone stylesheet missing";
-if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === back || only === styles,
-    "Choose one of: " + [...Object.keys(faults), back, styles].join(", "));
+const release = "Finger lifted after leaving controls";
+const phones = [back, styles, release];
+if (only) assert.ok(faults[only] || only.startsWith("six maps") || phones.includes(only),
+    "Choose one of: " + [...Object.keys(faults), ...phones].join(", "));
 
 await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
@@ -133,7 +135,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
     await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + sabotage + ")(); if (!localStorage.length) localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(book) + ")"});
     const see = () => evaluate(() => ({state: probe.state, playing: history.state?.playing, shown: probe.shown, draws: probe.draws, wanted: probe.wanted, log: probe.log, message: document.querySelector("main").hidden ? "" : document.querySelector("p").textContent,
         button: document.querySelector("a").hidden ? "" : document.querySelector("a").textContent, href: document.querySelector("a").href, notice: !document.querySelector("#wait").hidden}));
-    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyA: "a", KeyS: "s", KeyD: "d", KeyF: "f"};
+    const keys = {Space: " ", Enter: "Enter", Escape: "Escape", KeyA: "a", KeyS: "s", KeyD: "d", KeyF: "f", KeyW: "w"};
     async function press(code, held = 60) {
         await tab("Input.dispatchKeyEvent", {type: "rawKeyDown", code, key: keys[code]});
         await wait(held);
@@ -307,7 +309,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         const seen = await until(seen => seen.shown === at && seen.wanted[1] === 0, 60).catch(error => { failures++; console.log("FAIL " + switching + error.message); });
         if (seen) console.log("ok   " + switching.padEnd(44) + ((Date.now() - from) / 1000).toFixed(1).padStart(5) + " s  arrived at " + MAPS[at]);
     }
-    if (!only || only === back || only === styles) {
+    if (!only || phones.includes(only)) {
         await tab("Emulation.setDeviceMetricsOverride", {width: 667, height: 375, screenWidth: 667, screenHeight: 375,
             deviceScaleFactor: 1, mobile: true});
         await tab("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 5});
@@ -319,6 +321,27 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         assert.equal(await evaluate(() => document.elementFromPoint(333, 108).id), "paper",
             "taps on a carrier must reach the menu");
         console.log("ok   " + styles);
+    }
+    if (!only || only === release) {
+        serve = () => {};
+        await open(address);
+        await until(seen => !seen.message && seen.draws > 10, 40);
+        // Controls is the last row. Hold the paper where the title's first row will be.
+        await press("KeyW");
+        await press("Space");
+        await until(seen => seen.playing, 5);
+        const hold = () => tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 350, y: 112}]});
+        const lift = () => tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        await hold();
+        await press("Escape");
+        const title = await until(seen => !seen.playing, 5);
+        await lift();
+        const lifted = await until(seen => seen.draws > title.draws + 5, 5);
+        assert.ok(!lifted.playing, "lifting a finger on the new page must not start a game");
+        await hold();
+        await lift();
+        await until(seen => seen.playing, 5);
+        console.log("ok   " + release);
     }
     if (!only || only === back) {
         serve = () => {};
