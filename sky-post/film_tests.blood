@@ -20,7 +20,11 @@ test "both carriers show when they walk abreast on the steps of the clock tower"
             let far = view.mul_vec4(back.extend(1.0))
             let edge = view.mul_vec4(front.add(math.Vec3.X.scale(sky_post.crew.TUNING.radius)).extend(1.0))
             let radius = (edge.x / edge.w - near.x / near.w).abs()
-            assert (near.x / near.w - far.x / far.w).abs() >= radius
+            // The turn is slight here, so the one behind shows above the other.
+            let across = near.x / near.w - far.x / far.w
+            let up = (near.y / near.w - far.y / far.w) / aspect
+            assert math.Vec2.new(across, up).length() > radius * 1.4
+            assert rig.yaw.abs() <= MOST_TURN
         }
     }
 }
@@ -178,6 +182,68 @@ test "the camera makes room for a letter even when the other carrier stays on th
     assert right.x < right.w
 }
 
+/// Five degrees, and what still shows as a turn.
+const MOST_TURN: f32 = 0.0873
+const LEAST_TURN: f32 = 0.05
+
+/// Plays a stretch from `from` to `to`, two people or one with the companion, on a screen of this size.
+priv fn turns_slightly(map: sky_post.maps.Map, from: f32, to: f32, hero: Option<u64>, is_phone: bool) {
+    let screen = if is_phone { engine.input.Snapshot { width: 844, height: 390 } } else { engine.input.Snapshot { width: 1280, height: 720 } }
+    let session = sky_post.session.Session.new(true)
+    session.go_to(map)
+    session.join(from - 30.0)
+    session.play_as(hero)
+    if hero is .Some(seat) { session.show_solo(seat) }
+    let lens = sky_post.lens.Lens {}
+    let aspect = screen.width.to_f32() / screen.height.to_f32()
+    let inside: f32 = 0.0
+    let hidden: f32 = 0.0
+    let side: f32 = 0.0
+    let x = from
+    while x < to && session.world.seconds < 300.0 {
+        session.advance(screen, 1.0 / 60.0)
+        let shot = if is_phone { lens.closer(session, screen) } else { session.shot }
+        let centers = session.shown_centers()
+        x = (centers[0].x + centers[1].x) * 0.5
+        if x < from || x > to { continue }
+        inside += 1.0 / 60.0
+        let yaw = session.rig.yaw
+        assert yaw.abs() <= MOST_TURN
+        let view = session.rig.view_projection(shot, aspect)
+        let eye = session.rig.eye(shot)
+        for center in centers {
+            assert is_shown(view, center)
+            if engine.camera.parts_seen(eye, center, sky_post.crew.TUNING, session.world.solids) < 3 { hidden += 1.0 / 60.0 }
+        }
+        // It has settled by then.
+        if inside < 2.0 { continue }
+        assert yaw.abs() > LEAST_TURN
+        if side == 0.0 { side = yaw }
+        assert yaw * side > 0.0
+    }
+    assert x >= to
+    assert inside > 3.0
+    assert hidden < 0.25
+}
+
+priv fn turns_slightly_for_two(map: sky_post.maps.Map, from: f32, to: f32) {
+    for is_phone in [false, true] { turns_slightly(map, from, to, .None, is_phone) }
+}
+
+priv fn turns_slightly_for_one(map: sky_post.maps.Map, from: f32, to: f32) {
+    turns_slightly(map, from, to, .Some(0), false)
+    turns_slightly(map, from, to, .Some(1), true)
+}
+
+test "the camera turns only slightly on the aurora ridge" { turns_slightly_for_two(.Winter, 556.0, 578.0) }
+test "the camera turns only slightly on the aurora ridge for one with the companion" { turns_slightly_for_one(.Winter, 556.0, 578.0) }
+test "the camera turns only slightly in the ice cave" { turns_slightly_for_two(.Winter, 266.0, 296.0) }
+test "the camera turns only slightly in the ice cave for one with the companion" { turns_slightly_for_one(.Winter, 266.0, 296.0) }
+test "the camera turns only slightly on the steps of the clock tower" { turns_slightly_for_two(.Roofs, 1088.0, 1127.0) }
+test "the camera turns only slightly on the steps of the clock tower for one with the companion" { turns_slightly_for_one(.Roofs, 1088.0, 1127.0) }
+test "the camera turns only slightly over the propellers" { turns_slightly_for_two(.Storm, 386.0, 406.0) }
+test "the camera turns only slightly over the propellers for one with the companion" { turns_slightly_for_one(.Storm, 386.0, 406.0) }
+
 /// Plays both snowballs, two people or one with the companion, on a screen of this size.
 priv fn pushes_straight(hero: Option<u64>, screen: engine.input.Snapshot, is_phone: bool) {
     let session = sky_post.session.Session.new(true)
@@ -195,7 +261,7 @@ priv fn pushes_straight(hero: Option<u64>, screen: engine.input.Snapshot, is_pho
         let ball = session.world.winter.ball
         if !ball.pushers[0] && !ball.pushers[1] { continue }
         pushed[session.world.winter.rolled] += 1.0 / 60.0
-        assert session.rig.yaw.abs() < 0.1
+        assert session.rig.yaw.abs() <= MOST_TURN
         let view = session.rig.view_projection(shot, aspect)
         for center in session.shown_centers() {
             assert is_shown(view, center)
@@ -205,6 +271,7 @@ priv fn pushes_straight(hero: Option<u64>, screen: engine.input.Snapshot, is_pho
         // The raised view has settled by then.
         if pushed[session.world.winter.rolled] < 2.5 { continue }
         assert session.rig.pitch > 0.85
+        assert session.rig.yaw.abs() > LEAST_TURN
         if ball.track.arch is .Some(arch) && ball.center.x < arch.at.x && ball.radius > arch.widest {
             rock += 1.0 / 60.0
             assert is_shown(view, math.Vec3.new(ball.track.bare.at.x, ball.track.start.y, ball.track.bare.at.y))
