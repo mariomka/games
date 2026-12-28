@@ -1669,10 +1669,16 @@ void engine_host_move_fake_pad(uint32_t slot, float x, float y, uint32_t buttons
 void engine_host_move_fake_joy_con(uint32_t product, uint32_t buttons, uint32_t stick) {
     JoyCon said = {.serial = product, .product = product, .buttons = buttons, .stick = stick};
     os_unfair_lock_lock(&joyConLock);
-    int j = 0;
-    while (j < JOY_CON_CAPACITY - 1 && joyCons[j].last.serial && joyCons[j].last.serial != product)
-        j++;
-    joyCons[j] = (JoyConSlot){.last = said, .heard = INFINITY};
+    // An earlier slot may have opened up since this half joined.
+    int slot = -1;
+    for (int j = 0; j < JOY_CON_CAPACITY; j++) {
+        if (joyCons[j].last.serial == product) {
+            slot = j;
+            break;
+        }
+        if (slot < 0 && !joyCons[j].last.serial) slot = j;
+    }
+    if (slot >= 0) joyCons[slot] = (JoyConSlot){.last = said, .heard = INFINITY};
     os_unfair_lock_unlock(&joyConLock);
 }
 
