@@ -125,7 +125,8 @@ const back = "Back after reloading from pause";
 const styles = "Phone stylesheet missing";
 const release = "Finger lifted after leaving controls";
 const doubleTap = "Double tap while the seat picker loads";
-const phones = [back, styles, release, doubleTap];
+const waitingMenu = "Menu over a slow map";
+const phones = [back, styles, release, doubleTap, waitingMenu];
 if (only) assert.ok(faults[only] || only.startsWith("six maps") || phones.includes(only),
     "Choose one of: " + [...Object.keys(faults), ...phones].join(", "));
 
@@ -372,19 +373,21 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         assert.equal(frame.url, address + "?previous");
         console.log("ok   " + back);
     }
-    if (!only || only === doubleTap) {
-        const solo = book.replace("letters 5", "place 800\\nsolo 1\\nletters 5");
+    async function openSave(save) {
         const seed = await tab("Page.addScriptToEvaluateOnNewDocument",
-            {source: "localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(solo) + ")"});
+            {source: "localStorage.setItem('correo-del-cielo.v1', " + JSON.stringify(save) + ")"});
+        await open(address);
+        await tab("Page.removeScriptToEvaluateOnNewDocument", seed);
+        await until(seen => !seen.message && seen.draws > 10, 40);
+    }
+    if (!only || only === doubleTap) {
         let delayed = 0;
         serve = async name => {
             if (!name.startsWith("art/device-")) return;
             delayed++;
             await wait(2600);
         };
-        await open(address);
-        await tab("Page.removeScriptToEvaluateOnNewDocument", seed);
-        await until(seen => !seen.message && seen.draws > 10, 40);
+        await openSave(book.replace("letters 5", "place 800\\nsolo 1\\nletters 5"));
         // Continue and the solo carrier card share this point on the small screen.
         const tap = async () => {
             await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 350, y: 112}]});
@@ -398,6 +401,30 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         await tap();
         await until(seen => seen.state === 1, 5);
         console.log("ok   " + doubleTap);
+    }
+    if (!only || only === waitingMenu) {
+        serve = () => {};
+        const winter = JSON.parse(book);
+        winter[1] += "place 324\nsolo 1\nletters 1\n";
+        winter[MAPS.length] = HEADER + "map winter\nbegun 1\nseen 3\n";
+        await openSave(JSON.stringify(winter));
+        let resume;
+        const pending = new Promise(resolve => { resume = resolve; });
+        serve = name => name.endsWith(".webp") ? pending : undefined;
+        try {
+            await press("Space");
+            await press("Space");
+            const waiting = await until(seen => seen.state === 1 && seen.notice, 12);
+            assert.notEqual(await evaluate(() => document.elementFromPoint(333, 325).id), "wait",
+                "the notice must never intercept taps");
+            await evaluate(() => history.back());
+            const paused = await until(seen => seen.state === 0 && seen.draws > waiting.draws + 5, 5);
+            assert.ok(!paused.notice, "the loading notice covers active menu buttons");
+            await press("Escape");
+            await until(seen => seen.state === 1 && seen.notice, 5);
+        } finally { resume(); }
+        await until(seen => seen.state === 1 && seen.shown === 1 && !seen.notice, 25);
+        console.log("ok   " + waitingMenu);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
 });

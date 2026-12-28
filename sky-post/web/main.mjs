@@ -54,7 +54,7 @@ function watch(seconds) {
         game.recover();
     }
     waited = loading || game.isWaiting ? waited + seconds : 0;
-    notice.hidden = waited < NOTICE_SECONDS;
+    notice.hidden = waited < NOTICE_SECONDS || game.hasMenu;
 }
 
 try {

@@ -254,7 +254,8 @@ export async function openGame(canvas, options) {
         get blocked() { if (blocked !== document.hidden) visibility(); return blocked; },
         // The GPU does not finish its frames. Start over with a new one.
         recover: () => { lost = true; },
-        get isWaiting() { return coming.isUrgent; }, get isSaved() { return wasm.sky_saved(game) === 1; },
+        get isWaiting() { return coming.isUrgent; }, get hasMenu() { return wasm.sky_paper(game) !== 0; },
+        get isSaved() { return wasm.sky_saved(game) === 1; },
         get queue() { return device?.queue; }, get shot() { return shot; },
     };
 }
