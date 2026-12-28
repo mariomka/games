@@ -94,6 +94,8 @@ priv fn lake_lane(x: f32) -> f32 {
 
 priv fn is_on_lake(body: engine.physics.Body) -> bool { body.center.x > 480.6 && body.center.x < 528.4 && feet(body) > TOP - 1.0 }
 
+priv fn is_weak(sheet: sky_post.brittle.Sheet) -> bool { sheet.is_gone() || sheet.worn > 0.55 }
+
 /// Whether the ice ahead has the other one on it, or is about to go.
 priv fn must_wait(world: sky_post.world.World, seat: u64, x: f32, z: f32) -> bool {
     let me = world.crew.bodies[seat]
@@ -105,7 +107,22 @@ priv fn must_wait(world: sky_post.world.World, seat: u64, x: f32, z: f32) -> boo
         let is_next = x > top.min.x - 0.1 && x < top.max.x + 0.1 && z > top.min.z - 0.1 && z < top.max.z + 0.1
         if !is_next || own == .Some(n) { continue }
         let is_taken = sky_post.peaks.is_on(you, top) || !you.grounded && you.center.x > top.min.x - 0.5 && you.center.x < top.max.x + 0.5
-        return is_taken || sheet.is_gone() || sheet.worn > 0.55
+        return is_taken || is_weak(sheet)
+    }
+    false
+}
+
+/// Can the companion get back to the player's bank directly or over the ice between them?
+priv fn can_turn_back(world: sky_post.world.World, me: engine.physics.Body, you: engine.physics.Body, sheet: math.Aabb) -> bool {
+    for bank in sky_post.winter.SNOW {
+        if !sky_post.peaks.is_on(you, bank) { continue }
+        // A boot touches both tops at the seam. Finish a stride off the bank before turning.
+        if bank.max.x == sheet.min.x { return me.velocity.x <= 0.0 || !sky_post.peaks.is_on(me, bank) }
+        for previous in world.winter.peaks.sheets {
+            let top = previous.rest
+            let is_between = top.min.x == bank.max.x && top.max.x == sheet.min.x && top.center().z == sheet.center().z
+            if is_between { return !is_weak(previous) }
+        }
     }
     false
 }
@@ -406,8 +423,14 @@ pub fn mate(world: sky_post.world.World, seat: u64, human: engine.input.Intent) 
     if is_you_out && me.center.x > 527.0 { return .Some(go(world, seat, 531.4, -2.8)) }
     if is_on_lake(me) || me.center.x > 480.0 && me.center.x < 482.0 {
         let is_behind = x - me.center.x > 3.3 || you.center.x > 528.0 || feet(you) < TOP - 0.5
-        let is_worn = sky_post.peaks.sheet_under(me) is .Some(n) && world.winter.peaks.sheets[n].worn > 0.75
-        let is_ahead = me.center.x > x + 0.5 && sky_post.peaks.sheet_under(me).is_some()
+        let sheet = sky_post.peaks.sheet_under(me)
+        let is_worn = sheet is .Some(n) && world.winter.peaks.sheets[n].worn > 0.75
+        let is_ahead = me.center.x > x + 0.5 && sheet.is_some()
+        // After a swap or a retreat, step back onto the player's bank instead of pulling them off it.
+        if is_ahead && human.run.x <= 0.0 && sheet is .Some(n) {
+            let top = sky_post.peaks.SHEETS[n]
+            if can_turn_back(world, me, you, top) { return .Some(go(world, seat, top.min.x - 1.0, me.center.z)) }
+        }
         return .Some(if is_behind || is_worn && you.grounded || is_ahead { over_lake(world, seat) } else { IDLE })
     }
     let is_before_hole = me.center.x > 527.8 && me.center.x < 538.2 && feet(me) > TOP - 0.5
