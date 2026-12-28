@@ -32,6 +32,31 @@ test "a failed read must not replace a save or a story during an options edit" {
     }
 }
 
+/// A writable volume can refuse advisory locks on directories.
+layer Fs.WithoutLocks: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+test "a refused lock still lets the checkpoint and story reach disk" {
+    provide { std.sys.Host, Fs.WithoutLocks } {
+        let files = std.r#test.TempDir.with_prefix("sky-post-unlocked")?
+        defer std.r#test.TempDir.close(move files)?
+        let home = files.path()
+        let shelf = [sky_post.save.Progress {}; 8]
+        let writes = sky_post.save.Writes.new(shelf, sky_post.save.Story {})
+        shelf[0] = sky_post.save.Progress { place: 795, reached: 795 }
+        let story = sky_post.save.Story { has_begun: true }
+        assert writes.begin(shelf, story)
+        save_changes(home, mut writes, shelf, story)
+        assert sky_post.save.load(home, .Islands) == shelf[0]
+        assert sky_post.save.load_story(home) == story
+        assert writes.is_saved() && !writes.is_busy
+    }
+}
+
 test "two windows sharing a save retry a busy folder before merging the next edit" {
     provide { std.sys.Host } {
         let files = std.r#test.TempDir.with_prefix("sky-post-writers")?
