@@ -4,6 +4,8 @@ namespace sky_post.crew
 pub const TUNING: engine.physics.Tuning = sky_post.tuning.CARRIER
 /// The rope follows its edges before, during and after each move.
 const FOLLOWS_PER_STEP: f32 = 3.0
+/// A foot adjusting to a moving target can catch and release several times in one stamp.
+const STAMP_SECONDS: f32 = 0.1
 
 /// Something worth a sound or a puff, reported once.
 @derive(Copy, Eq)
@@ -83,6 +85,7 @@ enum Jump {
 @derive(Copy, Eq)
 pub struct Carrier {
     pub bracing: bool = false
+    since_plant: f32 = STAMP_SECONDS
     /// In the air on a taut rope whose other end is braced.
     pub hanging: bool = false
     /// Climbing the rope they hang from.
@@ -222,7 +225,7 @@ pub fn Crew.step(mut crew: Crew, intents: [engine.input.Intent; 2], solids: [mat
     let has_snapped = is_taut && !crew.was_taut
     crew.was_taut = is_taut
     let both_held = crew.bodies[0].pinned && crew.bodies[1].pinned
-    for i in 0..2u64 { crew.brace(i, intents[i], intents[1 - i], solids, mut moments) }
+    for i in 0..2u64 { crew.brace(i, intents[i], intents[1 - i], solids, dt, mut moments) }
     let both_brace = crew.carriers[0].bracing && crew.carriers[1].bracing
     if both_held || both_brace {
         let forced_apart = crew.deck_velocity[0] != crew.deck_velocity[1] || crew.tension() >= 1.0
@@ -311,7 +314,7 @@ priv fn Crew.pivot(crew: Crew, i: u64) -> math.Vec3 {
 /// Bracing needs ground underfoot, and holds the carrier still whatever the rope does. A button that
 /// only jumps hops out of it, except while the partner hangs from the rope or falls towards it:
 /// letting go of someone takes letting go of the button that braces.
-priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, partner: engine.input.Intent, solids: [math.Aabb], mut moments: Vec<Moment>) {
+priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, partner: engine.input.Intent, solids: [math.Aabb], dt: f32, mut moments: Vec<Moment>) {
     let pressed = intent.jump_held && !crew.carriers[i].jump_was_held
     let wants_off = pressed || crew.carriers[i].buffer > 0.0
     let may_hop = intent.only_jumps && !intent.reel_held && !crew.is_needed(i, solids)
@@ -319,9 +322,18 @@ priv fn Crew.brace(mut crew: Crew, i: u64, intent: engine.input.Intent, partner:
     let is_bracing = intent.brace_held && crew.bodies[i].grounded && !steps_off
     let lets_go = crew.carriers[i].bracing && !is_bracing
     if lets_go && crew.carriers[1 - i].hanging { crew.fling(1 - i, partner) }
-    if is_bracing && !crew.carriers[i].bracing { moments.push(.Braced(i)) }
-    crew.carriers[i].bracing = is_bracing
+    crew.set_brace(i, is_bracing, dt, mut moments)
     crew.bodies[i].pinned = is_bracing
+}
+
+/// Grip changes immediately. Only the sound and puff of dust wait for a fresh stamp.
+pub fn Crew.set_brace(mut crew: Crew, i: u64, bracing: bool, dt: f32, mut moments: Vec<Moment>) {
+    crew.carriers[i].since_plant += dt
+    if bracing && !crew.carriers[i].bracing {
+        if crew.carriers[i].since_plant >= STAMP_SECONDS { moments.push(.Braced(i)) }
+        crew.carriers[i].since_plant = 0.0
+    }
+    crew.carriers[i].bracing = bracing
 }
 
 /// Whether the partner of a carrier hangs from the rope, or is in the air over nothing.
