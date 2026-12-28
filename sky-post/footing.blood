@@ -44,6 +44,32 @@ priv fn opposed(at: math.Vec3, correction: math.Vec3, solids: [math.Aabb]) -> bo
     false
 }
 
+/// If a ceiling blocks a rider, stop the carrier underneath. A second
+/// contact pass would otherwise lift the rider straight back through it.
+priv fn stop_stack(mut bodies: [engine.physics.Body; 2], ceilings: [math.Aabb], other: [math.Aabb]) {
+    let i: u64 = if bodies[0].center.y > bodies[1].center.y { 0 } else { 1 }
+    let top = bodies[i]
+    let base = bodies[1 - i]
+    let size = sky_post.tuning.CARRIER
+    let apart = top.center.y - base.center.y >= size.half_height() * 2.0
+    if apart || base.grounded || base.pinned || ceilings.len() == 0 { return }
+    let .Some(contact) = engine.physics.capsule_capsule(top.center, base.center, size) else { return }
+    if contact.normal.y <= engine.physics.GROUND_NORMAL_Y || contact.depth < CONTACT_EPSILON { return }
+    let lifted = top.center.add(math.Vec3.Y.scale(contact.depth))
+    let blocked = ceilings.any(|box| engine.physics.capsule_box(lifted, size, box) is .Some(hit) && hit.normal.y < -engine.physics.GROUND_NORMAL_Y)
+    if !blocked { return }
+    // At an offset it is the rounded ends of the capsules that must touch.
+    let gap = top.center.sub(base.center)
+    let diameter = size.radius * 2.0
+    let lift = size.half_segment * 2.0 + (diameter * diameter - gap.x * gap.x - gap.z * gap.z).sqrt()
+    let below = math.Vec3 { y: top.center.y - lift, ..base.center }
+    if !sky_post.crew.is_free(below, ceilings) || !sky_post.crew.is_free(below, other) { return }
+    bodies[i].grounded = true
+    bodies[i].velocity.y = top.velocity.y.min(0.0)
+    bodies[1 - i].center = below
+    bodies[1 - i].velocity.y = base.velocity.y.min(0.0)
+}
+
 /// A rim can hold a foot against a wall even when neither normal alone
 /// counts as ground. Use the combined correction once both sets of contacts
 /// have been solved. A single steep edge still sends the carrier sliding.
@@ -51,7 +77,9 @@ priv fn resolve(mut bodies: [engine.physics.Body; 2], solids: [math.Aabb], props
     let proposed = [bodies[0].center, bodies[1].center]
     let size = sky_post.tuning.CARRIER
     engine.physics.collide(mut bodies, solids, size)
+    stop_stack(mut bodies, solids, props)
     engine.physics.collide(mut bodies, props, size)
+    stop_stack(mut bodies, props, solids)
     for i in 0..2u64 {
         let body = bodies[i]
         if body.grounded || body.velocity.y > 0.0 { continue }
