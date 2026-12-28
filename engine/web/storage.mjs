@@ -13,6 +13,7 @@ export function saveSlots(key, count) {
     }
 
     function load() {
+        read = undefined;
         try {
             read = localStorage.getItem(key);
             return slots(read) ?? ["", ""];
@@ -23,6 +24,8 @@ export function saveSlots(key, count) {
     }
 
     function save(progress, story) {
+        // null means no game yet. A failed read can hide another window's progress.
+        if (read === undefined) return false;
         try {
             const value = JSON.stringify([...progress.split("|"), story]);
             localStorage.setItem(key, value);

@@ -45,6 +45,21 @@ assert.deepEqual(separate.load(), ["", ""]);
 separate.save("one|two", "story");
 assert.deepEqual(separate.load(), ["one|two", "story"]);
 assert.deepEqual(load(), [shelves, tale]);
+const denied = saveSlots("second", 2);
+assert.deepEqual(denied.load(), ["one|two", "story"]);
+const getItem = localStorage.getItem;
+const warn = console.warn;
+try {
+    localStorage.getItem = () => { throw new DOMException("Read denied", "SecurityError"); };
+    console.warn = () => {};
+    assert.deepEqual(denied.load(), ["", ""]);
+    assert.equal(denied.save("empty|run", "new"), false, "refuse to overwrite a save that could not be read");
+} finally {
+    localStorage.getItem = getItem;
+    console.warn = warn;
+}
+assert.deepEqual(denied.load(), ["one|two", "story"]);
+assert.equal(denied.save("one|two", "story"), true);
 const earlier = {key: "second", oldValue: null, newValue: JSON.stringify(["three", "four", "story"]), storageArea: localStorage};
 assert.equal(separate.conflict({...earlier, key: "another"}), undefined);
 assert.equal(separate.conflict({...earlier, storageArea: {}}), undefined);
