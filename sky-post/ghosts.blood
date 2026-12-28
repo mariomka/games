@@ -69,8 +69,12 @@ priv fn Thing.lasts(thing: Thing, mesh: engine.mesh.Mesh, eyes: [math.Vec3]) -> 
     let is_pond = high.y - low.y < 0.05 && std.simd.f32x4.to_array(thing.instance.extra)[0].to_u64() == engine.render.GLOSS
     if is_pond { return false }
     let at = thing.placed(low.add(high).scale(0.5))
+    let is_due = [(eye.x - at.x).abs() < SURE && (eye.y - at.y).abs() < SURE_UP for eye in eyes]
     let due: u64 = 0
-    for eye in eyes { if (eye.x - at.x).abs() < SURE && (eye.y - at.y).abs() < SURE_UP { due += 1 } }
+    for one in is_due { if one { due += 1 } }
+    let comes_late = thing.first > 1 && is_due[thing.first - 2]
+    let leaves_early = thing.last < eyes.len() && is_due[thing.last]
+    if comes_late || leaves_early { return false }
     let span = thing.last - thing.first + 1
     thing.seen >= 3 && thing.seen == span && thing.seen >= due
 }
@@ -140,6 +144,8 @@ pub struct Reach {
     cells: Map<Cell, u64> = Map.new<Cell, u64>()
     lists: Vec<Vec<u64>> = []
     steps: u64 = 0
+    /// Where people are while the map is looked at, by the number of the look.
+    moments: Vec<(u64, Place)> = []
 }
 
 const GRAIN: f32 = 0.12
@@ -192,11 +198,17 @@ priv fn Reach.stray(mut reach: Reach, start: sky_post.world.World, i: u64, n: u6
                 intents[p] = engine.input.Intent { run: way.run, jump_held: holds[p] }
             } else if way.mate == .Braces { intents[p] = engine.input.Intent { brace_held: true } }
         }
+        let look = (world.seconds / EVERY).floor()
         world.step(intents)
         reach.steps += 1
+        let is_looked_at = (world.seconds / EVERY).floor() > look
         let is_back = world.take_moments().any(|moment| moment is .Respawned(_))
         if is_back { return }
-        for p in 0..2u64 { reach.note(Place { at: world.crew.bodies[p].center, seconds: start.seconds, who: i, way: n }) }
+        for p in 0..2u64 {
+            let place = Place { at: world.crew.bodies[p].center, seconds: start.seconds, who: i, way: n }
+            reach.note(place)
+            if is_looked_at { reach.moments.push((look.to_u64() + 1, place)) }
+        }
     }
 }
 
@@ -304,6 +316,8 @@ priv fn wander(starts: [sky_post.world.World]) -> Reach {
 pub struct Survey {
     pub meshes: Vec<engine.mesh.Mesh> = []
     pub things: Vec<Thing> = []
+    /// Those that move, or come and go.
+    pub movers: Vec<Thing> = []
     pub reach: Reach = Reach {}
     /// What stopped bodies before there was any bulk, as the map begins.
     pub known: Vec<math.Aabb> = []
@@ -314,8 +328,8 @@ pub struct Survey {
 const SURE: f32 = 26.0
 const SURE_UP: f32 = 14.0
 
-/// The bot plays the map, and everybody strays from there on. `has_bulk` tells whether the baked scenery stops them.
-pub fn survey(map: sky_post.maps.Map, has_bulk: bool) -> Survey needs { std.tasks.Tasks } fails { engine.HostError } {
+/// The bot plays the map until this second, and everybody strays from there on. `has_bulk` tells whether the baked scenery stops them.
+pub fn survey(map: sky_post.maps.Map, has_bulk: bool, until: f32 = LIMIT) -> Survey needs { std.tasks.Tasks } fails { engine.HostError } {
     let studio = std.sync.Mutex.new(Studio {})
     let scenery = Scenery {}
     let out = Survey {}
@@ -337,7 +351,7 @@ pub fn survey(map: sky_post.maps.Map, has_bulk: bool) -> Survey needs { std.task
             let bot = sky_post.bot.Bot {}
             let next: f32 = 0.0
             let share: Vec<sky_post.world.World> = []
-            while !world.delivered && world.seconds < LIMIT {
+            while !world.delivered && world.seconds < until {
                 if world.seconds >= next {
                     next += EVERY
                     session.world = world.clone()
@@ -357,11 +371,15 @@ pub fn survey(map: sky_post.maps.Map, has_bulk: bool) -> Survey needs { std.task
         }
     } catch { e => { let _ = std.sync.Mutex.into_inner(move studio); fail e } }
     out.meshes = std.sync.Mutex.into_inner(move studio).meshes
-    for thing in scenery.things { if thing.lasts(out.meshes[thing.mesh.to_u64() - 1], eyes) { out.things.push(thing.clone()) } }
+    for thing in scenery.things {
+        let lasts = thing.lasts(out.meshes[thing.mesh.to_u64() - 1], eyes)
+        if lasts { out.things.push(thing.clone()) } else { out.movers.push(thing.clone()) }
+    }
     let parts = std.tasks.par_map_dynamic(shares, 1) { share => wander(share) }
     for part in parts {
         out.reach.steps += part.steps
         for place in part.places { out.reach.note(place) }
+        for moment in part.moments { out.reach.moments.push(moment) }
     }
     out
 }
@@ -375,6 +393,35 @@ pub fn Survey.ghosts(survey: Survey) -> Vec<Ghost> needs { std.tasks.Tasks } {
     ghosts
 }
 
+/// The same for what moves: one line for each moment at which somebody is inside a thing.
+pub fn Survey.moving_ghosts(survey: Survey) -> Vec<Ghost> needs { std.tasks.Tasks } {
+    let looks: Vec<Reach> = []
+    for moment in survey.reach.moments {
+        while looks.len() <= moment.0 { looks.push(Reach {}) }
+        looks[moment.0].note(moment.1)
+    }
+    let found = std.tasks.par_map_dynamic([n for n in 0..survey.movers.len()], 16) { n =>
+        let thing = survey.movers[n]
+        // Looks are counted from one.
+        if thing.first > looks.len() { Option<Ghost>.None } else { looks[thing.first - 1].through(n, thing, survey.meshes[thing.mesh.to_u64() - 1]) }
+    }
+    let ghosts: Vec<Ghost> = []
+    for one in found { if one is .Some(ghost) { ghosts.push(ghost) } }
+    ghosts.sort_by { (a: Ghost, b: Ghost) -> Ordering => b.places.cmp(a.places) }
+    ghosts
+}
+
+priv fn line(ghost: Ghost) -> str {
+    "mesh ${ghost.mesh} made ${ghost.material} at ${told(ghost.at)} box ${told(ghost.from)} ${told(ghost.to)} places ${ghost.places} e.g. ${told(ghost.first.at)} t ${tenths(ghost.first.seconds)} who ${ghost.first.who} way ${ghost.first.way}"
+}
+
+/// How many places there are in all of them.
+pub fn total(ghosts: [Ghost]) -> u64 {
+    let sum: u64 = 0
+    for ghost in ghosts { sum += ghost.places }
+    sum
+}
+
 /// Lists for one map what somebody can go through: `ghosts MAP`, and `ghosts MAP bare` without the baked scenery.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
@@ -385,12 +432,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let found = survey(map, args.len() < 2) catch { engine.HostError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
         let ghosts = found.ghosts()
         let name = sky_post.maps.name(map)
-        let sum: u64 = 0
-        for ghost in ghosts {
-            sum += ghost.places
-            std.sys.Stdio.eprintln("$name mesh ${ghost.mesh} made ${ghost.material} at ${told(ghost.at)} box ${told(ghost.from)} ${told(ghost.to)} places ${ghost.places} e.g. ${told(ghost.first.at)} t ${tenths(ghost.first.seconds)} who ${ghost.first.who} way ${ghost.first.way}")
-        }
-        std.sys.Stdio.eprintln("TOTAL $name pieces ${ghosts.len()} places $sum of ${found.reach.places.len()} steps ${found.reach.steps} lasting ${found.things.len()} finished ${found.is_finished} in ${(std.perf.now_ns() - start) / 1000000} ms")
+        for ghost in ghosts { std.sys.Stdio.eprintln("$name ${line(ghost)}") }
+        let movers = found.moving_ghosts()
+        for ghost in movers { std.sys.Stdio.eprintln("$name moving ${line(ghost)}") }
+        std.sys.Stdio.eprintln("TOTAL $name pieces ${ghosts.len()} moving ${movers.len()} places ${total(ghosts)} of ${found.reach.places.len()} steps ${found.reach.steps} lasting ${found.things.len()} finished ${found.is_finished} in ${(std.perf.now_ns() - start) / 1000000} ms")
     }
     0
 }
