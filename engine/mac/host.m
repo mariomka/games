@@ -1142,6 +1142,9 @@ static void drawLabel(const Label *label, NSString *words) {
     NSAttributedString *text = styled(label, words, style);
     // A hugging panel keeps paper on both sides of the words, so they wrap before its edge.
     CGFloat paper = label->align == 2 ? label->size * 2.2 : 0;
+    // Small letters run wider than the count they were given room by. A row that only just misses takes some paper.
+    CGFloat spare = box.size.width - ceil(text.size.width);
+    if (spare < paper && spare >= label->size * 1.6) paper = spare;
     CGFloat room = box.size.width - paper;
     NSSize size = [text boundingRectWithSize:NSMakeSize(room, box.size.height) options:wrap].size;
     if (label->panel[3] > 0) {
