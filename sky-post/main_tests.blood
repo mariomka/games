@@ -138,3 +138,34 @@ test "a queued volume change keeps the checkpoint another window reached" {
         assert saved.place == 4790 && saved.settings.music == 4
     }
 }
+
+test "closing a window keeps its last edit when the other writer finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = std.r#test.TempDir.with_prefix("sky-post-closing")?
+        defer std.r#test.TempDir.close(move files)?
+        let home = files.path()
+        let other = sky_post.save.open_folder(home)?
+        defer std.sys.Fs.close_quiet(move other)
+        std.sys.Fs.lock(other, .ExclusiveNonBlocking)?
+        let pending = std.sync.Channel.new<Save>(2)
+        defer std.sync.Channel.release(move pending)
+        let opening = Save { shelf: [sky_post.save.Progress {}; 8], story: sky_post.save.Story {} }
+        let latest = opening
+        latest.shelf[0].settings.effects = 3
+        let _ = pending.send(opening)
+        let _ = pending.send(latest)
+        pending.close()
+        let delay = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move delay)
+        scope {
+            let writer = fork { write_pending(home, pending) }
+            defer std.tasks.Task.join_ok(move writer)
+            delay.wait_timeout(100_000_000)
+            let checkpoint = sky_post.save.Progress { place: 4790, reached: 4790 }
+            sky_post.save.store(home, .Islands, checkpoint)?
+            std.sys.Fs.lock(other, .Unlock)?
+        }
+        let saved = sky_post.save.load(home, .Islands)
+        assert saved.place == 4790 && saved.settings.effects == 3
+    }
+}

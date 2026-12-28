@@ -6,6 +6,9 @@ const SCRIPT_FRAME: f64 = 1.0 / 60.0
 const FILM_EVERY: u64 = 2
 /// Sound for one scripted frame.
 const FRAME_SAMPLES: u64 = 735
+const SAVE_RETRY_NS: u64 = 16_666_667
+/// Give another window time to finish a slow write, but never wait forever on a locked folder.
+const SAVE_CLOSE_NS: u64 = 3_000_000_000
 const VISIT_SECONDS: f32 = 2.4
 /// Long enough for the carriers to stand before a page covers them.
 const PAGE_SECONDS: f32 = 1.2
@@ -358,11 +361,23 @@ priv fn finish_saves(sent: Save, pending: std.sync.Channel<Save>, latest: Save) 
 priv fn write_pending(home: str, pending: std.sync.Channel<Save>) needs { std.sys.Fs, std.sys.Stdio } {
     let next = pending.recv() catch { std.sync.ChannelClosed {} => return }
     let writes = sky_post.save.Writes.new(next.shelf, next.story)
+    let delay = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move delay)
+    let deadline: u64 = 0
     loop {
         if writes.is_busy {
-            match pending.recv_timeout(16_666_667) {
+            match pending.recv_timeout(SAVE_RETRY_NS) {
                 .Ok(newer) => next = newer
-                .Err(.Closed) => return
+                .Err(.Closed) => {
+                    // The channel is empty, but the last edit is still in our hands.
+                    let now = std.perf.now_ns()
+                    if deadline == 0 { deadline = now + SAVE_CLOSE_NS }
+                    if now >= deadline {
+                        std.sys.Stdio.eprintln("sky-post: could not save before closing, folder still busy")
+                        return
+                    }
+                    delay.wait_timeout(SAVE_RETRY_NS)
+                }
                 .Err(.Timeout) => ()
             }
         } else {
