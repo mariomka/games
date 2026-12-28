@@ -142,9 +142,9 @@ priv fn lift(mut world: sky_post.world.World, i: u64, intent: engine.input.Inten
 // The tray.
 
 pub fn is_aboard(body: engine.physics.Body, out: f32) -> bool {
-    let box = tray_box(out)
-    let is_level = (feet(body) - box.max.y).abs() < 0.3
-    is_level && body.center.x > box.min.x - 0.25 && body.center.x < box.max.x + 0.25 && body.center.z.abs() < TRAY_HALF.z + 0.3
+    // Let them step over the rim at home and onto the roof at the other end.
+    let on_roof = body.center.x < tray_box(0.0).min.x || body.center.x >= TRAY.to
+    !on_roof && stands_on(body, tray_box(out))
 }
 
 /// It holds still under a hop, so that whoever is on it comes down on it again.
@@ -166,10 +166,19 @@ pub fn is_pulling(world: sky_post.world.World, side: u64) -> bool {
 
 priv fn move_tray(mut world: sky_post.world.World) {
     let old = world.roofs.tray
-    let is_ridden = is_aboard(world.crew.bodies[0], old) || is_aboard(world.crew.bodies[1], old)
-    let is_hopped = hops_on_tray(world.crew.bodies[0], old) || hops_on_tray(world.crew.bodies[1], old)
-    // Empty, it stays at home, so nobody has to mind when they start to pull.
-    let is_pulled = is_ridden && (is_pulling(world, 0) || is_pulling(world, 1) || has_help(world, AT_TRAY))
+    let bodies = world.crew.bodies
+    let aboard = [is_aboard(bodies[0], old), is_aboard(bodies[1], old)]
+    let is_ridden = aboard[0] || aboard[1]
+    let is_hopped = false
+    let waits_for_rider = false
+    for i in 0..2u64 {
+        if hops_on_tray(bodies[i], old) {
+            is_hopped = true
+            if world.roofs.tray_riders[i] { waits_for_rider = true }
+        } else { world.roofs.tray_riders[i] = aboard[i] }
+    }
+    // Wait for a rider's hop, even with both aboard. Someone jumping on can catch a moving tray.
+    let is_pulled = is_ridden && !waits_for_rider && (is_pulling(world, 0) || is_pulling(world, 1) || has_help(world, AT_TRAY))
     // It waits at the far side for whoever has not got off yet.
     let is_leaving = old > 0.8 && is_ridden
     tip(mut world, is_ridden || is_hopped)
@@ -180,7 +189,17 @@ priv fn move_tray(mut world: sky_post.world.World) {
     let was_still = old == 0.0 || old == 1.0
     if was_still { world.tell(.Hooked) }
     world.roofs.tray = next
-    if !world.roofs.is_tipped { world.carry(world.roofs.tray_solid, [tray_box(next)]) }
+    if world.roofs.is_tipped { return }
+    let moving = tray_box(next)
+    let by = moving.min.x - world.solids[world.roofs.tray_solid].min.x
+    world.solids[world.roofs.tray_solid] = moving
+    // The usual reach of a moving deck extends onto both roofs.
+    for i in 0..2u64 {
+        let rider = if sky_post.partner.on_shoulders(bodies[i], bodies[1 - i]) { 1 - i } else { i }
+        if !aboard[rider] { continue }
+        world.crew.bodies[i].center.x += by
+        world.crew.deck_velocity[i].x += by / DT
+    }
 }
 
 /// Far below everything.
