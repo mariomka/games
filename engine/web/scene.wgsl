@@ -1,5 +1,6 @@
-// engine/shader.blood dbb58cbb1e50d6e19dd85fcfed85c65722169fe9bff0956e32ccdc1a9820bfdb
+// engine/shader.blood 2395db8f099d017ed3c9e43b63ed6237ce1f622ad6eed9d254fb851745af7cb2
 // The build supplies Frame, material IDs and the shared Metal math.
+// VINYL, STAR and CRAYON are missing here: only night-toys draws them, and it has no browser build yet.
 // All sample and derivative branches depend on flat, per-primitive material data.
 const FAR_AWAY = 5000.0;
 @group(0) @binding(1) var large: texture_2d_array<f32>;
