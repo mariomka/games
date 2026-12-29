@@ -9,7 +9,7 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 | Command | Does |
 |---|---|
 | `just night-toys` | The page with the pictures |
-| `just night-toys --level 1 --demo 2` | Two scripted players play that level. `--demo 1` for one, `--wild` for random presses, `--joins S --leaves S` for a second one who comes and goes. `--mute` silences it. Levels 1 to 3 are Carry, 4 to 6 are Paint |
+| `just night-toys --level 1 --demo 2` | Two scripted players play that level. `--demo 1` for one, `--wild` for random presses, `--joins S --leaves S` for a second one who comes and goes. `--pause S` pauses at that second and moves the choice on every second, and `--pick N` picks sign N, from 0. `--mute` silences it. Levels 1 to 3 are Carry, 4 to 6 are Paint |
 | `just night-toys --level 1 --demo 2 --shots DIR --times 14,40` | Saves a picture at each of those seconds, off screen, and quits. `DIR` must exist. The first 10 seconds are bedtime. Without `--level`, pictures of the first page |
 | `just night-toys --level 1 --demo 2 --frames 1800` | Prints the frame times |
 | `just night-toys-audition DIR` | Writes every sound, and every level as two scripted players hear them, as WAV files. Prints how loud each is |
@@ -21,7 +21,9 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 
 - One stick and one button. One or two players, and the second comes and goes at any moment. Nothing needs two.
 - Nobody loses, falls, gets stuck or runs out of time. There is nothing to read.
-- Every press answers, but none ends a scene by accident: bedtime goes on when the button is held for a second, and the morning with a press after its joke.
+- Every press answers.
+- Whatever goes on by itself can be hurried, by either player with any action button. A press does it in bedtime, the turning of a page and the morning, from their first second on. In the show of the last toy and in the feast short presses play, so there the button is held for a second while the picture closes. The press that hurries does nothing else. A new scene says how in `Play.skip` or `Mode.skip`, and `skip_tests.blood` hurries all of them in every level.
+- Everything can be paused, and nothing moves meanwhile.
 - Whatever comes next calls for attention after a while.
 - The camera looks straight ahead and down, turned five degrees at most, and shows both players.
 - Everything is smooth clay in clear colours, without outlines. Only the colouring book has black lines.
@@ -38,6 +40,7 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 | First book | `first_page.blood` (the level) |
 | Journey | `journey.blood` (the level), `journey_ink.blood`, `journey_play.blood`, `stamps.blood`, `looks/journey_*.blood`, `looks/stamps.blood`, `journey_tests.blood` |
 | Tale | `storybook.blood` (the level), `story_ink.blood`, `story_play.blood`, `carpet.blood`, `looks/story_*.blood`, `looks/carpet.blood`, `story_tests.blood` |
+| Pause | `pause.blood` (what there is to choose), `Watch` in `devices.blood` (who asks), `Desk.ask`, `looks/pause.blood`, `pause_tests.blood`. Shared |
 | Places | `place.blood` (data), `looks/room.blood`, `looks/grounds.blood`. Shared |
 | Shared | Everything else here, and `engine/` |
 
@@ -69,9 +72,11 @@ A level asks for shared things like this:
 |---|---|---|---|
 | Left half of the keyboard | WASD | Space or E | Q |
 | Right half | arrows | Return or right Shift | Backspace |
-| Controller | stick | any but the menu | short press of the menu |
+| Controller | stick or D-pad | any but the menu, the triggers and the clicks of the sticks | the toy asleep in the pause |
 
-One child alone has the whole keyboard. Two on it become two players when both halves steer at once, or both press, for 0.3 seconds. A controller that is unplugged takes its hero away, and a press brings them back. Escape or the menu button, held for 0.8 seconds while the picture closes, goes back to the page, and from the page it closes the game. There is no pause, because nothing runs out while nobody plays.
+One child alone has the whole keyboard. Two on it become two players when both halves steer at once, or both press, for 0.3 seconds. A controller that is unplugged takes its hero away, and a press brings them back.
+
+Escape, or the menu button of any controller, pauses at any moment, also in the scenes and for a controller nobody plays with. Any device moves the choice and picks. The signs are: go on, this level again, the page with the pictures and, while there are two, the toy of whoever opened the pause, asleep, which leaves the other one playing. From Escape that is the robot. On the page the pause has only going on and the door, which closes the game. Escape or the menu closes the pause too. What is held when it closes counts for nothing until somebody lets go (`Devices.resume`). There are no words, because the players cannot read.
 
 ## The page and what it remembers
 
