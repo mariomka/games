@@ -16,7 +16,7 @@ priv fn start_on(point: u64) -> sky_post.world.World {
 }
 
 priv fn stand(mut world: sky_post.world.World, i: u64, n: u64, x: f32, z: f32 = 0.0) {
-    world.crew.place(i, v(x, world.solids[n].max.y + HALF + 0.01, z))
+    world.crew.place(i, v(x, lid(world, n) + HALF + 0.01, z))
     world.volcano.stood[i] = n
 }
 
@@ -92,9 +92,9 @@ priv fn dip(i: u64, runs: bool) -> f32 {
         if runs { hands[i] = RUN }
         world.step(hands)
         assert world.falls == 0
-        assert (feet(world, i) - world.solids[2].max.y).abs() < 0.02
+        assert (feet(world, i) - lid(world, 2)).abs() < 0.02
     }
-    ROCKS[2].top - world.solids[2].max.y
+    ROCKS[2].top - lid(world, 2)
 }
 
 test "pumice carries the feet down faster under Olmo and slower under a runner" {
@@ -121,7 +121,7 @@ test "a sunk rock scorches the trousers and both go back, then the rock floats a
     assert world.crew.bodies[0].center.x == here
     assert world.crew.legs[0].run_speed == sky_post.crew.TUNING.run_speed
     assert world.volcano.toasted == [0.0, 0.0]
-    assert world.solids[2].max.y == ROCKS[2].top
+    assert lid(world, 2) == ROCKS[2].top
 }
 
 test "only a crossing takes the partner back after a burn" {
@@ -129,7 +129,7 @@ test "only a crossing takes the partner back after a burn" {
         let world = start_on(p)
         let bank = ROCKS[BANKS[p]]
         let x = bank.to - 1.05
-        stand(mut world, 0, BANKS[p], x, bank.wide - 0.2)
+        stand(mut world, 0, BANKS[p], x, 1.2)
         world.crew.place(1, v(x, world.volcano.lava + HALF - 0.1, bank.wide + 0.7))
         world.step([IDLE, IDLE])
         assert world.returns.len() == 1 && world.falls == 1
@@ -137,9 +137,11 @@ test "only a crossing takes the partner back after a burn" {
     }
     let world = start_on(0)
     let here = world.crew.bodies[0].center
-    world.crew.place(1, v(here.x, world.volcano.lava + HALF - 0.2, ROCKS[0].wide + 0.55))
+    let brink = edge(0, ((here.x - ROCKS[0].from) / SLICE).to_u64(), here.x, 0)
+    world.crew.place(1, v(here.x, world.volcano.lava + HALF - 0.2, brink + 0.55))
     world.step([IDLE, IDLE])
-    assert world.falls == 1 && world.returns.is_empty()
+    assert world.returns.is_empty()
+    assert world.falls == 1
     assert world.crew.bodies[0].center == here
     assert world.crew.bodies[1].center.distance(here) < 1.5
 }
@@ -176,11 +178,12 @@ test "the pumice still keeps boots out when one carrier stays and the other stra
             if world.falls > 0 { break }
             steps += 1
             for n in 0..ROCKS.len() {
-                if !ROCKS[n].loose { continue }
-                let box = world.solids[n]
-                for body in world.crew.bodies {
-                    if engine.physics.capsule_box(body.center, sky_post.crew.TUNING, box) is .Some(contact) {
-                        deepest = deepest.max(contact.depth)
+                if !ROCKS[n].is_loose() { continue }
+                for k in world.volcano.first[n]..world.volcano.first[n + 1] {
+                    for body in world.crew.bodies {
+                        if engine.physics.capsule_box(body.center, sky_post.crew.TUNING, world.solids[k]) is .Some(contact) {
+                            deepest = deepest.max(contact.depth)
+                        }
                     }
                 }
             }
@@ -206,5 +209,37 @@ test "the companion waits by the lip if the rider lets a whole turn go by" {
             assert world.falls == 0 && world.checkpoint == 3
         }
         assert carried
+    }
+}
+
+test "every rock is solid where it is drawn, flush on top and whole across the jumps" {
+    let solids = floors()
+    let first = firsts()
+    for n in 0..ROCKS.len() {
+        let rock = ROCKS[n]
+        assert solids[first[n]].min.x == rock.from
+        assert (solids[first[n + 1] - 1].max.x - reach(n)).abs() < 0.001
+        for k in 0..parts(n) {
+            let i = k / HALVES
+            let part = solids[first[n] + k]
+            assert part.max.y == rock.top && part.max.z >= LANE && -part.min.z >= LANE
+            if k > 0 { assert (part.min.x - solids[first[n] + k - 1].max.x).abs() < 0.001 }
+            // A sole that is a hand's breadth over the drawn edge still looks as if it stood on it.
+            for t in [0.02f32, 0.5, 0.98] {
+                let x = part.min.x + (part.max.x - part.min.x) * t
+                assert (edge(n, i, x, 0) - part.max.z).abs() < 0.30
+                assert (edge(n, i, x, 1) + part.min.z).abs() < 0.30
+            }
+        }
+    }
+}
+
+test "nobody gets up by a column: each is a hop or out of reach" {
+    let hop = 2.2f32
+    for riser in RISERS {
+        assert riser.high < 0.7 || riser.high > 0.7 + hop
+        // None stands where people walk or over a mouth.
+        assert riser.z.abs() - riser.wide > LANE + 0.8
+        for vent in VENTS { assert vent.rock != riser.rock || vent.away(v(riser.x, 0.0, riser.z)) > RADIUS + riser.wide }
     }
 }

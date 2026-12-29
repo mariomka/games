@@ -1,0 +1,150 @@
+/// The broken outline of every rock. The picture and the solids both come from `edge`, so what one sees
+/// is what bears. A rock is solid in slices along the way, flush on top and each as deep as the
+/// picture is there. In the middle, where the jumps are, it always reaches from `from` to `to`.
+namespace sky_post.volcano
+
+/// Half of the lane that no notch may reach.
+const LANE: f32 = 1.3
+const SLICE: f32 = 0.78
+/// A floor goes on this far under the foot of a wall that stands on it, for the wall is not straight.
+pub const JOINT: f32 = 1.9
+
+pub fn chance(n: u64) -> f32 { engine.shape.chance(n * 131 + 77) }
+
+/// Whether the next rock stands on the end of this one.
+pub fn is_joined(n: u64) -> bool { n + 1 < ROCKS.len() && ROCKS[n + 1].from == ROCKS[n].to }
+
+priv fn stands_on_last(n: u64) -> bool { n > 0 && is_joined(n - 1) }
+
+pub fn reach(n: u64) -> f32 { ROCKS[n].to + if is_joined(n) { JOINT } else { 0.0 } }
+
+pub fn slices(n: u64) -> u64 { ((reach(n) - ROCKS[n].from) / SLICE).round().to_u64() }
+
+/// Where slice `i` begins.
+pub fn cut(n: u64, i: u64) -> f32 { ROCKS[n].from + (reach(n) - ROCKS[n].from) * i.to_f32() / slices(n).to_f32() }
+
+/// What a corner of the rock lacks at a distance `x` from its end.
+priv fn corner(n: u64, x: f32, side: u64, is_end: bool) -> f32 {
+    let rock = ROCKS[n]
+    let luck = n * 41 + side * 7 + if is_end { 3 } else { 0 }
+    let long = rock.to - rock.from
+    let most = if !is_end && stands_on_last(n) { JOINT - 0.3 } else { long * 0.40 }
+    let along = (1.7 + 2.1 * chance(luck)).min(most)
+    // No steeper than the solids can follow.
+    let deep = ((rock.wide - LANE) * (0.45 + 0.50 * chance(luck + 1))).min(along * if rock.make == .Flow { 0.42 } else { 0.85 })
+    let t = (1.0 - x / along).clamp(0.0, 1.0)
+    match rock.make {
+        .Flow | .Bridge => deep * t * (0.35 + 0.65 * t)
+        _ => deep * t
+    }
+}
+
+/// How ragged the edge is away from the corners. `i` is the slice.
+priv fn notch(n: u64, i: u64, x: f32, side: u64) -> f32 {
+    let luck = n * 97 + side * 1009
+    match ROCKS[n].make {
+        // Rounded lobes that meet in creases.
+        .Flow => {
+            let along = x / 2.9 + chance(luck) + 0.22 * (x * 0.7).sin()
+            let lobe = (along * std.f32.PI).sin().abs()
+            0.80 * (1.0 - lobe) * (1.0 - lobe * 0.45) + 0.55 * engine.shape.hills(x * 0.31, luck.to_f32())
+        }
+        // A whole column is there or it is not.
+        .Causeway => [0.0f32, 0.42, 0.42, 0.86, 0.0, 1.28][(chance(luck + i * 5) * 5.99).to_u64()]
+        .Bridge => 0.95 * engine.shape.hills(x * 0.55, luck.to_f32() + 0.5) + 0.14 * chance(luck + i)
+        .Pumice | .Ledge => {
+            let along = x / 1.35
+            let k = along.floor().max(0.0).to_u64()
+            let low = chance(luck + k)
+            0.85 * (low + (chance(luck + k + 1) - low) * (along - along.floor()))
+        }
+    }
+}
+
+/// How much of its notches a rock shows at `x`. Lobes grow from an open end, or a crease there would add to
+/// the slant of the corner and get steeper than the solids can follow.
+priv fn raggedness(n: u64, x: f32) -> f32 {
+    let rock = ROCKS[n]
+    if rock.make != .Flow { return 1.0 }
+    let from_start: f32 = if stands_on_last(n) { 9.0 } else { x - rock.from }
+    let from_end: f32 = if is_joined(n) { 9.0 } else { rock.to - x }
+    (0.35 + 0.65 * from_start.min(from_end) / 1.6).min(1.0)
+}
+
+/// How far from the middle the rock reaches at `x`, in slice `i`, to the front (0) or to the back (1).
+pub fn edge(n: u64, i: u64, x: f32, side: u64) -> f32 {
+    let rock = ROCKS[n]
+    let lacks = corner(n, x - rock.from, side, false) + if is_joined(n) { 0.0 } else { corner(n, rock.to - x, side, true) }
+    (rock.wide - lacks - notch(n, i, x - rock.from, side) * raggedness(n, x)).max(LANE)
+}
+
+/// Whether a rock reaches at least `margin` beyond a place on every side.
+pub fn bears(n: u64, at: math.Vec3, margin: f32) -> bool {
+    if at.x < ROCKS[n].from + margin || at.x > ROCKS[n].to - margin { return false }
+    for x in [at.x - margin, at.x, at.x + margin] {
+        let i = ((x - ROCKS[n].from) / (cut(n, 1) - ROCKS[n].from)).to_u64()
+        if i == slices(n) { i -= 1 }
+        let side: u64 = if at.z > 0.0 { 0 } else { 1 }
+        if at.z.abs() + margin > edge(n, i, x, side) { return false }
+    }
+    true
+}
+
+/// Every slice is solid in two halves, so that a slant in the picture is one underfoot too.
+const HALVES: u64 = 2
+
+fn parts(n: u64) -> u64 { slices(n) * HALVES }
+
+/// Solid below, down past the lake before it rises.
+fn part(n: u64, k: u64) -> math.Aabb {
+    let i = k / HALVES
+    let long = (cut(n, i + 1) - cut(n, i)) / HALVES.to_f32()
+    let from = cut(n, i) + long * (k % HALVES).to_f32()
+    // A slice ends exactly where the next one begins.
+    let to = if k % HALVES + 1 == HALVES { cut(n, i + 1) } else { from + long }
+    let deep = [0.0f32, 0.0]
+    for side in 0..2u64 {
+        for t in [0.05f32, 0.5, 0.95] { deep[side] += edge(n, i, from + long * t, side) / 3.0 }
+    }
+    let top = ROCKS[n].top
+    math.Aabb { min: v(from, -6.0, -deep[1]), max: v(to, top, deep[0]) }
+}
+
+/// A basalt column that rises from a rock, or behind one from the lake. Either low enough to hop on or too
+/// high to climb, so nobody gets anywhere by one.
+@derive(Copy)
+pub struct Riser {
+    pub rock: u64
+    pub x: f32
+    pub z: f32
+    pub high: f32
+    pub wide: f32 = 0.62
+}
+
+pub fn Riser.box(riser: Riser) -> math.Aabb {
+    let half = riser.wide * 0.95
+    math.Aabb { min: v(riser.x - half, -6.0, riser.z - half), max: v(riser.x + half, ROCKS[riser.rock].top + riser.high, riser.z + half) }
+}
+
+priv fn col(rock: u64, x: f32, z: f32, high: f32, wide: f32 = 0.62) -> Riser { Riser { rock, x, z, high, wide } }
+
+pub const RISERS: [Riser; 46] = [
+    // The amphitheatre behind the baths.
+    col(0, -6.0, -4.9, 5.2, 0.9), col(0, -4.5, -5.5, 4.2, 0.8), col(0, -3.1, -5.7, 3.4, 0.7), col(0, -1.9, -5.3, 0.55), col(0, 9.8, -4.2, 0.6), col(0, 9.7, -5.5, 3.9, 0.75), col(0, 8.4, -5.6, 3.3, 0.7), col(0, 9.9, 4.0, 0.5, 0.55),
+    // The back of the causeway.
+    col(1, 13.6, -4.8, 4.4, 0.8), col(1, 15.1, -5.1, 5.6, 0.85), col(1, 16.6, -4.9, 3.6, 0.75), col(1, 17.8, -4.5, 0.6), col(1, 12.4, -4.2, 0.5, 0.55),
+    // Behind the first bridge.
+    col(4, 44.2, -5.0, 3.5, 0.7), col(4, 45.5, -5.3, 5.0, 0.85), col(4, 46.9, -4.9, 0.5),
+    // What the first ledge hangs from.
+    col(6, 61.6, -4.9, 4.0, 0.9), col(6, 63.3, -5.4, 6.2, 1.1), col(6, 65.2, -5.2, 7.4, 1.05), col(6, 67.0, -5.0, 5.0, 0.9), col(6, 68.4, -4.5, 3.4, 0.7),
+    // The long bridge.
+    col(8, 83.4, -4.9, 3.6, 0.8), col(8, 84.8, -5.2, 4.9, 0.8), col(8, 86.2, -4.8, 0.6), col(8, 95.0, -5.3, 4.4, 0.8), col(8, 96.4, -4.4, 0.6), col(8, 96.6, -5.6, 5.6, 0.85), col(8, 96.5, 3.9, 0.5, 0.55),
+    // Over the pressure.
+    col(9, 99.9, -4.7, 5.4, 0.9), col(9, 101.4, -5.1, 6.8, 0.95), col(9, 103.0, -4.9, 4.2, 0.85), col(9, 104.3, -4.5, 0.6),
+    // The chimney.
+    col(11, 118.6, -5.1, 4.0, 0.85), col(11, 120.1, -5.7, 6.4, 1.0), col(11, 121.9, -5.8, 7.8, 1.05), col(11, 123.7, -5.5, 5.2, 0.9), col(11, 125.1, -5.0, 3.4, 0.7),
+    col(12, 133.0, -4.4, 5.6, 0.9), col(12, 134.6, -4.8, 7.6, 1.0), col(12, 136.3, -4.6, 6.0, 0.95), col(12, 137.8, -4.2, 3.5, 0.75),
+    col(14, 151.2, -4.3, 4.6, 0.85), col(14, 152.7, -4.6, 6.2, 0.95), col(14, 154.2, -4.3, 3.6, 0.8),
+    // The lip of the crater.
+    col(15, 163.0, -5.6, 3.6, 0.85), col(15, 164.5, -5.9, 4.8, 0.95),
+]

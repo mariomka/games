@@ -11,6 +11,8 @@ pub const HOT_SECONDS: f32 = 1.15
 
 pub struct State {
     pub ticks: u64 = 0
+    /// Where the slices of each rock begin among the solids.
+    pub first: [u64; 17] = [0; 17]
     pub springs: [Spring; 12] = [Spring {}; 12]
     pub riding: [Option<u64>; 2] = [.None; 2]
     pub lava: f32 = WATERLINE
@@ -34,7 +36,7 @@ pub enum News {
 
 fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
-pub fn start(mut world: sky_post.world.World) { world.volcano = State {} }
+pub fn start(mut world: sky_post.world.World) { world.volcano = State { first: firsts() } }
 
 /// The lava is one lake. It catches up to each new terrace and, once disturbed in the chimney,
 /// keeps coming. It drains to the last landing when a crossing sends both back.
@@ -76,8 +78,8 @@ priv fn sink(mut world: sky_post.world.World) {
     let stood = [standing(world, 0), standing(world, 1)]
     for n in 0..ROCKS.len() {
         let rock = ROCKS[n]
-        if !rock.loose { continue }
-        let dip = rock.top - world.solids[n].max.y
+        if !rock.is_loose() { continue }
+        let dip = rock.top - lid(world, n)
         let load: f32 = 0.0
         for i in 0..2u64 {
             if stood[i] != .Some(n) { continue }
@@ -88,7 +90,11 @@ priv fn sink(mut world: sky_post.world.World) {
         }
         let next = if load > 0.0 { (dip + load * DT).min(12.0) } else { (dip - 1.45 * DT).max(0.0) }
         if dip < 0.65 && next >= 0.65 { world.tell(.Volcano(.Sinking(v((rock.from + rock.to) * 0.5, rock.top - next, 0.0)))) }
-        if next != dip { world.carry(n, [rock.box(next)]) }
+        if next == dip { continue }
+        let first = world.volcano.first[n]
+        let parts: Vec<math.Aabb> = []
+        for k in first..world.volcano.first[n + 1] { parts.push(sky_post.level.moved(world.route.blocks[k].solid, v(0.0, -next, 0.0))) }
+        world.carry(first, parts)
     }
 }
 
@@ -126,7 +132,7 @@ pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bo
         let ahead = vent.x - first
         let due = if is_early { 8.0f32 } else { 6.0 }
         if ahead > due || last > vent.x + 2.2 || vent.is_small { continue }
-        let base = world.solids[vent.rock].max.y
+        let base = lid(world, vent.rock)
         out.push(v(vent.x, base, 0.0))
         out.push(v(ROCKS[vent.rock + 1].from + 1.0, base + vent.lift + 1.4, 0.0))
     }
@@ -162,8 +168,17 @@ pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.
 
 pub fn stretches() -> Vec<sky_post.film.Stretch> { [sky_post.film.Stretch { from: -20.0, to: END.x + 20.0, pitch: 0.32 }] }
 
+/// Room next to the partner, on the whole rock and not on one slice of it.
 pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
-    let _ = (world.seconds, i)
+    let partner = world.crew.bodies[1 - i].center
+    let .Some(n) = standing(world, 1 - i) else { return .None }
+    let margin = sky_post.tuning.RESPAWN_MARGIN
+    for offset in [v(-1.2, 0.0, 0.0), v(1.2, 0.0, 0.0), v(0.0, 0.0, 1.2), v(0.0, 0.0, -1.2)] {
+        let place = partner.add(offset)
+        if !bears(n, place, margin) { continue }
+        let safe = math.Vec3 { y: lid(world, n) + HALF + 0.02, ..place }
+        if sky_post.crew.is_free(safe, world.solids) && sky_post.crew.is_free(safe, world.crew.props) { return .Some(safe) }
+    }
     .None
 }
 
