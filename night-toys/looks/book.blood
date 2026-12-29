@@ -11,6 +11,7 @@ const PAPER: math.Vec3 = math.Vec3 { x: 1.0, y: 0.99, z: 0.965 }
 /// Half as thick as the lines are.
 const LINE: f32 = 0.069
 const STRIPS: u64 = 28
+const WASH: f32 = 0.033
 
 /// A place on the paper, and how the paper leans there.
 @derive(Copy)
@@ -37,7 +38,7 @@ struct Leaf {
     is_turning: bool
 }
 
-priv fn Leaf.new(turned: f32) -> Leaf {
+fn Leaf.new(turned: f32) -> Leaf {
     let edges: Vec<Spot> = []
     let at = v(0.0, 0.05, 0.0)
     let wide = night_toys.looks.paint_models.PAGES.x / STRIPS.to_f32()
@@ -69,6 +70,17 @@ priv fn Leaf.spot(leaf: Leaf, x: f32, z: f32, lift: f32) -> Spot {
     Spot { at: v(at.x, at.y, z), lean: edge.lean }
 }
 
+/// A crayon mark follows its piece of paper. Near the fold, a wide tangent would cut through the coloured margins.
+fn Leaf.crayon(leaf: Leaf, mode: night_toys.paint.Paint, n: u64, radius: f32) -> night_toys.looks.brush.Place {
+    let middle = mode.middle_of(n)
+    let x = middle.x + (engine.shape.chance(n * 5) - 0.5) * 0.16
+    let z = middle.z + (engine.shape.chance(n * 5 + 1) - 0.5) * 0.16
+    // Neighbours lie at different heights, so that none flickers through another.
+    let level = 0.004 + (n % mode.columns % 3).to_f32() * 0.003 + (n / mode.columns % 3).to_f32() * 0.0012
+    let spot = leaf.spot(x, z, level)
+    night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean), size: radius.min(0.36 + 0.074 * x.abs()) }
+}
+
 pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Paint, stage: night_toys.stage.Stage) {
     table(mut brush)
     brush.is_on_pages = true
@@ -83,10 +95,9 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Pain
     brush.dullness = 1.0
     brush.has_shadow = false
     let scenery = mode.plan.pages[mode.page].scenery
-    for index in 0..scenery.washes.len() {
-        let wash = scenery.washes[index]
+    for wash in scenery.washes {
         // Keep smaller details such as lit windows just above the walls.
-        let lift: f32 = if wash.group == index { 0.037 } else { 0.040 }
+        let lift = WASH + wash.layer.to_f32() * 0.003
         let tint = night_toys.looks.shapes.rgb(wash.colour)
         if mode.washed[wash.group] is .Some(since) {
             let grown = night_toys.stage.eased((stage.seconds - since) / 0.42)
@@ -103,19 +114,15 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, mode: night_toys.paint.Pain
     for n in 0..mode.cells.len() {
         let cell = mode.cells[n]
         if !cell.is_painted { continue }
-        let middle = mode.middle_of(n)
         let age = stage.seconds - cell.since
         let luck = engine.shape.chance(n * 3 + 7)
         let grown = ((stage.seconds - cell.began) / 0.16).min(1.0)
         let fresh = (1.0 - age / 0.7).clamp(0.0, 1.0)
-        let aside = v((engine.shape.chance(n * 5) - 0.5) * 0.16, 0.0, (engine.shape.chance(n * 5 + 1) - 0.5) * 0.16)
-        // Neighbours lie at different heights, so that none flickers through another.
-        let level = 0.012 + (n % mode.columns % 3).to_f32() * 0.006 + (n / mode.columns % 3).to_f32() * 0.0025
-        let spot = leaf.spot(middle.x + aside.x, middle.z + aside.z, level)
         let color = night_toys.looks.light.shown(cell.pigment)
         let dry = if cell.is_pale { 0.54 } else { night_toys.stage.eased((age - 1.5) / 5.0) * 0.42 }
         let shown = color.lerp(PAPER, dry)
-        brush.dab(spot.at, about_z(spot.lean), (0.46 + luck * 0.10) * grown * (1.0 + fresh * 0.15), shown.scale(0.97 + luck * 0.05), fresh)
+        let mark = leaf.crayon(mode, n, (0.46 + luck * 0.10) * (1.0 + fresh * 0.15))
+        brush.dab(mark.at, mark.turn, mark.size * grown, shown.scale(0.97 + luck * 0.05), fresh)
     }
     if mode.plan.pages[mode.page].theme is .Journey(stop) {
         brush.clears_heroes = true
@@ -155,8 +162,8 @@ priv fn bands(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, at: math.Vec3
         let length = (front - band.back) * 0.5 * ratio
         let spot = leaf.spot(at.x + band.x - width * 0.5, at.z + z, lift)
         brush.place = night_toys.looks.brush.Place { at: spot.at, turn: about_z(spot.lean) }
-        let across = if leaf.is_turning { width } else { width / spot.lean.cos() }
-        brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(across * 1.03, 1.0, length), tint)
+        let across = night_toys.drawings.BAND_WIDTH / (if leaf.is_turning { 1.0 } else { spot.lean.cos() })
+        brush.part(.Sheet, math.Vec3.ZERO, math.Quat.IDENTITY, v(across, 1.0, length), tint)
     }
     brush.glow = 0.0
 }
@@ -178,7 +185,8 @@ priv fn colour(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, drawing: nig
             .Back => b
             .Highlight => b.lerp(PAPER, 0.51)
         }
-        bands(mut brush, leaf, at, accent.bands, 0.066, tint, bloom)
+        let lift = 0.062 + accent.layer.to_f32() * 0.004
+        bands(mut brush, leaf, at, accent.bands, lift, tint, bloom)
     }
 }
 
@@ -445,6 +453,7 @@ priv fn spark(mut brush: night_toys.looks.brush.Brush, leaf: Leaf, mode: night_t
             brush.part(.Ball, v(0.0, -0.07, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.35), color)
         }
         .Journey(stop) => night_toys.looks.journey_toys.prize(mut brush, stop, color, t)
+        .Story(scene) => night_toys.looks.story_toys.prize(mut brush, scene, color, t)
         .Sky => brush.part(.Star, math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.82), color)
     }
     brush.glow = 0.0

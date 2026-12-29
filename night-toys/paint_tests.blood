@@ -18,6 +18,20 @@ test "sharing paint gets both players to the party sooner" {
     }
 }
 
+test "a child who only steers can finish every book without a button" {
+    for plan in books() {
+        let play = night_toys.mode.Play.new(Paint.of(plan.clone()))
+        while !play.is_over() && play.stage.seconds < 420.0 {
+            let input = play.hands([true, false])
+            input.press[0].is_down = false
+            play.advance(input, 1.78, 1.0 / 60.0)
+            play.stage.moments.clear()
+            assert play.mode.stamps.len() == 0 && play.mode.carpets[0].is_none()
+        }
+        assert play.is_over()
+    }
+}
+
 test "the second player may come and go at any moment" {
     for plan in books() {
         for n in 0..5u64 {
@@ -33,11 +47,11 @@ test "whatever they press first, the level can still be finished" {
     }
 }
 
-test "random sticks and buttons reach morning in under eight minutes, alone and together" {
+test "random sticks and buttons reach morning in under seven minutes, alone and together" {
     for plan in books() {
         for seed in [7u64, 14] {
             for alone in [true, false] {
-                assert night(plan, night_toys.rehearsal.wild(seed, 480.0, alone), 480.0).is_some()
+                assert night(plan, night_toys.rehearsal.wild(seed, 420.0, alone), 420.0).is_some()
             }
         }
     }
@@ -136,7 +150,7 @@ test "a doodle touched by a distant splash waits for a visit too" {
     assert play.mode.smalls[3].since.is_some()
 }
 
-test "even running to the back together both heroes stay in front of the turning page" {
+test "both heroes keep room to dance in front of the page until morning" {
     let play = ready()
     play.stage.half.y = play.mode.plan.paper.y + 1.6
     play.stage.heroes[0].at = v(14.0, 0.0, -10.0)
@@ -146,7 +160,12 @@ test "even running to the back together both heroes stay in front of the turning
     let back = night_toys.devices.Input { is_in: [true, true] }
     for press in mut back.press { press.run = math.Vec2.new(0.0, -1.0) }
     move_for(mut play, back, TURN)
-    for _ in 0..(TURN_SECONDS * 60.0).to_u64() {
+    for _ in 0..((night_toys.stage.PARTY_SECONDS - TURN) * 60.0).to_u64() {
+        // They keep touching after the page is flat.
+        if play.mode.turned >= 1.0 {
+            back.press[0].run = math.Vec2.X
+            back.press[1].run = math.Vec2.X.scale(-1.0)
+        }
         move_for(mut play, back, 1.0 / 60.0)
         let a = play.stage.heroes[0].at
         let b = play.stage.heroes[1].at
@@ -321,6 +340,7 @@ priv fn check_performances(plan: Plan) {
         (night_toys.rehearsal.alone(), 1.78f32), (night_toys.rehearsal.together(), 1.78),
         (night_toys.rehearsal.together(), 1.33), (night_toys.rehearsal.alone(), 2.33),
         (night_toys.rehearsal.visited(25.0, 75.0), 1.33),
+        (night_toys.rehearsal.wild(7, 420.0, false), 1.78),
     ] {
         let play = night_toys.mode.Play.new(Paint.of(plan.clone()))
         let next_turn: f32 = -10.0
@@ -332,10 +352,14 @@ priv fn check_performances(plan: Plan) {
             let time = play.stage.seconds
             let together = time >= party.joins && time < party.leaves
             let input = play.hands([true, together])
+            let random = party.wild_until > 0.0
+            if random && at_night {
+                for n in 0..2u64 { input.press[n] = night_toys.hands.wild(time.to_f64(), n, party.seed) }
+            }
             play.advance(input, aspect, 1.0 / 60.0)
             if at_night {
                 // Purposeful play never needs a ride or a wider brush.
-                assert play.mode.glide.is_none() && play.mode.idle <= WIDEN_SECONDS
+                if !random { assert play.mode.glide.is_none() && play.mode.idle <= WIDEN_SECONDS }
                 let view = play.stage.rig.view_projection(play.stage.shot, play.stage.aspect)
                 for hero in play.stage.heroes {
                     if !hero.is_in { continue }
@@ -352,6 +376,10 @@ priv fn check_performances(plan: Plan) {
                         .Journey(.Elephant) | .Journey(.Wheel) => 4.65
                         .Journey(.Monkey) | .Journey(.Seal) => 4.0
                         .Journey(_) => 3.7
+                        .Story(.Castle) | .Story(.Dragon) | .Story(.Stag) => 4.65
+                        .Story(.Unicorn) | .Story(.Fireflies) | .Story(.Treasure) => 4.05
+                        .Story(.Bat) => 1.65
+                        .Story(_) => 3.65
                         .Whale => 3.15
                         .Rocket | .Flower | .House | .Tree => 3.45
                         .Butterfly | .Kite => 1.0
@@ -403,6 +431,7 @@ priv fn check_performances(plan: Plan) {
         assert play.mode.sparks.len() == 0 && play.mode.smalls.len() == 0 && play.mode.washed.len() == 0
         assert play.mode.splashes.len() == 0 && play.mode.prints.len() == 0 && play.mode.stamps.len() == 0
         assert play.mode.duet.is_none() && play.mode.jump.is_none() && play.mode.glide.is_none()
+        for carpet in play.mode.carpets { assert carpet.is_none() }
     }
 }
 
@@ -457,11 +486,35 @@ priv fn journey_bounds(subject: night_toys.journey.Subject) -> (f32, f32) {
     }
 }
 
+priv fn story_bounds(subject: night_toys.storybook.Subject) -> (f32, f32) {
+    match subject {
+        .Knight => (1.42, 1.02)
+        .Unicorn => (1.34, 1.15)
+        .Teapot => (0.97, 1.24)
+        .Harp => (1.15, 0.99)
+        .Coach => (1.13, 1.26)
+        .Castle => (1.46, 1.51)
+        .Fox => (1.22, 1.19)
+        .Toadstools => (0.93, 1.21)
+        .Hedgehog => (0.8, 1.15)
+        .Fireflies => (1.06, 0.85)
+        .Well => (1.27, 1.09)
+        .Stag => (1.56, 1.32)
+        .Bat => (0.32, 1.38)
+        .Crystal => (1.05, 1.2)
+        .Treasure => (1.57, 1.61)
+        .Lamp => (1.07, 1.32)
+        .Egg => (1.08, 0.97)
+        .Dragon => (1.54, 1.63)
+    }
+}
+
 /// Look down the camera ray to the paper under the centre of each toy.
 /// This catches a flyer that is above empty paper but in front of an illustration.
 priv fn in_picture(being: night_toys.creatures.Being, eye: math.Vec3) -> math.Vec2 {
     let high: f32 = match being.creature {
         .Journey(subject) => journey_bounds(subject).0
+        .Story(subject) => story_bounds(subject).0
         .Sun | .Kite | .Butterfly => 0.0
         .Balloon | .Tree | .Flower => 2.5
         .House | .Rocket | .Octopus => 1.55
@@ -496,7 +549,12 @@ test "after their entrances the toys play clear of all the ink, the prizes, the 
 
 priv fn check_toys(plan: Plan) {
     let play = night_toys.mode.Play.new(Paint.of(plan.clone()))
-    let eye = play.stage.rig.eye(engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 })
+    let wide = play.stage.rig.eye(engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 })
+    // The same patch of paper looks quite different from close up by the edge.
+    let camera = night_toys.stage.Stage.new(plan.paper, plan.start)
+    camera.rig = play.stage.rig
+    camera.heroes[0].is_in = true
+    let angles = [v(-7.0, 0.0, 4.0), v(7.0, 0.0, 4.0), v(-7.0, 0.0, -3.0), v(7.0, 0.0, -3.0), math.Vec3.ZERO]
     for page in play.mode.plan.pages {
         let toys = [night_toys.creatures.Being.new(item.0, item.1, [RED, BLUE], item.2) for item in page.creatures]
         let drawings = [night_toys.drawings.outline(item.0) for item in page.creatures]
@@ -504,21 +562,27 @@ priv fn check_toys(plan: Plan) {
         for frame in 0..5280u64 {
             for toy in mut toys { let _ = toy.step(mut play.stage) }
             if frame < 480 || frame % 24 != 0 { continue }
-            let places = [in_picture(toy, eye) for toy in toys]
-            for i in 0..places.len() {
-                for j in 0..i { assert places[i].sub(places[j]).length() > 2.2 }
+            let offset = angles[(frame / 24) % angles.len()]
+            for i in 0..toys.len() {
                 let radius: f32 = match toys[i].creature {
                     .Journey(subject) => journey_bounds(subject).1
+                    .Story(subject) => story_bounds(subject).1
                     .Sun => 1.72
                     .Whale | .Balloon | .House | .Tree => 1.0
                     .Boat | .Kite | .Crab | .Snail | .Octopus | .Turtle => 0.82
                     _ => 0.70
                 }
-                check_perch(page, places[i], radius, i + 1 == places.len())
-                for n in 0..drawings.len() {
-                    let local = places[i].sub(flat(page.creatures[n].1))
-                    for part in drawings[n].parts { assert !night_toys.drawings.has(part, local) }
-                    for line in ink[n] { assert distance_to_line(local, line.from, line.to) > radius }
+                camera.heroes[0].at = camera.inside(page.creatures[i].2.add(offset), night_toys.stage.HERO_RADIUS)
+                camera.look(1.78, 3.0)
+                for eye in [wide, camera.rig.eye(camera.shot)] {
+                    let at = in_picture(toys[i], eye)
+                    for j in 0..i { assert at.sub(in_picture(toys[j], eye)).length() > 2.2 }
+                    check_perch(page, at, radius, i + 1 == toys.len())
+                    for n in 0..drawings.len() {
+                        let local = at.sub(flat(page.creatures[n].1))
+                        for part in drawings[n].parts { assert !night_toys.drawings.has(part, local) }
+                        for line in ink[n] { assert distance_to_line(local, line.from, line.to) > radius }
+                    }
                 }
             }
         }
@@ -620,6 +684,16 @@ priv fn check_spreads(plan: Plan) {
     }
 }
 
+/// Different colours at the same height show through one another as stripes.
+priv fn check_separate(left: [night_toys.drawings.Band], right: [night_toys.drawings.Band]) {
+    for a in left {
+        for b in right {
+            if (a.x - b.x).abs() >= night_toys.drawings.BAND_WIDTH { continue }
+            assert a.front <= b.back || b.front <= a.back
+        }
+    }
+}
+
 test "the pencil has two clear shapes to paint in every picture" {
     for plan in books() { check_shapes(plan) }
 }
@@ -627,10 +701,32 @@ test "the pencil has two clear shapes to paint in every picture" {
 priv fn check_shapes(plan: Plan) {
     for page in plan.pages {
         let mode = Paint.of(Plan { paper: plan.paper, start: plan.start, pages: [page.clone()] })
+        for i in 0..page.scenery.washes.len() {
+            let top = page.scenery.washes[i]
+            assert top.layer <= 2
+            for j in 0..i {
+                let under = page.scenery.washes[j]
+                if under.layer >= top.layer { check_separate(top.bands, under.bands) }
+            }
+        }
         let used = Vec.filled<bool>(mode.cells.len(), false)
         for i in 0..mode.drawings.len() {
             let picture = mode.drawings[i]
             assert picture.parts.len() == 2
+            for k in 0..picture.accents.len() {
+                let top = picture.accents[k]
+                assert top.layer <= 2
+                for j in 0..k {
+                    let under = picture.accents[j]
+                    if under.layer >= top.layer { check_separate(top.bands, under.bands) }
+                }
+            }
+            let distance: f32 = 0.0
+            for stroke in picture.strokes {
+                assert (stroke.start - distance).abs() < 0.001
+                distance += stroke.to.sub(stroke.from).length()
+            }
+            assert (picture.length - distance).abs() < 0.001
             for part in picture.parts {
                 assert part.cells.len() > 0
                 for c in part.cells {
