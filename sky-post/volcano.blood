@@ -1,102 +1,186 @@
-/// The rules of the volcano: the geysers that blow in turns.
-/// A test stretch: where everything stands, what the map remembers and what it does to the two.
+/// The volcano. A geyser offers one foothold, so the rope lifting the second carrier is the
+/// same rope they can brace, swing from and climb on any ledge.
 namespace sky_post.volcano
 
-const STAND: f32 = 0.87
-const FROM: f32 = -6.0
-pub const END: math.Vec3 = math.Vec3 { x: 44.0, y: 0.0, z: 0.0 }
-/// From, to and height of each floor.
-const FLOORS: [(f32, f32, f32); 3] = [(FROM, 12.0, 0.0), (14.4, 28.0, 0.5), (30.4, 48.0, 0.0)]
-const WIDE: f32 = 4.0
-const DEEP: f32 = 2.4
+const DT: f32 = sky_post.world.DT
+/// Depth below the shore at which the pool rests, before it rises up the chimney.
+const WATERLINE: f32 = -2.45
+const FLOOD_SPEED: f32 = 0.64
+const HEAD_START: f32 = 6.8
+pub const HOT_SECONDS: f32 = 1.15
 
-/// What the map remembers.
-@derive(Copy)
-pub struct State {}
+pub struct State {
+    pub ticks: u64 = 0
+    pub springs: [Spring; 12] = [Spring {}; 12]
+    pub riding: [Option<u64>; 2] = [.None; 2]
+    pub lava: f32 = WATERLINE
+    pub rising: bool = false
+    pub toasted: [f32; 2] = [0.0; 2]
+    pub stood: [u64; 2] = [0; 2]
+    pub waited: f32 = 0.0
+    pub bank: u64 = 0
+    falls: u64 = 0
+    returns: u64 = 0
+}
 
-/// Something worth a sound or a puff that only happens here. Report it with `world.tell(.Volcano(...))`.
 @derive(Copy, Eq)
 pub enum News {
-    /// Something came down hard here.
-    Thudded(math.Vec3)
+    Bubbles(math.Vec3)
+    Burst(math.Vec3, bool)
+    Plugged(math.Vec3)
+    Sinking(math.Vec3)
+    Scorched(math.Vec3)
 }
 
-priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
-pub fn floors() -> Vec<math.Aabb> { [math.Aabb { min: v(floor.0, floor.2 - DEEP, -WIDE), max: v(floor.1, floor.2, WIDE) } for floor in FLOORS] }
+pub fn start(mut world: sky_post.world.World) { world.volcano = State {} }
 
-priv fn checkpoint(from: f32, at: f32, top: f32) -> sky_post.level.Checkpoint {
-    sky_post.level.Checkpoint { from, places: [v(at, top + STAND, -0.8), v(at - 1.2, top + STAND, 0.8)] }
+/// The lava is one lake. It catches up to each new terrace and, once disturbed in the chimney,
+/// keeps coming. It drains to the last landing when a crossing sends both back.
+priv fn flood(mut world: sky_post.world.World) {
+    let point = world.checkpoint
+    let floor = ROCKS[BANKS[point]].top
+    let in_chimney = point >= CHIMNEY && point + 1 < BANKS.len()
+    let target = floor + if in_chimney { -HEAD_START } else { WATERLINE }
+    let back = world.returns.len() > world.volcano.returns
+    let arrived = point != world.volcano.bank
+    let fresh = world.volcano.ticks == 0
+    let fell = world.falls > world.volcano.falls
+    if arrived { world.volcano.waited = 0.0 }
+    if fresh || fell {
+        world.volcano.riding = [.None; 2]
+        world.volcano.stood = [BANKS[point]; 2]
+    }
+    if fresh || back {
+        world.volcano.lava = target
+        world.volcano.rising = false
+    }
+    world.volcano.bank = point
+    world.volcano.falls = world.falls
+    world.volcano.returns = world.returns.len()
+    world.volcano.waited += DT
+    let started = world.crew.bodies.any(|body| body.center.x > ROCKS[BANKS[point]].to - 3.2)
+    world.volcano.rising = in_chimney && (world.volcano.rising || started)
+    if world.volcano.rising {
+        world.volcano.lava = (world.volcano.lava + FLOOD_SPEED * DT).min(END.y - 0.5)
+    } else {
+        world.volcano.lava += (target - world.volcano.lava).clamp(-8.0 * DT, 3.0 * DT)
+    }
+    // The usual fall rule decides who returns, including when a whole rock goes under.
+    world.route.fall_depth = world.route.checkpoints[point].places[0].y - (world.volcano.lava + HALF)
 }
 
-pub fn route() -> sky_post.maps.Route {
-    sky_post.maps.Route {
-        map: .Volcano,
-        blocks: [sky_post.level.Block { solid: floor, ground: .Stone } for floor in floors()],
-        props: sky_post.volcano.look.belongings(),
-        checkpoints: [checkpoint(FROM, 0.0, 0.0), checkpoint(15.4, 17.6, 0.5)],
-        crossings: [],
-        borders: [-100.0],
-        letters: [],
-        stamps: [],
-        gusts: [],
-        fall_depth: 10.0,
-        finish: sky_post.maps.Finish { place: END.add(v(0.0, STAND, 0.0)), reach: 3.0, needs_letter: false },
+/// A still boot presses the crust down much faster than a running one. The two weights add.
+priv fn sink(mut world: sky_post.world.World) {
+    let stood = [standing(world, 0), standing(world, 1)]
+    for n in 0..ROCKS.len() {
+        let rock = ROCKS[n]
+        if !rock.loose { continue }
+        let dip = rock.top - world.solids[n].max.y
+        let load: f32 = 0.0
+        for i in 0..2u64 {
+            if stood[i] != .Some(n) { continue }
+            let speed = world.crew.bodies[i].velocity
+            let runs = math.Vec2.new(speed.x, speed.z).length() > 2.0
+            let weight: f32 = if i == 0 { 0.56 } else { 0.83 }
+            load += if runs { weight * 0.27 } else { weight }
+        }
+        let next = if load > 0.0 { (dip + load * DT).min(12.0) } else { (dip - 1.45 * DT).max(0.0) }
+        if dip < 0.65 && next >= 0.65 { world.tell(.Volcano(.Sinking(v((rock.from + rock.to) * 0.5, rock.top - next, 0.0)))) }
+        if next != dip { world.carry(n, [rock.box(next)]) }
     }
 }
 
-pub fn start(mut world: sky_post.world.World) { let _ = world }
-
-pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) { let _ = (world.seconds, intents) }
-
-pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) { let _ = (world.seconds, intents) }
-
-pub fn path_height(x: f32) -> f32 {
-    let top: f32 = 0.0
-    for floor in FLOORS { if x >= floor.0 { top = floor.2 } }
-    top
+pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    flood(mut world)
+    sink(mut world)
+    pump(mut world, intents)
+    // Hot heels make the first few strides quick. With no direction held nobody takes a step.
+    for i in 0..2u64 {
+        let run = sky_post.crew.TUNING.run_speed
+        let quick = 1.0 + 0.23 * world.volcano.toasted[i] / HOT_SECONDS
+        world.crew.legs[i].run_speed = run * quick
+    }
 }
 
-/// What the camera keeps in the picture next to the two.
+pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
+    let _ = intents
+    ride(mut world)
+    for i in 0..2u64 {
+        if standing(world, i) is .Some(rock) { world.volcano.stood[i] = rock }
+        let at = world.crew.bodies[i].center
+        let burnt = at.y - HALF < world.volcano.lava
+        let left = world.volcano.toasted[i]
+        if burnt { world.tell(.Volcano(.Scorched(v(at.x, world.volcano.lava, at.z)))) }
+        world.volcano.toasted[i] = if burnt { HOT_SECONDS } else { (left - DT).max(0.0) }
+    }
+}
+
+/// Show the lip before they leave the water, and the pool under whoever is on the rope.
 pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bool) -> Vec<math.Vec3> {
-    let _ = (world.seconds, centers, is_early)
-    []
+    let out: Vec<math.Vec3> = []
+    let last = centers[0].x.min(centers[1].x)
+    let first = centers[0].x.max(centers[1].x)
+    for vent in VENTS {
+        let ahead = vent.x - first
+        let due = if is_early { 8.0f32 } else { 6.0 }
+        if ahead > due || last > vent.x + 2.2 || vent.is_small { continue }
+        let base = world.solids[vent.rock].max.y
+        out.push(v(vent.x, base, 0.0))
+        out.push(v(ROCKS[vent.rock + 1].from + 1.0, base + vent.lift + 1.4, 0.0))
+    }
+    out
 }
 
-/// The one picture the camera settles on, at a place that needs it.
+/// On the broken crust keep the takeoff bank in frame for a return. Pan up with the
+/// second pair of boots so the next mouth comes into view before they land.
 pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.View> {
-    let _ = (world.seconds, is_held)
-    .None
+    let n = world.checkpoint
+    let broken = n + 1 < BANKS.len() && BANKS[n + 1] > BANKS[n] + 1
+    let narrow = n >= CHIMNEY && n + 1 < BANKS.len()
+    if !broken && !narrow { return .None }
+    let home = world.route.checkpoints[n].places[1]
+    let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+    let count = world.returns.len()
+    let back = count > 0 && world.seconds - world.returns[count - 1].seconds < 0.6
+    let show = home.x + if n == 1 { -1.7 } else { 1.85 }
+    if !back && first < show - if is_held { 0.45 } else { 0.0 } { return .None }
+    let near = ROCKS[BANKS[n]]
+    let far = ROCKS[BANKS[n + 1]]
+    let left = home.x - 0.8
+    let right = if n == 1 { (first + 9.0).min(far.from + 6.0) } else { far.from + 2.3 }
+    let foot = world.crew.bodies[0].center.y.min(world.crew.bodies[1].center.y) - HALF
+    let landed = (foot - far.top + 0.6).clamp(0.0, 1.0)
+    let up = if n == 1 { 0.0f32 } else { landed * 5.0 }
+    .Some(sky_post.film.View {
+        low: v(left + up, near.top - 1.2 + up * 0.6, -1.0),
+        high: v(right + up, far.top + 6.6 + up, 1.0),
+        yaw: -0.078,
+    })
 }
 
-/// All of it: the camera hardly turns here.
-pub fn stretches() -> Vec<sky_post.film.Stretch> { [sky_post.film.Stretch { from: -20.0, to: END.x + 20.0 }] }
+pub fn stretches() -> Vec<sky_post.film.Stretch> { [sky_post.film.Stretch { from: -20.0, to: END.x + 20.0, pitch: 0.32 }] }
 
-/// Where somebody who fell comes back beside the partner, if the usual rules do not know.
 pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
     let _ = (world.seconds, i)
     .None
 }
 
-/// Whether somebody in the air is flying, and not falling.
-pub fn is_aloft(world: sky_post.world.World, i: u64) -> bool {
-    let _ = (world.seconds, i)
-    false
+pub fn is_aloft(world: sky_post.world.World, i: u64) -> bool { world.volcano.riding[i].is_some() }
+
+pub fn is_theirs_to_save(world: sky_post.world.World, i: u64) -> bool {
+    world.volcano.riding[1 - i].is_some() || !world.crew.bodies[i].grounded && world.are_crossing()
 }
 
-/// Whether the companion in the air is for the person to save or to lose.
-pub fn is_theirs_to_save(world: sky_post.world.World, i: u64) -> bool { is_aloft(world, i) }
-
-/// Ropes that are not the one between them, from end to end.
 pub fn other_ropes(session: sky_post.session.Session, x: f32) -> Vec<Vec<math.Vec3>> {
     let _ = (session.clock_seconds, x)
     []
 }
 
-/// How brightly the rope shines, from 0 to 1.
 pub fn rope_glow(world: sky_post.world.World) -> f32 {
-    let _ = world.seconds
-    0.0
+    let rides = world.volcano.riding[0].is_some() || world.volcano.riding[1].is_some()
+    if rides { (world.crew.tension() * 2.0).min(0.8) } else { 0.0 }
 }
 
 pub fn floor(feet: math.Vec3) -> sky_post.floors.Floor {
@@ -104,8 +188,7 @@ pub fn floor(feet: math.Vec3) -> sky_post.floors.Floor {
     .Stone
 }
 
-/// Borrowed from another map until this one has its own.
 pub fn air(area: u64) -> sky_post.music.Area {
     let _ = area
-    .Desert
+    .Ruins
 }

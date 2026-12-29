@@ -12,7 +12,53 @@ priv fn played(hero: Option<u64>) -> sky_post.session.Session {
     session.begin()
     session.play_as(hero)
     if hero is .Some(seat) { session.show_solo(seat) }
-    while !session.world.delivered && session.world.seconds < LIMIT { session.advance(STILL, FRAME) }
+    let lens = sky_post.lens.Lens {}
+    let phone = engine.input.Snapshot { width: 844, height: 390 }
+    let eyes = [math.Vec3.ZERO; 2]
+    let speed = [math.Vec3.ZERO; 2]
+    let frames: u64 = 0
+    let visible: u64 = 0
+    let aimed: u64 = 0
+    let cuts = session.film.cuts
+    while !session.world.delivered && session.world.seconds < LIMIT {
+        session.advance(STILL, FRAME)
+        assert session.rig.yaw.abs() <= 5.0 * std.f32.PI / 180.0
+        let now = [session.rig.eye(session.shot), session.rig.eye(lens.closer(session, phone))]
+        for i in 0..2u64 {
+            let change = now[i].sub(eyes[i]).scale(60.0)
+            if frames >= 2 { assert change.distance(speed[i]) < 13.0 }
+            speed[i] = change
+            eyes[i] = now[i]
+        }
+        let view = session.rig.view_projection(session.shot, 1280.0 / 720.0)
+        let sights = sky_post.maps.sights(session.world)
+        if !sights.is_empty() {
+            aimed += 1
+            if sights.all({ sight =>
+                let at = view.mul_vec4(sight.extend(1.0))
+                at.x.abs() <= at.w && at.y.abs() <= at.w
+            }) { visible += 1 }
+        }
+        let centers = session.shown_centers()
+        let rope = sky_post.picture.led(session, centers)
+        for j in 1..rope.len() {
+            assert !session.world.solids.any(|box| engine.physics.crosses(rope[j - 1], rope[j], box))
+        }
+        for center in centers {
+            assert engine.camera.parts_seen(now[0], center, sky_post.crew.TUNING, session.world.solids) >= 4
+            for box in session.world.solids {
+                if engine.physics.capsule_box(center, sky_post.crew.TUNING, box) is .Some(contact) {
+                    assert contact.depth < 0.02
+                }
+            }
+            let hat = view.mul_vec4(center.add(math.Vec3.Y).extend(1.0))
+            let boot = view.mul_vec4(center.sub(math.Vec3.Y).extend(1.0))
+            assert hat.x.abs() < hat.w && hat.y.abs() < hat.w && boot.y.abs() < boot.w
+        }
+        frames += 1
+    }
+    assert aimed > 0 && visible * 100 >= aimed * 92
+    assert session.film.cuts == cuts
     session
 }
 
@@ -26,12 +72,84 @@ test "Pía and the companion get to the end" { assert played(.Some(0)).world.del
 
 test "Olmo and the companion get to the end" { assert played(.Some(1)).world.delivered }
 
-test "its checkpoints are safe to stand on" {
+test "neither companion disturbs a checkpoint even after two turns of the geysers" {
     for p in 0..sky_post.volcano.route().checkpoints.len() {
-        let session = sky_post.session.Session.new(false)
-        session.go_to(.Volcano)
-        session.start_at(p)
-        for _ in 0..60u64 { session.advance(STILL, FRAME) }
-        assert session.world.falls == 0 && session.world.crew.bodies.all(|body| body.grounded)
+        for hero in [Option<u64>.None, .Some(0), .Some(1)] {
+            let session = sky_post.session.Session.new(false)
+            session.go_to(.Volcano)
+            session.start_at(p)
+            session.play_as(hero)
+            for _ in 0..sky_post.volcano.PERIOD {
+                session.advance(STILL, FRAME)
+                assert session.world.falls == 0 && session.world.checkpoint == p
+                assert !session.world.volcano.rising
+                for i in 0..2u64 {
+                    let home = session.world.route.checkpoints[p].places[i]
+                    assert session.world.crew.bodies[i].center.distance(home) < 0.1
+                }
+            }
+        }
     }
+}
+
+/// Take the less usual role when alone. Walk to yellow, wait for the other to rise, then
+/// climb with the shared jump key or with the two distinct buttons on a controller.
+priv fn at_valve(hero: u64, p: u64, keyboard: bool, holds: bool) {
+    let point: u64 = if p == 4 { 4 } else if p == 6 { 5 } else { 8 }
+    let world = sky_post.world.World.on(.Volcano)
+    world.checkpoint = point
+    world.cleared = point
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[point].places[i]) }
+    let mate = sky_post.companion.Companion { seat: 1 - hero }
+    let valve = sky_post.volcano.VENTS[p]
+    let edge = sky_post.volcano.ROCKS[valve.rock].to
+    let free = false
+    let lifted = false
+    for _ in 0..1420u64 {
+        let me = world.crew.bodies[hero]
+        let blue = world.volcano.springs[p + 1]
+        let up = world.volcano.riding[1 - hero] == .Some(p + 1)
+        if up && blue.strong && blue.height > 0.6 { lifted = true }
+        if lifted && !holds { free = true }
+        let human = if !free {
+            if valve.away(me.center) < 0.35 { engine.input.Intent { brace_held: true } }
+            else { engine.input.Intent { run: sky_post.bot.steer(me, valve.x, 0.0) } }
+        } else {
+            let at_gap = p == 6 && me.center.x >= edge - 0.4 && me.center.x < edge + 2.8
+            let pulls = p != 6 || me.center.x >= edge - 0.4
+            engine.input.Intent { run: math.Vec2.X, jump_held: if keyboard { pulls } else { at_gap }, reel_held: !keyboard, only_jumps: !keyboard }
+        }
+        let both = [human, human]
+        both[1 - hero] = mate.play(mut world, human)
+        if holds && lifted { assert !both[1 - hero].jump_held && !both[1 - hero].reel_held }
+        world.step(both)
+        if world.falls > 0 || world.checkpoint > point { break }
+    }
+    assert lifted
+    if holds { assert world.checkpoint == point }
+    else { assert world.checkpoint == point + 1 && world.falls == 0 }
+}
+
+test "either person can hold the valve and ask to climb with a pad or a keyboard" {
+    for h in 0..2u64 {
+        for p in [4u64, 6, 10] {
+            at_valve(h, p, false, false)
+            at_valve(h, p, true, false)
+            at_valve(h, p, true, true)
+        }
+    }
+}
+
+test "the camera keeps the return in view when the first loose island sinks" {
+    let session = sky_post.session.Session.new(true)
+    session.go_to(.Volcano)
+    session.begin()
+    let cuts = session.film.cuts
+    while session.world.falls == 0 && session.world.seconds < 15.0 {
+        if session.world.volcano.stood == [2, 2] { session.bot = .None }
+        session.advance(STILL, FRAME)
+    }
+    assert session.world.falls == 1
+    assert session.world.checkpoint == 1
+    assert session.film.cuts == cuts
 }
