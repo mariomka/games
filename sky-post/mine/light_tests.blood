@@ -1,0 +1,267 @@
+/// Exercise the same 120 Hz steps as a keyboard and two controllers, including a missed
+/// connection. No test needs the renderer to tell which part of the track can carry weight.
+namespace sky_post.mine
+
+const REST: engine.input.Intent = engine.input.Intent {}
+const HELD: engine.input.Intent = engine.input.Intent { brace_held: true }
+const REEL: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+const KEY: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+const RIGHT: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+
+priv fn ticks(mut world: sky_post.world.World, inputs: [engine.input.Intent; 2], count: u64) {
+    for _ in 0..count { world.step(inputs) }
+}
+
+priv fn standing(a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Mine)
+    world.crew.place(0, a)
+    world.crew.place(1, b)
+    world.crew.rope.length = a.distance(b)
+    ticks(mut world, [REST, REST], 12)
+    world
+}
+
+priv fn banks() -> sky_post.world.World {
+    standing(v(BRIDGE.0 - 1.65, 0.87, -0.86), v(BRIDGE.1 + 1.65, 0.87, 0.86))
+}
+
+test "the first seam teaches by touch and leaves stone under a late foot" {
+    let world = sky_post.world.World.on(.Mine)
+    let saw = false
+    for _ in 0..120u64 {
+        world.step([RIGHT, RIGHT])
+        assert sky_post.mine.words.hint(world) == .None
+        if world.mine.tiles[2].left == WARNING { saw = true }
+    }
+    assert saw && world.falls == 0
+    assert world.route.blocks[1].solid.max.y > -0.3
+}
+
+test "one pull takes the clasp along the taut rope exactly once, in either direction" {
+    let world = banks()
+    ticks(mut world, [HELD, HELD], 260)
+    assert world.mine.passes == 0 && !world.mine.in_flight()
+    assert sky_post.mine.words.hint(world) == .Mine(.Pass)
+    ticks(mut world, [REEL, HELD], 36)
+    assert world.mine.in_flight() && world.mine.holder == 0
+    assert (world.mine.along() - 0.5).abs() < 0.05
+    ticks(mut world, [REEL, HELD], 240)
+    assert world.mine.passes == 1 && world.mine.holder == 1
+    assert world.mine.tiles.all(|tile| tile.kind != .Bridge || tile.left == WARNING)
+    ticks(mut world, [HELD, HELD], 16)
+    ticks(mut world, [HELD, KEY], 120)
+    assert world.mine.passes == 2 && world.mine.holder == 0
+    assert world.falls == 0
+}
+
+test "neither an unbraced partner nor a dedicated jump button sends the lamp" {
+    let world = banks()
+    ticks(mut world, [REEL, REST], 30)
+    assert !world.mine.in_flight()
+    let fresh = banks()
+    ticks(mut fresh, [HELD, engine.input.Intent { only_jumps: true, ..KEY }], 30)
+    assert !fresh.mine.in_flight() && !fresh.crew.bodies[1].grounded
+}
+
+test "unbracing with the shared jump key still down cannot launch a carrier" {
+    let world = banks()
+    ticks(mut world, [KEY, HELD], 100)
+    let shared = engine.input.Intent { jump_held: true }
+    ticks(mut world, [shared, HELD], 12)
+    assert world.mine.passes == 1 && world.crew.bodies[0].grounded
+    world.step([REST, HELD])
+    world.step([shared, HELD])
+    assert !world.crew.bodies[0].grounded
+}
+
+test "a companion holds the line but never sends the lamp" {
+    for hero in 0..2u64 {
+        let world = banks()
+        let companion = sky_post.companion.Companion { seat: 1 - hero }
+        for _ in 0..900u64 {
+            let inputs = [HELD, HELD]
+            inputs[1 - hero] = companion.play(mut world, HELD)
+            assert !inputs[1 - hero].reels()
+            world.step(inputs)
+        }
+        assert world.falls == 0 && world.mine.passes == 0
+        for _ in 0..120u64 {
+            let inputs = [KEY, KEY]
+            inputs[1 - hero] = companion.play(mut world, KEY)
+            world.step(inputs)
+        }
+        assert world.mine.passes == 1
+    }
+}
+
+test "a solo player can take either vein and ask for the lamp in the gallery" {
+    let x = GALLERIES[0].from - 1.65
+    for seat in 0..2u64 {
+        let world = standing(v(x, 0.87, -0.75), v(x, 0.87, 0.75))
+        let mate = sky_post.companion.Companion { seat: 1 - seat }
+        let z = lane(1 - seat)
+        for _ in 0..360u64 {
+            let inputs = [REST, REST]
+            inputs[seat] = engine.input.Intent { run: sky_post.bot.steer(world.crew.bodies[seat], x, z) }
+            inputs[1 - seat] = mate.play(mut world, inputs[seat])
+            world.step(inputs)
+        }
+        assert divided(world.crew.bodies)
+        assert side(world.crew.bodies[seat].center.z) == 1 - seat
+        assert world.mine.passes == 0 && world.falls == 0
+        for _ in 0..120u64 {
+            let inputs = [REEL, REEL]
+            inputs[1 - seat] = mate.play(mut world, REEL)
+            world.step(inputs)
+        }
+        assert world.mine.passes == 1 && world.mine.holder == 1
+    }
+}
+
+test "the bridge warns for the whole interval before it disappears" {
+    let world = banks()
+    ticks(mut world, [REST, REST], 120)
+    let last = 9u64
+    let slot = world.mine.first + last
+    assert world.mine.tiles[last].kind == .Bridge
+    let box = world.mine.tiles[last].box
+    assert world.solids[slot] == box
+    world.crew.place(0, v(9.8, 0.87, -0.86))
+    world.crew.rope.length = 19.0
+    assert sky_post.mine.words.hint(world) != .Mine(.Pass)
+    let previous = WARNING
+    for _ in 0..(WARNING / DT).to_u64() {
+        world.step([REST, REST])
+        let left = world.mine.tiles[last].left
+        assert left < previous && left > 0.0 && world.solids[slot] == box
+        previous = left
+    }
+    world.step([REST, REST])
+    assert world.mine.tiles[last].left == 0.0 && world.solids[slot].max.y < world.fall_limit()
+}
+
+test "sprinting off the first sun together cannot replace the pass" {
+    let world = standing(v(12.4, 0.87, -0.86), v(12.4, 0.87, 0.86))
+    ticks(mut world, [REST, REST], 120)
+    for _ in 0..480u64 {
+        world.step([RIGHT, RIGHT])
+        if world.falls > 0 { break }
+    }
+    assert world.falls > 0 && world.checkpoint == 0
+    assert world.crew.bodies.all(|body| body.center.x < BRIDGE.0)
+}
+
+test "leaving the first sun a moment too soon costs the crossing and the retry works" {
+    let world = sky_post.world.World.on(.Mine)
+    let bot = sky_post.bot.Bot {}
+    let cost: f32 = 0.0
+    while !world.delivered && world.seconds < 120.0 {
+        let inputs = bot.play(world)
+        if world.falls == 0 && world.checkpoint == 0 && world.crew.bodies[1].center.x > BRIDGE.1 - 4.5 {
+            inputs[0] = RIGHT
+            inputs[1] = if world.crew.bodies[1].center.x < BRIDGE.1 + 1.65 { RIGHT } else { HELD }
+        }
+        world.step(inputs)
+        if world.falls == 1 && cost == 0.0 {
+            assert world.crew.bodies.all(|body| body.center.x < BRIDGE.0)
+            cost = world.seconds
+        }
+    }
+    assert cost > 0.0 && world.delivered && world.falls == 1
+}
+
+test "the companion waits for the reflection to reach a slow player's landing" {
+    let game = sky_post.start_sweep.Game.new(.Mine, 0, 1, .Some(0), 18)
+    while game.world.checkpoint < 2 && game.world.seconds < 55.0 { game.step() }
+    assert game.world.checkpoint == 2 && game.world.falls == 0
+}
+
+test "a dark crystal only carries feet on the unlit side" {
+    let gallery = GALLERIES[1]
+    let x = gallery.from - 1.6
+    let world = standing(v(x, 0.87, lane(0)), v(x, 0.87, lane(1)))
+    ticks(mut world, [HELD, HELD], 140)
+    let first = [n for n in 0..world.mine.tiles.len() if world.mine.tiles[n].box.min.x == gallery.from]
+    assert first.len() == 2
+    for n in first { assert world.mine.tiles[n].left == 0.0 }
+    ticks(mut world, [HELD, KEY], 110)
+    assert world.mine.holder == 1
+    for n in first { assert world.mine.tiles[n].left == WARNING }
+    ticks(mut world, [HELD, HELD], 20)
+    ticks(mut world, [REEL, HELD], 200)
+    assert world.mine.holder == 0
+    for n in first { assert world.mine.tiles[n].left == 0.0 }
+}
+
+test "a waking crystal waits for a body or a rope in its way" {
+    let world = banks()
+    let box = world.mine.tiles[6].box
+    assert room(world, box)
+    world.crew.bodies[0].center = box.center()
+    assert !room(world, box)
+    world.crew.bodies[0].center = box.center().sub(v(3.0, 0.0, 0.0))
+    world.crew.bodies[1].center = box.center().add(v(3.0, 0.0, 0.0))
+    assert !room(world, box)
+}
+
+test "a missed signal costs the pair a ride and returns working wagons to their station" {
+    let dock = RUNS[0].ready()
+    let world = standing(v(dock.x, 0.87, lane(0)), v(dock.x, 0.87, lane(1)))
+    assert world.checkpoint == station(0)
+    ticks(mut world, [REST, HELD], 120)
+    assert world.mine.rides[0].stage == .Waiting
+    let dropped = false
+    for _ in 0..900u64 {
+        world.step([HELD, HELD])
+        if world.mine.rides[0].stage == .Dropping { dropped = true }
+        if world.falls > 0 { break }
+    }
+    world.step([REST, REST])
+    assert dropped && world.falls == 1 && world.mine.passes == 0
+    assert world.crew.bodies.all(|body| body.center.x < RUNS[0].from)
+    assert world.mine.rides[0].x == dock.x && world.mine.rides[0].stage == .Waiting
+}
+
+test "a straight jump keeps the speed of the wagon" {
+    let dock = RUNS[1].ready()
+    let world = standing(v(dock.x, 0.87, lane(0)), v(dock.x, 0.87, lane(1)))
+    ticks(mut world, [HELD, HELD], 110)
+    let jump = engine.input.Intent { jump_held: true, only_jumps: true }
+    ticks(mut world, [jump, HELD], 47)
+    assert !world.crew.bodies[0].grounded && world.crew.bodies[0].center.y > 1.8
+    ticks(mut world, [REST, HELD], 85)
+    assert world.mine.rides[1].together(world.crew.bodies)
+    assert (world.crew.bodies[0].center.x - world.mine.rides[1].x).abs() < 0.08
+}
+
+test "every crossing ends at the next safe bank, with both starts on stone" {
+    let route = route()
+    assert route.crossings.len() == BANKS.len() - 1
+    for n in 0..route.crossings.len() {
+        let crossing = route.crossings[n]
+        assert crossing.to == route.checkpoints[n + 1].from
+        for at in crossing.places {
+            assert at.x < crossing.from
+            let foot = at.sub(v(0.0, 0.90, 0.0))
+            assert route.blocks.any(|block| block.solid.contains(foot))
+        }
+    }
+}
+
+test "a fall while waiting to trade on a split bank cannot strand both on the same side" {
+    for stop in [3u64, 4] {
+        let bank = BANKS[stop]
+        for at in [bank.start, bank.to - 1.65] {
+            for i in 0..2u64 {
+                let world = standing(v(at, 0.87, lane(0)), v(at, 0.87, lane(1)))
+                world.checkpoint = stop
+                world.cleared = stop
+                world.crew.place(i, v(bank.to + 2.0, -9.0, 0.0))
+                ticks(mut world, [REST, REST], 12)
+                assert world.falls == 1 && world.checkpoint == stop
+                assert divided(world.crew.bodies)
+                assert world.crew.bodies.all(|body| body.grounded && body.center.x < bank.to)
+            }
+        }
+    }
+}

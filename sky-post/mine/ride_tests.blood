@@ -1,0 +1,71 @@
+/// The scenery survey compares one picture to many possible paths. Compare each moving
+/// wagon and the crystals to the feet and rope on that particular path, every tick.
+namespace sky_post.mine
+
+priv fn clear_of(world: sky_post.world.World, box: math.Aabb) -> bool {
+    let bodies = world.crew.bodies
+    for body in bodies {
+        if engine.physics.capsule_box(body.center, sky_post.crew.TUNING, box) is .Some(hit) && hit.depth > 0.015 { return false }
+    }
+    let inside = math.Aabb.new(box.min.add(math.Vec3.splat(0.025)), box.max.sub(math.Vec3.splat(0.025)))
+    let point = bodies[0].center
+    for bend in world.crew.rope.bends {
+        if engine.physics.crosses(point, bend.point, inside) { return false }
+        point = bend.point
+    }
+    !engine.physics.crosses(point, bodies[1].center, inside)
+}
+
+priv fn check_track(world: sky_post.world.World) {
+    for r in 0..RUNS.len() {
+        for i in 0..2u64 {
+            let cart = world.mine.rides[r].wagon(i)
+            assert world.solids[world.mine.wagons + r * 2 + i] == cart
+            assert clear_of(world, cart)
+        }
+    }
+    for n in 0..world.mine.tiles.len() {
+        let tile = world.mine.tiles[n]
+        let box = world.solids[world.mine.first + n]
+        if tile.left > 0.0 {
+            assert box == tile.box
+            assert clear_of(world, box)
+        } else { assert box.max.y < world.fall_limit() }
+    }
+}
+
+test "every active shard and wagon matches its solid on the way through" {
+    let world = sky_post.world.World.on(.Mine)
+    let bot = sky_post.bot.Bot {}
+    while !world.delivered && world.seconds < 120.0 {
+        world.step(bot.play(world))
+        check_track(world)
+    }
+    assert world.delivered && world.mine.passes >= 8
+}
+
+priv fn stray(start: sky_post.world.World, seat: u64, way: math.Vec2, jump: bool) {
+    let world = start.clone()
+    let inputs = [engine.input.Intent { brace_held: true }; 2]
+    for _ in 0..600u64 {
+        let held = jump && !(world.crew.bodies[seat].grounded && inputs[seat].jump_held)
+        inputs[seat] = engine.input.Intent { run: way, jump_held: held }
+        world.step(inputs)
+        if world.falls > start.falls { break }
+        check_track(world)
+    }
+}
+
+test "both carriers can stray from rolling and falling carts without going through a moving solid" {
+    for r in 0..RUNS.len() {
+        let game = sky_post.start_sweep.Game.new(.Mine, station(r), 0, .None, r)
+        while game.world.mine.rides[r].x < RUNS[r].from + 8.0 && game.world.seconds < 30.0 { game.step() }
+        assert game.world.mine.rides[r].stage == .Rolling
+        for i in 0..2u64 {
+            for run in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.71, -0.71)] {
+                stray(game.world, i, math.Vec2.new(run.0, run.1), true)
+                stray(game.world, i, math.Vec2.new(run.0, run.1), false)
+            }
+        }
+    }
+}
