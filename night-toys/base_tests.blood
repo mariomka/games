@@ -20,22 +20,100 @@ test "every model has a shape" {
     for n in 0..night_toys.looks.models.count() { assert night_toys.looks.models.mesh_of(std.arena.Ordinal.of(n)).indices.len() > 0 }
 }
 
-test "the second half of the keyboard joins, and its key leaves" {
+const SPACE: u64 = 49
+const RETURN: u64 = 36
+const LEFT: u64 = 123
+const D: u64 = 2
+const Q: u64 = 12
+const BACKSPACE: u64 = 51
+
+/// What the devices say after the same keys for so long.
+priv fn held(mut devices: night_toys.devices.Devices, keys: [u64], seconds: f64) -> night_toys.devices.Input {
+    let input = night_toys.devices.Input {}
+    for _ in 0..(seconds / FRAME).to_u64() { input = devices.update(typed(keys), FRAME) }
+    input
+}
+
+test "one child alone may use any key of the keyboard" {
     let devices = night_toys.devices.Devices {}
-    let _ = devices.update(typed([]), FRAME)
-    assert devices.update(typed([49]), FRAME).is_in == [true, false]
-    let both = devices.update(typed([49, 36]), FRAME)
-    assert both.is_in == [true, true]
-    assert both.press[0].is_down && both.press[1].is_down
-    let _ = devices.update(typed([]), FRAME)
-    assert devices.update(typed([51]), FRAME).is_in == [true, false]
-    let _ = devices.update(typed([]), FRAME)
-    assert devices.update(typed([36]), FRAME).is_in == [true, true]
-    let _ = devices.update(typed([]), FRAME)
-    // The first one may go too, and the last one stays whatever they press.
-    assert devices.update(typed([12]), FRAME).is_in == [false, true]
-    let _ = devices.update(typed([]), FRAME)
-    assert devices.update(typed([51]), FRAME).is_in == [false, true]
+    let running = held(mut devices, [LEFT, SPACE], 2.0)
+    assert running.is_in == [true, false]
+    assert running.press[0].is_down && running.press[0].run.x < 0.0
+    assert held(mut devices, [D], 1.0).press[0].run.x > 0.0
+    assert held(mut devices, [RETURN], 1.0).press[0].is_down
+    assert held(mut devices, [Q], 0.1).is_in == [true, false]
+}
+
+test "two children who steer, or press, at once are two, until one leaves" {
+    for keys in [[LEFT, D], [SPACE, RETURN]] {
+        let devices = night_toys.devices.Devices {}
+        let _ = held(mut devices, [D], 0.5)
+        assert held(mut devices, keys, 0.1).is_in == [true, false]
+        assert held(mut devices, keys, 0.5).is_in == [true, true]
+        let apart = held(mut devices, [LEFT, SPACE], 0.5)
+        assert apart.press[0].is_down && apart.press[0].run.x == 0.0
+        assert !apart.press[1].is_down && apart.press[1].run.x < 0.0
+        assert held(mut devices, [BACKSPACE], 0.1).is_in == [true, false]
+        // The one who stays has all the keys again.
+        assert held(mut devices, [LEFT], 0.5).press[0].run.x < 0.0
+    }
+}
+
+test "beside a controller the whole keyboard is one child" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([engine.input.PAD_A]), FRAME)
+    let both = padded([0])
+    for key in [LEFT, SPACE] { hold(mut both, key) }
+    let input = devices.update(both, FRAME)
+    assert input.is_in == [true, true]
+    assert input.press[1].is_down && input.press[1].run.x < 0.0
+}
+
+test "a controller that runs dry takes its hero away, and a press on it brings them back" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([engine.input.PAD_A, 0]), FRAME)
+    assert devices.update(padded([0, engine.input.PAD_A]), FRAME).is_in == [true, true]
+    let second = padded([0])
+    second.pads[0].id = 2
+    assert devices.update(second, FRAME).is_in == [false, true]
+    assert devices.update(padded([0, 0]), FRAME).is_in == [false, true]
+    assert devices.update(padded([engine.input.PAD_A, 0]), FRAME).is_in == [true, true]
+}
+
+test "Escape has to be held, and only once" {
+    let devices = night_toys.devices.Devices {}
+    // Still down from before.
+    assert held(mut devices, [engine.input.KEY_ESCAPE], 2.0).going_back == 0.0
+    let _ = held(mut devices, [], 0.1)
+    let brief = held(mut devices, [engine.input.KEY_ESCAPE], 0.4)
+    assert !brief.goes_back && brief.going_back > 0.3
+    let _ = held(mut devices, [], 0.1)
+    let backs: u64 = 0
+    for _ in 0..120u64 { if devices.update(typed([engine.input.KEY_ESCAPE]), FRAME).goes_back { backs += 1 } }
+    assert backs == 1
+}
+
+/// Seconds that a scene lasts for whoever does `press` all the time.
+priv fn scene(part: night_toys.mode.Part, wild: bool, down: bool) -> f32 {
+    let play = night_toys.mode.Play.new(night_toys.paint.Paint.of(night_toys.first_page.plan()))
+    play.part = part
+    let seconds: f64 = 0.0
+    while play.part == part && !play.is_over() {
+        let input = night_toys.devices.Input {}
+        if wild { input.press[0] = night_toys.hands.wild(seconds, 0, 3) }
+        if down { input.press[0].is_down = seconds > 0.5 }
+        play.advance(input, 1.78, FRAME)
+        seconds += FRAME
+    }
+    seconds.to_f32()
+}
+
+test "nobody ends a scene by accident, and whoever has seen it may" {
+    assert scene(.Bedtime, true, false) > 9.0
+    assert scene(.Bedtime, false, true) < 2.5
+    assert scene(.Morning, false, true) > 12.5
+    let pressed = scene(.Morning, true, false)
+    assert pressed > night_toys.tale.WINK_SEEN && pressed < 12.9
 }
 
 test "every action button of a controller counts, and an unplugged one leaves" {
