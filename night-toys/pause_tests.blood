@@ -1,0 +1,237 @@
+namespace night_toys.pause_tests
+
+const FRAME: f64 = 1.0 / 60.0
+const STEP: f32 = 1.0 / 60.0
+
+const A: u32 = engine.input.PAD_A
+const MENU: u32 = engine.input.PAD_MENU
+const SPACE: u64 = 49
+
+priv fn typed(keys: [u64]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { width: 1600, height: 900 }
+    for key in keys { snapshot.keys[key / 64] |= 1 << (key % 64) }
+    snapshot
+}
+
+/// Controllers 1, 2 and so on, with these buttons.
+priv fn padded(buttons: [u32], stick: f32 = 0.0) -> engine.input.Snapshot {
+    let snapshot = typed([])
+    snapshot.pad_count = buttons.len().to_u32()
+    for n in 0..buttons.len() { snapshot.pads[n] = engine.input.Pad { id: n + 1, buttons: buttons[n], stick_x: stick } }
+    snapshot
+}
+
+/// Two controllers that have joined.
+priv fn two_players() -> night_toys.devices.Devices {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([A, 0]), FRAME)
+    let _ = devices.update(padded([0, A]), FRAME)
+    let _ = devices.update(padded([0, 0]), FRAME)
+    devices
+}
+
+test "Escape and the menu button of any controller pause, once for each press" {
+    let devices = two_players()
+    let watch = night_toys.devices.Watch {}
+    let _ = watch.read(padded([0, 0, 0]), devices)
+    let second = watch.read(padded([0, MENU, 0]), devices)
+    assert second.is_menu && second.player == .Some(1)
+    assert !watch.read(padded([0, MENU, 0]), devices).is_menu
+    // The third one plays with nobody.
+    let stranger = watch.read(padded([0, 0, MENU]), devices)
+    assert stranger.is_menu && stranger.player == .None
+    let _ = watch.read(padded([0, 0, 0]), devices)
+    let escape = padded([0, 0, 0])
+    escape.keys = typed([engine.input.KEY_ESCAPE]).keys
+    assert watch.read(escape, devices).is_menu
+}
+
+test "what is held when a device appears is no news" {
+    let watch = night_toys.devices.Watch {}
+    assert watch.read(padded([MENU | A], 1.0), night_toys.devices.Devices {}) == night_toys.devices.Touch {}
+    assert watch.read(padded([MENU | A], 1.0), night_toys.devices.Devices {}) == night_toys.devices.Touch {}
+}
+
+test "one who keeps the button down does not stop the other from choosing" {
+    let devices = two_players()
+    let watch = night_toys.devices.Watch {}
+    let _ = watch.read(padded([A, 0]), devices)
+    let _ = watch.read(padded([A, 0]), devices)
+    assert watch.read(padded([A, A]), devices).is_down
+}
+
+priv fn right() -> night_toys.devices.Touch { night_toys.devices.Touch { way: 1 } }
+priv fn press() -> night_toys.devices.Touch { night_toys.devices.Touch { is_down: true } }
+
+test "the stick moves the choice, a button picks it, and the menu goes on" {
+    let pause = night_toys.pause.in_level([true, false], .None, .All)
+    // Before the pictures have come.
+    assert pause.step(press(), STEP) == .Waiting
+    assert pause.step(night_toys.devices.Touch {}, 1.0) == .Waiting
+    assert pause.step(night_toys.devices.Touch { way: -1 }, STEP) == .Waiting
+    assert pause.step(right(), STEP) == .Moved
+    assert pause.step(press(), STEP) == .Chosen(.Again)
+    assert pause.step(right(), STEP) == .Moved
+    assert pause.step(press(), STEP) == .Chosen(.Pictures)
+    assert pause.step(night_toys.devices.Touch { is_menu: true }, STEP) == .Chosen(.GoOn)
+}
+
+test "there is a way out from everywhere, and whoever opened it may rest while there are two" {
+    assert night_toys.pause.in_level([true, false], .Some(0), .Soft).choices == [.GoOn, .Again, .Pictures, .Sound(.Soft)]
+    assert night_toys.pause.in_level([true, true], .Some(0), .All).choices == [.GoOn, .Again, .Pictures, .Rest(0), .Sound(.All)]
+    assert night_toys.pause.in_level([true, true], .None, .All).choices == [.GoOn, .Again, .Pictures, .Rest(1), .Sound(.All)]
+    assert night_toys.pause.on_page(.Some(.Quit), .All).choices == [.GoOn, .Quit, .Sound(.All)]
+    assert night_toys.pause.on_page(.None, .Silent).choices == [.GoOn, .Sound(.Silent)]
+}
+
+test "the speaker goes through its three volumes, and the pause stays" {
+    let pause = night_toys.pause.on_page(.None, .All)
+    let _ = pause.step(night_toys.devices.Touch {}, 1.0)
+    assert pause.step(right(), STEP) == .Moved
+    // It is the last sign.
+    assert pause.step(right(), STEP) == .Waiting
+    for volume in [night_toys.sounds.Volume.Soft, .Silent, .All] {
+        assert pause.step(press(), STEP) == .Turned(volume)
+        assert pause.choices == [.GoOn, .Sound(volume)] && pause.chosen == 1
+    }
+}
+
+test "every sign can be touched where it hangs, up to five of them, also in a narrow window" {
+    for aspect in [2.22f32, 1.78, 1.6, 1.34] {
+        for pause in [night_toys.pause.on_page(.None, .All), night_toys.pause.on_page(.Some(.Quit), .All), night_toys.pause.in_level([true, false], .None, .All), night_toys.pause.in_level([true, true], .None, .All)] {
+            let count = pause.choices.len()
+            let found: Vec<u64> = []
+            for step in 0..201u64 {
+                let x = step.to_f32() * 0.01 - 1.0
+                if night_toys.looks.pause.sign_at(pause, aspect, math.Vec2.new(x, 0.0)) is .Some(n) { if found.len() == 0 || found[found.len() - 1] != n { found.push(n) } }
+            }
+            assert found == [n for n in 0..count]
+            // None hangs over the edge.
+            assert night_toys.looks.pause.sign_at(pause, aspect, math.Vec2.new(0.99, 0.0)).is_none()
+        }
+    }
+}
+
+test "the press that picks does nothing in the level and lets nobody in" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([A, 0]), FRAME)
+    devices.resume()
+    for _ in 0..30u64 {
+        let input = devices.update(padded([A, A], 1.0), FRAME)
+        assert input.is_in == [true, false]
+        // They walk at once.
+        assert !input.press[0].is_down && input.press[0].run.x > 0.5
+    }
+    assert !devices.update(padded([0, 0]), FRAME).press[0].is_down
+    let again = devices.update(padded([A, A]), FRAME)
+    assert again.press[0].is_down && again.is_in == [true, true]
+}
+
+test "the same holds for the keyboard" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(typed([SPACE]), FRAME)
+    devices.resume()
+    assert !devices.update(typed([SPACE]), FRAME).press[0].is_down
+    let _ = devices.update(typed([]), FRAME)
+    assert devices.update(typed([SPACE]), FRAME).press[0].is_down
+}
+
+test "a controller that goes during the pause takes only its own hero, who comes back with a press" {
+    let devices = two_players()
+    devices.resume()
+    let second = padded([0])
+    second.pads[0].id = 2
+    assert devices.update(second, FRAME).is_in == [false, true]
+    // An Xbox, PlayStation or Pro controller has another number when it is back.
+    let back = padded([0, A])
+    back.pads[0].id = 2
+    back.pads[1].id = 77
+    let input = devices.update(back, FRAME)
+    assert input.is_in == [true, true] && input.press[0].is_down && !input.press[1].is_down
+}
+
+test "two controllers that both drop out get their own toys back, whichever is first" {
+    for first in [1u64, 2] {
+        let devices = two_players()
+        let _ = devices.update(typed([]), FRAME)
+        let back = padded([A])
+        back.pads[0].id = first
+        let input = devices.update(back, FRAME)
+        assert input.is_in[first - 1] && input.press[first - 1].is_down
+        let both = devices.update(padded([A, A]), FRAME)
+        assert both.is_in == [true, true] && both.press[0].is_down && both.press[1].is_down
+    }
+}
+
+test "whoever rests leaves the other one playing, and a press brings them back" {
+    let devices = two_players()
+    devices.leave(0)
+    devices.resume()
+    assert devices.update(padded([0, 0]), FRAME).is_in == [false, true]
+    assert devices.update(padded([A, 0]), FRAME).is_in == [true, true]
+}
+
+test "the music goes down in the pause" {
+    let sounds = night_toys.sounds.load()
+    let loudness: [f32; 2] = [0.0, 0.0]
+    for n in 0..2u64 {
+        sounds.is_paused = n == 1
+        sounds.update([], 0.0, .Air(.Tiptoe, 1.0))
+        let second = Vec.filled<f32>(88200, 0.0)
+        // The first one lets the change settle.
+        for _ in 0..2u64 { sounds.render(mut second) }
+        for sample in second { loudness[n] += sample * sample }
+    }
+    assert loudness[1] > 0.0 && loudness[1] < loudness[0] * 0.3
+}
+
+test "soft is softer, and silent is silent" {
+    let sounds = night_toys.sounds.load()
+    // The tallest sample of each.
+    let loudness: [f32; 3] = [0.0; 3]
+    let volumes: [night_toys.sounds.Volume; 3] = [.All, .Soft, .Silent]
+    for n in 0..3u64 {
+        sounds.turn(volumes[n])
+        sounds.update([], 0.0, .Air(.Tiptoe, 1.0))
+        let second = Vec.filled<f32>(88200, 0.0)
+        // The first one lets the change settle.
+        for _ in 0..2u64 { sounds.render(mut second) }
+        for sample in second { loudness[n] = loudness[n].max(sample.abs()) }
+    }
+    assert loudness[1] > 0.0 && loudness[1] < loudness[0] * 0.5
+    assert loudness[2] == 0.0
+}
+
+test "the menu button and the buttons of a controller arrive through Apple's framework" {
+    provide { engine.MacHost, engine.Host.Mac } {
+        let slot = engine.MacHost.plug_fake_pad()
+        defer engine.MacHost.move_fake_pad(slot, 0.0, 0.0, 0)
+        let devices = night_toys.devices.Devices {}
+        let watch = night_toys.devices.Watch {}
+        let _ = watch.read(engine.Host.poll(), devices)
+        engine.MacHost.move_fake_pad(slot, 0.0, 0.0, MENU)
+        assert watch.read(engine.Host.poll(), devices).is_menu
+        engine.MacHost.move_fake_pad(slot, 1.0, 0.0, engine.input.PAD_X)
+        let touch = watch.read(engine.Host.poll(), devices)
+        assert touch.is_down && touch.way == 1
+    }
+}
+
+test "a sideways Joy-Con of either side pauses, chooses and picks" {
+    // Minus and the top button of the left one, plus and the top button of the right one.
+    for half in [(engine.joy_con.LEFT_PRODUCT, 0x0100u32, 0x04_0000u32), (engine.joy_con.RIGHT_PRODUCT, 0x0200, 0x01)] {
+        let devices = night_toys.devices.Devices {}
+        let watch = night_toys.devices.Watch {}
+        let rests = engine.joy_con.Rests {}
+        let seen: Vec<night_toys.devices.Touch> = []
+        for buttons in [0u32, half.1, half.2] {
+            let snapshot = typed([])
+            snapshot.joy_con_count = 1
+            snapshot.joy_cons[0] = engine.joy_con.JoyCon { serial: 5, product: half.0, buttons, stick: 0x80_0800 }
+            rests.join(mut snapshot, FRAME)
+            seen.push(watch.read(snapshot, devices))
+        }
+        assert seen[1].is_menu && !seen[1].is_down
+        assert seen[2].is_down && !seen[2].is_menu
+    }
+}

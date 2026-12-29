@@ -1,0 +1,107 @@
+/// Writes what the game sounds like into WAV files and prints how loud it is. Run `just night-toys-audition DIR`.
+namespace night_toys.audition
+
+const FRAME: f64 = 1.0 / 60.0
+/// Stereo samples in one frame.
+const SAMPLES: u64 = 1470
+
+priv fn save(path: str, stereo: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = night_toys.wav.header(stereo.len() / 2)
+    night_toys.wav.encode(mut out, stereo, stereo.len() / 2)
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+/// A line of the table: the highest peak, the loudest twentieth of a second and the loudness of all of it.
+priv fn measured(name: str, stereo: [f32]) needs { std.sys.Stdio } {
+    let peak: f32 = 0.0
+    let sum: f32 = 0.0
+    for sample in stereo {
+        peak = peak.max(sample.abs())
+        sum += sample * sample
+    }
+    let mean = (sum / stereo.len().to_f32().max(1.0)).sqrt()
+    std.sys.Stdio.eprintln("${thousandths(peak)} ${thousandths(night_toys.clips.loudest(stereo))} ${thousandths(mean)}  $name")
+}
+
+priv fn thousandths(value: f32) -> u64 { (value * 1000.0).round().to_u64() }
+
+/// Everything that is heard in a level that a scripted player plays, for `limit` seconds of the night at most.
+priv fn heard<G: night_toys.mode.Mode>(move mode: G, levels: engine.mixer.Levels, limit: f32) -> Vec<f32> {
+    let play = night_toys.mode.Play.new(move mode)
+    let sounds = night_toys.sounds.load()
+    sounds.levels = levels
+    let out: Vec<f32> = []
+    let frame = Vec.filled<f32>(SAMPLES, 0.0)
+    while !play.is_over() && play.stage.seconds < limit {
+        play.advance(play.hands([true, true]), 1.78, FRAME)
+        sounds.update(play.stage.moments, play.stage.shot.target.x, play.tune())
+        play.stage.moments.clear()
+        sounds.render(mut frame)
+        for sample in frame { out.push(sample) }
+    }
+    out
+}
+
+/// A tune with all its instruments as the game plays it, once and a little on, to hear how it begins again.
+priv fn song(name: night_toys.airs.Name) -> Vec<f32> {
+    let sounds = night_toys.sounds.load()
+    let out: Vec<f32> = []
+    let frame = Vec.filled<f32>(SAMPLES, 0.0)
+    let limit = ((night_toys.airs.seconds(name) + 8.0) * engine.sound.RATE * 2.0).to_u64()
+    while out.len() < limit {
+        sounds.update([], 0.0, .Air(name, 1.0))
+        sounds.render(mut frame)
+        for sample in frame { out.push(sample) }
+    }
+    out
+}
+
+/// What each song is for, in the order of `airs.NAMES`.
+const SONGS: [str; 7] = ["0-page", "1-bedroom", "2-bathroom", "3-garden", "4-first-book", "5-journey", "6-tale"]
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let is_only_songs = args.len() == 2 && args[1] == "songs"
+    if args.len() != 1 && !is_only_songs {
+        std.sys.Stdio.eprintln("usage: night-toys-audition DIR [songs]")
+        return 2
+    }
+    let dir = args[0].clone()
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Stdio.eprintln("In thousandths: peak, loudest twentieth of a second, mean")
+    for n in 0..SONGS.len() {
+        let stereo = song(night_toys.airs.NAMES[n])
+        measured("song ${SONGS[n]}", stereo)
+        save("$dir/song-${SONGS[n]}.wav", stereo)?
+    }
+    if is_only_songs { return 0 }
+    // One after another, with a breath between them.
+    let row: Vec<f32> = []
+    for n in 0..night_toys.sounds.kinds() {
+        let sound: night_toys.stage.Sound = std.arena.Ordinal.of(n)
+        let clip = night_toys.clips.make(sound)
+        measured("sound $n", clip)
+        for sample in clip {
+            row.push(sample)
+            row.push(sample)
+        }
+        for _ in 0..30000u64 { row.push(0.0) }
+    }
+    save("$dir/sounds.wav", row)?
+    let all = night_toys.sounds.load().levels
+    let only_music = engine.mixer.Levels { effects: 0.0, ..all }
+    let only_effects = engine.mixer.Levels { music: 0.0, ..all }
+    for mix in [("mix", all), ("music", only_music), ("effects", only_effects)] {
+        for level in 0..night_toys.levels.COUNT {
+            let stereo = match night_toys.levels.plan(level) {
+                .Some(.Carry(plan)) => heard(night_toys.carry.Carry.of(move plan), mix.1, 400.0)
+                .Some(.Paint(plan)) => heard(night_toys.paint.Paint.of(move plan), mix.1, 400.0)
+                .None => continue
+            }
+            let name = "${night_toys.levels.NAMES[level]}-${mix.0}"
+            measured(name, stereo)
+            save("$dir/$name.wav", stereo)?
+        }
+    }
+    0
+}

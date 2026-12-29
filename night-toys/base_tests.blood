@@ -1,0 +1,254 @@
+namespace night_toys.base_tests
+
+const FRAME: f64 = 1.0 / 60.0
+
+priv fn hold(mut snapshot: engine.input.Snapshot, key: u64) { snapshot.keys[key / 64] |= 1 << (key % 64) }
+
+priv fn typed(keys: [u64]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { width: 1600, height: 900 }
+    for key in keys { hold(mut snapshot, key) }
+    snapshot
+}
+
+priv fn padded(buttons: [u32]) -> engine.input.Snapshot {
+    let snapshot = engine.input.Snapshot { width: 1600, height: 900, pad_count: buttons.len().to_u32() }
+    for n in 0..buttons.len() { snapshot.pads[n] = engine.input.Pad { id: n + 1, buttons: buttons[n] } }
+    snapshot
+}
+
+test "every model has a shape" {
+    for n in 0..night_toys.looks.models.count() { assert night_toys.looks.models.mesh_of(std.arena.Ordinal.of(n)).indices.len() > 0 }
+}
+
+const SPACE: u64 = 49
+const RETURN: u64 = 36
+const LEFT: u64 = 123
+const D: u64 = 2
+const Q: u64 = 12
+const BACKSPACE: u64 = 51
+
+/// What the devices say after the same keys for so long.
+priv fn held(mut devices: night_toys.devices.Devices, keys: [u64], seconds: f64) -> night_toys.devices.Input {
+    let input = night_toys.devices.Input {}
+    for _ in 0..(seconds / FRAME).to_u64() { input = devices.update(typed(keys), FRAME) }
+    input
+}
+
+test "one child alone may use any key of the keyboard" {
+    let devices = night_toys.devices.Devices {}
+    let running = held(mut devices, [LEFT, SPACE], 2.0)
+    assert running.is_in == [true, false]
+    assert running.press[0].is_down && running.press[0].run.x < 0.0
+    assert held(mut devices, [D], 1.0).press[0].run.x > 0.0
+    assert held(mut devices, [RETURN], 1.0).press[0].is_down
+    assert held(mut devices, [Q], 0.1).is_in == [true, false]
+}
+
+test "two children who steer, or press, at once are two, until one leaves" {
+    for keys in [[LEFT, D], [SPACE, RETURN]] {
+        let devices = night_toys.devices.Devices {}
+        let _ = held(mut devices, [D], 0.5)
+        assert held(mut devices, keys, 0.1).is_in == [true, false]
+        assert held(mut devices, keys, 0.5).is_in == [true, true]
+        let apart = held(mut devices, [LEFT, SPACE], 0.5)
+        assert apart.press[0].is_down && apart.press[0].run.x == 0.0
+        assert !apart.press[1].is_down && apart.press[1].run.x < 0.0
+        assert held(mut devices, [BACKSPACE], 0.1).is_in == [true, false]
+        // The one who stays has all the keys again.
+        assert held(mut devices, [LEFT], 0.5).press[0].run.x < 0.0
+    }
+}
+
+test "beside a controller the whole keyboard is one child" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([engine.input.PAD_A]), FRAME)
+    let both = padded([0])
+    for key in [LEFT, SPACE] { hold(mut both, key) }
+    let input = devices.update(both, FRAME)
+    assert input.is_in == [true, true]
+    assert input.press[1].is_down && input.press[1].run.x < 0.0
+}
+
+test "a controller that runs dry takes its hero away, and a press on it brings them back" {
+    let devices = night_toys.devices.Devices {}
+    let _ = devices.update(padded([engine.input.PAD_A, 0]), FRAME)
+    assert devices.update(padded([0, engine.input.PAD_A]), FRAME).is_in == [true, true]
+    let second = padded([0])
+    second.pads[0].id = 2
+    assert devices.update(second, FRAME).is_in == [false, true]
+    assert devices.update(padded([0, 0]), FRAME).is_in == [false, true]
+    assert devices.update(padded([engine.input.PAD_A, 0]), FRAME).is_in == [true, true]
+}
+
+test "every action button of a controller counts, and an unplugged one leaves" {
+    for button in [engine.input.PAD_A, engine.input.PAD_B, engine.input.PAD_X, engine.input.PAD_Y, engine.input.PAD_LEFT_SHOULDER, engine.input.PAD_RIGHT_SHOULDER] {
+        let devices = night_toys.devices.Devices {}
+        assert devices.update(padded([button]), FRAME).press[0].is_down
+        assert devices.update(padded([0, button]), FRAME).is_in == [true, true]
+        assert devices.update(padded([0]), FRAME).is_in == [true, false]
+    }
+}
+
+priv fn step(mut stage: night_toys.stage.Stage, input: night_toys.devices.Input, seconds: f32) {
+    for _ in 0..(seconds * 120.0).to_u64() {
+        stage.listen(input)
+        stage.step()
+        stage.settle()
+    }
+}
+
+test "the edge of the level stops a hero softly" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(6.0, 5.0), math.Vec3.ZERO)
+    let input = night_toys.devices.Input {}
+    input.press[0].run = math.Vec2.X
+    step(mut stage, input, 1.2)
+    let before = stage.heroes[0].velocity.x
+    step(mut stage, input, 4.0)
+    assert before > stage.heroes[0].velocity.x
+    assert stage.heroes[0].at.x > 5.0 && stage.heroes[0].at.x <= 6.0
+}
+
+test "two who begin together both start on their feet, and only whoever comes later has a bubble" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(6.0, 5.0), math.Vec3.ZERO)
+    let start = stage.heroes[1].at
+    let both = night_toys.devices.Input { is_in: [true, true] }
+    stage.listen(both)
+    assert stage.count_in() == 2 && stage.heroes[0].bubble.is_none() && stage.heroes[1].bubble.is_none()
+    assert stage.heroes[1].at == start && stage.moments.len() == 0
+    step(mut stage, night_toys.devices.Input {}, 5.0)
+    stage.moments.clear()
+    stage.listen(both)
+    assert stage.heroes[1].bubble.is_some()
+    assert stage.moments[0].sound == .Join
+}
+
+test "a press with nothing around is a hop that sounds" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(6.0, 5.0), math.Vec3.ZERO)
+    let input = night_toys.devices.Input {}
+    step(mut stage, input, 0.1)
+    input.press[0].is_down = true
+    step(mut stage, input, 0.1)
+    assert stage.heroes[0].at.y > 0.2
+    assert stage.moments[0].sound == .Hop
+}
+
+priv fn heard(mut stage: night_toys.stage.Stage) -> Vec<night_toys.stage.Sound> {
+    stage.hush()
+    let sounds = [moment.sound for moment in stage.moments]
+    stage.moments.clear()
+    sounds
+}
+
+test "only what the picture shows is heard, but presses and announcements always are" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(40.0, 5.0), math.Vec3.ZERO)
+    let far = math.Vec3.new(35.0, 0.0, 0.0)
+    stage.say(.Quack, math.Vec3.ZERO)
+    stage.say(.Honk, far)
+    assert heard(mut stage) == [.Quack]
+    stage.announce(.Fanfare, far)
+    assert heard(mut stage) == [.Fanfare]
+    stage.heroes[1].at = far
+    stage.heroes[1].pressed = true
+    stage.say(.Honk, far)
+    assert heard(mut stage) == [.Honk]
+}
+
+test "the same thing is not heard over and over, but every press is" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(6.0, 5.0), math.Vec3.ZERO)
+    stage.say(.Ribbit, math.Vec3.ZERO)
+    assert heard(mut stage).len() == 1
+    stage.seconds += 1.0
+    stage.say(.Ribbit, math.Vec3.ZERO)
+    assert heard(mut stage).len() == 0
+    stage.heroes[0].pressed = true
+    stage.say(.Ribbit, math.Vec3.ZERO)
+    assert heard(mut stage).len() == 1
+}
+
+test "whoever is left behind comes back beside the other" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(20.0, 5.0), math.Vec3.ZERO)
+    stage.reach = 12.0
+    let input = night_toys.devices.Input { is_in: [true, true] }
+    step(mut stage, input, 2.0)
+    input.press[1].run = math.Vec2.X
+    let widest: f32 = 0.0
+    for _ in 0..60u64 {
+        step(mut stage, input, 0.1)
+        widest = widest.max(night_toys.stage.flat(stage.heroes[0].at, stage.heroes[1].at))
+    }
+    assert widest < 13.0
+    assert stage.heroes[0].at.x > 0.0
+}
+
+priv fn loudest_peak(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for sample in samples { peak = peak.max(sample.abs()) }
+    peak
+}
+
+test "every sound can be heard and none is loud, even when many come at once" {
+    let sounds = night_toys.sounds.load()
+    let second = Vec.filled<f32>(88200, 0.0)
+    for n in 0..night_toys.sounds.kinds() {
+        let moment = night_toys.stage.Moment { sound: std.arena.Ordinal.of(n), at: math.Vec3.ZERO }
+        for _ in 0..5u64 { sounds.update([], 0.0, .Quiet) }
+        sounds.update([moment, moment, moment, moment], 0.0, .Quiet)
+        sounds.render(mut second)
+        let peak = loudest_peak(second)
+        assert peak > 0.03 && peak < 0.6
+        // Let it ring out.
+        for _ in 0..2u64 { sounds.render(mut second) }
+    }
+}
+
+test "the music follows the level, and the party stays behind with it" {
+    let sounds = night_toys.sounds.load()
+    let second = Vec.filled<f32>(88200, 0.0)
+    for tune in [night_toys.sounds.Tune.Air(.Tiptoe, 0.3), .Air(.Drawn, 1.0), .Party] {
+        sounds.update([], 0.0, tune)
+        for _ in 0..3u64 { sounds.render(mut second) }
+        assert loudest_peak(second) > 0.05
+        sounds.update([], 0.0, .Quiet)
+        for _ in 0..3u64 { sounds.render(mut second) }
+        assert loudest_peak(second) < 0.02
+    }
+}
+
+test "every second step of a walk sounds, and always the first one" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(40.0, 5.0), math.Vec3.ZERO)
+    let input = night_toys.devices.Input {}
+    for _ in 0..3u64 {
+        input.press[0].run = math.Vec2.X
+        step(mut stage, input, 0.4)
+        assert stage.moments.len() == 1
+        step(mut stage, input, 1.6)
+        let walked = 5.4f32 * 2.0 * 2.6 / std.f32.PI
+        assert stage.moments.len().to_f32() < walked * 0.5 + 1.0 && stage.moments.len() >= 3
+        stage.moments.clear()
+        input.press[0].run = math.Vec2.ZERO
+        step(mut stage, input, 1.0)
+        stage.moments.clear()
+    }
+}
+
+test "whoever does nothing turns to who wants something, sits, yawns and waves in silence, until any press" {
+    let stage = night_toys.stage.Stage.new(math.Vec2.new(8.0, 6.0), math.Vec3.ZERO)
+    stage.toys = [night_toys.stage.Toy { kind: .Doll, at: math.Vec3.new(6.0, 0.0, 3.0), mood: .Wishing }]
+    let idle = night_toys.devices.Input { is_in: [true, true] }
+    step(mut stage, idle, 4.0)
+    assert stage.heroes[0].yaw == 0.0
+    step(mut stage, idle, 4.0)
+    assert stage.heroes[0].yaw > 0.5
+    step(mut stage, idle, 5.0)
+    assert stage.heroes[0].still > night_toys.stage.SITS
+    assert stage.heroes[0].is_waving() && stage.heroes[1].is_waving()
+    step(mut stage, idle, 8.0)
+    assert stage.heroes[0].yawn().is_some() && !stage.heroes[0].is_waving()
+    assert stage.moments.len() == 0
+    let press = idle
+    press.press[0].is_down = true
+    stage.listen(press)
+    stage.step()
+    assert stage.heroes[0].still == 0.0 && stage.heroes[0].yawn().is_none()
+    assert stage.heroes[1].still > night_toys.stage.SITS && !stage.heroes[1].is_waving()
+}

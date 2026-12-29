@@ -1,0 +1,125 @@
+namespace night_toys.paint
+
+priv fn exploring() -> night_toys.mode.Play<Paint> {
+    let play = night_toys.mode.Play.new(Paint.of(night_toys.journey.plan()))
+    play.part = .Night
+    play.stage.heroes[0].is_in = true
+    play
+}
+
+test "the journey visits three places with eighteen different toys" {
+    let plan = night_toys.journey.plan()
+    assert plan.pages.len() == 3
+    let stops: [night_toys.journey.Stop; 3] = [.Jungle, .Snow, .Fair]
+    let seen: Vec<night_toys.drawings.Creature> = []
+    for i in 0..stops.len() {
+        let page = plan.pages[i]
+        assert page.theme == .Journey(stops[i])
+        assert page.creatures.len() == 6
+        for item in page.creatures {
+            assert item.0 is .Journey(_)
+            for previous in seen { assert item.0 != previous }
+            seen.push(item.0)
+        }
+    }
+}
+
+test "a press aims a stamp down the stick and paints beyond the splash when it lands" {
+    let play = exploring()
+    let centre = v(-1.83, 0.0, 4.41)
+    play.stage.heroes[0].at = centre
+    let toss = night_toys.devices.Input {}
+    toss.press[0].run = math.Vec2.new(-1.0, 0.0)
+    toss.press[0].is_down = true
+    play.advance(toss, 1.78, 1.0 / 60.0)
+    assert play.mode.stamps.len() == 1
+    let stamp = play.mode.stamps[0]
+    assert stamp.at.x < centre.x - 3.2 && (stamp.at.z - centre.z).abs() < 0.01
+    let far = play.mode.cell_at(stamp.at.sub(math.Vec3.X.scale(0.52)))
+    move_for(mut play, night_toys.devices.Input {}, 0.28)
+    assert !play.mode.cells[far].is_painted
+    move_for(mut play, night_toys.devices.Input {}, 0.25)
+    assert play.mode.cells[far].is_painted
+    assert play.mode.cells[far].pigment == stamp.pigment
+    move_for(mut play, night_toys.devices.Input {}, STAMP_SECONDS)
+    assert play.mode.stamps.len() == 0
+}
+
+test "with the stick at rest a stamp can reach the nearest open picture" {
+    let play = exploring()
+    play.stage.heroes[0].at = v(1.95, 0.0, 4.52)
+    let toss = night_toys.devices.Input {}
+    toss.press[0].is_down = true
+    play.advance(toss, 1.78, 1.0 / 60.0)
+    assert play.mode.stamps.len() == 1
+    assert night_toys.stage.flat(play.mode.stamps[0].at, play.mode.drawings[1].at) < 0.8
+}
+
+test "a pair of stamps mixes on both leaves even when the first is already on the paper" {
+    for delay in [0.0f32, 0.35, 0.72] { check_pair(delay) }
+}
+
+priv fn check_pair(delay: f32) {
+    let play = exploring()
+    play.stage.heroes[1].is_in = true
+    play.mode.pigment = [RED, YELLOW]
+    let both = night_toys.devices.Input { is_in: [true, true] }
+    for n in 0..2u64 {
+        let side: f32 = if n == 0 { -1.0 } else { 1.0 }
+        play.stage.heroes[n].at = v(side * 2.45, 0.0, 3.54)
+        // Check the late press on bare paper. Pictures that have filled keep their colour.
+        both.press[n].run = if delay > 0.0 { math.Vec2.new(0.0, -1.0) } else { math.Vec2.X.scale(side) }
+        both.press[n].is_down = true
+    }
+    let wait = night_toys.devices.Input { is_in: [true, true] }
+    if delay > 0.0 {
+        let first = wait
+        first.press[0] = both.press[0]
+        play.advance(first, 1.78, 1.0 / 60.0)
+        move_for(mut play, wait, delay)
+        both.press[0] = wait.press[0]
+        let target = play.mode.cell_at(play.mode.stamps[0].at)
+        assert play.mode.cells[target].pigment == RED
+    }
+    play.advance(both, 1.78, 1.0 / 60.0)
+    move_for(mut play, wait, 0.53)
+    assert play.mode.stamps.len() == 2
+    for stamp in play.mode.stamps {
+        assert stamp.partner == .Some(play.mode.pigment[1 - stamp.who])
+        let target = play.mode.cell_at(stamp.at)
+        assert play.mode.cells[target].is_painted && play.mode.cells[target].pigment == ORANGE
+    }
+    move_for(mut play, night_toys.devices.Input {}, STAMP_SECONDS)
+    assert play.mode.stamps.len() == 0 && play.mode.duet.is_none()
+}
+
+test "a stamp steers clear of the fold and the porcelain even when pressed at an edge" {
+    let play = exploring()
+    for n in 0..play.mode.plan.pages.len() {
+        assert play.mode.page == n
+        for row in 0..11u64 {
+            for column in 0..21u64 {
+                let from = play.stage.inside(v(column.to_f32() * 2.0 - 20.0, 0.0, row.to_f32() * 2.0 - 10.0), night_toys.stage.HERO_RADIUS)
+                play.stage.heroes[0].at = from
+                play.stage.shot = engine.camera.Shot { target: from, distance: 24.0 }
+                for angle in [0.0f32, 1.57, 3.14, 4.71] {
+                    play.stage.heroes[0].run = math.Vec2.new(angle.sin(), angle.cos())
+                    play.mode.stamps.clear()
+                    play.mode.throw_stamp(play.stage, 0)
+                    assert play.mode.stamps.len() == 1
+                    let at = play.mode.stamps[0].at
+                    assert at.x.abs() > PAD_RADIUS + 0.71
+                    assert at.x.abs() + PAD_RADIUS <= 20.0 && at.z.abs() + PAD_RADIUS <= 11.0
+                    for pot in play.mode.plan.pages[n].pots {
+                        assert night_toys.stage.flat(at, pot.0) >= PAD_RADIUS + night_toys.looks.paint_models.PAN_RADIUS
+                    }
+                }
+            }
+        }
+        if n + 1 < play.mode.plan.pages.len() {
+            play.mode.chapter = .Bloom(WIPE + WIPE_SECONDS)
+            play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
+            assert play.mode.stamps.len() == 0
+        }
+    }
+}

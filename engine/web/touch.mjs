@@ -64,20 +64,23 @@ export class Fingers {
     }
 }
 
-export function controls(sound, signal) {
+// Which of them show in each mode that the game may ask for. 0 hides them all.
+const usual = [[], actions.filter(action => action !== "call" && action !== "swap"), actions];
+
+export function controls(sound, signal, {modes = usual, drawings = icons} = {}) {
     const fingers = new Fingers();
     const panel = document.createElement("div");
     panel.id = "touch";
     panel.hidden = true;
     const buttons = {};
-    for (const action of actions) {
+    for (const action of actions.filter(action => modes.some(shown => shown.includes(action)))) {
         const button = document.createElement("button");
         button.dataset.action = action;
         button.tabIndex = -1;
         const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
         icon.setAttribute("viewBox", "0 0 24 24");
         const path = document.createElementNS(icon.namespaceURI, "path");
-        path.setAttribute("d", icons[action]);
+        path.setAttribute("d", drawings[action]);
         icon.append(path);
         button.append(icon);
         buttons[action] = button;
@@ -90,7 +93,7 @@ export function controls(sound, signal) {
     let mode = 0, stick;
     function paint() {
         const held = fingers.held;
-        for (const action in bits) buttons[action].classList.toggle("held", !!(held & bits[action]));
+        for (const action in bits) buttons[action]?.classList.toggle("held", !!(held & bits[action]));
         const length = Math.max(1, Math.hypot(fingers.x, fingers.y));
         knob.style.transform = "translate(" + fingers.x * 56 / length + "%," + -fingers.y * 56 / length + "%)";
     }
@@ -103,7 +106,7 @@ export function controls(sound, signal) {
         clear();
         mode = next;
         panel.hidden = !mode;
-        buttons.call.hidden = buttons.swap.hidden = mode !== 2;
+        for (const action in buttons) buttons[action].hidden = !modes[mode].includes(action);
         document.body.classList.toggle("playing-touch", !!mode);
         return true;
     }
