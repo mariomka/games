@@ -39,6 +39,12 @@ pub const WIPE: f32 = BLOOM_FROM + BLOOM_SECONDS + 0.7
 pub const WIPE_SECONDS: f32 = 1.6
 /// How long the celebration takes to bring everybody down to the cover.
 const GATHERED: f32 = 7.4
+/// Meanwhile whoever came out of the picture bounds over to half a ring behind the dancers.
+const RING: math.Vec2 = math.Vec2 { x: 8.8, y: 5.6 }
+const RING_FROM: f32 = 1.5
+const RING_SECONDS: f32 = 2.2
+/// Nobody walks through them there.
+const RING_GIRTH: f32 = 0.9
 
 /// Paints mix like those of a child: red, yellow and blue from 0 to 1.
 pub const RED: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
@@ -230,6 +236,8 @@ pub struct Paint {
     pub beings: Vec<night_toys.creatures.Being> = []
     /// Where in `stage.bumps` each being is, for those that one walks around.
     solid: Vec<Option<u64>> = []
+    /// From where and to where each being goes for the celebration.
+    ring: Vec<(math.Vec3, math.Vec3)> = []
     splashes: Vec<Splash> = []
     pub pigment: [math.Vec3; 2] = [RED, BLUE]
     stroke: [u64; 3] = [1, 2, 3]
@@ -280,7 +288,7 @@ pub fn Paint.of(move plan: Plan) -> Paint {
     paint
 }
 
-priv fn Paint.open_page(mut paint: Paint) {
+fn Paint.open_page(mut paint: Paint) {
     paint.chapter = .Pictures
     paint.idle = 0.0
     paint.drawings.clear()
@@ -377,10 +385,13 @@ impl night_toys.mode.Mode for Paint {
             .Bloom(age) => mode.finish_page(mut stage, age)
         }
         mode.help(mut stage)
-        frame_arrivals(mut stage)
+        frame_arrivals(mut stage, [])
     }
 
     fn rejoice(mut mode: Paint, mut stage: night_toys.stage.Stage, seconds: f32) -> () {
+        if mode.ring.is_empty() { mode.line_up(mut stage) }
+        let arrived = night_toys.stage.eased((seconds - RING_FROM) / RING_SECONDS)
+        for n in 0..mode.beings.len() { mode.beings[n].carry(mode.ring[n].0, mode.ring[n].1, arrived) }
         // Even a player who stayed at the far edge can dance down to the
         // cover, and nobody hides the finished picture.
         let front = night_toys.looks.paint_models.PAGES.y + night_toys.stage.HERO_RADIUS
@@ -402,10 +413,12 @@ impl night_toys.mode.Mode for Paint {
             stage.heroes[left].at.x = middle - room
             stage.heroes[1 - left].at.x = middle + room
         }
-        frame_arrivals(mut stage)
+        frame_arrivals(mut stage, mode.ring)
         mode.prints.retain { foot => stage.seconds - foot.since < PRINT_SECONDS }
         mode.spread(mut stage)
         mode.live(mut stage)
+        // They hop to the tune, one after the other.
+        for n in 0..mode.beings.len() { mode.beings[n].at.y += (seconds * std.f32.TAU - n.to_f32() * 0.8).sin().max(0.0) * 0.30 * arrived }
     }
 
     fn skip(mode: Paint) -> night_toys.mode.Skip {
@@ -460,8 +473,39 @@ impl night_toys.mode.Mode for Paint {
 
 }
 
+/// Everybody gets a place in the order they stand, from left to right, so that no two cross.
+priv fn Paint.line_up(mut mode: Paint, mut stage: night_toys.stage.Stage) {
+    let count = mode.beings.len()
+    stage.bumps.clear()
+    mode.solid.clear()
+    let total: f32 = 0.0
+    for being in mode.beings { total += share(being.creature) }
+    for n in 0..count {
+        let here = mode.beings[n].perch
+        let before = share(mode.beings[n].creature) * 0.5
+        for other in mode.beings { if other.perch.x < here.x { before += share(other.creature) } }
+        let angle = (before / total - 0.5) * 3.12
+        let place = v(angle.sin() * RING.x, 0.0, stage.feast.z - angle.cos() * RING.y)
+        mode.ring.push((here, place))
+        stage.bumps.push(night_toys.stage.Bump { at: here, radius: 0.0 })
+        mode.solid.push(.Some(n))
+    }
+}
+
+/// How much of the ring somebody takes. The rays of the sun reach far.
+priv fn share(creature: night_toys.drawings.Creature) -> f32 { if creature is .Sun | .Journey(.Wheel) { 1.5 } else { 1.0 } }
+
+/// How much is left of what lies at `at`, from 0 to 1: dishes and little things make room for the ring.
+pub fn Paint.room_for_ring(mode: Paint, stage: night_toys.stage.Stage, at: math.Vec3) -> f32 {
+    let seconds = stage.party ?? 0.0
+    for place in mode.ring {
+        if night_toys.stage.flat(place.1, at) < 2.6 { return 1.0 - night_toys.stage.eased((seconds - RING_FROM + 0.7) / 0.7) }
+    }
+    1.0
+}
+
 /// Hold on the finished spread, then come down to the dancers.
-priv fn party_shot(mut stage: night_toys.stage.Stage, seconds: f32) -> engine.camera.Shot {
+priv fn party_shot(mut stage: night_toys.stage.Stage, seconds: f32, ring: [(math.Vec3, math.Vec3)]) -> engine.camera.Shot {
     let corner = v(stage.half.x, 2.8, stage.half.y)
     let book = engine.camera.Shot { target: v(0.0, 0.8, 1.0), distance: 45.0 }
     let high = engine.camera.Rig { pitch: OVERHEAD, clearance: 0.62, ..stage.rig }
@@ -471,16 +515,21 @@ priv fn party_shot(mut stage: night_toys.stage.Stage, seconds: f32) -> engine.ca
     let pair = if both { first.lerp(stage.heroes[1].at, 0.5) } else { first }
     let apart = night_toys.stage.flat(pair, stage.feast)
     let centre = pair.lerp(stage.feast, 0.42 * night_toys.stage.eased((apart - 3.5) / 8.0))
-    let dance = v(centre.x, 1.32, centre.z - 0.85)
+    let dance = engine.camera.Shot { target: v(centre.x, 1.5, centre.z - 3.5), distance: 15.7 }
+    let low = engine.camera.Rig { pitch: 0.57, clearance: 0.8, ..stage.rig }
+    for place in ring {
+        let side = math.Vec3.X.scale(1.8)
+        dance = low.holding(dance, place.1.sub(side), place.1.add(side).add(v(0.0, 3.4, 0.0)), stage.aspect)
+    }
     let close = night_toys.stage.eased((seconds - 1.35) / 2.9)
     stage.rig.pitch = OVERHEAD.lerp(0.57, close)
-    engine.camera.Shot { target: wide.target.lerp(dance, close), distance: wide.distance.lerp(15.7, close) }
+    engine.camera.Shot { target: wide.target.lerp(dance.target, close), distance: wide.distance.lerp(dance.distance, close) }
 }
 
 /// Fit both heroes even if they dance apart or a visitor arrives late.
-priv fn frame_arrivals(mut stage: night_toys.stage.Stage) {
+priv fn frame_arrivals(mut stage: night_toys.stage.Stage, ring: [(math.Vec3, math.Vec3)]) {
     if stage.party is .Some(seconds) {
-        let shot = party_shot(mut stage, seconds)
+        let shot = party_shot(mut stage, seconds, ring)
         // The pencil, the cheers and the confetti gather here, even when
         // both players keep exploring the far side of the book.
         let top = stage.feast.add(v(0.0, 1.8, -0.8))
@@ -816,7 +865,7 @@ priv fn Paint.live(mut mode: Paint, mut stage: night_toys.stage.Stage) {
             if bump < stage.bumps.len() {
                 // It grows, so that whoever stands there is only pushed aside.
                 let being = mode.beings[n]
-                let radius = night_toys.creatures.girth(being.creature) * being.size * night_toys.stage.eased(being.seconds / 1.2)
+                let radius = night_toys.creatures.girth(being.creature).max(if stage.party.is_some() { RING_GIRTH } else { 0.0 }) * being.size * night_toys.stage.eased(being.seconds / 1.2)
                 stage.bumps[bump] = night_toys.stage.Bump { at: v(being.at.x, 0.0, being.at.z), radius: if being.at.y > 0.3 { 0.0 } else { radius } }
             }
         }
@@ -1005,7 +1054,7 @@ fn Paint.cue(mut mode: Paint, mut stage: night_toys.stage.Stage, sound: night_to
     stage.say(sound, at, gain, rate)
 }
 
-priv fn Paint.awaken(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
+fn Paint.awaken(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
     let creature = mode.drawings[n].creature
     let at = mode.drawings[n].at
     let pigments = [mode.drawings[n].parts[0].pigment, mode.drawings[n].parts[1].pigment]
