@@ -1,0 +1,484 @@
+/// The water of the bathroom, which the other rooms do not have: a lake to wade through with a swimming ring, a sponge
+/// that carries whoever steps on it, foam that pops, ducklings that follow, a tap that fills a bucket, and things that
+/// come down in a soap bubble. Pure. `carry_bath.blood` ties it to the rules of Carry, and `bathroom.blood` says where
+/// everything is.
+namespace night_toys.bath
+
+/// Who lives there.
+@derive(Copy, Eq)
+pub enum Who { Boat, Turtle, Penguin, Hippo, Octopus, Seal, Elephant, Whale }
+
+/// What they miss.
+@derive(Copy, Eq)
+pub enum Thing { Sail, Shell, Soap, Toothbrush, Boot, Ball, Bucket, Plug }
+
+/// What hides it.
+@derive(Copy, Eq)
+pub enum Lid {
+    /// A heap of foam, blown away bit by bit.
+    Foam,
+    /// A glass that tips over.
+    Tumbler,
+    /// A towel that rolls out.
+    Towel,
+    /// Something is stuck in the tap.
+    Tap,
+}
+
+/// How high the water stands, and the rim around it.
+pub const SURFACE: f32 = 0.48
+pub const RIM: f32 = 0.62
+/// How far from the middle of the rim one is still on it.
+const ON_RIM: f32 = 0.7
+const RIM_HOP: f32 = 5.4
+/// Wading is a little slower than walking, and the sponge is faster, most of all with two who agree.
+const WADING: f32 = 0.82
+const RAFT_SPEED: f32 = 6.2
+const RAFT_TOGETHER: f32 = 1.35
+pub const RAFT_ROOM: f32 = 1.25
+pub const RAFT_TOP: f32 = 0.92
+const BOARD_REACH: f32 = 1.25
+/// Whoever got off waits so long before getting on again.
+const BOARD_REST: f32 = 1.1
+/// Foam grows again after this long.
+const FOAM_SECONDS: f32 = 16.0
+pub const POP_SECONDS: f32 = 0.35
+const RIPPLE_SECONDS: f32 = 1.3
+const RIPPLES: u64 = 28
+/// A tile that somebody has stepped on shines for so long.
+pub const TILE: f32 = 3.0
+pub const SHINE_SECONDS: f32 = 1.6
+/// How long something takes to come down in its bubble, and from how high.
+pub const DESCENT_SECONDS: f32 = 3.2
+pub const DESCENT: f32 = 7.5
+/// How long the tap runs after a knock, and how long it takes to fill the bucket.
+pub const POUR_SECONDS: f32 = 1.8
+const FILL_SECONDS: f32 = 1.5
+const FILL_REACH: f32 = 2.4
+pub const DUCKLINGS: u64 = 3
+
+/// A rectangle with round corners.
+@derive(Copy)
+pub struct Lake {
+    pub at: math.Vec3
+    pub half: math.Vec2
+    pub corner: f32
+}
+
+@derive(Copy)
+pub struct Raft {
+    pub at: math.Vec3
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub riders: [bool; 2] = [false, false]
+    alighted: [f32; 2] = [BOARD_REST; 2]
+    /// Since somebody last squeezed it.
+    pub squeezed: f32 = 10.0
+}
+
+@derive(Copy)
+pub struct Foam {
+    pub at: math.Vec3
+    pub size: f32
+    pub since: Option<f32> = .None
+}
+
+/// Something that comes down in a bubble as soon as somebody wishes for it.
+@derive(Copy)
+pub struct Arrival {
+    pub item: u64
+    pub lands: math.Vec3
+    pub seconds: Option<f32> = .None
+}
+
+@derive(Copy)
+pub struct Ripple {
+    pub at: math.Vec3
+    pub size: f32
+    pub age: f32 = 0.0
+}
+
+/// A tile that shines, by its middle.
+@derive(Copy)
+pub struct Shine {
+    pub at: math.Vec3
+    pub player: u64
+    pub age: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Duckling {
+    pub at: math.Vec3
+    pub yaw: f32 = 0.0
+}
+
+pub struct Bath {
+    pub lake: Lake
+    pub raft: Raft
+    pub foams: Vec<Foam>
+    pub arrivals: Vec<Arrival>
+    pub ducklings: Vec<Duckling>
+    /// Where the water of the tap falls, and the thing it fills.
+    pub spout: math.Vec3
+    pub bucket: u64
+    pub bumps: Vec<night_toys.stage.Bump>
+    /// Where each toy dances at the end, and where the sponge waits meanwhile.
+    pub feast: Vec<math.Vec3>
+    pub harbour: math.Vec3
+    pub ripples: Vec<Ripple> = []
+    pub shines: Vec<Shine> = []
+    /// Since somebody last opened the tap, and how full the bucket is.
+    pub poured: f32 = 100.0
+    pub filled: f32 = 0.0
+    /// Whether each hero stands in the water.
+    pub is_in: [bool; 2] = [false, false]
+    /// The middle of the tile on which each hero was last.
+    tile: [Option<math.Vec3>; 2] = [.None, .None]
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// How far `at` is outside of the edge, or less than 0 inside.
+pub fn Lake.gap(lake: Lake, at: math.Vec3) -> f32 {
+    let x = (at.x - lake.at.x).abs() - lake.half.x + lake.corner
+    let z = (at.z - lake.at.z).abs() - lake.half.y + lake.corner
+    math.Vec2.new(x.max(0.0), z.max(0.0)).length() + x.max(z).min(0.0) - lake.corner
+}
+
+/// The way to the nearest shore.
+pub fn Lake.out(lake: Lake, at: math.Vec3) -> math.Vec3 {
+    let x = (at.x - lake.at.x).abs() - lake.half.x + lake.corner
+    let z = (at.z - lake.at.z).abs() - lake.half.y + lake.corner
+    let east: f32 = if at.x < lake.at.x { -1.0 } else { 1.0 }
+    let south: f32 = if at.z < lake.at.z { -1.0 } else { 1.0 }
+    let is_corner = x > 0.0 && z > 0.0
+    if is_corner { return v(x * east, 0.0, z * south).normalize_or_zero() }
+    if x > z { v(east, 0.0, 0.0) } else { v(0.0, 0.0, south) }
+}
+
+/// The nearest place in the water at least `margin` from its edge.
+pub fn Lake.kept(lake: Lake, at: math.Vec3, margin: f32) -> math.Vec3 {
+    let over = lake.gap(at) + margin
+    if over <= 0.0 { at } else { at.sub(lake.out(at).scale(over)) }
+}
+
+/// How high the rim lifts whoever is carried or walks across it there.
+pub fn Lake.hump(lake: Lake, at: math.Vec3) -> f32 { RIM * night_toys.stage.eased(1.3 - lake.gap(at).abs() / 0.8) }
+
+/// How high something floats there: 0 on the floor.
+pub fn Lake.floats(lake: Lake, at: math.Vec3, seconds: f32) -> f32 {
+    let deep = night_toys.stage.eased((-lake.gap(at) - 0.2) / 0.6)
+    (deep * (SURFACE - 0.14 + (seconds * 1.9 + at.x * 1.3).sin() * 0.05)).max(lake.hump(at))
+}
+
+pub fn Bath.ripple(mut bath: Bath, at: math.Vec3, size: f32) {
+    let has_room = bath.ripples.len() < RIPPLES && bath.lake.gap(at) < -0.6
+    if has_room { bath.ripples.push(Ripple { at: v(at.x, 0.0, at.z), size }) }
+}
+
+/// One step. `is_busy` says who is on a ride or pulls something big, and cannot use the sponge.
+pub fn Bath.step(mut bath: Bath, mut stage: night_toys.stage.Stage, is_busy: [bool; 2]) {
+    bath.poured += night_toys.stage.DT
+    for ripple in mut bath.ripples { ripple.age += night_toys.stage.DT }
+    bath.ripples.retain { r => r.age < RIPPLE_SECONDS }
+    for shine in mut bath.shines { shine.age += night_toys.stage.DT }
+    bath.shines.retain { s => s.age < SHINE_SECONDS }
+    for n in 0..2u64 { bath.wade(mut stage, n, is_busy[n]) }
+    bath.sail(mut stage, is_busy)
+    bath.pop(mut stage)
+    for t in 0..stage.toys.len() { bath.float(mut stage, t) }
+    bath.lead(stage)
+    if bath.poured < POUR_SECONDS { bath.pour(mut stage) }
+}
+
+/// Nobody stands on the rim: whoever walks against it hops over, into the water with a splash and out of it dripping.
+priv fn Bath.wade(mut bath: Bath, mut stage: night_toys.stage.Stage, n: u64, is_busy: bool) {
+    let hero = stage.heroes[n]
+    let is_here = hero.is_in && hero.bubble.is_none()
+    let gap = bath.lake.gap(hero.at)
+    let was_in = bath.is_in[n]
+    bath.is_in[n] = is_here && gap < -0.35 && (hero.at.y < 0.3 || bath.raft.riders[n] || (was_in && hero.at.y < 1.2))
+    if !is_here { return }
+    let is_low = hero.at.y <= 0.0
+    let speed = v(hero.velocity.x, 0.0, hero.velocity.z)
+    if is_busy {
+        // Whoever pulls something big climbs over it with care.
+        let is_pulling = hero.arms == .Ahead
+        if is_pulling { stage.heroes[n].at.y = bath.lake.hump(hero.at) }
+    } else if hero.is_free() && is_low && gap.abs() < ON_RIM {
+        let out = bath.lake.out(hero.at)
+        let is_crossing = speed.dot(out) * gap < -0.4 && hero.run.length() > 0.2
+        if is_crossing {
+            stage.heroes[n].velocity.y = RIM_HOP
+            stage.heroes[n].at.y = 0.01
+        } else if gap.abs() < ON_RIM - 0.15 {
+            let way = if gap < 0.0 { out.scale(-1.0) } else { out }
+            stage.heroes[n].at = hero.at.add(way.scale(3.0 * night_toys.stage.DT))
+        }
+    }
+    stage.heroes[n].pace = if bath.is_in[n] { WADING } else { 1.0 }
+    if bath.is_in[n] != was_in {
+        let top = v(hero.at.x, SURFACE, hero.at.z)
+        stage.say(.Splash, hero.at, if bath.is_in[n] { 0.8 } else { 0.4 }, if n == 0 { 0.95 } else { 1.15 })
+        stage.spatter(top, WATER, if bath.is_in[n] { 14 } else { 6 }, 0.9)
+        if bath.is_in[n] {
+            bath.ripple(hero.at, 2.0)
+            stage.burst(.Bubble, top, 3)
+        }
+    }
+    let is_making_waves = bath.is_in[n] && speed.length() > 1.0 && night_toys.stage.ticks(stage.seconds + n.to_f32() * 0.2 - night_toys.stage.DT, stage.seconds + n.to_f32() * 0.2, 0.34)
+    if is_making_waves { bath.ripple(hero.at, 1.25) }
+    bath.shine(hero, n)
+}
+
+/// The tile under somebody's feet lights up.
+priv fn Bath.shine(mut bath: Bath, hero: night_toys.stage.Hero, n: u64) {
+    let is_on_tiles = hero.at.y < 0.05 && bath.lake.gap(hero.at) > 0.5
+    if !is_on_tiles { return }
+    let tile = v((hero.at.x / TILE).round() * TILE, 0.0, (hero.at.z / TILE).round() * TILE)
+    if bath.tile[n] == .Some(tile) { return }
+    bath.tile[n] = .Some(tile)
+    bath.shines.push(Shine { at: tile, player: n })
+}
+
+/// The sponge goes where the sticks of those on it agree, and at the shore they hop off.
+priv fn Bath.sail(mut bath: Bath, mut stage: night_toys.stage.Stage, is_busy: [bool; 2]) {
+    let raft = bath.raft
+    raft.squeezed += night_toys.stage.DT
+    let wanted = math.Vec3.ZERO
+    let count: f32 = 0.0
+    for n in 0..2u64 {
+        let hero = stage.heroes[n]
+        raft.alighted[n] += night_toys.stage.DT
+        let is_away = !hero.is_in || hero.bubble.is_some() || is_busy[n]
+        if raft.riders[n] && is_away {
+            raft.riders[n] = false
+            raft.alighted[n] = 0.0
+            if !is_busy[n] { stage.heroes[n].is_led = false }
+            continue
+        }
+        let boards = !raft.riders[n] && !is_away && hero.is_free() && raft.alighted[n] > BOARD_REST && bath.lake.gap(hero.at) < -0.7 && night_toys.stage.flat(hero.at, raft.at) < BOARD_REACH
+        if boards {
+            raft.riders[n] = true
+            raft.squeezed = 0.0
+            stage.say(.Squish, raft.at, 0.7, if n == 0 { 0.9 } else { 1.1 })
+            bath.ripple(raft.at, 2.2)
+        }
+        if raft.riders[n] {
+            wanted = wanted.add(v(hero.run.x, 0.0, hero.run.y))
+            count += 1.0
+        }
+    }
+    let is_shared = count > 1.5
+    let speed = if is_shared { RAFT_SPEED * RAFT_TOGETHER * 0.5 } else { RAFT_SPEED }
+    raft.velocity = raft.velocity.lerp(wanted.scale(speed), night_toys.stage.DT * (if count > 0.0 { 4.0 } else { 1.2 }))
+    let next = raft.at.add(raft.velocity.scale(night_toys.stage.DT))
+    let beside = stage.beside_bumps(next, RAFT_ROOM)
+    raft.at = bath.lake.kept(beside, RAFT_ROOM + 0.35)
+    raft.at.y = 0.0
+    let is_stopped = raft.at.sub(next).length() > 0.004
+    if is_stopped { raft.velocity = raft.velocity.scale(1.0 - night_toys.stage.DT * 8.0) }
+    let is_sailing = raft.velocity.length() > 1.2 && night_toys.stage.ticks(stage.seconds - night_toys.stage.DT, stage.seconds, 0.3)
+    if is_sailing { bath.ripple(raft.at, 1.9) }
+    let is_ashore = bath.lake.gap(raft.at) > -(RAFT_ROOM + 0.55)
+    let out = bath.lake.out(raft.at)
+    for n in 0..2u64 {
+        if !raft.riders[n] { continue }
+        let hero = stage.heroes[n]
+        let leaves = is_ashore && hero.run.x * out.x + hero.run.y * out.z > 0.45
+        if leaves {
+            raft.riders[n] = false
+            raft.alighted[n] = 0.0
+            hero.is_led = false
+            hero.at.y = RAFT_TOP
+            hero.velocity = out.scale(5.4).add(v(0.0, 5.4, 0.0))
+            stage.say(.Hop, hero.at, 0.8, if n == 0 { 0.85 } else { 1.12 })
+        } else {
+            let side: f32 = if is_shared { if n == 0 { -0.52 } else { 0.52 } } else { 0.0 }
+            let seat = raft.at.add(v(side, RAFT_TOP - raft.dip() + bob(stage.seconds, raft.at), 0.0))
+            hero.is_led = true
+            hero.velocity = raft.velocity
+            hero.at = hero.at.lerp(seat, night_toys.stage.DT * 14.0)
+            if hero.run.length() > 0.1 { hero.yaw = night_toys.stage.turned(hero.yaw, hero.run.x.atan2(hero.run.y), 12.0 * night_toys.stage.DT) }
+        }
+        stage.heroes[n] = hero
+    }
+    bath.raft = raft
+}
+
+/// How far a squeeze presses it down.
+pub fn Raft.dip(raft: Raft) -> f32 { (-raft.squeezed * 3.5).exp() * (raft.squeezed * 16.0).sin() * 0.30 }
+
+/// The sponge slides under whatever floats in its way and lifts it out of the water.
+pub fn Raft.lifts(raft: Raft, at: math.Vec3) -> f32 { (RAFT_TOP - 0.05) * night_toys.stage.eased((RAFT_ROOM + 0.35 - night_toys.stage.flat(raft.at, at)) / 0.45) }
+
+pub fn bob(seconds: f32, at: math.Vec3) -> f32 { (seconds * 1.7 + at.x * 0.6 + at.z * 0.4).sin() * 0.05 }
+
+/// Whoever presses on the sponge squeezes the water out of it. Both at once make a fountain.
+pub fn Bath.squeeze(mut bath: Bath, mut stage: night_toys.stage.Stage, n: u64) -> bool {
+    if !bath.raft.riders[n] { return false }
+    let is_double = bath.raft.riders[1 - n] && bath.raft.squeezed < 0.5
+    bath.raft.squeezed = 0.0
+    let middle = bath.raft.at.add(v(0.0, SURFACE, 0.0))
+    stage.say(.Squish, middle, 1.0, 0.85 + stage.chance() * 0.3)
+    stage.spatter(middle, WATER, if is_double { 34 } else { 14 }, if is_double { 2.0 } else { 1.2 })
+    stage.burst(.Bubble, middle, if is_double { 14 } else { 4 })
+    bath.ripple(bath.raft.at, 3.0)
+    true
+}
+
+/// Foam goes as soon as somebody touches it, and is there again later.
+priv fn Bath.pop(mut bath: Bath, mut stage: night_toys.stage.Stage) {
+    for f in 0..bath.foams.len() {
+        let foam = bath.foams[f]
+        if foam.since is .Some(before) {
+            // It never grows under the sponge.
+            let is_covered = night_toys.stage.flat(bath.raft.at, foam.at) < foam.size + RAFT_ROOM
+            let now = if is_covered { (before + night_toys.stage.DT).min(FOAM_SECONDS - 2.0) } else { before + night_toys.stage.DT }
+            foam.since = if now > FOAM_SECONDS { .None } else { .Some(now) }
+            bath.foams[f] = foam
+            continue
+        }
+        let is_touched = false
+        for n in 0..2u64 {
+            let reach = foam.size + (if bath.raft.riders[n] { RAFT_ROOM } else { night_toys.stage.HERO_RADIUS })
+            is_touched = is_touched || (bath.is_in[n] && night_toys.stage.flat(stage.heroes[n].at, foam.at) < reach)
+        }
+        if !is_touched { continue }
+        foam.since = .Some(0.0)
+        bath.foams[f] = foam
+        let top = foam.at.add(v(0.0, SURFACE + 0.2, 0.0))
+        stage.say(.Pop, foam.at, 0.6, 0.8 + stage.chance() * 0.5)
+        stage.burst(.Bubble, top, 9)
+        stage.spatter(top, v(1.0, 1.0, 1.0), 7, 0.8)
+    }
+}
+
+/// For the celebration: no foam where somebody dances, and the sponge out of the way.
+pub fn Bath.make_room(mut bath: Bath) {
+    for foam in mut bath.foams {
+        for place in bath.feast {
+            let is_in_the_way = night_toys.stage.flat(place, foam.at) < 2.4
+            if is_in_the_way { foam.since = .Some((foam.since ?? 0.0).min(POP_SECONDS)) }
+        }
+    }
+    bath.raft.at = bath.raft.at.lerp(bath.harbour, night_toys.stage.DT * 1.5)
+}
+
+/// How much of the foam is there, from 0 to 1.
+pub fn Foam.left(foam: Foam) -> f32 {
+    let .Some(since) = foam.since else { return 1.0 }
+    if since < POP_SECONDS { 1.0 - since / POP_SECONDS } else { night_toys.stage.eased((since - FOAM_SECONDS + 2.0) / 2.0) }
+}
+
+/// Toys stand in the water up to their middle, and climb over the rim.
+priv fn Bath.float(mut bath: Bath, mut stage: night_toys.stage.Stage, t: u64) {
+    let toy = stage.toys[t]
+    if toy.is_walking { stage.toys[t].at.y = toy.at.y.max(bath.lake.hump(toy.at)) }
+    let is_moving = toy.is_walking || toy.roll != 0.0 || toy.spin != 0.0
+    let makes_waves = is_moving && toy.at.y < 0.5 && night_toys.stage.ticks(stage.seconds + t.to_f32() * 0.07 - night_toys.stage.DT, stage.seconds + t.to_f32() * 0.07, 0.4)
+    if makes_waves { bath.ripple(toy.at, 1.6) }
+}
+
+/// The ducklings swim behind whoever is in the water, one after the other, and home when nobody is.
+priv fn Bath.lead(mut bath: Bath, stage: night_toys.stage.Stage) {
+    let leader: Option<math.Vec3> = .None
+    for n in 0..2u64 { if bath.is_in[n] && leader.is_none() { leader = .Some(stage.heroes[n].at) } }
+    for d in 0..bath.ducklings.len() {
+        let duckling = bath.ducklings[d]
+        let ahead = if d == 0 { leader ?? bath.lake.at.add(v(-3.6 + (stage.seconds * 0.25).sin() * 1.6, 0.0, 5.0 + (stage.seconds * 0.5).sin() * 0.6)) } else { bath.ducklings[d - 1].at }
+        let room: f32 = if d > 0 { 0.8 } else if leader.is_some() { 2.1 } else { 0.1 }
+        let gap = v(ahead.x - duckling.at.x, 0.0, ahead.z - duckling.at.z)
+        let far = gap.length() - room
+        if far > 0.0 {
+            let way = gap.normalize_or_zero()
+            let next = duckling.at.add(way.scale((far * 1.6).min(4.0) * night_toys.stage.DT))
+            let kept = bath.lake.kept(stage.beside_bumps(next, 0.35), 0.8)
+            duckling.at = v(kept.x, 0.0, kept.z)
+            if far > 0.15 { duckling.yaw = night_toys.stage.turned(duckling.yaw, way.x.atan2(way.z), 4.0 * night_toys.stage.DT) }
+        }
+        bath.ducklings[d] = duckling
+    }
+}
+
+/// Opens the tap for a moment.
+pub fn Bath.open(mut bath: Bath, mut stage: night_toys.stage.Stage) {
+    if bath.poured > POUR_SECONDS { stage.say(.Pour, bath.spout) }
+    bath.poured = 0.0
+}
+
+priv fn Bath.pour(mut bath: Bath, mut stage: night_toys.stage.Stage) {
+    let is_splashing = night_toys.stage.ticks(bath.poured - night_toys.stage.DT, bath.poured, 0.12)
+    if !is_splashing { return }
+    stage.spatter(bath.spout.add(v(0.0, SURFACE - 0.2, 0.0)), WATER, 3, 0.7)
+    stage.burst(.Bubble, bath.spout.add(v(0.0, SURFACE, 0.0)), 1)
+    bath.ripple(bath.spout, 2.4)
+}
+
+/// Fills the bucket that stands at `at`, as long as it is near enough. With `reaches` the water comes to it wherever it
+/// is. Whether it has just become full.
+pub fn Bath.fill(mut bath: Bath, mut stage: night_toys.stage.Stage, at: math.Vec3, reaches: bool) -> bool {
+    let is_near = night_toys.stage.flat(at, bath.spout) < FILL_REACH
+    if bath.is_full() || !(is_near || reaches) { return false }
+    if is_near { bath.open(mut stage) }
+    let before = bath.filled
+    bath.filled = (bath.filled + night_toys.stage.DT / FILL_SECONDS).min(1.0)
+    let is_squirting = !is_near && night_toys.stage.ticks(before, bath.filled, 0.03)
+    if is_squirting {
+        // In a high bow from the tap.
+        let from = bath.spout.add(v(0.0, 2.4, 0.0))
+        let seconds: f32 = 1.1
+        let gap = at.add(v(0.0, 1.0, 0.0)).sub(from)
+        let velocity = v(gap.x / seconds, gap.y / seconds + 4.5 * seconds, gap.z / seconds)
+        stage.puffs.push(night_toys.stage.Puff { sign: .Drop, at: from, velocity, color: WATER, size: 0.22, life: seconds })
+    }
+    if !bath.is_full() { return false }
+    stage.say(.Fill, at)
+    stage.burst(.Star, at.add(v(0.0, 1.4, 0.0)), 8)
+    true
+}
+
+pub fn Bath.is_full(bath: Bath) -> bool { bath.filled >= 1.0 }
+
+pub const WATER: math.Vec3 = math.Vec3 { x: 0.62, y: 0.90, z: 1.0 }
+
+pub fn Who.girth(who: Who) -> f32 {
+    match who {
+        .Boat => 1.0
+        .Turtle | .Hippo | .Elephant => 1.05
+        .Whale => 2.0
+        .Octopus => 0.95
+        .Penguin | .Seal => 0.7
+    }
+}
+
+pub fn Who.voice(who: Who) -> night_toys.stage.Sound {
+    match who {
+        .Boat => .Toot
+        .Turtle | .Octopus => .Blub
+        .Penguin => .Squawk
+        .Hippo => .Grunt
+        .Seal => .Bark
+        .Elephant => .Trumpet
+        .Whale => .Croon
+    }
+}
+
+/// Whether it swims by itself. The others wear a ring.
+pub fn Who.swims(who: Who) -> bool { who is .Boat | .Octopus | .Seal | .Whale }
+
+pub fn Lid.needs(lid: Lid) -> u64 {
+    match lid {
+        .Foam | .Tap => 3
+        .Tumbler => 2
+        .Towel => 1
+    }
+}
+
+pub fn Lid.radius(lid: Lid) -> f32 {
+    match lid {
+        .Foam => 1.5
+        .Tumbler => 1.0
+        .Towel => 1.3
+        .Tap => 1.0
+    }
+}
