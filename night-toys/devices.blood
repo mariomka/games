@@ -14,6 +14,8 @@ pub struct Input {
     pub press: [Press; 2] = [Press {}, Press {}]
     /// Somebody wants the page with the pictures.
     pub goes_back: bool = false
+    /// How long they have held what goes there, from 0 to 1.
+    pub going_back: f32 = 0.0
 }
 
 @derive(Copy, Eq)
@@ -27,7 +29,10 @@ struct Seat {
 pub struct Devices {
     seats: [Seat; 2] = [Seat { is_in: true }, Seat {}]
     menu_seconds: [f64; 2] = [0.0, 0.0]
-    escape_was_down: bool = true
+    /// How long Escape has been held. Below 0 until somebody lets go of it for the first time.
+    escape_seconds: f64 = -1.0
+    /// For how long both halves of the keyboard have been doing the same.
+    both_seconds: f64 = 0.0
     leave_was_down: [bool; 2] = [true, true]
 }
 
@@ -38,6 +43,8 @@ const KEYS: [[u64; 2]; 2] = [[49, 14], [36, 60]]
 /// Q, or Backspace.
 const LEAVE_KEYS: [u64; 2] = [12, 51]
 const HOLD_SECONDS: f64 = 0.8
+/// Two hands on the keyboard that steer apart, or press apart, for this long are two children.
+const BOTH_SECONDS: f64 = 0.3
 /// Somebody new may take over a device nobody has touched for this long.
 const FORGOTTEN_SECONDS: f64 = 10.0
 /// Whoever does nothing for this long has left, if the other still plays.
@@ -55,7 +62,8 @@ pub fn Devices.update(mut devices: Devices, snapshot: engine.input.Snapshot, ela
         let is_deliberate = press.is_down || source == .LeftHand || source == .RightHand
         devices.used(source, is_deliberate)
     }
-    let input = Input { goes_back: devices.escaped(snapshot) }
+    devices.split_keyboard(snapshot, elapsed)
+    let input = Input { goes_back: devices.escaped(snapshot, elapsed) }
     for n in 0..2u64 {
         let menu = devices.menu(n, snapshot, elapsed)
         input.goes_back = input.goes_back || menu == .GoBack
@@ -65,8 +73,38 @@ pub fn Devices.update(mut devices: Devices, snapshot: engine.input.Snapshot, ela
     for n in 0..2u64 {
         input.is_in[n] = devices.seats[n].is_in
         if devices.seats[n].source is .Some(source) { input.press[n] = press_of(snapshot, source) }
+        if devices.has_whole_keyboard(n) { input.press[n] = both_halves(snapshot) }
     }
+    let held = devices.escape_seconds.max(devices.menu_seconds[0]).max(devices.menu_seconds[1])
+    input.going_back = (held / HOLD_SECONDS).clamp(0.0, 1.0).to_f32()
     input
+}
+
+priv fn is_half(source: Option<engine.input.Source>) -> bool { source == .Some(.LeftHand) || source == .Some(.RightHand) }
+
+/// Whoever has one half of the keyboard has the other one too, as long as it is nobody else's.
+priv fn Devices.has_whole_keyboard(devices: Devices, n: u64) -> bool { is_half(devices.seats[n].source) && !is_half(devices.seats[1 - n].source) }
+
+/// Somebody alone may run with the arrows and press Space. When both halves steer at once, or both press, there are two.
+priv fn Devices.split_keyboard(mut devices: Devices, snapshot: engine.input.Snapshot, elapsed: f64) {
+    let left = press_of(snapshot, .LeftHand)
+    let right = press_of(snapshot, .RightHand)
+    let are_two = (left.run.length() > 0.0 && right.run.length() > 0.0) || (left.is_down && right.is_down)
+    devices.both_seconds = if are_two { devices.both_seconds + elapsed } else { 0.0 }
+    if devices.both_seconds < BOTH_SECONDS { return }
+    for n in 0..2u64 {
+        let is_shared = devices.has_whole_keyboard(n) && !devices.seats[1 - n].is_in
+        if !is_shared { continue }
+        let other: engine.input.Source = if devices.seats[n].source == .Some(.LeftHand) { .RightHand } else { .LeftHand }
+        devices.seats[1 - n] = Seat { is_in: true, source: .Some(other) }
+        return
+    }
+}
+
+priv fn both_halves(snapshot: engine.input.Snapshot) -> Press {
+    let left = press_of(snapshot, .LeftHand)
+    let right = press_of(snapshot, .RightHand)
+    Press { run: if left.run.length() > 0.0 { left.run } else { right.run }, is_down: left.is_down || right.is_down }
 }
 
 /// The last one never leaves.
@@ -87,7 +125,8 @@ priv fn Devices.forget_unplugged(mut devices: Devices, sources: [engine.input.So
 
 priv fn Devices.used(mut devices: Devices, source: engine.input.Source, is_deliberate: bool) {
     for n in 0..2u64 {
-        if devices.seats[n].source == .Some(source) {
+        let is_theirs = devices.seats[n].source == .Some(source) || (is_half(.Some(source)) && devices.has_whole_keyboard(n))
+        if is_theirs {
             devices.seats[n].idle = 0.0
             return
         }
@@ -119,7 +158,8 @@ enum Menu { Nothing, Leave, GoBack }
 /// Held, the menu button goes back to the pictures. A short press of it, or the key, leaves the other one playing.
 priv fn Devices.menu(mut devices: Devices, n: u64, snapshot: engine.input.Snapshot, elapsed: f64) -> Menu {
     let source = devices.seats[n].source
-    let leaves: bool = if source == .Some(.LeftHand) { snapshot.is_down(LEAVE_KEYS[0]) } else if source == .Some(.RightHand) { snapshot.is_down(LEAVE_KEYS[1]) } else { false }
+    let has_both = devices.has_whole_keyboard(n)
+    let leaves = ((source == .Some(.LeftHand) || has_both) && snapshot.is_down(LEAVE_KEYS[0])) || ((source == .Some(.RightHand) || has_both) && snapshot.is_down(LEAVE_KEYS[1]))
     let has_left = leaves && !devices.leave_was_down[n]
     devices.leave_was_down[n] = leaves
     if has_left { return .Leave }
@@ -134,11 +174,12 @@ priv fn Devices.menu(mut devices: Devices, n: u64, snapshot: engine.input.Snapsh
     if held > 0.0 && held < HOLD_SECONDS { .Leave } else { .Nothing }
 }
 
-priv fn Devices.escaped(mut devices: Devices, snapshot: engine.input.Snapshot) -> bool {
+/// Held as long as the menu button, so that no child ends a game by accident.
+priv fn Devices.escaped(mut devices: Devices, snapshot: engine.input.Snapshot, elapsed: f64) -> bool {
+    let before = devices.escape_seconds
     let is_down = snapshot.is_down(engine.input.KEY_ESCAPE)
-    let is_new = is_down && !devices.escape_was_down
-    devices.escape_was_down = is_down
-    is_new
+    if !is_down { devices.escape_seconds = 0.0 } else if before >= 0.0 { devices.escape_seconds = before + elapsed }
+    before < HOLD_SECONDS && devices.escape_seconds >= HOLD_SECONDS
 }
 
 priv fn pad_of(snapshot: engine.input.Snapshot, id: u64) -> engine.input.Pad {

@@ -1,11 +1,13 @@
 /// A pair of paintable shapes with fine lines over them. On the paper x is right and y is towards the viewer.
 namespace night_toys.drawings
 
-@derive(Copy, Eq, std.arena.Ordinal)
+@derive(Copy, Eq)
 pub enum Creature {
     Butterfly, Flower, Snail, Frog, Ladybird, Tree,
     Fish, Boat, Crab, Turtle, Whale, Octopus,
     Kite, Balloon, House, Owl, Rocket, Sun,
+    Journey(night_toys.journey.Subject),
+    Story(night_toys.storybook.Subject),
 }
 
 @derive(Copy, Eq)
@@ -15,11 +17,28 @@ pub enum Doodle { Star, Heart, Daisy, Mushroom, Note, Shell, Bubble, Leaf }
 /// clouds, hills and seaweed as it travels down the page.
 pub struct Scenery {
     pub lines: Vec<Vec<math.Vec2>> = []
-    pub washes: Vec<(Vec<Band>, u32)> = []
+    pub washes: Vec<Wash> = []
 }
 
-pub fn Scenery.add(mut scenery: Scenery, move line: Vec<math.Vec2>, colour: Option<u32> = .None) {
-    if colour is .Some(hex) { scenery.washes.push((bands(line), hex)) }
+pub struct Wash {
+    pub bands: Vec<Band>
+    pub colour: u32
+    pub layer: u64
+    /// Two shapes of one picture, like a tree and its trunk, fill together.
+    pub group: u64
+}
+
+pub fn Scenery.add(mut scenery: Scenery, move line: Vec<math.Vec2>, colour: Option<u32> = .None, together: bool = false) {
+    if colour is .Some(hex) {
+        let next = scenery.washes.len()
+        let group = if together { scenery.washes[next - 1].group } else { next }
+        let strips = bands(line)
+        let layer: u64 = 0
+        for wash in scenery.washes {
+            if wash.layer >= layer && overlapping(strips, wash.bands) { layer = wash.layer + 1 }
+        }
+        scenery.washes.push(Wash { bands: strips, colour: hex, group, layer })
+    }
     scenery.lines.push(line)
 }
 
@@ -28,6 +47,8 @@ pub struct Outline {
     pub parts: [Vec<math.Vec2>; 2]
     pub lines: Vec<Vec<math.Vec2>> = []
     pub accents: Vec<Accent> = []
+    /// Closed detail lines in front of the silhouette, like the brim of a hat.
+    pub covers: Vec<u64> = []
     pub eyes: Vec<math.Vec2> = []
 }
 
@@ -37,6 +58,8 @@ pub enum Shade { Solid(u32), Front, Back, Highlight }
 
 pub struct Accent {
     pub shade: Shade
+    /// Nested details, such as a wheel's hub and pin, sit one above the other below the ink.
+    pub layer: u64 = 0
     pub bands: Vec<Band>
 }
 
@@ -147,6 +170,8 @@ pub fn outline(creature: Creature) -> Outline {
         .Owl => owl()
         .Rocket => rocket()
         .Sun => sun()
+        .Journey(subject) => journey(subject)
+        .Story(subject) => story(subject)
     }
 }
 
@@ -574,6 +599,34 @@ pub struct Band {
 }
 
 pub const WIDTH: f32 = 0.075
+/// A little overlap between neighbours keeps the paper from showing through a fill.
+pub const BAND_WIDTH: f32 = WIDTH * 1.03
+
+/// The strips run from left to right, so only check the ones in the same column.
+priv fn overlapping(a: [Band], b: [Band]) -> bool {
+    let first: u64 = 0
+    for strip in a {
+        while first < b.len() && strip.x - b[first].x >= BAND_WIDTH { first += 1 }
+        for i in first..b.len() {
+            if b[i].x - strip.x >= BAND_WIDTH { break }
+            if strip.back < b[i].front && b[i].back < strip.front { return true }
+        }
+    }
+    false
+}
+
+/// Compute this once when the page opens. The wheel, hub and pin must
+/// stack in order, while details elsewhere can use the same three heights.
+pub fn Outline.separate_details(mut outline: Outline) {
+    for i in 0..outline.accents.len() {
+        let layer: u64 = 0
+        for j in 0..i {
+            let below = outline.accents[j]
+            if below.layer >= layer && overlapping(outline.accents[i].bands, below.bands) { layer = below.layer + 1 }
+        }
+        outline.accents[i].layer = layer
+    }
+}
 
 pub fn bands(points: [math.Vec2]) -> Vec<Band> {
     let left = points[0].x
@@ -613,21 +666,23 @@ const STROKE: f32 = 0.36
 pub fn strokes(outline: Outline) -> Vec<Stroke> {
     let all: Vec<Stroke> = []
     let far: f32 = 0.0
-    follow(mut all, mut far, closed(outline.parts[0].clone()), 1.0, [])
-    follow(mut all, mut far, closed(outline.parts[1].clone()), 1.0, outline.parts[0])
-    for line in outline.lines { follow(mut all, mut far, line, 0.82, []) }
+    follow(mut all, mut far, closed(outline.parts[0].clone()), 1.0, [], outline.lines, outline.covers)
+    follow(mut all, mut far, closed(outline.parts[1].clone()), 1.0, outline.parts[0], outline.lines, outline.covers)
+    for i in 0..outline.lines.len() {
+        follow(mut all, mut far, outline.lines[i], 0.82, [], outline.lines, outline.covers, i + 1)
+    }
     all
 }
 
 pub fn small_strokes(doodle: Doodle) -> Vec<Stroke> {
     let all: Vec<Stroke> = []
     let far: f32 = 0.0
-    for line in small(doodle) { follow(mut all, mut far, line, 0.78, []) }
+    for line in small(doodle) { follow(mut all, mut far, line, 0.78, [], [], []) }
     all
 }
 
 /// Cuts one line into strokes of about the same length.
-priv fn follow(mut all: Vec<Stroke>, mut far: f32, line: [math.Vec2], weight: f32, mask: [math.Vec2]) {
+priv fn follow(mut all: Vec<Stroke>, mut far: f32, line: [math.Vec2], weight: f32, mask: [math.Vec2], details: [Vec<math.Vec2>], covers: [u64], after: u64 = 0) {
     let from = line[0]
     for n in 1..line.len() {
         let gap = line[n].sub(from).length()
@@ -637,7 +692,13 @@ priv fn follow(mut all: Vec<Stroke>, mut far: f32, line: [math.Vec2], weight: f3
         for step in 0..count {
             let a = from.lerp(line[n], step.to_f32() / count.to_f32())
             let b = from.lerp(line[n], (step + 1).to_f32() / count.to_f32())
-            if mask.len() > 0 && has(mask, a.lerp(b, 0.5)) { continue }
+            // A later inset can cover both a silhouette and the edge of an earlier inset.
+            let middle = a.lerp(b, 0.5)
+            if mask.len() > 0 && has(mask, middle) { continue }
+            let hidden = for index in covers {
+                if index >= after && has(details[index], middle) { break true }
+            } else { false }
+            if hidden { continue }
             all.push(Stroke { from: a, to: b, start: far, weight })
             far += b.sub(a).length()
         }
