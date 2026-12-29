@@ -62,7 +62,7 @@ pub struct Plan {
 }
 
 @derive(Copy, Eq)
-pub enum Theme { Garden, Sea, Sky }
+pub enum Theme { Garden, Sea, Sky, Journey(night_toys.journey.Stop) }
 
 /// Buds stay put. Bubbles sway and stars twirl within their patch of paper.
 pub fn Theme.drift(theme: Theme) -> f32 {
@@ -70,6 +70,7 @@ pub fn Theme.drift(theme: Theme) -> f32 {
         .Garden => 0.0
         .Sea => 0.18
         .Sky => 0.19
+        .Journey(_) => 0.12
     }
 }
 
@@ -239,6 +240,7 @@ pub struct Paint {
     glide: Option<Glide> = .None
     pub duet: Option<Duet> = .None
     pub prints: Vec<Print> = []
+    pub stamps: Vec<Stamp> = []
     left_foot: [bool; 2] = [false; 2]
     dripped: [f32; 2] = [0.0, 0.0]
     /// Since there was last fresh paint in a drawing.
@@ -246,6 +248,7 @@ pub struct Paint {
     last_wake: f32 = -10.0
     last_small: f32 = -10.0
     last_cue: f32 = -10.0
+    last_stamp: f32 = -10.0
     /// How far the page has turned, from 0 to 1.
     pub turned: f32 = 0.0
 }
@@ -287,6 +290,7 @@ priv fn Paint.open_page(mut paint: Paint) {
     paint.beings.clear()
     paint.solid.clear()
     paint.prints.clear()
+    paint.stamps.clear()
     paint.splashes.clear()
     paint.jump = .None
     paint.glide = .None
@@ -424,6 +428,7 @@ impl night_toys.mode.Mode for Paint {
             mode.sparks.clear()
             mode.splashes.clear()
             mode.prints.clear()
+            mode.stamps.clear()
             mode.jump = .None
             mode.duet = .None
         }
@@ -506,7 +511,7 @@ priv fn Paint.watch_pencil(mode: Paint, stage: night_toys.stage.Stage, player: u
     for drawing in mode.drawings {
         let .Drawing(far) = drawing.phase else { continue }
         let near = drawing.at.add(v(1.7 * side, 0.0, 0.5))
-        let left = (drawing.length - far) / PENCIL_SPEED
+        let left = (drawing.length - far) / drawing.pencil_speed()
         if left < 1.75 { return near }
         let best: Option<(math.Vec3, math.Vec3)> = .None
         let least: f32 = 12.0
@@ -613,18 +618,21 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
         return
     }
     let jump = Jump { at: hero.at, pigment: mode.pigment[n], who: n, when: stage.seconds }
+    let travels = mode.plan.pages[mode.page].theme is .Journey(_)
+    if travels { mode.throw_stamp(stage, n) }
     mode.splash(jump.at, SPLASH + reach, jump.pigment, n)
     stage.spatter(jump.at, night_toys.looks.light.shown(jump.pigment), 6, 1.0)
     if mode.jump is .Some(first) {
         let together = first.who != n && stage.heroes[first.who].is_free() && stage.seconds - first.when <= TOGETHER_SECONDS
         if together {
             let stroke = mode.new_stroke()
+            if travels { mode.pair_stamps(first, jump) }
             mode.duet = .Some(Duet { ends: [first.at, jump.at], pigments: [first.pigment, jump.pigment], stroke })
             mode.jump = .None
             return
         }
     }
-    if stage.count_in() == 1 {
+    if !travels && stage.count_in() == 1 {
         let rate = 0.93 + stage.chance() * 0.14
         mode.cue(mut stage, .Splat, jump.at, 0.24, rate)
     }
@@ -632,7 +640,7 @@ priv fn Paint.walk(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
 }
 
 /// A leaf or cloud answers a passing foot in its own colour, without calling for attention.
-priv fn Paint.brush_past(mut mode: Paint, mut stage: night_toys.stage.Stage, at: math.Vec3) {
+fn Paint.brush_past(mut mode: Paint, mut stage: night_toys.stage.Stage, at: math.Vec3) {
     for wash in mode.plan.pages[mode.page].scenery.washes {
         if mode.washed[wash.group].is_some() { continue }
         for band in wash.bands {
@@ -731,7 +739,7 @@ priv fn Paint.join_paint(mut mode: Paint, mut stage: night_toys.stage.Stage) {
     mode.duet = if duet.age > MEET + 0.42 { .None } else { .Some(duet) }
 }
 
-priv fn Paint.splash(mut mode: Paint, at: math.Vec3, radius: f32, pigment: math.Vec3, who: u64) {
+fn Paint.splash(mut mode: Paint, at: math.Vec3, radius: f32, pigment: math.Vec3, who: u64) {
     let stroke = mode.new_stroke()
     mode.splashes.push(Splash { at, pigment, who, stroke, radius })
 }
@@ -759,6 +767,7 @@ priv fn Paint.play(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64) {
 /// Splashes grow.
 priv fn Paint.spread(mut mode: Paint, mut stage: night_toys.stage.Stage) {
     mode.join_paint(mut stage)
+    mode.press_stamps(mut stage)
     for i in 0..mode.splashes.len() {
         mode.splashes[i].age += night_toys.stage.DT
         let splash = mode.splashes[i]
@@ -978,7 +987,7 @@ priv fn Paint.reveal(mut mode: Paint, mut stage: night_toys.stage.Stage) {
 
 /// Leave space around the one clear sound when a drawing wakes. A tap still gets
 /// movement, paint and sparks even when an earlier sound is playing.
-priv fn Paint.cue(mut mode: Paint, mut stage: night_toys.stage.Stage, sound: night_toys.stage.Sound, at: math.Vec3, gain: f32, rate: f32 = 1.0) {
+fn Paint.cue(mut mode: Paint, mut stage: night_toys.stage.Stage, sound: night_toys.stage.Sound, at: math.Vec3, gain: f32, rate: f32 = 1.0) {
     let quiet = stage.seconds - mode.last_cue > 1.12 && stage.seconds - mode.last_wake > 1.34
     if !quiet || !stage.sees(at) { return }
     // Keep the source itself clear of the edge, including the pencil's tip at floor level.
@@ -1011,6 +1020,9 @@ priv fn Paint.awaken(mut mode: Paint, mut stage: night_toys.stage.Stage, n: u64)
     }
 }
 
+/// Keep intricate pictures within a single flourish, before the firefly offers help.
+priv fn Drawing.pencil_speed(drawing: Drawing) -> f32 { PENCIL_SPEED.max(drawing.length / 5.4) }
+
 /// The pencil hops along and draws whatever comes next.
 priv fn Paint.draw_next(mut mode: Paint, mut stage: night_toys.stage.Stage) {
     let waiting: u64 = 0
@@ -1027,7 +1039,7 @@ priv fn Paint.draw_next(mut mode: Paint, mut stage: night_toys.stage.Stage) {
     }
     let at = mode.drawings[n].at
     if mode.drawings[n].phase is .Drawing(far) {
-        let speed = if mode.duet.is_some() { PENCIL_SPEED * 1.8 } else { PENCIL_SPEED }
+        let speed = mode.drawings[n].pencil_speed() * (if mode.duet.is_some() { 1.8 } else { 1.0 })
         let now = far + speed * night_toys.stage.DT
         let point = night_toys.drawings.point_at(mode.drawings[n].strokes, now)
         let tip = at.add(v(point.x, 0.0, point.y))
@@ -1234,6 +1246,9 @@ priv fn Paint.finish_page(mut mode: Paint, mut stage: night_toys.stage.Stage, ag
             .Garden => if ground { GREEN } else { BLUE }
             .Sea => if far > 0.88 { YELLOW } else { BLUE }
             .Sky => if ground { ORANGE } else { VIOLET }
+            .Journey(.Jungle) => if ground { YELLOW } else { GREEN }
+            .Journey(.Snow) => if ground { BLUE } else { VIOLET }
+            .Journey(.Fair) => if ground { ORANGE } else { RED }
         }
         for column in 0..mode.columns {
             let n = row * mode.columns + column

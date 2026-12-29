@@ -1,0 +1,92 @@
+/// A jumping explorer throws a wooden stamp. It reaches across a gap in the colour without moving the hero.
+namespace night_toys.paint
+
+pub const PRESS_AT: f32 = 0.34
+pub const STAMP_SECONDS: f32 = 2.34
+const PAD_RADIUS: f32 = 1.13
+
+@derive(Copy)
+pub struct Stamp {
+    pub from: math.Vec3
+    pub at: math.Vec3
+    pub who: u64
+    pub pigment: math.Vec3
+    pub partner: Option<math.Vec3> = .None
+    pub since: f32
+    pub age: f32 = 0.0
+}
+
+/// A still stick reaches for a nearby picture or a prize. A moving stick always chooses the direction.
+priv fn Paint.aim(mode: Paint, hero: night_toys.stage.Hero) -> f32 {
+    if hero.run.length() > 0.1 { return hero.run.x.atan2(hero.run.y) }
+    let towards = hero.yaw
+    let best: f32 = 6.3
+    for drawing in mode.drawings {
+        if !(drawing.phase is .Open(_)) { continue }
+        let gap = night_toys.stage.flat(drawing.at, hero.at)
+        if gap >= best || gap < 0.6 { continue }
+        best = gap
+        towards = (drawing.at.x - hero.at.x).atan2(drawing.at.z - hero.at.z)
+    }
+    for prize in mode.sparks {
+        let gap = night_toys.stage.flat(prize.at, hero.at)
+        if prize.since.is_some() || gap >= best { continue }
+        best = gap
+        towards = (prize.at.x - hero.at.x).atan2(prize.at.z - hero.at.z)
+    }
+    towards
+}
+
+/// Keep the entire pad on a single leaf. Glance to either side of a dish or the spine.
+priv fn Paint.landing(mode: Paint, stage: night_toys.stage.Stage, hero: night_toys.stage.Hero) -> Option<math.Vec3> {
+    let towards = mode.aim(hero)
+    for n in 0..21u64 {
+        let offset = ((n + 1) / 2).to_f32() * (if n % 2 == 0 { 0.314 } else { -0.314 })
+        let angle = towards + offset
+        for reach in [3.38f32, 2.25] {
+            let at = stage.inside(hero.at.add(v(angle.sin() * reach, 0.0, angle.cos() * reach)), PAD_RADIUS)
+            if at.x.abs() < PAD_RADIUS + 0.72 || night_toys.stage.flat(hero.at, at) < 1.45 { continue }
+            let clear = true
+            for pot in mode.plan.pages[mode.page].pots {
+                if night_toys.stage.flat(at, pot.0) < night_toys.looks.paint_models.PAN_RADIUS + PAD_RADIUS { clear = false }
+            }
+            if clear && stage.sees(at) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+fn Paint.throw_stamp(mut mode: Paint, stage: night_toys.stage.Stage, who: u64) {
+    let hero = stage.heroes[who]
+    let .Some(at) = mode.landing(stage, hero) else { return }
+    mode.stamps.retain { stamp => stamp.who != who }
+    mode.stamps.push(Stamp { from: hero.at, at, who, pigment: mode.pigment[who], since: stage.seconds })
+}
+
+/// A second press in time makes both prints two-colour rosettes. They still work when the heroes are far apart.
+fn Paint.pair_stamps(mut mode: Paint, first: Jump, second: Jump) {
+    for stamp in mut mode.stamps {
+        if stamp.since == first.when && stamp.who == first.who { stamp.partner = .Some(second.pigment) }
+        if stamp.since == second.when && stamp.who == second.who { stamp.partner = .Some(first.pigment) }
+    }
+}
+
+fn Paint.press_stamps(mut mode: Paint, mut stage: night_toys.stage.Stage) {
+    if mode.stamps.len() == 0 { return }
+    mode.stamps.retain { stamp => stamp.age < STAMP_SECONDS }
+    for i in 0..mode.stamps.len() {
+        let stamp = mode.stamps[i]
+        mode.stamps[i].age += night_toys.stage.DT
+        if !night_toys.stage.passes(stamp.age, mode.stamps[i].age, PRESS_AT) { continue }
+        let pigment = if stamp.partner is .Some(other) { mixed(stamp.pigment, other) } else { stamp.pigment }
+        let radius: f32 = if stamp.partner.is_some() { 2.56 } else { 1.87 }
+        mode.splash(stamp.at, radius, pigment, stamp.who)
+        mode.brush_past(mut stage, stamp.at)
+        stage.spatter(stamp.at, night_toys.looks.light.shown(pigment), 6, 0.83)
+        let lands_nearby = night_toys.stage.flat(stage.heroes[stamp.who].at, stamp.at) < 3.75
+        if stamp.partner.is_none() && lands_nearby && stage.seconds - mode.last_stamp > 3.6 {
+            mode.cue(mut stage, .Splat, stamp.at, 0.20, 0.86)
+            if mode.last_cue == stage.seconds { mode.last_stamp = stage.seconds }
+        }
+    }
+}
