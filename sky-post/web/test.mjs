@@ -17,9 +17,9 @@ import "../../engine/web/tests/touch.test.mjs";
 import { shader } from "../../engine/web/tools/shader.mjs";
 
 const metal = readFileSync("engine/shader.blood", "utf8");
-assert.throws(() => shader(panoramaId, metal.replace("ICE = 17", "ICE = 23")), /Metal changed/);
+assert.throws(() => shader(panoramaId, {metal: metal.replace("ICE = 17", "ICE = 23")}), /Metal changed/);
 const wgsl = shader(panoramaId);
-const phone = shader(panoramaId, metal, true);
+const phone = shader(panoramaId, {phone: true});
 assert.match(wgsl, /var shapes: texture_multisampled_2d<f32>/);
 assert.match(phone, /var shapes: texture_2d<f32>/);
 assert.match(phone, /const MULTISAMPLED = false/);
@@ -141,7 +141,7 @@ assert.equal(openPage(["es"], letter + "language xx\n").page.say.tag, "es", "a l
     }
 }
 // Every name that the page and its errors ask for is there in every language.
-const pageCode = ["main.mjs", "game.mjs", "index.html"].map(name => readFileSync("sky-post/web/" + name, "utf8")).join("\n");
+const pageCode = ["engine/web/loop.mjs", "engine/web/device.mjs", "sky-post/web/game.mjs", "sky-post/web/index.html"].map(name => readFileSync(name, "utf8")).join("\n");
 const asked = [...pageCode.matchAll(/say\.(\w+)|hint: "(\w+)"|{{(\w+)}}|"(needs_\w+)"/g)].map(match => match.slice(1).find(Boolean));
 assert.ok(asked.length > 15);
 for (const say of languages) for (const name of asked) assert.ok(say[name], say.tag + " has no " + name);

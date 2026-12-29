@@ -1,35 +1,14 @@
-import { chapters, fetchFile, painter, pictures } from "./assets.mjs";
+import { chapters, painter, pictures } from "./assets.mjs";
+import { graphics } from "./device.mjs";
+import { downloadWasm, fetchFile } from "./files.mjs";
 import { saveSlots } from "./storage.mjs";
-import { renderer } from "./renderer.mjs";
 import { page } from "./page.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
-import { drawingSize, isPhone } from "./display.mjs";
+import { isPhone } from "./display.mjs";
 
 const SAVE = "correo-del-cielo.v1";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-// How long the browser may take to give a GPU back, and how often it is asked in a row.
-const CONNECT_MS = 6000, TRIES = 3;
-// More losses than this within a minute and it will not get better.
-const LOSSES = 3;
-
-function within(promise, ms, what) {
-    let timer;
-    const end = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(what + " did not answer")), ms); });
-    return Promise.race([promise, end]).finally(() => clearTimeout(timer));
-}
-
-// Keep compiling as the bytes arrive. Only a gap in the stream counts towards a stalled startup.
-async function downloadWasm(listen, progress) {
-    const response = await fetchFile("game.wasm", listen);
-    const stream = response.body.pipeThrough(new TransformStream({
-        transform(bytes, out) {
-            progress();
-            out.enqueue(bytes);
-        },
-    }));
-    return new Response(stream, {headers: response.headers});
-}
 
 function start(wasm, mode, chapter, visit, load, tags) {
     const encoder = new TextEncoder();
@@ -54,7 +33,7 @@ export async function openGame(canvas, options) {
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
     const touch = mode === 0 && phone;
     const portrait = matchMedia("(orientation: portrait)");
-    let game, wasm, shot, device, gpu, coming, lost = false, sizeChanged = false, losses = [], connection = 0;
+    let game, wasm, shot, coming, sizeChanged = false;
     const memory = () => wasm.memory.buffer;
     const decoder = new TextDecoder();
     const read = (at, length) => decoder.decode(new Uint8Array(memory(), at, length));
@@ -70,12 +49,11 @@ export async function openGame(canvas, options) {
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     // The page can give up before there is a game, even while the GPU is still on its way.
     events.signal.addEventListener("abort", () => {
-        connection++;
         coming?.drop();
         art.close();
         paint.close();
         if (game) wasm.sky_close(game);
-        device?.destroy();
+        card.close();
     }, {once: true});
 
     function measurePaper(wide, high) {
@@ -84,46 +62,20 @@ export async function openGame(canvas, options) {
             view.clientWidth * x, view.clientHeight * y);
     }
 
-    function resize(force = false) {
+    const card = graphics(canvas, {memory, code, phone, signal: events.signal,
+        measure: (wide, high) => { if (game && touch) measurePaper(wide, high); }});
+    function resize() {
         sizeChanged = false;
-        const {width, height} = phone ? {width: canvas.clientWidth, height: canvas.clientHeight} : canvas.getBoundingClientRect();
-        const [wide, high] = drawingSize(width, height, devicePixelRatio, device.limits.maxTextureDimension2D, phone);
-        if (game && touch) measurePaper(wide, high);
-        if (!force && canvas.width === wide && canvas.height === high) return;
-        canvas.width = wide;
-        canvas.height = high;
-        gpu.resize();
-    }
-    async function connect() {
-        const mine = ++connection;
-        const adapter = await navigator.gpu.requestAdapter();
-        events.signal.throwIfAborted();
-        if (!adapter) throw Object.assign(Error("No WebGPU adapter"), {hint: "no_gpu"});
-        const next = await adapter.requestDevice();
-        // Whoever asked gave up and asked again.
-        if (mine !== connection) return next.destroy();
-        device = next;
-        next.lost.then(() => { if (device === next) lost = true; });
-        // Out of memory, or anything else it refuses. A new one starts with only the map on show.
-        next.addEventListener("uncapturederror", event => {
-            if (device !== next || lost) return;
-            console.warn("The GPU refused.", event.error.message);
-            lost = true;
-        }, {signal: events.signal});
-        const made = await renderer(canvas, next, memory, code, phone);
-        if (mine !== connection) return;
-        gpu = made;
-        lost = false;
-        resize(true);
+        card.resize();
     }
 
     const [module] = await Promise.all([
-        WebAssembly.compileStreaming(downloadWasm(listen, progress)), connect(), code,
+        WebAssembly.compileStreaming(downloadWasm(listen, progress)), card.connect(), code,
         document.fonts.load("900 24px Nunito"), document.fonts.load("700 24px Kalam"),
     ]);
     events.signal.throwIfAborted();
-    const sheet = page(canvas, memory, art, sheet => gpu.write(sheet), keys.symbol, view);
-    coming = chapters({module, phone, paint, gpu: () => gpu, adopt, progress});
+    const sheet = page(canvas, memory, art, sheet => card.gpu.write(sheet), keys.symbol, view);
+    coming = chapters({module, phone, paint, gpu: () => card.gpu, adopt, progress});
     let latest, missed;
     const env = {
         // Only a landscape under construction calls these. See chapter.mjs.
@@ -132,7 +84,7 @@ export async function openGame(canvas, options) {
         sky_want: (map, isNow) => coming.want(map, isNow === 1),
         sky_show() {
             const {land, plan} = coming.take();
-            gpu.show(land);
+            card.gpu.show(land);
             art.begin(plan);
         },
         sky_expect: (at, count) => art.expect(new Uint32Array(memory(), at, count)),
@@ -142,7 +94,7 @@ export async function openGame(canvas, options) {
         engine_host_write: sheet.write,
         engine_host_draw(...args) {
             sheet.refresh();
-            return onlyShots && !shot ? 1 : gpu.draw(...args);
+            return onlyShots && !shot ? 1 : card.gpu.draw(...args);
         },
         engine_host_error: () => 0n,
         sky_error: (at, length) => { throw Error(read(at, length)); },
@@ -230,41 +182,20 @@ export async function openGame(canvas, options) {
     // The session, controller seats, mixer and saves belong to Blood, outside the device. The game
     // goes on without a landscape and gets it back like any other map that is late.
     async function reconnect() {
-        const now = performance.now();
-        losses = [...losses.filter(at => now - at < 60000), now];
-        if (losses.length > LOSSES) throw Error("The GPU was lost " + losses.length + " times");
         coming.restart();
-        const old = device;
-        device = undefined;
-        old?.destroy();
-        for (let n = 1; ; n++) {
-            try {
-                await within(connect(), CONNECT_MS, "The GPU");
-                break;
-            } catch (error) {
-                console.warn(error);
-                connection++;
-                device?.destroy();
-                device = undefined;
-                if (n === TRIES) throw error;
-                await pause(1000);
-            }
-            if (events.signal.aborted) return 0;
-        }
-        if (events.signal.aborted) return 0;
-        frame(wasm.sky_present, 1);
+        if (await card.reconnect()) frame(wasm.sky_present, 1);
         return 0;
     }
     // Scripted pictures wait for all of it.
     async function settle(state) {
         await all(() => !coming.isComing);
-        if (!events.signal.aborted && !lost) frame(wasm.sky_present, 0);
+        if (!events.signal.aborted && !card.isLost) frame(wasm.sky_present, 0);
         await all(() => art.missing === 0);
-        if (!events.signal.aborted && !lost) frame(wasm.sky_present, 0);
+        if (!events.signal.aborted && !card.isLost) frame(wasm.sky_present, 0);
         return state;
     }
     function tick(seconds) {
-        if (lost) return reconnect();
+        if (card.isLost) return reconnect();
         if (sizeChanged) resize();
         shot = undefined;
         tend(Math.min(0.1, seconds));
@@ -280,10 +211,9 @@ export async function openGame(canvas, options) {
         tick, close: () => events.abort(), resize, memory,
         // The page may miss the event that says it is on show again.
         get blocked() { if (blocked !== document.hidden) visibility(); return blocked; },
-        // The GPU does not finish its frames. Start over with a new one.
-        recover: () => { lost = true; },
+        recover: card.lose,
         get isWaiting() { return coming.isUrgent; }, get hasMenu() { return wasm.sky_paper(game) !== 0; },
         get isSaved() { return isSaved; },
-        get queue() { return device?.queue; }, get shot() { return shot; },
+        get queue() { return card.queue; }, get shot() { return shot; },
     };
 }

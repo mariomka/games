@@ -1,5 +1,5 @@
 import { brotliCompressSync, constants } from "node:zlib";
-import { copyFileSync, cpSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { layout } from "./layout.mjs";
@@ -14,12 +14,11 @@ function notices(out) {
     }
 }
 
-// `write` can change index.html first. Both hosts use the generated layout. Only the local server negotiates Brotli sidecars.
-export function bundle(folder, files, panoramaId, write = html => html) {
-    const out = process.env.WEB_ROOT ?? "build/web";
-    copyFileSync("build/game.wasm", join(out, "game.wasm"));
-    writeFileSync(join(out, "game.wgsl"), shader(panoramaId));
-    writeFileSync(join(out, "phone.wgsl"), shader(panoramaId, undefined, true));
+// `panoramaId` and `clay` go to the shader. `write` can change index.html first. Both hosts use the generated layout. Only the local server negotiates Brotli sidecars.
+export function bundle({folder, files, wasm, out, panoramaId = 0xffffffff, clay = false, write = html => html}) {
+    copyFileSync(wasm, join(out, "game.wasm"));
+    writeFileSync(join(out, "game.wgsl"), shader(panoramaId, {clay}));
+    writeFileSync(join(out, "phone.wgsl"), shader(panoramaId, {clay, phone: true}));
     writeFileSync(join(out, "layout.mjs"), layout);
     cpSync("engine/web/fonts", join(out, "fonts"), {recursive: true});
     notices(out);
@@ -33,7 +32,7 @@ export function bundle(folder, files, panoramaId, write = html => html) {
     const retry = readFileSync(new URL("./retry.js", import.meta.url), "utf8");
     const html = write(readFileSync(index, "utf8"))
         .replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,
-            (_, name) => "<style>\n" + readFileSync(join(folder, name), "utf8") + "</style>")
+            (_, name) => "<style>\n" + readFileSync([folder, "engine/web"].map(place => join(place, name)).find(existsSync), "utf8") + "</style>")
         .replace('<script type="module"', () => "<script>" + retry + '</script>\n<script type="module"');
     writeFileSync(index, html);
     if (process.env.WEB_PAGES) return;

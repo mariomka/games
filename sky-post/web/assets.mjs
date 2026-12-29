@@ -1,7 +1,9 @@
 import { buildChapter } from "./chapter.mjs";
+import { fetchFile } from "./files.mjs";
 import * as structs from "./layout.mjs";
 import { packer } from "./packed.mjs";
 import { isWorld } from "./pictures.mjs";
+import { hire } from "./worker.mjs";
 
 // Nothing in here waits without an end. Frames look at how far each thing has got and push it on, so
 // no wake-up can be lost. Ages count seconds of running game: a hidden tab does not grow old.
@@ -14,12 +16,7 @@ const RETRY = 1;
 // A page of text goes on the screen without a picture that takes longer than this.
 const LATE = 2;
 const FETCH_MS = 30000;
-
-export async function fetchFile(name, options) {
-    const response = await fetch(new URL(name, import.meta.url), options);
-    if (!response.ok) throw Error(name + " (" + response.status + ")");
-    return response;
-}
+const workshop = new URL("./workshop.mjs", import.meta.url);
 
 export async function painting({name, size, phone, isAgain}, lifetime) {
     const small = phone && isWorld(name);
@@ -34,42 +31,12 @@ export async function painting({name, size, phone, isAgain}, lifetime) {
 
 export const build = ({module, map, phone}) => buildChapter(module, map, memory => packer(memory, phone, structs));
 
-function hire() {
-    const worker = new Worker(new URL("./workshop.mjs", import.meta.url), {type: "module"});
-    const jobs = new Map();
-    let serial = 0, broken;
-    worker.onmessage = ({data: {id, made, error}}) => {
-        const job = jobs.get(id);
-        if (!job) return made?.close?.();
-        jobs.delete(id);
-        if (error) job.reject(Error(error));
-        else job.resolve(made);
-    };
-    worker.onerror = worker.onmessageerror = event => {
-        broken = Error(event.message ?? "Worker failed to load");
-        for (const {reject} of jobs.values()) reject(broken);
-        jobs.clear();
-    };
-    const ask = (job, signal) => new Promise((resolve, reject) => {
-        if (broken) throw broken;
-        const id = ++serial;
-        jobs.set(id, {resolve, reject});
-        signal?.addEventListener("abort", () => {
-            if (!jobs.delete(id)) return;
-            reject(signal.reason);
-            worker.postMessage({id, cancel: true});
-        }, {once: true});
-        worker.postMessage({id, ...job});
-    });
-    return {ask, dismiss: () => worker.terminate()};
-}
-
 // Decodes paintings in one worker, or here while that worker does not answer. The first answer
 // counts. Whoever asks holds a card and looks at `image`.
 export function painter(phone) {
     const open = new Set();
     let worker, isTrusted = true;
-    try { worker = hire(); } catch { isTrusted = false; }
+    try { worker = hire(workshop); } catch { isTrusted = false; }
 
     function attempt(card, byWorker) {
         const job = {name: card.name, size: card.size, phone, isAgain: card.tries > 0};
@@ -180,7 +147,7 @@ export function chapters({module, phone, paint, gpu, adopt, progress}) {
         const next = {map, age: 0, still: 0, made: undefined, error: undefined, builder: undefined, land: undefined, plan: undefined,
             paintings: undefined, cards: [], placed: 0, done: 0, isReady: false};
         try {
-            next.builder = hire();
+            next.builder = hire(workshop);
             next.builder.ask({build: {module, map, phone}}).then(made => { next.made ??= made; }, error => { next.error ??= error; });
         } catch (error) {
             next.error = error;

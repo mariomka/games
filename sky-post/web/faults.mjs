@@ -2,13 +2,14 @@
 // says why not. Part of "just test-web". The builder is the real one. The workers, the network and
 // the GPU are stand-ins that fail on demand. "just web-faults" does the same in the real page.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { layout } from "../../engine/web/tools/layout.mjs";
 
 registerHooks({resolve(name, context, next) {
     if (name === "./layout.mjs") return {url: "data:text/javascript," + encodeURIComponent(layout), shortCircuit: true};
-    return next(name === "./packed.mjs" ? new URL("../../engine/web/packed.mjs", import.meta.url).href : name, context);
+    const shared = new URL("../../engine/web/" + name, import.meta.url);
+    return next(name.startsWith("./") && existsSync(shared) ? shared.href : name, context);
 }});
 const {build, chapters, painter, pictures} = await import("./assets.mjs");
 
