@@ -10,6 +10,21 @@ const HERO_WARMTH: math.Vec3 = math.Vec3 { x: 1.17, y: 1.07, z: 1.10 }
 const NEAR_CLOUD: f32 = 0.85
 /// The same part for the signs at its edge.
 const SIGN_DEPTH: f32 = 0.7
+/// How big those are, and how far from the edge their middle stays.
+const SIGN_SIZE: f32 = 0.60
+const SIGN_MARGIN: f32 = 1.15
+/// Where a sign may slide to along the edge, the nearest first, in halves of the height of the picture.
+const SLIDES: [f32; 17] = [0.0, 0.15, -0.15, 0.30, -0.30, 0.45, -0.45, 0.60, -0.60, 0.75, -0.75, 0.90, -0.90, 1.10, -1.10, 1.30, -1.30]
+/// A sign that covers somebody wherever it goes shrinks to this part of its size at most.
+const LEAST_ROOM: f32 = 0.5
+/// A place has to be this much freer than the sign needs before it moves there, so that it never goes to and fro.
+const SPARE: f32 = 1.25
+/// How fast signs glide, and how long a gap between two pictures is a cut.
+const GLIDE: f32 = 7.0
+const CUT_SECONDS: f32 = 0.25
+/// How much of a toy has to show before the sign for it goes away, and how little before it comes back.
+const SHOWS: f32 = 0.30
+const HIDES: f32 = 0.10
 
 /// The place, turn and size of what is being drawn.
 @derive(Copy)
@@ -28,6 +43,22 @@ struct Gaze {
     /// Half of the height and of the width of the picture, one step ahead.
     tall: f32 = 1.0
     wide: f32 = 1.0
+}
+
+/// What something takes up in the picture. All is in halves of its height, from its middle to the right and up.
+@derive(Copy)
+pub struct Disc {
+    pub at: math.Vec2
+    pub radius: f32
+}
+
+/// A sign that was in the last picture: whose it is, which of its places it goes to and where it has got.
+@derive(Copy)
+struct Spot {
+    who: u64
+    goal: u64
+    shift: math.Vec3
+    size: f32
 }
 
 /// A thing whose radius is less than this part of half the height of the picture gets the copy.
@@ -76,6 +107,14 @@ pub struct Brush {
     pub without_lamps: f32 = 0.0
     /// Where the thoughts of this frame are, so that none covers another.
     thoughts: Vec<math.Vec3> = []
+    /// What no sign may cover in this frame. Every sign adds itself.
+    pub bodies: Vec<Disc> = []
+    /// The sign of the last frame and, being made, of this one.
+    sign: Option<Spot> = .None
+    next_sign: Option<Spot> = .None
+    /// Seconds since the last frame, or nothing after a cut.
+    since: Option<f32> = .None
+    last: f32 = 0.0
 }
 
 priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
@@ -124,6 +163,11 @@ pub fn Brush.save(mut brush: Brush, move reach: Vec<f32>) { brush.reach = .Some(
 pub fn Brush.look(mut brush: Brush) {
     let turn = brush.towards_viewer()
     let tall = (brush.rig.fov_y * 0.5).tan()
+    let since = brush.seconds - brush.last
+    brush.since = if since >= 0.0 && since < CUT_SECONDS { .Some(since) } else { .None }
+    brush.last = brush.seconds
+    brush.sign = brush.next_sign
+    brush.next_sign = .None
     brush.gaze = Gaze { eye: brush.rig.eye(brush.shot), ahead: turn.mul_vec3(math.Vec3.NEG_Z), up: turn.mul_vec3(math.Vec3.Y), tall, wide: tall * brush.aspect }
 }
 
@@ -146,6 +190,7 @@ priv fn Brush.mesh_for(brush: Brush, model: u64, at: math.Vec3, size: f32) -> Op
 pub fn Brush.clear(mut brush: Brush) {
     brush.scene.clear()
     brush.thoughts.clear()
+    brush.bodies.clear()
     brush.lamps.clear()
     brush.lamp_power = 1.0
     brush.lift = 0.0
@@ -268,38 +313,105 @@ priv fn Brush.in_view(brush: Brush, at: math.Vec3, margin: f32) -> math.Vec3 {
 /// Whether the picture shows `at`.
 pub fn Brush.shows(brush: Brush, at: math.Vec3) -> bool { brush.in_view(at, 0.0).sub(at).length() < 0.01 }
 
-/// Where at the edge of the picture a sign for `at` goes, and how far it turns, from pointing up, to point there.
-pub fn Brush.edge(brush: Brush, at: math.Vec3) -> (math.Vec3, f32) {
-    let turn = brush.towards_viewer()
-    let eye = brush.rig.eye(brush.shot)
-    let ahead = turn.mul_vec3(math.Vec3.NEG_Z)
-    let gap = at.sub(eye)
-    let deep = gap.dot(ahead)
-    // All signs are as far from the eye, and so as big. What is behind the eye is aside of it all the same.
-    let depth = brush.shot.distance * SIGN_DEPTH
-    let seen = eye.add(ahead.scale(depth)).add(gap.sub(ahead.scale(deep)).scale(depth / deep.max(1.0)))
-    let middle = brush.in_view(seen, 1.75)
-    let way = seen.sub(middle)
-    (middle, (-way.x).atan2(way.dot(turn.mul_vec3(math.Vec3.Y))))
+/// What something round takes up in the picture.
+pub fn Brush.disc(brush: Brush, middle: math.Vec3, radius: f32) -> Disc {
+    let gap = middle.sub(brush.gaze.eye)
+    let half = gap.dot(brush.gaze.ahead).max(1.0) * brush.gaze.tall
+    Disc { at: math.Vec2.new(gap.x / half, gap.dot(brush.gaze.up) / half), radius: radius / half }
 }
 
-/// A round sign at the edge of the picture with an arrow towards `at`, which is out of it. It returns where somebody
-/// drawn on it stands, and how big the sign is. `pulse` as in `thought`.
-pub fn Brush.signpost(mut brush: Brush, at: math.Vec3, pulse: f32) -> (math.Vec3, f32) {
+/// Whether enough of toy `who` is in the picture to need no sign at its edge.
+pub fn Brush.shows_some(brush: Brush, who: u64, body: Disc) -> bool {
+    let has_sign = if brush.sign is .Some(sign) { sign.who == who } else { false }
+    let least = body.radius * (1.0 - 2.0 * (if has_sign { SHOWS } else { HIDES }))
+    body.at.x.abs() < brush.aspect + least && body.at.y.abs() < 1.0 + least
+}
+
+/// How big something of `radius` may be at `at` so that it covers nobody: 1 is its whole size, and 0 or less none.
+priv fn room(at: math.Vec2, radius: f32, bodies: [Disc]) -> f32 {
+    let least: f32 = 1.0
+    for body in bodies { least = least.min((at.sub(body.at).length() - body.radius) / radius) }
+    least
+}
+
+/// The first of `places` where something of `radius` covers nobody, or else the one where it covers least. It stays at
+/// `now` until that is no longer free, or an earlier one has room to spare.
+pub fn free_spot(places: [math.Vec2], radius: f32, bodies: [Disc], now: Option<u64>) -> u64 {
+    let best: u64 = 0
+    let most: f32 = -1000.0
+    for n in 0..places.len() {
+        let is_now = now == .Some(n)
+        let free = room(places[n], if is_now { radius } else { radius * SPARE }, bodies)
+        if free >= 1.0 { return n }
+        let worth = if is_now { free + 0.2 } else { free }
+        if worth > most {
+            most = worth
+            best = n
+        }
+    }
+    best
+}
+
+/// `at`, on the edge of a picture that reaches `half` from its middle, moved `slide` along that edge clockwise.
+pub fn along_edge(at: math.Vec2, half: math.Vec2, slide: f32) -> math.Vec2 {
+    let wide = half.x * 2.0
+    let tall = half.y * 2.0
+    let round = (wide + tall) * 2.0
+    let start = if at.y >= half.y { at.x + half.x } else if at.x >= half.x { wide + half.y - at.y } else if at.y <= -half.y { wide + tall + half.x - at.x } else { wide * 2.0 + tall + at.y + half.y }
+    let way = ((start + slide) / round).fract()
+    let left = (if way < 0.0 { way + 1.0 } else { way }) * round
+    if left < wide { return math.Vec2.new(left - half.x, half.y) }
+    if left < wide + tall { return math.Vec2.new(half.x, half.y - (left - wide)) }
+    if left < wide * 2.0 + tall { return math.Vec2.new(half.x - (left - wide - tall), -half.y) }
+    math.Vec2.new(-half.x, left - wide * 2.0 - tall - half.y)
+}
+
+/// Where the sign for toy `who` stands, whose body is out of the picture: on a line with it at the edge, or as near to
+/// that as it covers nobody. Then its turn, from pointing up, to point there, and how big it may be.
+pub fn Brush.edge(mut brush: Brush, who: u64, body: Disc) -> (math.Vec2, f32, f32) {
+    let unit = 1.0 / (brush.shot.distance * SIGN_DEPTH * brush.gaze.tall)
+    let half = math.Vec2.new((brush.aspect - SIGN_MARGIN * unit).max(0.1), 1.0 - SIGN_MARGIN * unit)
+    let start = math.Vec2.new(body.at.x.clamp(-half.x, half.x), body.at.y.clamp(-half.y, half.y))
+    let radius = 1.15 * SIGN_SIZE * unit
+    let places: Vec<math.Vec2> = []
+    for slide in SLIDES { places.push(along_edge(start, half, slide)) }
+    let before: Option<Spot> = if brush.sign is .Some(sign) { if sign.who == who { .Some(sign) } else { .None } } else { .None }
+    let goal = free_spot(places, radius, brush.bodies, if before is .Some(spot) { .Some(spot.goal) } else { .None })
+    let spot = Spot { who, goal, shift: v(SLIDES[goal], 0.0, 0.0), size: room(places[goal], radius, brush.bodies).max(LEAST_ROOM) }
+    if brush.since is .Some(since) {
+        let part = 1.0 - (-GLIDE * since).exp()
+        // A new one grows where it belongs.
+        let from = before ?? Spot { size: 0.0, ..spot }
+        spot.shift = from.shift.lerp(spot.shift, part)
+        spot.size = from.size.lerp(spot.size, part)
+    }
+    brush.next_sign = .Some(spot)
+    let at = along_edge(start, half, spot.shift.x)
+    let way = body.at.sub(at)
+    (at, (-way.x).atan2(way.y), spot.size)
+}
+
+/// A round sign at the edge of the picture with an arrow towards toy `who`, whose `body` is out of it. It returns where
+/// somebody drawn on it stands, and how big the sign is. `pulse` as in `thought`.
+pub fn Brush.signpost(mut brush: Brush, who: u64, body: Disc, pulse: f32) -> (math.Vec3, f32) {
     let turn = brush.towards_viewer()
-    let edge = brush.edge(at)
-    let size = brush.room_for_heroes(edge.0) * (0.92 + pulse * 0.12)
+    let edge = brush.edge(who, body)
+    // All signs are as far from the eye, and so as big.
+    let depth = brush.shot.distance * SIGN_DEPTH
+    let gaze = brush.gaze
+    let middle = gaze.eye.add(gaze.ahead.scale(depth)).add(v(edge.0.x * depth * gaze.tall, 0.0, 0.0)).add(gaze.up.scale(edge.0.y * depth * gaze.tall))
+    let size = SIGN_SIZE * edge.2 * (0.94 + pulse * 0.12)
     brush.light(0.12)
     brush.dullness = 1.0
-    brush.stand(edge.0, turn.mul(math.Quat.from_rotation_z(edge.1)), size)
+    brush.stand(middle, turn.mul(math.Quat.from_rotation_z(edge.1)), size)
     brush.part(.Cone, v(0.0, 0.86, -0.10), math.Quat.IDENTITY, v(0.52, 0.72, 0.10), v(1.0, 0.78, 0.20))
     brush.ball(0xffc733, v(0.0, 0.0, -0.10), v(1.10, 1.10, 0.10))
     brush.ball(0xfffcf4, v(0.0, 0.0, -0.02), v(0.96, 0.96, 0.10))
     brush.dullness = 0.0
     brush.matter()
     // Straight towards the eye, so that it stays in the middle of the sign.
-    let to_eye = brush.rig.eye(brush.shot).sub(edge.0).normalize_or_zero()
-    (edge.0.add(to_eye.scale(0.7)).add(turn.mul_vec3(v(0.0, -0.66 * size, 0.0))), size)
+    let to_eye = gaze.eye.sub(middle).normalize_or_zero()
+    (middle.add(to_eye.scale(0.7)).add(turn.mul_vec3(v(0.0, -0.66 * size, 0.0))), size)
 }
 
 /// How big a cloud may be there, from 0.4 to 1, so that it never hides whoever walks behind it.
@@ -333,6 +445,7 @@ pub fn Brush.thought(mut brush: Brush, head: math.Vec3, pulse: f32) -> Place {
         if is_covered { middle = other.add(turn.mul_vec3(v(0.0, if brush.shot.target.z > other.z { -2.4 } else { 2.4 }, 0.0))) }
     }
     brush.thoughts.push(middle)
+    brush.bodies.push(brush.disc(middle, 1.0))
     size *= brush.room_for_heroes(middle)
     // A cloud in front of what one looks at would fill the picture.
     let gap = brush.rig.eye(brush.shot).sub(middle).length()
