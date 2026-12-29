@@ -71,8 +71,8 @@ test "a stamp hammers without its drum and takes its time with it" {
 }
 
 test "a stamp flattens whoever is under it, leaves ink and lets them get up" {
-    let x = sky_post.sorting.plant.STAMPS[5].x
-    let world = world_with(math.Vec3.new(x, 0.86, 0.0), math.Vec3.new(64.0, 0.86, 0.0))
+    let x = sky_post.sorting.plant.STAMPS[1].x
+    let world = world_with(math.Vec3.new(x, 0.86, 0.0), math.Vec3.new(36.0, 0.86, 0.0))
     for _ in 0..240u64 {
         // The belt would take them out from under it.
         if world.sorting.plant.hits == 0 { world.crew.bodies[0].center.x = x }
@@ -97,12 +97,12 @@ test "the door does not shut on a rope" {
 }
 
 test "the tube takes people up only while its drum runs" {
-    let mouth = math.Vec3.new(sky_post.sorting.plant.TUBE_X, 0.86, 0.0)
+    let mouth = math.Vec3.new(sky_post.sorting.plant.TUBE_X, sky_post.sorting.plant.BREEZE + 0.86, 0.0)
     for is_running in [false, true] {
         let world = world_with(mouth, mouth.sub(math.Vec3.new(2.0, 0.0, 0.0)))
-        if is_running { world.sorting.plant.charges[sky_post.sorting.plant.LAST] = 3.0 }
+        if is_running { world.sorting.plant.charges[sky_post.sorting.plant.TUBE] = 3.0 }
         wait(mut world, STILL, 0.8)
-        assert (world.crew.bodies[0].center.y > 3.0) == is_running
+        assert (world.crew.bodies[0].center.y > sky_post.sorting.plant.BREEZE + 3.0) == is_running
     }
 }
 
@@ -111,4 +111,73 @@ test "nobody hops at the start as if a stamp had just let them go" {
     world.step(STILL)
     for moment in world.take_moments() { assert !(moment is .Sorting(.Popped(_))) }
     assert world.sorting.plant.spared == [0.0f32, 0.0]
+}
+
+/// Plays the bot from a checkpoint until `is_over`, for a minute and a half at most.
+priv fn played(stop: u64, is_over: |sky_post.world.World| -> bool) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Sorting)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    let bot = sky_post.bot.Bot {}
+    while !is_over(world) && world.seconds < 90.0 { world.step(sky_post.sorting.hands.play(mut bot, world)) }
+    world
+}
+
+test "each turn on the drum of a lift takes it higher, and it sinks once the rope is off" {
+    let world = played(2, |world| world.sorting.plant.lifts[0] == sky_post.sorting.plant.LIFTS[0].rise)
+    assert world.sorting.plant.winds[2].abs() > 1.4
+    let left = played(2, |world| world.checkpoint == 3)
+    assert left.checkpoint == 3
+    wait(mut left, STILL, 3.0)
+    assert left.sorting.plant.lifts[0] == 0.0
+}
+
+test "whoever plants their feet on the car brakes it, and it goes on once they let go" {
+    let world = world_with(math.Vec3.new(90.0, sky_post.sorting.plant.LINE + 0.86, 1.6), math.Vec3.new(93.0, sky_post.sorting.plant.LINE + 0.86, 1.6))
+    wait(mut world, STILL, 0.3)
+    world.sorting.plant.car_left = -12.0
+    wait(mut world, STILL, 0.6)
+    assert world.sorting.plant.car_speed < -2.0
+    wait(mut world, [engine.input.Intent { brace_held: true }, engine.input.Intent {}], 0.8)
+    assert world.sorting.plant.car_speed == 0.0 && world.sorting.plant.car_left < -4.0
+    wait(mut world, STILL, 0.5)
+    assert world.sorting.plant.car_speed < -1.0
+    assert world.crew.bodies.all(|body| (body.center.x - world.sorting.plant.car).abs() < sky_post.sorting.plant.CAR_HALF.x)
+}
+
+test "a stamp that lands on the car knocks it out from under" {
+    let under = sky_post.sorting.plant.STAMPS[2].x
+    let world = world_with(math.Vec3.new(0.0, 0.86, 0.0), math.Vec3.new(1.0, 0.86, 0.0))
+    world.sorting.plant.car = under + 1.0
+    wait(mut world, STILL, 6.0)
+    assert world.sorting.plant.car - under > sky_post.sorting.plant.CAR_HALF.x + sky_post.sorting.plant.STAMP_LONG
+}
+
+test "one drum of a pair gives in for nothing, and both run together" {
+    let world = played(6, |world| world.sorting.plant.starts[8] > 0)
+    assert world.sorting.plant.starts[9] == 1 && world.sorting.plant.charges[8] == world.sorting.plant.charges[9]
+    assert world.sorting.plant.charges[8] > 8.0
+}
+
+test "enough turns throw somebody over the gap, and the other one is hauled over by the rope" {
+    let world = played(7, |world| world.checkpoint == 8)
+    assert world.checkpoint == 8 && world.falls == 0
+}
+
+test "the last tube takes both over the roofs while the clock runs" {
+    let world = played(10, |world| world.checkpoint == 12)
+    assert world.checkpoint == 12
+    assert world.crew.bodies.all(|body| body.center.x > sky_post.sorting.plant.TERRACE.from)
+}
+
+test "a rope that leans on a drum they have left slips off it" {
+    let drum = sky_post.sorting.plant.DRUMS[10]
+    let y = drum.base + 0.86
+    let world = world_with(math.Vec3.new(drum.x - 2.6, y, 0.8), math.Vec3.new(drum.x - 2.6, y, -0.8))
+    // Round the far side of it and back would take more rope than they have.
+    for _ in 0..720u64 {
+        let far = world.crew.bodies[1].center.x > drum.x + 1.5
+        world.step([engine.input.Intent { brace_held: true }, engine.input.Intent { run: math.Vec2.new(if far { 0.0 } else { 1.0 }, if far { 1.0 } else { -0.05 }) }])
+    }
+    assert world.sorting.plant.winds[10] == 0.0
 }

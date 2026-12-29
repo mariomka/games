@@ -7,43 +7,71 @@ const ORBIT: f32 = 1.05
 const POST: f32 = 2.2
 /// So many turns are plenty.
 const PLENTY: f32 = 1.75
-/// The two gaps before a belt: from, to.
-const GAPS: [(f32, f32); 2] = [(19.5, 21.3), (46.0, 47.8)]
 const RUN: f32 = 6.0
+/// A rider has to be past the stamp of a shaft before it comes, and waits this far below it.
+const BELOW: f32 = 0.45
+/// Close enough to a stop of the car.
+const DOCKED: f32 = 0.5
+/// Down the shaft from the loft to the mainspring.
+const BACK_DOWN: f32 = 246.4
 
+/// The obstacles in their order. Each takes both, so the place is that of the last one.
 @derive(Copy, Eq)
-enum Place { Door, First, Second, Ride, Tube, End }
+enum Place { Door, First, LowLift, HighLift, Line, Gallery, Pair, Leap, Hop, Tube, Clock, Launch, End }
 
-priv fn place_of(x: f32) -> Place { if x < 10.0 { .Door } else if x < 32.6 { .First } else if x < 62.1 { .Second } else if x < 81.5 { .Ride } else if x < 93.2 { .Tube } else { .End } }
+/// Where each place ends.
+const PLACES: [(f32, Place); 13] = [
+    (10.0, .Door), (32.6, .First), (42.6, .LowLift), (55.9, .HighLift), (116.5, .Line), (146.1, .Gallery), (179.1, .Pair), (194.1, .Leap), (209.8, .Hop), (226.4, .Tube), (248.6, .Clock), (346.2, .Launch),
+    (1000.0, .End),
+]
+
+priv fn place_of(x: f32) -> Place { for place in PLACES { if x < place.0 { break place.1 } } else { .End } }
 
 priv fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
 
 priv fn lane(i: u64) -> f32 { if i == 0 { -0.6 } else { 0.6 } }
 
+const STILL: engine.input.Intent = engine.input.Intent {}
+const BRACED: engine.input.Intent = engine.input.Intent { brace_held: true }
+const HAULS: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+
+priv fn turns_on(world: sky_post.world.World, n: u64) -> f32 { world.sorting.plant.winds[n].abs() }
+
+priv fn off(world: sky_post.world.World, i: u64, n: u64) -> math.Vec2 {
+    let arm = world.crew.bodies[i].center.sub(world.sorting.plant.axle(n))
+    v2(arm.x, arm.z)
+}
+
+priv fn is_level(world: sky_post.world.World, i: u64, top: f32) -> bool { (world.crew.bodies[i].center.y - sky_post.sorting.plant.HALF - top).abs() < 1.0 }
+
 /// Which way `i` goes round drum `n` to get past it with nothing left on it, 1 or -1.
 priv fn way_past(world: sky_post.world.World, i: u64, n: u64, run: math.Vec2) -> f32 {
-    let is_on = world.sorting.plant.drum == n && world.sorting.plant.wound != 0.0
-    if is_on { return -world.sorting.plant.wound.signum() * (if i == 1 { 1.0 } else { -1.0 }) }
+    let wound = world.sorting.plant.winds[n]
+    if wound != 0.0 { return -wound.signum() * (if i == 1 { 1.0 } else { -1.0 }) }
     let me = world.crew.bodies[i].center
     let you = world.crew.bodies[1 - i].center
-    let x = sky_post.sorting.plant.DRUMS[n].x
+    let x = world.sorting.plant.axle(n).x
     let is_between = (me.x - x) * (you.x - x) < 0.0
     let z = if is_between { me.z + (you.z - me.z) * (x - me.x) / (you.x - me.x) } else { me.z }
     let side: f32 = if z < 0.0 { -1.0 } else { 1.0 }
     if run.x > 0.0 { -side } else { side }
 }
 
+/// The small gaps before a belt, which take a hop.
+priv fn is_at_gap(x: f32) -> bool { for belt in sky_post.sorting.plant.BELTS { if belt.idle < -3.0 && x > belt.from - 2.3 && x < belt.from - 1.35 { break true } } else { false } }
+
 /// Somewhere on the floors, round the drums and over the gaps.
 priv fn go(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
     let me = world.crew.bodies[i]
     let run = sky_post.bot.steer(me, x, z)
     let is_short = world.crew.rope.length - world.crew.rope.span(world.crew.bodies[0].center, world.crew.bodies[1].center) < 0.5
-    for drum in sky_post.sorting.plant.DRUMS {
-        let n = sky_post.sorting.plant.drum_near(drum.x)
+    for n in 0..sky_post.sorting.machines.COUNT {
+        let axle = world.sorting.plant.axle(n)
         let arm = off(world, i, n)
+        if arm.length() > 5.0 || !is_level(world, i, axle.y) { continue }
         // Rope still on it has to come off, unless they stay at this drum.
-        let is_on = world.sorting.plant.drum == n && world.sorting.plant.wound.abs() > 0.15 && (x - drum.x).abs() > 2.6
-        let is_before = (x - drum.x) * arm.x < 0.0
+        let is_on = turns_on(world, n) > 0.15 && (x - axle.x).abs() > 1.9
+        let is_before = (x - axle.x) * arm.x < 0.0
         let is_caught = is_on && arm.length() < (if is_short { 3.8 } else { 1.3 })
         let is_blocked = is_caught || arm.length() < 1.5 && is_before && (arm.y.abs() < 1.0 || is_on)
         if !is_blocked { continue }
@@ -52,21 +80,21 @@ priv fn go(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.
         run = v2(-out.y, out.x).scale(way).add(out.scale((1.15 - arm.length()) * 2.0)).normalize_or_zero()
     }
     let is_jumping = !me.grounded && me.velocity.y > 0.0 && !world.crew.carriers[i].hanging
-    let leaps = for gap in GAPS { if run.x > 0.3 && me.center.x > gap.0 - 0.5 && me.center.x < gap.0 + 0.45 { break true } } else { false }
-    if leaps || me.center.x > 19.0 && me.center.x < 21.6 && !me.grounded { run.x = run.x.max(0.95) }
+    let leaps = run.x > 0.3 && is_at_gap(me.center.x)
+    let is_over = !me.grounded && for belt in sky_post.sorting.plant.BELTS { if belt.idle < -3.0 && me.center.x > belt.from - 2.4 && me.center.x < belt.from + 0.3 { break true } } else { false }
+    if leaps || is_over { run.x = run.x.max(0.95) }
     engine.input.Intent { run: if run.length() > 1.0 { run.normalize_or_zero() } else { run }, jump_held: is_jumping || leaps && me.grounded }
 }
 
-priv fn off(world: sky_post.world.World, i: u64, n: u64) -> math.Vec2 { v2(world.crew.bodies[i].center.x - sky_post.sorting.plant.DRUMS[n].x, world.crew.bodies[i].center.z) }
-
-/// Round and round the drum, whichever way winds more on.
-priv fn circle(world: sky_post.world.World, i: u64, n: u64) -> engine.input.Intent {
-    let plant = world.sorting.plant
+/// Round and round the drum, whichever way winds more on, or `wanted`: 1 sends the car to the right.
+priv fn circle(world: sky_post.world.World, i: u64, n: u64, wanted: f32 = 0.0) -> engine.input.Intent {
+    let wound = world.sorting.plant.winds[n]
+    let axle = world.sorting.plant.axle(n)
     let arm = off(world, i, n)
     let far = arm.length()
-    if far > ORBIT + 2.2 { return go(world, i, sky_post.sorting.plant.DRUMS[n].x + arm.x / far * ORBIT, arm.y / far * ORBIT) }
+    if far > ORBIT + 2.2 { return go(world, i, axle.x + arm.x / far * ORBIT, arm.y / far * ORBIT) }
     let out = arm.scale(1.0 / far.max(0.1))
-    let way: f32 = if plant.drum == n && plant.wound.abs() > 0.05 { plant.wound.signum() * (if i == 1 { 1.0 } else { -1.0 }) } else { 1.0 }
+    let way: f32 = if wanted != 0.0 { -wanted } else if wound.abs() > 0.05 { wound.signum() * (if i == 1 { 1.0 } else { -1.0 }) } else { 1.0 }
     let along = v2(-out.y, out.x).scale(way)
     // Whoever stands close to the drum leaves no way between, so it goes round them too.
     let other = off(world, 1 - i, n)
@@ -75,36 +103,46 @@ priv fn circle(world: sky_post.world.World, i: u64, n: u64) -> engine.input.Inte
     engine.input.Intent { run: along.add(out.scale((wide - far) * 2.2)).normalize_or_zero() }
 }
 
-priv fn turns_on(world: sky_post.world.World, n: u64) -> f32 { if world.sorting.plant.drum == n { world.sorting.plant.wound.abs() } else { 0.0 } }
-
 /// Whether no more rope will go on it.
 priv fn is_full(world: sky_post.world.World, n: u64) -> bool { turns_on(world, n) > PLENTY || turns_on(world, n) > 1.0 && world.crew.tension() > 0.5 }
 
 /// Stands where the rope can go round the drum, and plants the feet once it pulls.
 priv fn hold(world: sky_post.world.World, i: u64, n: u64) -> engine.input.Intent {
     let me = world.crew.bodies[i]
+    let axle = world.sorting.plant.axle(n)
     let is_beyond = n == sky_post.sorting.plant.DOOR && me.center.x > sky_post.sorting.plant.DOOR_X
-    let x = if is_beyond { sky_post.sorting.plant.DOOR_X + 1.0 } else { sky_post.sorting.plant.DRUMS[n].x + POST * 0.55 }
+    let is_flight = sky_post.sorting.plant.DRUMS[n].job is .Fling(_, _)
+    // Whoever stays behind while the other one flies stands on the near side.
+    let x = if is_beyond { sky_post.sorting.plant.DOOR_X + 1.0 } else if is_flight { axle.x - POST * 0.75 } else { axle.x + POST * 0.55 }
     let z = if is_beyond { 0.2 } else { POST * 0.85 }
     let you = world.crew.bodies[1 - i].center
     let is_taken = v2(you.x - x, you.z - z).length() < 1.2
     let room: f32 = if world.crew.carriers[i].bracing { 1.8 } else if is_taken { 1.0 } else { 0.35 }
     let is_there = v2(me.center.x - x, me.center.z - z).length() < room
-    if is_there || world.crew.tension() > 0.0 && turns_on(world, n) > 0.2 { engine.input.Intent { brace_held: true } } else { go(world, i, x, z) }
+    if is_there || world.crew.tension() > 0.0 && turns_on(world, n) > 0.2 { BRACED } else { go(world, i, x, z) }
+}
+
+/// Which of the two winds.
+priv fn winds_it(role: sky_post.sorting.newcomer.Role, i: u64, n: u64) -> bool {
+    match role {
+        .Shared => i == n % 2
+        .Winder => true
+        .Holder => false
+    }
 }
 
 /// One winds, the other holds and pulls. Somebody alone has to pull in both halves.
-priv fn wind(world: sky_post.world.World, i: u64, n: u64, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
+priv fn wind(world: sky_post.world.World, i: u64, n: u64, role: sky_post.sorting.newcomer.Role, wanted: f32 = 0.0, enough: f32 = 0.0) -> engine.input.Intent {
     let is_cut_off = n == sky_post.sorting.plant.DOOR && world.crew.bodies[i].center.x > sky_post.sorting.plant.DOOR_X
     let is_other_cut_off = n == sky_post.sorting.plant.DOOR && world.crew.bodies[1 - i].center.x > sky_post.sorting.plant.DOOR_X
-    let winds = if is_cut_off { false } else if is_other_cut_off { true } else { match role { .Shared => i == n % 2, .Winder => true, .Holder => false } }
+    let winds = if is_cut_off { false } else if is_other_cut_off { true } else { winds_it(role, i, n) }
     let pulls = role != .Shared || !winds
     let fewest: f32 = if is_cut_off || is_other_cut_off { 0.7 } else if role == .Shared { 1.2 } else { 1.0 }
     // Somebody alone pulls as soon as the hint says so.
     let is_told = role != .Shared && turns_on(world, n) >= sky_post.sorting.words.WORTH
-    let is_enough = is_told || is_full(world, n) || turns_on(world, n) > fewest && world.crew.tension() > 0.4
-    if is_enough { return if pulls { engine.input.Intent { brace_held: true, jump_held: true } } else { engine.input.Intent {} } }
-    if winds { circle(world, i, n) } else { hold(world, i, n) }
+    let is_enough = if enough > 0.0 { turns_on(world, n) >= enough && (wanted == 0.0 || sky_post.sorting.machines.heading(world, n) == wanted) } else { is_told || is_full(world, n) || turns_on(world, n) > fewest && world.crew.tension() > 0.4 }
+    if is_enough { return if pulls { HAULS } else { STILL } }
+    if winds { circle(world, i, n, wanted) } else { hold(world, i, n) }
 }
 
 /// Along a belt without getting under a stamp. It runs on the spot before one that is about to come down.
@@ -121,7 +159,7 @@ priv fn cross(world: sky_post.world.World, i: u64, n: u64) -> engine.input.Inten
     }
     for s in 0..plant.presses.len() {
         let stamp = sky_post.sorting.plant.STAMPS[s]
-        if stamp.x < belt.from || stamp.x > belt.to { continue }
+        if stamp.over == .Rails || stamp.x < belt.from || stamp.x > belt.to { continue }
         let near = stamp.x - sky_post.sorting.plant.STAMP_LONG - 0.35 - me.center.x
         let far = near + 2.0 * sky_post.sorting.plant.STAMP_LONG + 0.7
         if near < -0.05 || near > 1.5 { continue }
@@ -151,42 +189,216 @@ priv fn rescue(world: sky_post.world.World, i: u64) -> Option<engine.input.Inten
     .None
 }
 
+/// The next stamp in shaft `l` leaves time to get past it, seen from a rider that waits under it.
+priv fn is_shaft_clear(world: sky_post.world.World, l: u64) -> bool {
+    let lift = sky_post.sorting.plant.LIFTS[l]
+    let .Some(high) = lift.punch else { return true }
+    let height = world.sorting.plant.lifts[l]
+    let is_under = height < high - 2.0 * sky_post.sorting.plant.HALF + 0.05
+    let is_past = height > high + sky_post.sorting.plant.PUNCH_HALF.y * 2.0 - 0.1
+    // It goes up on only while the rope goes on, so once among it there is no use in waiting.
+    if is_past || !is_under { return true }
+    if height < BELOW - 0.15 { return true }
+    let clock = world.sorting.plant.punches[l]
+    clock > sky_post.sorting.machines.PUNCH_ROUND - 0.35 || clock < 0.25
+}
+
+/// One rides the lift and the other winds it up. Then the one up there pulls: the rope comes off, the lift goes
+/// down, and they haul the other one up.
+priv fn raise(world: sky_post.world.World, i: u64, n: u64, rides: bool, pulls: bool, calls: bool = false) -> engine.input.Intent {
+    let .Lift(l) = sky_post.sorting.plant.DRUMS[n].job else { return STILL }
+    let lift = sky_post.sorting.plant.LIFTS[l]
+    let plant = world.sorting.plant
+    let top = lift.base + lift.rise
+    let edge = lift.x + 1.3
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let am_up = me.center.y > top + 0.4 && me.center.x > edge - 0.2
+    let is_other_up = you.center.y > top + 0.4 && you.center.x > edge - 0.2
+    if am_up && is_other_up { return go(world, i, edge + 2.4, lane(i)) }
+    if am_up {
+        if me.center.x < edge + 0.5 || me.center.x > edge + 1.4 { return go(world, i, edge + 0.9, 0.0) }
+        let is_off = turns_on(world, n) < 0.2
+        if is_off { return HAULS }
+        return if pulls { HAULS } else { STILL }
+    }
+    if is_other_up {
+        let is_off = turns_on(world, n) < 0.2 && !plant.is_whirling()
+        if !is_off { return if pulls { HAULS } else { STILL } }
+        // The lift goes down first, and nobody stands in its way.
+        if plant.lifts[l] > 0.05 { return go(world, i, lift.x - 2.2, 0.0) }
+        return if me.center.x > lift.x - 0.2 { engine.input.Intent { run: v2(0.6, 0.0), jump_held: !me.grounded || world.crew.tension() > 0.05 } } else { go(world, i, lift.x + 0.5, 0.0) }
+    }
+    if rides {
+        let is_at_top = plant.lifts[l] > lift.rise - 0.06
+        if is_at_top { return go(world, i, edge + 0.9, 0.0) }
+        // One who comes back from above waits until it is down.
+        let is_on_it = (me.center.x - lift.x).abs() < 1.2
+        if !is_on_it && plant.lifts[l] > 0.1 { return STILL }
+        // The companion winds for as long as the person on the lift holds on.
+        let is_settled = is_on_it && me.grounded && (me.center.x - lift.x).abs() < 0.6
+        if calls && is_settled { return if is_shaft_clear(world, l) { BRACED } else { STILL } }
+        return go(world, i, lift.x, 0.5)
+    }
+    let is_rider_on = (you.center.x - lift.x).abs() < 1.1 && you.center.z.abs() < 1.6
+    if !is_rider_on && turns_on(world, n) > 0.15 && plant.lifts[l] > 0.05 { return if pulls { HAULS } else { STILL } }
+    if !is_rider_on { return if off(world, i, n).length() > ORBIT + 0.4 { go(world, i, plant.axle(n).x - 0.8, 0.9) } else { STILL } }
+    if is_shaft_clear(world, l) && turns_on(world, n) < lift.turns + 0.12 { circle(world, i, n) } else { STILL }
+}
+
+/// Whether somebody stands on the car.
+priv fn is_on_car(world: sky_post.world.World, i: u64) -> bool {
+    let me = world.crew.bodies[i].center
+    (me.x - world.sorting.plant.car).abs() < sky_post.sorting.plant.CAR_HALF.x + 0.2 && me.x > 66.3 && me.x < 116.15
+}
+
+/// Whether the car would run in under a stamp that is about to land.
+priv fn must_brake(plant: sky_post.sorting.machines.Plant) -> bool {
+    let way = if plant.car_left < 0.0 { -1.0f32 } else { 1.0 }
+    let reach = sky_post.sorting.plant.CAR_HALF.x + sky_post.sorting.plant.STAMP_LONG
+    for s in 0..plant.presses.len() {
+        let stamp = sky_post.sorting.plant.STAMPS[s]
+        if stamp.over != .Rails { continue }
+        let near = (stamp.x - plant.car) * way - reach
+        if near < 0.05 || near > 3.4 || plant.car_left.abs() < near { continue }
+        let press = plant.presses[s]
+        let lands = match press.stage {
+            .Resting => press.left + 0.1
+            .Rising => (sky_post.sorting.plant.RAISED - press.height) / 5.0 + sky_post.sorting.machines.RESTS_RAILS
+            _ => 0.0
+        }
+        // From a stand it has to gather speed first.
+        let needs = (near + 2.0 * reach) / 7.5 + (7.5 - plant.car_speed.abs()) / 6.5 * 0.5
+        if lands < needs + 0.1 { return true }
+    }
+    false
+}
+
+/// Calls the car, gets on it and drives it to the other end.
+priv fn line(world: sky_post.world.World, i: u64, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
+    let plant = world.sorting.plant
+    let me = world.crew.bodies[i].center
+    let is_at_end = plant.car > sky_post.sorting.plant.CAR_TO - DOCKED
+    let is_at_start = plant.car < sky_post.sorting.plant.CAR_FROM + DOCKED
+    let is_still = plant.car_left == 0.0 && plant.car_speed == 0.0 && !plant.is_whirling()
+    if me.x > 116.1 { return go(world, i, 117.8, lane(i)) }
+    if !is_on_car(world, i) {
+        if !is_on_car(world, 1 - i) && !(is_at_start && is_still) {
+            if !is_still { return STILL }
+            let turns = ((plant.car - sky_post.sorting.plant.CAR_FROM) / sky_post.sorting.plant.CAR_EACH + 0.1).clamp(0.7, 2.2)
+            return wind(world, i, sky_post.sorting.plant.CALL, role, -1.0, turns)
+        }
+        return go(world, i, plant.car - 1.6 - i.to_f32() * 0.6, if i == 0 { -1.4 } else { 1.4 })
+    }
+    if is_at_end { return go(world, i, 117.8, lane(i)) }
+    if !is_on_car(world, 1 - i) { return STILL }
+    if !is_still { return if must_brake(plant) { BRACED } else { STILL } }
+    let turns = ((sky_post.sorting.plant.CAR_TO - plant.car) / sky_post.sorting.plant.CAR_EACH + 0.1).clamp(0.7, 2.0)
+    wind(world, i, sky_post.sorting.plant.ABOARD, role, 1.0, turns)
+}
+
+/// Which of the pair is for whom: the nearer one, and she takes the first if they stand alike.
+priv fn own_of_pair(world: sky_post.world.World, i: u64) -> u64 {
+    let near = sky_post.sorting.plant.PAIR
+    let is_first = world.crew.bodies[i].center.x < world.crew.bodies[1 - i].center.x || world.crew.bodies[i].center.x == world.crew.bodies[1 - i].center.x && i == 0
+    if is_first { near } else { near + 1 }
+}
+
+/// Both wind at once, each on a drum of their own, and one pull starts both.
+priv fn wind_both(world: sky_post.world.World, i: u64, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
+    let n = own_of_pair(world, i)
+    let near = sky_post.sorting.plant.PAIR
+    let is_ready = turns_on(world, near) > 1.4 && turns_on(world, near + 1) > 1.4
+    let pulls = role != .Shared || i == 0
+    if is_ready { return if pulls { HAULS } else { STILL } }
+    if turns_on(world, n) > 1.55 { STILL } else { circle(world, i, n) }
+}
+
+/// One winds and is thrown over the gap, plants their feet there and hauls the other one over.
+priv fn fling(world: sky_post.world.World, i: u64, n: u64, edge: f32, far: f32, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let is_over = me.center.x > far - 0.2
+    let is_other_over = you.center.x > far - 0.2
+    if is_over && is_other_over { return go(world, i, far + 2.6, lane(i)) }
+    if is_over {
+        if !me.grounded { return STILL }
+        if me.center.x > far + 0.9 { return go(world, i, far + 0.55, 0.0) }
+        return BRACED
+    }
+    if is_other_over {
+        if !me.grounded { return engine.input.Intent { run: v2(1.0, 0.0), jump_held: me.velocity.y > 0.0 } }
+        let is_held = world.crew.carriers[1 - i].bracing
+        if me.center.x < edge - 1.6 || me.center.z.abs() > 1.4 && me.center.x < edge - 0.7 { return go(world, i, edge - 1.4, 1.2) }
+        if !is_held { return STILL }
+        let leaps = me.center.x > edge - 0.5
+        return engine.input.Intent { run: v2(1.0, -me.center.z * 0.2), jump_held: leaps }
+    }
+    wind(world, i, n, role, 0.0, 1.6)
+}
+
 /// What somebody who knows the place does in seat `i`.
 fn act(world: sky_post.world.World, i: u64, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
     if rescue(world, i) is .Some(intent) { return intent }
     let me = world.crew.bodies[i].center
     let you = world.crew.bodies[1 - i].center
     let plant = world.sorting.plant
+    // Nobody can wind or plant their feet on the head of the other one.
+    let is_on_head = me.y > you.y + 1.2 && me.y < you.y + 2.4 && v2(me.x - you.x, me.z - you.z).length() < 0.8 && !plant.is_busy(i) && (me.x - plant.axle(plant.drum_near(me)).x).abs() < 3.0
+    if is_on_head { return engine.input.Intent { run: v2(-0.4, if me.z < 0.0 { -1.0 } else { 1.0 }) } }
     match place_of(me.x.min(you.x)) {
         .Door => {
             let is_beyond = me.x > 10.0
-            if plant.charges[0] > 0.9 && (plant.whirl.is_none()) { return go(world, i, 12.4 - i.to_f32() * 0.5, lane(i)) }
+            if plant.charges[0] > 0.9 && !plant.is_whirling() { return go(world, i, 12.4 - i.to_f32() * 0.5, lane(i)) }
             // Whoever is right behind it runs on while it still leaves room.
             if !is_beyond && me.x > 8.4 && plant.door > 2.0 { return go(world, i, 12.0, lane(i)) }
             wind(world, i, 0, role)
         }
         .First => on_belt(world, i, 0, if plant.charges[1] > 5.0 { .None } else { .Some(1) }, role)
-        .Second => {
-            let is_ready = plant.charges[2] > 6.0 && plant.charges[3] > 5.0
-            let is_at_other = plant.charges[2] > 11.0 || plant.charges[2] > 6.0 && turns_on(world, 3) > 0.2
-            on_belt(world, i, 1, if is_ready { .None } else if is_at_other { .Some(3) } else { .Some(2) }, role)
+        .LowLift => raise(world, i, 2, !winds_it(role, i, 1), role != .Shared || !winds_it(role, i, 1), role == .Holder)
+        .HighLift => raise(world, i, 3, !winds_it(role, i, 0), role != .Shared || !winds_it(role, i, 0), role == .Holder)
+        .Line => line(world, i, role)
+        .Gallery => {
+            let is_ready = plant.charges[6] > 6.0 && plant.charges[7] > 5.0
+            let is_at_other = plant.charges[6] > 11.0 || plant.charges[6] > 6.0 && turns_on(world, 7) > 0.2
+            on_belt(world, i, 1, if is_ready { .None } else if is_at_other { .Some(7) } else { .Some(6) }, role)
         }
-        .Ride => if me.x > 81.5 { go(world, i, 82.2, lane(i)) } else if me.x < 66.0 { if me.x - you.x > 1.5 && role == .Shared { engine.input.Intent {} } else { go(world, i, 66.6, lane(i)) } } else { cross(world, i, 2) }
+        .Pair => on_belt(world, i, 2, if plant.charges[sky_post.sorting.plant.PAIR] > 6.0 { .None } else { .Some(sky_post.sorting.plant.PAIR) }, role)
+        .Leap => fling(world, i, 10, 187.5, 193.8, role)
+        .Hop => fling(world, i, 11, 204.0, 209.5, role)
         .Tube => {
-            let is_up = me.y > 5.0
+            let n = sky_post.sorting.plant.TUBE
+            let floor = sky_post.sorting.plant.CLOCK
+            let is_up = me.y > floor
             if is_up {
-                if you.y > 5.0 { return go(world, i, 100.0, lane(i)) }
+                if you.y > floor { return go(world, i, 229.4, lane(i)) }
                 // The other one missed it: back to the edge, and pull.
-                let is_at_edge = me.x < 94.6
-                return if is_at_edge { engine.input.Intent { brace_held: true, jump_held: true } } else { go(world, i, 94.2, 0.0) }
+                return if me.x < 227.6 { HAULS } else { go(world, i, 227.2, 0.0) }
             }
-            if you.y > 5.0 && plant.lifts[1 - i] == .None && plant.charges[4] < 0.3 { return go(world, i, 92.3, 0.0) }
-            if plant.charges[4] > 0.2 && plant.whirl.is_none() { return go(world, i, sky_post.sorting.plant.TUBE_X, 0.0) }
+            if you.y > floor && plant.sucks[1 - i] == .None && plant.charges[n] < 0.3 { return go(world, i, 225.3, 0.0) }
+            if plant.charges[n] > 0.2 && !plant.is_whirling() { return go(world, i, sky_post.sorting.plant.TUBE_X, 0.0) }
             // With rope on the drum there is no way on, only the pull.
-            let is_wound = turns_on(world, 4) > 0.9
-            if me.x < 86.6 && !is_wound { return cross(world, i, 3) }
-            if you.x < 86.6 && !is_wound { return hold(world, i, 4) }
-            wind(world, i, 4, role)
+            let is_wound = turns_on(world, n) > 0.9
+            if me.x < 219.6 && !is_wound { return cross(world, i, 3) }
+            if you.x < 219.6 && !is_wound { return hold(world, i, n) }
+            wind(world, i, n, role)
+        }
+        .Clock => {
+            let spring = sky_post.sorting.plant.SPRING
+            let is_up = me.y > sky_post.sorting.plant.LOFT || you.y > sky_post.sorting.plant.LOFT
+            let has_begun = is_up || turns_on(world, 14) > 0.2
+            let is_over = plant.charges[spring] <= 0.0
+            if is_over && me.y > sky_post.sorting.plant.LOFT { return go(world, i, BACK_DOWN, lane(i)) }
+            if is_over || plant.charges[spring] < 34.0 && !has_begun { return wind(world, i, spring, role) }
+            if plant.is_whirling() && turns_on(world, spring) > 0.0 { return STILL }
+            raise(world, i, 14, !winds_it(role, i, 1), role != .Shared || !winds_it(role, i, 1), role == .Holder)
+        }
+        .Launch => {
+            if plant.is_aboard[0] || plant.is_aboard[1] || plant.is_whirling() { return STILL }
+            if me.x > 300.0 { return go(world, i, sky_post.sorting.END.x, lane(i)) }
+            // The clock has stopped: down again to wind it.
+            if plant.charges[sky_post.sorting.plant.SPRING] <= 0.0 { return go(world, i, BACK_DOWN, lane(i)) }
+            wind(world, i, sky_post.sorting.plant.LAUNCH, role, 0.0, 1.6)
         }
         .End => go(world, i, sky_post.sorting.END.x + (if i == 0 { 0.6 } else { -0.6 }), lane(i))
     }
@@ -196,41 +408,87 @@ fn act(world: sky_post.world.World, i: u64, role: sky_post.sorting.newcomer.Role
 priv fn on_belt(world: sky_post.world.World, i: u64, n: u64, drum: Option<u64>, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
     let me = world.crew.bodies[i].center
     let you = world.crew.bodies[1 - i].center
+    let plant = world.sorting.plant
     let belt = sky_post.sorting.plant.BELTS[n]
     let shore = belt.from - 1.8
     if me.x > belt.to + 0.5 {
         // Across: hold on, and haul in whoever the belt drags off.
-        let is_dragged = you.x < belt.to && (world.sorting.plant.belts[n] < 0.0 || world.sorting.plant.flat[1 - i] > 0.0)
+        let is_dragged = you.x < belt.to && (plant.belts[n] < 0.0 || plant.flat[1 - i] > 0.0)
         // Far enough on, or a rope pulled all the way in still leaves them on the belt.
         let is_far_on = me.x > belt.to + 2.0
-        return if is_dragged && !is_far_on { go(world, i, belt.to + 2.4, lane(i)) } else if is_dragged { engine.input.Intent { brace_held: true, jump_held: true } } else { go(world, i, belt.to + 1.4, lane(i)) }
+        return if is_dragged && !is_far_on { go(world, i, belt.to + 2.4, lane(i)) } else if is_dragged { HAULS } else { go(world, i, belt.to + 1.4, lane(i)) }
     }
     if me.x > shore + 0.2 { return cross(world, i, n) }
-    if world.sorting.plant.whirl.is_some() { return engine.input.Intent {} }
+    if plant.is_whirling() { return STILL }
     if you.x > shore + 1.0 { return go(world, i, belt.from + 1.0, lane(i)) }
     if drum is .Some(d) {
+        if d == sky_post.sorting.plant.PAIR { return wind_both(world, i, role) }
         // What lies on another one has to come off first.
-        let is_on_other = world.sorting.plant.drum != d && world.sorting.plant.wound.abs() > 0.9
-        return wind(world, i, if is_on_other { world.sorting.plant.drum } else { d }, role)
+        let is_on_other = plant.drum != d && plant.wound.abs() > 0.9
+        return wind(world, i, if is_on_other { plant.drum } else { d }, role)
     }
     go(world, i, belt.from + 1.0, lane(i))
 }
 
-/// What the bot presses for both.
+/// What the bot presses for both. Next to the companion the person winds at one drum and plants at the next.
 pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
-    if world.delivered { return [engine.input.Intent {}, engine.input.Intent {}] }
-    let own: sky_post.sorting.newcomer.Role = if bot.seat is .Some(seat) { if sky_post.sorting.plant.drum_near(world.crew.bodies[seat].center.x) % 2 == seat { .Winder } else { .Holder } } else { .Shared }
+    if world.delivered { return [STILL, STILL] }
+    let own: sky_post.sorting.newcomer.Role = if bot.seat is .Some(seat) { if world.checkpoint % 2 == seat { .Winder } else { .Holder } } else { .Shared }
     [act(world, 0, own), act(world, 1, own)]
 }
 
 /// The drum the person is at, unless it runs already.
 priv fn drum_at(world: sky_post.world.World, person: u64) -> Option<u64> {
     let bodies = world.crew.bodies
-    let x = bodies[person].center.x
-    let n = sky_post.sorting.plant.drum_near(x)
+    let plant = world.sorting.plant
+    let n = plant.drum_near(bodies[person].center)
+    let axle = plant.axle(n)
     let are_together = place_of(bodies[0].center.x) == place_of(bodies[1].center.x) || n == sky_post.sorting.plant.DOOR
-    let is_near = are_together && (x - sky_post.sorting.plant.DRUMS[n].x).abs() < (if n == sky_post.sorting.plant.DOOR { 4.6 } else { 2.8 }) && bodies[0].center.y < 3.0 && bodies[1].center.y < 3.0
-    if is_near && world.sorting.plant.charges[n] < 0.4 { .Some(n) } else { .None }
+    let is_near = are_together && (bodies[person].center.x - axle.x).abs() < (if n == sky_post.sorting.plant.DOOR { 4.6 } else { 2.8 }) && is_level(world, 0, axle.y) && is_level(world, 1, axle.y)
+    if is_near && plant.charges[n] < 0.4 { .Some(n) } else { .None }
+}
+
+/// What the companion does at a drum where one winds and the other one stays planted.
+priv fn share(world: sky_post.world.World, seat: u64, n: u64, human: engine.input.Intent) -> engine.input.Intent {
+    let me = world.crew.bodies[seat].center
+    let you = world.crew.bodies[1 - seat].center
+    let is_person_beyond = n == 0 && you.x > 10.2 && me.x < sky_post.sorting.plant.DOOR_X
+    if is_person_beyond && world.sorting.plant.door > 2.2 { return go(world, seat, 12.0, lane(seat)) }
+    // They pull, or run off with the rope: it lets go.
+    let out = off(world, 1 - seat, n).normalize_or_zero()
+    let runs_off = turns_on(world, n) >= sky_post.sorting.machines.FEWEST && world.crew.tension() > 0.1 && human.run.dot(out) > 0.7
+    if human.brace_held && human.reels() || runs_off { return STILL }
+    // On the line it winds the way the person began, or towards where the car has to go.
+    let is_rail = sky_post.sorting.plant.DRUMS[n].job is .Rail
+    let wanted: f32 = if !is_rail || turns_on(world, n) > 0.3 { 0.0 } else if n == sky_post.sorting.plant.CALL { -1.0 } else { 1.0 }
+    if human.brace_held || is_person_beyond { return if turns_on(world, n) > 1.0 && world.crew.tension() > 0.45 || turns_on(world, n) > 2.2 { STILL } else { circle(world, seat, n, wanted) } }
+    // What it has wound itself stays on while the person thinks: walking off would take it down again.
+    let is_own_work = turns_on(world, n) > 0.5 && off(world, seat, n).length() < 1.6 && off(world, 1 - seat, n).length() > 1.6
+    if is_own_work { return STILL }
+    // Until the person plants their own feet it stands ready with its own planted, so that they can wind at once.
+    hold(world, seat, n)
+}
+
+/// What the companion does at a lift: it gets on, so that the person can wind it up. If they are on it themselves,
+/// it winds for as long as they hold brace.
+priv fn mind_lift(world: sky_post.world.World, seat: u64, n: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
+    let .Lift(l) = sky_post.sorting.plant.DRUMS[n].job else { return .None }
+    let lift = sky_post.sorting.plant.LIFTS[l]
+    let you = world.crew.bodies[1 - seat]
+    let me = world.crew.bodies[seat]
+    let top = lift.base + lift.rise
+    let is_person_up = you.center.y > top + 0.4 && you.center.x > lift.x + 1.1
+    let am_up = me.center.y > top + 0.4 && me.center.x > lift.x + 1.1
+    if am_up && is_person_up { return .None }
+    let is_person_on = (you.center.x - lift.x).abs() < 1.25 && you.center.z.abs() < 1.9 && !am_up
+    if is_person_up || am_up { return .Some(raise(world, seat, n, true, false)) }
+    if is_person_on {
+        if human.brace_held && !human.jump_held && turns_on(world, n) < lift.turns + 0.12 { return .Some(circle(world, seat, n)) }
+        let is_near = off(world, seat, n).length() < ORBIT + 0.5
+        return .Some(if is_near || turns_on(world, n) > 0.2 { STILL } else { go(world, seat, world.sorting.plant.axle(n).x - 0.8, 0.9) })
+    }
+    let is_person_here = off(world, 1 - seat, n).length() < 2.6
+    if is_person_here || turns_on(world, n) > 0.2 { .Some(raise(world, seat, n, true, false)) } else { .None }
 }
 
 /// What the companion in `seat` presses where only this will do, on the ground or in the air. It winds while
@@ -239,29 +497,48 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     let me = world.crew.bodies[seat].center
     let you = world.crew.bodies[1 - seat].center
     if rescue(world, seat) is .Some(intent) { return .Some(intent) }
-    if world.sorting.plant.is_busy(seat) { return .Some(engine.input.Intent {}) }
-    if drum_at(world, 1 - seat) is .Some(n) {
-        let is_person_beyond = n == 0 && you.x > 10.2 && me.x < sky_post.sorting.plant.DOOR_X
-        if is_person_beyond && world.sorting.plant.door > 2.2 { return .Some(go(world, seat, 12.0, lane(seat))) }
-        // They pull, or run off with the rope: it lets go.
-        let out = off(world, 1 - seat, n).normalize_or_zero()
-        let runs_off = turns_on(world, n) >= sky_post.sorting.machines.FEWEST && world.crew.tension() > 0.1 && human.run.dot(out) > 0.7
-        if human.brace_held && human.reels() || runs_off { return .Some(engine.input.Intent {}) }
-        if human.brace_held || is_person_beyond { return .Some(if turns_on(world, n) > 1.0 && world.crew.tension() > 0.45 || turns_on(world, n) > 2.2 { engine.input.Intent {} } else { circle(world, seat, n) }) }
-        // Until the person plants their own feet it stands ready with its own planted, so that they can wind at once.
-        return .Some(hold(world, seat, n))
-    }
+    let plant = world.sorting.plant
+    if plant.is_busy(seat) { return .Some(STILL) }
     let place = place_of(me.x.min(you.x))
+    let has_spring = plant.charges[sky_post.sorting.plant.SPRING] > 0.4
+    match place {
+        .LowLift => return mind_lift(world, seat, 2, human)
+        .HighLift => return mind_lift(world, seat, 3, human)
+        .Clock => if has_spring && (you.x > 239.0 || you.y > sky_post.sorting.plant.LOFT) || me.y > sky_post.sorting.plant.LOFT { return mind_lift(world, seat, 14, human) }
+        .Leap => if you.x > 193.6 || me.x > 193.6 { return .Some(fling(world, seat, 10, 187.5, 193.8, .Shared)) }
+        .Hop => if you.x > 209.3 || me.x > 209.3 { return .Some(fling(world, seat, 11, 204.0, 209.5, .Shared)) }
+        _ => ()
+    }
+    // The brake of the car is up to the person.
+    let is_under_way = plant.car_left != 0.0 && is_on_car(world, seat) && you.x < 116.1
+    if is_under_way { return .Some(STILL) }
+    let is_left_up = !has_spring && me.y > sky_post.sorting.plant.LOFT && you.y < sky_post.sorting.plant.LOFT && you.x < 249.0
+    if is_left_up { return .Some(go(world, seat, BACK_DOWN, lane(seat))) }
+    if drum_at(world, 1 - seat) is .Some(n) {
+        let .Pair(other) = sky_post.sorting.plant.DRUMS[n].job else { return .Some(share(world, seat, n, human)) }
+        // It takes the other one and winds as soon as they do.
+        let pulls = human.brace_held && human.reels()
+        if pulls || turns_on(world, other) > 1.75 { return .Some(STILL) }
+        let has_begun = turns_on(world, n) > 0.12
+        let is_there = off(world, seat, other).length() < ORBIT + 0.4
+        return .Some(if has_begun || !is_there { circle(world, seat, other) } else { STILL })
+    }
     let has_set_off = match place {
-        .Door => you.x > 8.0 && world.sorting.plant.door > 1.9
+        .Door => you.x > 8.0 && plant.door > 1.9
         .First => you.x > 18.6
-        .Second => you.x > 45.2
-        .Ride => you.x > 65.4
-        .Tube => you.y > 3.0 || you.x > 84.0
-        .End => false
+        .Gallery => you.x > 129.2
+        .Pair => you.x > 160.2
+        .Tube => you.y > sky_post.sorting.plant.CLOCK || you.x > 217.0
+        .Line => is_on_car(world, 1 - seat) || you.x > 116.1
+        _ => false
     }
     // Beside a drum that runs nobody stands about.
-    let is_on_its_way = place_of(me.x) != place || me.x > 19.6 && me.x < 32.7 || me.x > 46.1 && me.x < 62.2 || me.x > 66.2 && me.x < 81.5
+    let is_on_belt = for belt in sky_post.sorting.plant.BELTS { if me.x > belt.from - 1.7 && me.x < belt.to + 0.4 { break true } } else { false }
+    let is_on_its_way = place_of(me.x) != place || is_on_belt
+    if place == .Line && has_set_off {
+        // It gets on and off after them, and never touches the drum by itself.
+        return if is_on_car(world, seat) && you.x < 116.1 { .Some(STILL) } else if you.x > 116.1 { .Some(go(world, seat, 117.8, lane(seat))) } else { .Some(go(world, seat, plant.car - 1.9, 1.5)) }
+    }
     if has_set_off || is_on_its_way { .Some(act(world, seat, .Shared)) } else { .None }
 }
 
