@@ -69,8 +69,13 @@ async function check(name, phone, run) {
         async function look(what) {
             if (pictures) writeFileSync(join(pictures, name.replaceAll(" ", "-") + "-" + what + ".png"), Buffer.from((await tab("Page.captureScreenshot", {format: "png"})).data, "base64"));
         }
+        // Sign `n` of the `count` in a pause, which hang half the height of the picture apart, or closer to fit its width.
+        const sign = (n, count) => {
+            const wide = width / height;
+            return tap(0.5 + (n - (count - 1) / 2) * Math.min(wide * 1.84 / Math.max(count, 3), 1.02) / wide / 2, 0.5);
+        };
         const start = async (path = "") => { await open(address + path); await until("the first picture", seen => seen.state === 0 && !seen.isCovered); };
-        await run({...chrome, see, until, touch, tap, press, look, start, width, height});
+        await run({...chrome, see, until, touch, tap, press, look, sign, start, width, height});
     });
     console.log("passed:", name);
 }
@@ -78,7 +83,7 @@ async function check(name, phone, run) {
 try {
     // Each has a Chrome of its own, so they can run side by side.
     await Promise.all([
-        check("fingers on a phone", true, async ({see, until, touch, tap, look, start, evaluate, tab, width, height}) => {
+        check("fingers on a phone", true, async ({see, until, touch, tap, look, sign, start, evaluate, tab, width, height}) => {
             await start();
             assert.deepEqual((await see()).shown, ["pause"]);
             await look("page");
@@ -100,13 +105,16 @@ try {
             await wait(500);
             assert.deepEqual((await see()).shown, []);
             await look("pause");
-            await tap(0.5, 0.5);
+            await sign(3, 4);
+            await until("the soft sound", seen => seen.saved?.includes("sound soft"));
+            assert.equal((await see()).state, 2);
+            await look("pause-soft");
+            await sign(1, 4);
             await until("the level again", seen => seen.state === 1);
             await tap(0.95, 0.1);
             await until("the pause of its button", seen => seen.state === 2);
             await wait(500);
-            // Sign 2 of 3, a third of the picture's height and a half to the right.
-            await tap(0.5 + 1.02 / (width / height) / 2, 0.5);
+            await sign(2, 4);
             await until("the page", seen => seen.state === 0);
             await tap(0.95, 0.1);
             await wait(600);

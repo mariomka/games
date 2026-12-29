@@ -24,7 +24,7 @@ export async function openGame(canvas, options) {
     const listen = {signal: events.signal};
     const phone = isHandheld();
     const touch = phone && !demo;
-    let game, wasm, models, tunes, land, isSaved = false, isBlocked = false, sizeChanged = false, state = PAGE;
+    let game, wasm, models, tunes, land, isSaved = false, hasNews = false, isBlocked = false, sizeChanged = false, state = PAGE;
     const memory = () => wasm.memory.buffer;
     const read = (at, length) => new TextDecoder().decode(new Uint8Array(memory(), at, length));
     const sound = audio(memory, events.signal);
@@ -57,6 +57,7 @@ export async function openGame(canvas, options) {
         [name, () => { throw Error("The game cannot call " + name); }]));
     Object.assign(env, {
         toys_want: tune => tunes?.want(tune),
+        toys_news: () => { hasNews = true; },
         toys_save: (at, length) => { isSaved = slots.save(read(at, length), ""); },
         toys_error: (at, length) => { throw Error(read(at, length)); },
         engine_host_poll: at => keys.poll(at),
@@ -105,6 +106,7 @@ export async function openGame(canvas, options) {
     screen.orientation?.addEventListener("change", changed, listen);
     matchMedia("(orientation: portrait)").addEventListener("change", () => { keys.clear(); changed(); }, listen);
     // Any other tab may have finished levels as well. Both end up with all of them.
+    const keep = () => { lend(load(), (at, length) => wasm.toys_keep(game, at, length)); };
     const merge = () => { if (game && !demo) lend(load(), (at, length) => wasm.toys_merge(game, at, length)); };
     window.addEventListener("storage", event => { if (event.key === SAVE) merge(); }, listen);
     function visibility() {
@@ -154,6 +156,10 @@ export async function openGame(canvas, options) {
         }
         tunes?.tend(Math.min(0.1, seconds));
         state = frame(seconds);
+        if (hasNews) {
+            hasNews = false;
+            keep();
+        }
         if (touch) {
             const isPaused = wasm.toys_paused(game) === 1;
             keys.panel.show(isPaused ? NOTHING : state === LEVEL ? PLAY : PAUSE);

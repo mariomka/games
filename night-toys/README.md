@@ -13,4 +13,4 @@ One stick and one button. The first device used moves the first toy, and the nex
 | Pause | Esc | Esc | Menu button (+ or - on a Joy-Con) |
 | Leave the other one playing | Q | Backspace | The sleeping toy in the pause |
 
-The pause shows big pictures: go on, start again, or back to the page with the pictures. On that page it has a door that closes the game. Any button hurries the scenes that go on by themselves. Hold it for a second in the final party, where short presses are hops. F fills the screen.
+The pause shows big pictures: go on, start again, or back to the page with the pictures. On that page it has a door that closes the game. The speaker makes everything soft, silent or loud again, and the game remembers it. Any button hurries the scenes that go on by themselves. Hold it for a second in the final party, where short presses are hops. F fills the screen.

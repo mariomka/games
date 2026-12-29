@@ -81,11 +81,11 @@ A level asks for shared things like this:
 
 One child alone has the whole keyboard. Two on it become two players when both halves steer at once, or both press, for 0.3 seconds. A controller that is unplugged takes its hero away, and a press brings them back.
 
-Escape, or the menu button of any controller, pauses at any moment, also in the scenes and for a controller nobody plays with. Any device moves the choice and picks. The signs are: go on, this level again, the page with the pictures and, while there are two, the toy of whoever opened the pause, asleep, which leaves the other one playing. From Escape that is the robot. On the page the pause has only going on and the door, which closes the game. A browser has four blue corners instead, which fill the screen. Escape or the menu closes the pause too. What is held when it closes counts for nothing until somebody lets go (`Devices.resume`). There are no words, because the players cannot read.
+Escape, or the menu button of any controller, pauses at any moment, also in the scenes and for a controller nobody plays with. Any device moves the choice and picks. The signs are: go on, this level again, the page with the pictures and, while there are two, the toy of whoever opened the pause, asleep, which leaves the other one playing. From Escape that is the robot. On the page the pause has only going on and the door, which closes the game. A browser has four blue corners instead, which fill the screen. In both the last sign is a speaker with two waves, one, or a bar: all, soft and silent. A press changes it and the pause stays. The choice is saved, and the last one counts in every window (`saved.joined`). Escape or the menu closes the pause too. What is held when it closes counts for nothing until somebody lets go (`Devices.resume`). There are no words, because the players cannot read.
 
 ## The page and what it remembers
 
-All levels are open from the start. A finished one gets a star, kept in `~/Library/Application Support/Juguetes de noche/partida.txt` by the names in `levels.NAMES`. Scripted players keep nothing. `--keep DIR` uses `DIR` instead of the home folder.
+All levels are open from the start. A finished one gets a star, kept in `~/Library/Application Support/Juguetes de noche/partida.txt` by the names in `levels.NAMES`. The line `sound` in the same file keeps the choice of the speaker. Scripted players keep nothing. `--keep DIR` uses `DIR` instead of the home folder.
 
 ## Add a level
 
