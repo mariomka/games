@@ -22,34 +22,17 @@ priv fn xyz(point: simd<f32, 4>) -> math.Vec3 {
     math.Vec3.new(c[0], c[1], c[2])
 }
 
-test "the unicorn looks up at either player with both eyes level and the horn above their midpoint" {
-    let brush = portrait()
-    let plan = night_toys.storybook.plan()
-    let item = plan.pages[0].creatures[1]
-    let stage = night_toys.stage.Stage.new(plan.paper, plan.start)
-    stage.heroes[0].is_in = true
-    let up = math.Vec3.new(0.0, brush.rig.pitch.cos(), -brush.rig.pitch.sin())
-    for side in [-3.0f32, 0.0, 3.0] {
-        let toy = night_toys.creatures.Being.new(.Story(.Unicorn), item.1, [night_toys.paint.RED; 2], item.2)
-        for frame in 0..720u64 {
-            stage.heroes[0].at = toy.at.add(math.Vec3.X.scale(side))
-            let _ = toy.step(mut stage)
-            if frame < 60 || frame % 12 != 0 { continue }
-            brush.scene.clear()
-            night_toys.looks.beings.being(mut brush, toy)
-            let eyes = parts(brush, .Eye)
-            assert eyes.len() == 2
-            let left = xyz(eyes[0].placement)
-            let right = xyz(eyes[1].placement)
-            let across = right.sub(left)
-            assert across.dot(up).abs() < across.x * 0.08
-            assert xyz(eyes[0].scale).y > across.x * 0.21
-            let horns = parts(brush, .Cone)
-            assert horns.len() == 1
-            let above = xyz(horns[0].placement).sub(left.lerp(right, 0.5))
-            assert above.dot(up) > across.x * 0.5 && above.x.abs() < across.x * 0.32
-        }
-    }
+priv fn turn_of(part: engine.render.Instance) -> math.Quat {
+    let q = std.simd.f32x4.to_array(part.rotation)
+    math.Quat { x: q[0], y: q[1], z: q[2], w: q[3] }
+}
+
+priv fn local(part: engine.render.Instance, vector: math.Vec3) -> math.Vec3 {
+    let q = turn_of(part)
+    let undo = math.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+    let size = xyz(part.scale)
+    let p = undo.mul_vec3(vector)
+    v(p.x / size.x, p.y / size.y, p.z / size.z)
 }
 
 test "the unicorn on the page has the same two eyes" {
@@ -57,4 +40,110 @@ test "the unicorn on the page has the same two eyes" {
     assert drawing.eyes.len() == 2
     assert (drawing.eyes[0].y - drawing.eyes[1].y).abs() < 0.02
     for eye in drawing.eyes { assert night_toys.drawings.has(drawing.parts[0], eye) }
+}
+
+/// Check the sightline just below the middle of the pupil against the round parts, including carried toys.
+/// In each part's own coordinates even a long muzzle is just a unit sphere.
+priv fn sees_eye(brush: Brush, eye: engine.render.Instance) -> bool {
+    let towards = brush.towards_viewer().mul_vec3(math.Vec3.Z)
+    let iris = xyz(eye.scale)
+    let up = brush.towards_viewer().mul_vec3(math.Vec3.Y)
+    let front = xyz(eye.placement).add(towards.scale(iris.z * 0.32)).sub(up.scale(iris.y * 0.55))
+    for part in parts(brush, .Ball) {
+        let start = local(part, front.sub(xyz(part.placement)))
+        let ray = local(part, towards)
+        let t = (-start.dot(ray) / ray.dot(ray)).max(0.0)
+        if start.add(ray.scale(t)).length() < 1.0 { return false }
+    }
+    true
+}
+
+/// Look up from the paper as a player approaches from either side. Sample the jump, the show and the perch.
+priv fn check_gaze(creature: night_toys.drawings.Creature, from: f32 = 0.5) {
+    let brush = portrait()
+    let plan = match creature {
+        .Journey(_) => night_toys.journey.plan()
+        .Story(_) => night_toys.storybook.plan()
+        _ => night_toys.first_page.plan()
+    }
+    let stage = night_toys.stage.Stage.new(plan.paper, plan.start)
+    stage.heroes[0].is_in = true
+    let up = brush.towards_viewer().mul_vec3(math.Vec3.Y)
+    let home = v(-5.0, 0.0, 4.0)
+    let perch = v(-2.3, 0.0, 1.0)
+    for side in [-3.2f32, 0.0, 3.2] {
+        let toy = night_toys.creatures.Being.new(creature, home, [night_toys.paint.RED; 2], perch)
+        for frame in 0..720u64 {
+            stage.heroes[0].at = toy.at.add(math.Vec3.X.scale(side))
+            let _ = toy.step(mut stage)
+            if toy.seconds < from || frame % 12 != 0 { continue }
+            brush.scene.clear()
+            night_toys.looks.beings.being(mut brush, toy)
+            let eyes = parts(brush, .Eye)
+            assert eyes.len() == 2
+            for eye in eyes { assert sees_eye(brush, eye) }
+            let left = xyz(eyes[0].placement)
+            let right = xyz(eyes[1].placement)
+            let across = right.sub(left)
+            // Allow a little head cocking, but no eye perched above the other.
+            assert across.dot(up).abs() < across.x * 0.22
+            if creature == .Story(.Unicorn) {
+                assert across.dot(up).abs() < across.x * 0.08
+                assert xyz(eyes[0].scale).y > across.x * 0.21
+                let horns = parts(brush, .Cone)
+                assert horns.len() == 1
+                let above = xyz(horns[0].placement).sub(left.lerp(right, 0.5))
+                assert above.dot(up) > across.x * 0.5 && above.x.abs() < across.x * 0.32
+            }
+        }
+    }
+}
+
+test "the unicorn looks up at either player with both eyes level and the horn above their midpoint" {
+    check_gaze(.Story(.Unicorn))
+}
+
+test "the forest animals look up after the fox wakes and the hedgehog somersaults" {
+    check_gaze(.Story(.Fox), 1.25)
+    check_gaze(.Story(.Hedgehog), 1.3)
+    check_gaze(.Story(.Stag))
+}
+
+test "a dragon can blow hearts without hiding an eye behind its snout" {
+    check_gaze(.Story(.Dragon))
+    check_gaze(.Story(.Egg), 1.56)
+}
+
+test "the seal can see over its whiskers and under its ball" {
+    check_gaze(.Journey(.Seal))
+}
+
+test "a cub looks at either player as it raises its paws" {
+    check_gaze(.Journey(.Tiger))
+}
+
+/// Check the top edge of the actual smile mesh, where it meets the curved toy.
+test "the mittens, drums and popcorn smile above the surface" {
+    let brush = portrait()
+    let toys: [night_toys.journey.Subject; 3] = [.Mittens, .Bongo, .Popcorn]
+    for subject in toys {
+        let toy = night_toys.creatures.Being.new(.Journey(subject), v(4.0, 0.0, 1.0), [night_toys.paint.RED; 2])
+        toy.seconds = 6.0
+        toy.size = 1.0
+        brush.scene.clear()
+        night_toys.looks.beings.being(mut brush, toy)
+        let smiles = parts(brush, .Smile)
+        assert smiles.len() == (if subject == .Popcorn { 1 } else { 2 })
+        for smile in smiles {
+            let at = xyz(smile.placement).sub(turn_of(smile).mul_vec3(math.Vec3.Z).scale(0.12 * xyz(smile.scale).z))
+            for part in parts(brush, .Ball) {
+                let p = local(part, at.sub(xyz(part.placement)))
+                assert p.length() > 1.0
+            }
+            for part in parts(brush, .Tube) {
+                let p = local(part, at.sub(xyz(part.placement)))
+                if p.y > 0.0 && p.y < 1.0 { assert p.x * p.x + p.z * p.z > 1.0 }
+            }
+        }
+    }
 }
