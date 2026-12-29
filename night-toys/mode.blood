@@ -1,0 +1,173 @@
+/// The two ways to play share this. A level is the data that one of them starts from: `levels.blood` lists them.
+namespace night_toys.mode
+
+pub trait Mode {
+    /// Where it happens and how big that is, what stands there and who lives there.
+    fn stage(mode: Self) -> night_toys.stage.Stage
+    /// One step of `night_toys.stage.DT`, after everybody has moved. It ends the level with `stage.celebrate()`.
+    fn step(mut mode: Self, mut stage: night_toys.stage.Stage) -> ()
+    /// The same while everybody celebrates.
+    fn rejoice(mut mode: Self, mut stage: night_toys.stage.Stage, seconds: f32) -> ()
+    /// How somebody in a hurry gets past what the level shows by itself at this moment.
+    fn skip(mode: Self) -> Skip
+    /// Gets past it. The picture is hidden while this happens.
+    fn hurry(mut mode: Self, mut stage: night_toys.stage.Stage) -> ()
+    /// Everything but the heroes, the toys and what flies about, which the base draws.
+    fn draw(mode: Self, stage: night_toys.stage.Stage, mut brush: night_toys.looks.brush.Brush) -> ()
+    /// What a scripted player does now. It has to finish the level, alone or with the other.
+    fn hand(mode: Self, stage: night_toys.stage.Stage, player: u64) -> night_toys.devices.Press
+}
+
+/// Bedtime, the level and the morning, in this order.
+@derive(Copy, Eq)
+pub enum Part { Bedtime, Night, Morning }
+
+/// What gets past something that goes on by itself. Everything that does so has to say it here, or in `Mode.skip`.
+@derive(Copy, Eq)
+pub enum Skip {
+    /// There is nothing to get past: they play.
+    Never,
+    /// A press of any action button.
+    Press,
+    /// The button held, because short presses play there: they hop, throw confetti or ring the bell of a ride.
+    Hold,
+}
+
+/// Whoever is still pressing from before sees at least this much of a scene.
+pub const SEEN: f32 = 1.0
+/// A press this long is no hop. With the picture closing it takes a second, so that nobody ends a feast by accident.
+const HOLD_SECONDS: f32 = 0.65
+/// How long the picture takes to close, and to open again.
+const VEIL_SECONDS: f32 = 0.35
+
+/// A level being played, from the light going out to the sunrise. Pure, so tests and scripts run it without a window.
+pub struct Play<G> {
+    pub mode: G
+    pub stage: night_toys.stage.Stage
+    pub part: Part = .Bedtime
+    /// Since this part began. The night counts in `stage.seconds`.
+    pub seconds: f32 = 0.0
+    was_down: [bool; 2] = [true, true]
+    /// How long each has held the button in what they can skip.
+    held: [f32; 2] = [0.0, 0.0]
+    /// Somebody has pressed to get past what is shown.
+    is_passing: bool = false
+    /// How far the picture is hidden on the way past, from 0 to 1.
+    pub veil: f32 = 0.0
+    clock: engine.clock.FixedClock
+}
+
+pub fn Play.new<G: Mode>(move mode: G) -> Play<G> {
+    let stage = Mode.stage(mode)
+    Play { mode, stage, clock: engine.clock.FixedClock.at_hz(night_toys.stage.HZ) }
+}
+
+pub fn Play.advance<G: Mode>(mut play: Play<G>, input: night_toys.devices.Input, aspect: f32, elapsed: f64) {
+    play.hurry(input, elapsed.to_f32())
+    if play.part != .Night {
+        play.tell(elapsed.to_f32())
+        return
+    }
+    play.stage.aspect = aspect
+    play.stage.listen(input)
+    // The press that skips does nothing else.
+    if play.is_passing { for hero in mut play.stage.heroes { hero.pending = false } }
+    let was_night = play.stage.party.is_none()
+    for _ in 0..play.clock.advance(elapsed) {
+        play.stage.step()
+        if play.stage.party is .Some(seconds) {
+            Mode.rejoice(mut play.mode, mut play.stage, seconds)
+        } else {
+            Mode.step(mut play.mode, mut play.stage)
+        }
+        play.stage.settle()
+    }
+    if was_night && play.stage.party.is_some() { play.held = [0.0, 0.0] }
+    play.stage.look(aspect, elapsed.to_f32())
+    play.stage.hush()
+    if play.stage.is_over() { play.begin(.Morning) }
+}
+
+/// How to get past what is shown now.
+pub fn Play.skip<G: Mode>(play: Play<G>) -> Skip {
+    match play.part {
+        .Bedtime | .Morning => if play.seconds < SEEN { .Never } else { .Press }
+        .Night => if play.stage.party.is_some() { .Hold } else { Mode.skip(play.mode) }
+    }
+}
+
+/// Listens for whoever wants to get past what is shown, closes the picture and goes on behind it.
+priv fn Play.hurry<G: Mode>(mut play: Play<G>, input: night_toys.devices.Input, elapsed: f32) {
+    let skip = play.skip()
+    // What they wanted to get past may have ended while the picture closed.
+    if skip != .Press { play.is_passing = false }
+    let is_held = false
+    for n in 0..2u64 {
+        let is_down = input.is_in[n] && input.press[n].is_down
+        let is_new = is_down && !play.was_down[n]
+        play.was_down[n] = is_down
+        if skip == .Press && is_new { play.is_passing = true }
+        // What was held before does not count.
+        let counts = is_down && skip == .Hold && (is_new || play.held[n] > 0.0)
+        play.held[n] = if counts { play.held[n] + elapsed } else { 0.0 }
+        is_held = is_held || play.held[n] > HOLD_SECONDS
+    }
+    let closes = play.is_passing || is_held
+    play.veil = (play.veil + (if closes { elapsed } else { -elapsed }) / VEIL_SECONDS).clamp(0.0, 1.0)
+    if !closes || play.veil < 1.0 { return }
+    play.is_passing = false
+    play.held = [0.0, 0.0]
+    match play.part {
+        .Bedtime => play.wake()
+        .Night => if play.stage.party.is_some() { play.begin(.Morning) } else { Mode.hurry(mut play.mode, mut play.stage) }
+        .Morning => play.seconds = night_toys.tale.MORNING_SECONDS
+    }
+}
+
+/// The two scenes.
+priv fn Play.tell<G: Mode>(mut play: Play<G>, elapsed: f32) {
+    let before = play.seconds
+    let is_bedtime = play.part == .Bedtime
+    let limit = if is_bedtime { night_toys.tale.BEDTIME_SECONDS } else { night_toys.tale.MORNING_SECONDS }
+    play.seconds = (before + elapsed).min(limit)
+    night_toys.tale.sounds(mut play.stage, is_bedtime, before, play.seconds)
+    if is_bedtime && play.seconds >= limit { play.wake() }
+}
+
+/// The night begins. Whoever still presses has to let go before it does anything there.
+priv fn Play.wake<G: Mode>(mut play: Play<G>) {
+    let was_down = play.was_down
+    play.begin(.Night)
+    for n in 0..2u64 { play.stage.heroes[n].is_down = was_down[n] }
+}
+
+priv fn Play.begin<G: Mode>(mut play: Play<G>, part: Part) {
+    play.part = part
+    play.seconds = 0.0
+    play.was_down = [true, true]
+    play.held = [0.0, 0.0]
+    play.is_passing = false
+}
+
+pub fn Play.is_over<G: Mode>(play: Play<G>) -> bool { play.part == .Morning && play.seconds >= night_toys.tale.MORNING_SECONDS }
+
+/// What music plays now.
+pub fn Play.tune<G: Mode>(play: Play<G>) -> night_toys.sounds.Tune {
+    if play.part != .Night { return .Quiet }
+    if play.stage.party.is_some() { .Party } else { .Air(play.stage.air, play.stage.band) }
+}
+
+/// How far the picture is between two steps.
+pub fn Play.blend<G: Mode>(play: Play<G>) -> f32 { play.clock.blend() }
+
+/// What the scripted players do now, for those who are in.
+pub fn Play.hands<G: Mode>(play: Play<G>, is_in: [bool; 2]) -> night_toys.devices.Input {
+    let input = night_toys.devices.Input { is_in }
+    if play.part != .Night { return input }
+    for n in 0..2u64 {
+        let plays = is_in[n] && play.stage.heroes[n].is_in && play.stage.heroes[n].bubble.is_none()
+        if !plays { continue }
+        input.press[n] = if play.stage.party.is_some() { night_toys.hands.dancing(play.stage, n) } else { Mode.hand(play.mode, play.stage, n) }
+    }
+    input
+}

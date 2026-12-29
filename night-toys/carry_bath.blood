@@ -1,0 +1,143 @@
+/// Carry in the bathroom: what `carry.blood` asks when its plan has a bath. Without one nothing here does anything.
+namespace night_toys.carry
+
+priv fn Carry.bath_of(mut mode: Carry) -> Option<night_toys.bath.Bath> { std.mem.replace(mut mode.plan.bath, .None) }
+
+/// Whether a hero is on a ride or pulls something big.
+priv fn Carry.is_busy(mode: Carry, n: u64) -> bool {
+    let is_pulling = if mode.holding[n] is .Some(item) { mode.plan.items[item].gift.is_big() } else { false }
+    is_pulling || mode.is_riding(n)
+}
+
+pub fn Carry.run_bath(mut mode: Carry, mut stage: night_toys.stage.Stage) {
+    let is_busy = [mode.is_busy(0), mode.is_busy(1)]
+    let help = mode.help_given()
+    let wanted: Vec<bool> = []
+    for n in 0..mode.plan.items.len() { wanted.push(mode.is_wanted(n)) }
+    let .Some(bath) = mode.bath_of() else { return }
+    bath.step(mut stage, is_busy)
+    // Nobody sits down in the water.
+    for n in 0..2u64 { if bath.is_in[n] { stage.heroes[n].still = stage.heroes[n].still.min(night_toys.stage.SITS) } }
+    for a in 0..bath.arrivals.len() {
+        let arrival = bath.arrivals[a]
+        if arrival.seconds is .Some(before) {
+            if before >= night_toys.bath.DESCENT_SECONDS { continue }
+            bath.arrivals[a].seconds = .Some(before + night_toys.stage.DT)
+            let has_landed = before + night_toys.stage.DT >= night_toys.bath.DESCENT_SECONDS
+            if !has_landed { continue }
+            mode.plan.items[arrival.item].at = arrival.lands
+            mode.plan.items[arrival.item].hold = .Lying
+            stage.say(.Pop, arrival.lands)
+            stage.burst(.Bubble, arrival.lands.add(v(0.0, 1.0, 0.0)), 10)
+            bath.ripple(arrival.lands, 3.0)
+        } else if wanted[arrival.item] {
+            bath.arrivals[a].seconds = .Some(0.0)
+        }
+    }
+    let bucket = mode.plan.items[bath.bucket]
+    let can_fill = (bucket.hold is .Lying | .Held) && wanted[bath.bucket]
+    if can_fill && bath.fill(mut stage, bucket.at, help > COMING) { mode.since = 0.0 }
+    mode.plan.bath = .Some(bath)
+}
+
+/// How high above the floor a thing lies there, afloat, on the rim or on top of the sponge.
+pub fn Carry.lift_at(mode: Carry, at: math.Vec3, seconds: f32) -> f32 { if mode.plan.bath is .Some(bath) { bath.lake.floats(at, seconds).max(bath.raft.lifts(at)) } else { 0.0 } }
+
+/// Whether the bucket, which nobody wants empty, has to go to the tap first.
+pub fn Carry.errand(mode: Carry, item: u64) -> Option<math.Vec3> {
+    if mode.plan.bath is .Some(bath) { if bath.bucket == item && !bath.is_full() { return .Some(bath.spout) } }
+    .None
+}
+
+/// Whoever brings the elephant an empty bucket makes it laugh, and the tap runs to show the way.
+pub fn Carry.is_sent_on(mut mode: Carry, mut stage: night_toys.stage.Stage, item: u64, at: math.Vec3) -> bool {
+    if mode.errand(item).is_none() { return false }
+    for w in 0..mode.plan.wishes.len() {
+        if !mode.is_open(w) || mode.plan.wishes[w].item != item { continue }
+        let toy = mode.plan.wishes[w].toy
+        let is_beside = night_toys.stage.flat(stage.toys[toy].at, at) < mode.give_reach(item, stage.toys[toy].kind) + 1.0
+        let laughs_first = is_beside && stage.toys[toy].mood != .Laughing
+        if !laughs_first { return false }
+        laugh(mut stage, toy)
+        if mode.bath_of() is .Some(taken) {
+            let bath = taken
+            bath.open(mut stage)
+            mode.plan.bath = .Some(bath)
+        }
+        return true
+    }
+    false
+}
+
+/// Whoever knocks at foam blows bubbles, and at the tap opens it, whether something is in there or not.
+pub fn Carry.answer_lid(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
+    let .Bath(lid) = mode.plan.covers[n].look else { return }
+    if lid == .Foam { stage.burst(.Bubble, mode.plan.covers[n].at.add(v(0.0, 1.2, 0.0)), 6) }
+    if lid != .Tap { return }
+    let .Some(bath) = mode.bath_of() else { return }
+    bath.open(mut stage)
+    mode.plan.bath = .Some(bath)
+}
+
+/// A press on the sponge.
+pub fn Carry.squeeze(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) -> bool {
+    let .Some(bath) = mode.bath_of() else { return false }
+    let is_done = bath.squeeze(mut stage, n)
+    mode.plan.bath = .Some(bath)
+    is_done
+}
+
+pub fn Carry.show_off(mut mode: Carry, mut stage: night_toys.stage.Stage, act: night_toys.bath.Act, w: u64, before: f32, now: f32) {
+    let .Some(bath) = mode.bath_of() else { return }
+    let wish = mode.plan.wishes[w]
+    act.perform(mut bath, mut stage, stage.toys[wish.toy].at, wish.from, before, now)
+    mode.plan.bath = .Some(bath)
+}
+
+/// Everybody dances in the lake, the big ones at the back, and the whale blows a fountain now and then.
+pub fn Carry.bathe(mut mode: Carry, mut stage: night_toys.stage.Stage, seconds: f32) {
+    let .Some(bath) = mode.bath_of() else { return }
+    let is_start = seconds < night_toys.stage.DT * 1.5
+    if is_start { for t in 0..stage.toys.len() { stage.toys[t].goal = .Some(bath.feast[t]) } }
+    bath.step(mut stage, [true, true])
+    bath.make_room()
+    for t in 0..stage.toys.len() {
+        let is_blowhole = stage.toys[t].kind == .Bath(.Whale) && stage.toys[t].goal.is_none()
+        if !is_blowhole { continue }
+        stage.toys[t].feel(.Dancing)
+        let part = (seconds + 1.5) % 4.5
+        let is_blowing = part < 2.0 && seconds < night_toys.stage.PARTY_SECONDS - 2.0
+        if is_blowing { bath.blow(mut stage, stage.toys[t].at, part - night_toys.stage.DT, part) }
+    }
+    mode.plan.bath = .Some(bath)
+}
+
+/// Whether it is full of water that slops over.
+pub fn Carry.is_brimming(mode: Carry, gift: Gift) -> bool {
+    if gift != .Bath(.Bucket) { return gift == .Tub }
+    if mode.plan.bath is .Some(bath) { bath.is_full() } else { false }
+}
+
+/// The water in the bucket, drawn where the bucket itself was.
+pub fn Carry.draw_brim(mode: Carry, mut brush: night_toys.looks.brush.Brush, item: Item, at: math.Vec3, yaw: f32, tilt: f32) {
+    if item.gift != .Bath(.Bucket) { return }
+    if mode.plan.bath is .Some(bath) { night_toys.looks.props.bucket_water(mut brush, at, yaw, tilt, bath.filled) }
+}
+
+pub fn Carry.draw_bath(mode: Carry, stage: night_toys.stage.Stage, mut brush: night_toys.looks.brush.Brush) -> bool {
+    if mode.plan.bath is .Some(bath) {
+        night_toys.looks.bathroom.room(mut brush, stage.half, bath, mode.stars(), mode.plan.wishes.len())
+        night_toys.looks.bathroom.water(mut brush, bath, stage)
+        for arrival in bath.arrivals {
+            let is_coming_down = (arrival.seconds ?? night_toys.bath.DESCENT_SECONDS) < night_toys.bath.DESCENT_SECONDS
+            if is_coming_down { night_toys.looks.props.descent(mut brush, mode.plan.items[arrival.item].gift, arrival.lands, arrival.seconds ?? 0.0) }
+        }
+        for w in 0..mode.plan.wishes.len() {
+            let wish = mode.plan.wishes[w]
+            if !wish.is_done { continue }
+            if wish.show == .Bath(.Shower) { night_toys.looks.bathroom.rainbow(mut brush, wish.from, wish.seconds - night_toys.bath.DRINK_SECONDS - 0.4) }
+        }
+        return true
+    }
+    false
+}

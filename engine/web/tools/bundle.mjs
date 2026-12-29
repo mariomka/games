@@ -1,9 +1,10 @@
 import { brotliCompressSync, constants } from "node:zlib";
-import { copyFileSync, cpSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { layout } from "./layout.mjs";
 import { shader } from "./shader.mjs";
+import { share } from "./share.mjs";
 
 function notices(out) {
     const version = readFileSync("workspace.blood", "utf8").match(/toolchain: "([\d.]+)"/)[1];
@@ -14,12 +15,26 @@ function notices(out) {
     }
 }
 
-// `write` can change index.html first. Both hosts use the generated layout. Only the local server negotiates Brotli sidecars.
-export function bundle(folder, files, panoramaId, write = html => html) {
-    const out = process.env.WEB_ROOT ?? "build/web";
-    copyFileSync("build/game.wasm", join(out, "game.wasm"));
-    writeFileSync(join(out, "game.wgsl"), shader(panoramaId));
-    writeFileSync(join(out, "phone.wgsl"), shader(panoramaId, undefined, true));
+function manifest({name, tag}) {
+    // On the site the manifest lives one level below the stable address of the game.
+    const start = process.env.WEB_PAGES ? "../" : "./";
+    return {
+        name, lang: tag, start_url: start, scope: start, display: "fullscreen", orientation: "landscape",
+        icons: [
+            {src: "icons/icon-192.png", sizes: "192x192", type: "image/png"},
+            {src: "icons/icon-512.png", sizes: "512x512", type: "image/png"},
+            {src: "icons/maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable"},
+        ],
+    };
+}
+
+// `panoramaId` and `clay` go to the shader. `write` can change index.html first. Both hosts use the generated layout. Only the local server negotiates Brotli sidecars.
+export function bundle({folder, files, wasm, out, page, panoramaId = 0xffffffff, clay = false, write = html => html}) {
+    cpSync(join(folder, "icons"), join(out, "icons"), {recursive: true});
+    writeFileSync(join(out, "manifest.webmanifest"), JSON.stringify(manifest(page), null, 4) + "\n");
+    copyFileSync(wasm, join(out, "game.wasm"));
+    writeFileSync(join(out, "game.wgsl"), shader(panoramaId, {clay}));
+    writeFileSync(join(out, "phone.wgsl"), shader(panoramaId, {clay, phone: true}));
     writeFileSync(join(out, "layout.mjs"), layout);
     cpSync("engine/web/fonts", join(out, "fonts"), {recursive: true});
     notices(out);
@@ -32,8 +47,9 @@ export function bundle(folder, files, panoramaId, write = html => html) {
     // The retry code itself must not have to wait for a download.
     const retry = readFileSync(new URL("./retry.js", import.meta.url), "utf8");
     const html = write(readFileSync(index, "utf8"))
+        .replace("<!-- share -->", () => share(page))
         .replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,
-            (_, name) => "<style>\n" + readFileSync(join(folder, name), "utf8") + "</style>")
+            (_, name) => "<style>\n" + readFileSync([folder, "engine/web"].map(place => join(place, name)).find(existsSync), "utf8") + "</style>")
         .replace('<script type="module"', () => "<script>" + retry + '</script>\n<script type="module"');
     writeFileSync(index, html);
     if (process.env.WEB_PAGES) return;

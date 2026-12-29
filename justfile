@@ -8,6 +8,7 @@ default:
 
 # Each game keeps its own recipes. All recipes run from the workspace root.
 import 'sky-post/justfile'
+import 'night-toys/justfile'
 
 # Install the pinned Blood compiler into ~/.blood
 [group('Workspace')]
@@ -38,7 +39,7 @@ test *target:
 
 # Build all native games and the engine sandbox.
 [group('Workspace')]
-build: _build-sky-post
+build: _build-sky-post _build-night-toys
     blood build sandbox.main -o build/sandbox
 
 # Run the engine sandbox. Options: --demo, --shots DIR, --frames N, --crowd N
@@ -63,7 +64,7 @@ test-pages:
 pages: test-pages
     node tools/pages.mjs
 
-# Serve the local game on loopback.
+# Serve the local build of the sky post on loopback. Options: --port N, --address A, --root DIR, --name NAME
 [group('Workspace')]
-serve-web:
-    node engine/web/tools/serve.mjs
+serve-web *args:
+    node engine/web/tools/serve.mjs {{ args }}

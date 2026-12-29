@@ -2,9 +2,12 @@
 
 A Blood workspace. Each game gets its own top-level folder and depends on `engine`. No third-party engines or frameworks.
 
-Use `sky-post` as the folder, package and code name (`sky_post` in Blood identifiers). Players see **Correo del cielo**. The English name may appear once beside that title in the game's English README.
+| Folder and package | In Blood | What players see | Runs on | Its rules, recipes and checks |
+|---|---|---|---|---|
+| `sky-post` | `sky_post` | **Correo del cielo** | Mac and browser | [sky-post/AGENTS.md](sky-post/AGENTS.md) |
+| `night-toys` | `night_toys` | **Juguetes de noche** | Mac and browser. Not published: keep it out of the README, and `isPublished` false in `tools/games.mjs` | [night-toys/AGENTS.md](night-toys/AGENTS.md) |
 
-See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its checks.
+Code uses the first two names and players only see the third. The English name of `sky-post` may appear once beside its title in its English README.
 
 ## Commands
 
@@ -14,20 +17,23 @@ See [sky-post/AGENTS.md](sky-post/AGENTS.md) for the game, its recipes and its c
 | `just lint` | Blood lint, plus clang-format on the shim |
 | `just fmt` | Whitespace only for `.blood`: Blood has no formatter yet |
 | `just test engine/physics_tests.blood` | One test file. No argument runs all |
-| `just build` | Build all native programs in `build/` |
+| `just build` | Build both games and the sandbox in `build/` |
 | `just sandbox --demo` | Engine test: scripted play: red through GameController, blue through key events |
 | `just sandbox --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
 | `just sandbox --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |
 | `just sandbox --pads` | Prints what each controller sends whenever it changes: the stick in tenths and what each button does |
 | `just types` | Regenerates `engine/mac/types.h` |
-| `just pages` | Build the public site in `build/pages/` without deploying |
+| `just pages` | Build the public site, which has the published games, in `build/pages/` without deploying |
 | `just test-pages` | Check the home page of the site in every language |
-| `just serve-web` | Serve `build/web/` on loopback |
+| `just serve-web` | Serve `build/web/` on loopback. Takes `--port`, `--address` and `--root` |
+
+Each game adds its own recipes in its `justfile`. `just --list` shows them all by game.
 
 ## Rules
 
 - Work directly on `main` and push after each green commit. No branches, no PRs, never force-push.
 - `engine/mac/host.m` supplies the native host. `engine/web/` supplies browser rendering, input, sound and storage. Hosts open the display, draw buffers and read devices. Game decisions belong in Blood.
+- `engine` serves both games. After changing it, check that neither looks or plays differently by accident.
 - C and Metal struct layouts come from the Blood structs. After changing one that crosses over, run `just types`; a test fails if you forget.
 - `physics`, `camera`, `input`, `clock`, `mesh` and a game's world are pure, so test them without a window.
 - `engine/joy_con.blood` turns each Joy-Con, held sideways, into one more `Pad`, learns where its stick rests and names its real buttons. macOS joins a pair into one controller without SL and SR, so `host.m` reads each as a HID device and leaves out the joined one. The main loop calls `Rests.join` right after `Host.poll`. Hints ask `joy_con.button` for a name, so write them with `@a` and the rest, never with a symbol. In a `--drive` script, `joy left 524288` pretends one.

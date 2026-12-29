@@ -1,12 +1,25 @@
 // The home page in every language, with its script running in a page made of stubs.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { games, languages } from "../games.mjs";
+import { games, languages, previews, published } from "../games.mjs";
 import { home } from "../home.mjs";
 
-const cards = games.map(game => ({...game, href: game.folder + "/", cover: game.folder + "/cover.webp"}));
-const html = home(languages, cards, "nunito.woff2", "icon.webp");
+const carded = list => list.map(game => ({...game, href: game.folder + "/", cover: game.folder + "/cover.webp"}));
+// The checks below hold for the whole list, whichever games are on the site today.
+const cards = carded(games);
+const assets = {font: "nunito.woff2", url: "https://example.org/play/", image: "https://example.org/play/share.jpg", picture: "Juegos"};
+const site = home(languages, carded(published), assets);
+for (const [group, description] of Object.entries(previews)) {
+    assert.ok(description.trim(), "Missing image description for " + group);
+    assert.ok(existsSync("tools/share/" + group + ".jpg"), "Missing home preview for " + group);
+}
+for (const {folder, isPublished, tests} of games) {
+    assert.equal(typeof isPublished, "boolean", folder + " does not say whether it is published");
+    assert.equal(site.includes(`href="${folder}/"`), isPublished, folder);
+    for (const test of tests) assert.ok(existsSync(test), test);
+}
+const html = home(languages, cards, assets);
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const tags = Object.keys(languages);
 
@@ -18,6 +31,10 @@ for (const tag of tags) {
 }
 assert.ok(html.startsWith('<!doctype html>\n<html lang="es">'), "the page reads well without its script");
 assert.ok(html.includes("<title>Juegos</title>"));
+assert.ok(html.includes('<meta property="og:title" content="Juegos">'));
+assert.ok(html.includes(`<meta name="twitter:description" content="${languages.es.description}">`));
+const quoted = home(languages, cards, {...assets, picture: 'Pía & Olmo en "Correo del cielo"'});
+assert.ok(quoted.includes('<meta property="og:image:alt" content="Pía &amp; Olmo en &quot;Correo del cielo&quot;">'));
 
 const without = (value, tag, name) => {
     const copy = structuredClone(value);
@@ -26,7 +43,7 @@ const without = (value, tag, name) => {
     return copy;
 };
 const [game, ...rest] = cards;
-const build = (words, texts = game.texts) => () => home(words, [{...game, texts}, ...rest], "", "");
+const build = (words, texts = game.texts) => () => home(words, [{...game, texts}, ...rest], assets);
 assert.throws(build(without(languages, "en", "play")), /"en" lacks play/);
 assert.throws(build(without(languages, "es", "play")), /"en" has play/);
 assert.throws(build({...languages, en: {...languages.en, play: " "}}), /"en" lacks play/);
@@ -98,4 +115,4 @@ for (const broken of ["", "null", "7", "{}", "[7]", '{"tag":"fr"}', '{"tag":"toS
 const denied = openPage(["es"], "denied");
 denied.press("en");
 assert.equal(denied.lang, "en", "the switch works without storage");
-console.log("Home page:", tags.length, "languages,", games.length, "games");
+console.log("Home page:", tags.length, "languages,", published.length, "of", games.length, "games on the site");

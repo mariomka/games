@@ -1,0 +1,185 @@
+/// Whoever a toy takes along has a seat of their own: the bodies are measured as they are drawn.
+namespace night_toys.seats
+
+/// How much of a hero may be inside a toy, for feet that sink into a saddle, and inside the other hero.
+const SINKS: f32 = 0.10
+const TOUCHES: f32 = 0.06
+/// How near the middles of two heroes on the same ride may come.
+const APART: f32 = 0.80
+
+/// A night in which only the wish `w` has come true, with the heroes on either side of that toy.
+priv fn beside(move plan: night_toys.carry.Plan, w: u64) -> night_toys.mode.Play<night_toys.carry.Carry> {
+    let play = night_toys.mode.Play.new(night_toys.carry.Carry.of(move plan))
+    while play.part != .Night { step(mut play, false, true) }
+    // Until everybody has settled.
+    for _ in 0..240u64 { step(mut play, false, true) }
+    let wish = play.mode.plan.wishes[w]
+    let at = play.stage.toys[wish.toy].at
+    play.mode.plan.wishes[w].is_done = true
+    play.mode.plan.wishes[w].seconds = 100.0
+    play.mode.plan.wishes[w].from = at
+    play.mode.plan.items[wish.item].hold = .Given
+    // Nothing and nobody else is there to answer.
+    for item in mut play.mode.plan.items { if item.hold == .Lying { item.hold = .Hidden } }
+    for t in 0..play.stage.toys.len() { play.stage.toys[t].is_shown = t == wish.toy }
+    play.stage.toys[wish.toy].goal = .None
+    play.stage.toys[wish.toy].is_mended = true
+    let is_little = play.stage.toys[wish.toy].kind is .Mouse | .Hatchling
+    let near = play.stage.toys[wish.toy].kind.girth() + (if is_little { 0.3 } else { 0.7 })
+    for n in 0..2u64 {
+        play.stage.heroes[n].at = at.add(math.Vec3.new(if n == 0 { -near } else { near }, 0.0, 0.6))
+        play.stage.heroes[n].velocity = math.Vec3.ZERO
+    }
+    play
+}
+
+priv fn step(mut play: night_toys.mode.Play<night_toys.carry.Carry>, presses: bool, both: bool) {
+    let input = night_toys.devices.Input { is_in: [true, both] }
+    input.press[0].is_down = presses
+    input.press[1].is_down = presses && both
+    play.advance(input, 1.78, 1.0 / 60.0)
+    play.stage.moments.clear()
+}
+
+priv fn plan_of(level: u64) -> night_toys.carry.Plan {
+    let .Some(.Carry(plan)) = night_toys.levels.plan(level) else { return night_toys.bedroom.plan() }
+    plan
+}
+
+/// Rides on every second thing in a level that takes somebody along, and returns how many of them there are in all.
+priv fn ride_all(level: u64, half: u64) -> u64 {
+    let studio = night_toys.looks.bodies.Studio.new()
+    let count: u64 = 0
+    for w in 0..plan_of(level).wishes.len() {
+        let show = plan_of(level).wishes[w].show
+        let takes_along = show != .Music && show.play() != .Toss
+        if !takes_along { continue }
+        count += 1
+        if w % 2 != half { continue }
+        for both in [false, true] {
+            let play = beside(plan_of(level), w)
+            let toy = play.mode.plan.wishes[w].toy
+            for _ in 0..20u64 { step(mut play, false, both) }
+            for _ in 0..6u64 { step(mut play, true, both) }
+            assert play.mode.is_riding(0) && play.mode.is_riding(1) == both
+            for frame in 0..480u64 {
+                step(mut play, false, both)
+                let both_ride = play.mode.is_riding(0) && play.mode.is_riding(1)
+                if both_ride { assert play.stage.heroes[0].at.sub(play.stage.heroes[1].at).length() > APART }
+                if frame % 10 != 0 { continue }
+                studio.brush.seconds = play.stage.seconds
+                let body = studio.toy(play.stage.toys[toy])
+                let first = studio.hero(0, play.stage.heroes[0])
+                assert studio.inside(first, body) < SINKS
+                if both {
+                    let second = studio.hero(1, play.stage.heroes[1])
+                    assert studio.inside(second, body) < SINKS
+                    assert studio.inside(first, second) < TOUCHES
+                }
+                if play.mode.tricks.len() == 0 { break }
+            }
+            for n in 0..2u64 { assert !play.stage.heroes[n].is_led }
+        }
+    }
+    count
+}
+
+test "nobody goes through a toy of the bedroom or the other rider, from getting on to getting off" { assert ride_all(0, 0) == 7 }
+
+test "nor through any other toy of the bedroom" { assert ride_all(0, 1) == 7 }
+
+test "nobody goes through a toy of the bathroom or the other rider, from getting on to getting off" { assert ride_all(1, 0) == 4 }
+
+test "nor through any other toy of the bathroom" { assert ride_all(1, 1) == 4 }
+
+test "nobody goes through a toy of the garden or the other rider, from getting on to getting off" { assert ride_all(2, 0) == 5 }
+
+test "nor through any other toy of the garden" { assert ride_all(2, 1) == 5 }
+
+test "two on the sponge have a side each, whoever gets on first and from wherever" {
+    let studio = night_toys.looks.bodies.Studio.new()
+    let looks: u64 = 0
+    for side in [-1.0f32, 1.0] {
+        for late in [0u64, 60] {
+            let play = beside(plan_of(1), 0)
+            let .Some(start) = play.mode.plan.bath else { return }
+            let at = start.raft.at
+            play.stage.heroes[0].at = at.add(math.Vec3.new(-1.9 * side, 0.0, 0.3))
+            play.stage.heroes[1].at = at.add(math.Vec3.new(1.9 * side, 0.0, 2.4))
+            for frame in 0..300u64 {
+                if frame == late { play.stage.heroes[1].at = at.add(math.Vec3.new(1.9 * side, 0.0, 0.3)) }
+                let input = night_toys.devices.Input { is_in: [true, true] }
+                for n in 0..2u64 {
+                    let gap = at.sub(play.stage.heroes[n].at)
+                    let gets_on = !play.stage.heroes[n].is_led && (n == 0 || frame >= late)
+                    if gets_on { input.press[n].run = math.Vec2.new(gap.x, gap.z).normalize_or_zero() }
+                    // Together to the shore.
+                    if frame > 150 { input.press[n].run = math.Vec2.new(-1.0, 0.0) }
+                }
+                play.advance(input, 1.78, 1.0 / 60.0)
+                play.stage.moments.clear()
+                if frame == 149 { assert play.stage.heroes[0].is_led && play.stage.heroes[1].is_led }
+                if frame % 4 != 0 { continue }
+                let first = studio.hero(0, play.stage.heroes[0])
+                let second = studio.hero(1, play.stage.heroes[1])
+                assert studio.inside(first, second) < TOUCHES
+                let .Some(bath) = play.mode.plan.bath else { return }
+                studio.brush.clear()
+                studio.brush.stand(bath.raft.at.add(math.Vec3.new(0.0, night_toys.bath.RAFT_TOP - 0.53, 0.0)))
+                studio.brush.part(.Sponge)
+                let sponge = studio.body()
+                looks += 1
+                assert studio.inside(first, sponge) < SINKS && studio.inside(second, sponge) < SINKS
+            }
+            assert !play.stage.heroes[0].is_led && !play.stage.heroes[1].is_led
+        }
+    }
+    assert looks == 300
+}
+
+test "somebody who does not ride makes way for the other one who does" {
+    let play = beside(plan_of(1), 4)
+    play.stage.heroes[1].at.x += 1.2
+    for _ in 0..20u64 { step(mut play, false, true) }
+    let input = night_toys.devices.Input { is_in: [true, true] }
+    let looks: u64 = 0
+    for frame in 0..200u64 {
+        input.press[0].is_down = frame < 6
+        // Right into the middle of the dance.
+        let gap = play.stage.toys[play.mode.plan.wishes[4].toy].at.sub(play.stage.heroes[1].at)
+        input.press[1].run = math.Vec2.new(gap.x, gap.z).normalize_or_zero()
+        play.advance(input, 1.78, 1.0 / 60.0)
+        play.stage.moments.clear()
+        let is_grown_apart = night_toys.stage.flat(play.stage.heroes[0].at, play.stage.heroes[1].at) > night_toys.stage.HERO_RADIUS
+        if frame > 30 && play.mode.is_riding(0) && is_grown_apart { looks += 1 }
+    }
+    assert looks == 169
+}
+
+test "whoever leaves in the middle of any ride can come back and walk, and the other one rides on" {
+    for level in 0..3u64 {
+        for w in 0..plan_of(level).wishes.len() {
+            let show = plan_of(level).wishes[w].show
+            let takes_along = show != .Music && show.play() != .Toss
+            if !takes_along { continue }
+            for who in 0..2u64 {
+                let play = beside(plan_of(level), w)
+                for _ in 0..20u64 { step(mut play, false, true) }
+                for _ in 0..6u64 { step(mut play, true, true) }
+                for _ in 0..60u64 { step(mut play, false, true) }
+                assert play.mode.is_riding(0) && play.mode.is_riding(1)
+                let away = night_toys.devices.Input { is_in: [who == 1, who == 0] }
+                for _ in 0..30u64 { play.advance(away, 1.78, 1.0 / 60.0) }
+                assert !play.stage.heroes[who].is_in && !play.stage.heroes[who].is_led
+                assert !play.mode.is_riding(who) && play.mode.is_riding(1 - who)
+                let back = night_toys.devices.Input { is_in: [true, true] }
+                for _ in 0..600u64 { play.advance(back, 1.78, 1.0 / 60.0) }
+                for hero in play.stage.heroes { assert hero.is_free() && hero.at.y <= 0.01 }
+                let before = play.stage.heroes[who].at
+                back.press[who].run = math.Vec2.new(if before.x > 0.0 { -1.0 } else { 1.0 }, 0.6)
+                for _ in 0..90u64 { play.advance(back, 1.78, 1.0 / 60.0) }
+                assert night_toys.stage.flat(before, play.stage.heroes[who].at) > 1.0
+            }
+        }
+    }
+}

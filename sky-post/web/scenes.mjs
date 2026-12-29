@@ -1,10 +1,9 @@
 // Measures the real page while maps end, stories play and pages open. Run against a served build.
 // WEB_PORT=18990 node sky-post/web/scenes.mjs OUTPUT.json [--phone] [--trace] [--memory] [--pictures DIR] [--rounds 2] [--only winter|pages]
-import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
 import { withChrome } from "../../engine/web/tools/chrome.mjs";
+import { emulate, injected, line, sample, summarise, trace, watch } from "../../engine/web/tools/probe.mjs";
 
 const output = process.argv[2];
 if (!output?.endsWith(".json")) throw Error("Choose a .json file for the results");
@@ -16,125 +15,43 @@ const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", 
 const first = Math.max(0, maps.indexOf(after("--only")));
 const pages = !has("--only") || after("--only") === "pages";
 const count = !has("--only") ? maps.length : after("--only") === "pages" ? 0 : 1;
-const LONG = 33.4;
 const pictures = after("--pictures");
 if (pictures) mkdirSync(pictures, {recursive: true});
 
-// Runs before the page's own code. It counts what the game asks for and changes none of it.
-function watch(traced, maps) {
-    const probe = window.probe = {draws: [], done: [], state: 0, chapter: "", chapters: [], ticks: [], played: 0, late: [], bytes: 0, peak: 0, gaps: [], errors: [], warnings: []};
-    window.addEventListener("error", event => probe.errors.push(event.message));
-    for (const kind of ["warn", "error"]) {
-        const real = console[kind];
-        console[kind] = (...words) => {
-            probe[kind === "warn" ? "warnings" : "errors"].push(words.map(word => word?.message ?? String(word)).join(" "));
-            real(...words);
-        };
-    }
-    const add = bytes => { probe.bytes += bytes; probe.peak = Math.max(probe.peak, probe.bytes); };
-    const sizes = new WeakMap();
-    function owned(prototype, make, size, free) {
-        const real = prototype[make];
-        prototype[make] = function (options) {
-            const made = real.call(this, options), bytes = size(options);
-            sizes.set(made, bytes);
-            add(bytes);
-            return made;
-        };
-        const drop = free.prototype.destroy;
-        free.prototype.destroy = function () { add(-(sizes.get(this) ?? 0)); sizes.delete(this); return drop.call(this); };
-    }
-    const wide = {rgba16float: 8, rgba8unorm: 4, bgra8unorm: 4, depth32float: 4};
-    owned(GPUDevice.prototype, "createBuffer", options => options.size, GPUBuffer);
-    owned(GPUDevice.prototype, "createTexture", ({size, format, mipLevelCount = 1, sampleCount = 1}) =>
-        size[0] * size[1] * (size[2] ?? 1) * wide[format] * sampleCount * (mipLevelCount > 1 ? 4 / 3 : 1), GPUTexture);
-    const decode = window.createImageBitmap;
-    window.createImageBitmap = async (...args) => {
-        const image = await decode(...args);
-        sizes.set(image, image.width * image.height * 4);
-        add(sizes.get(image));
-        return image;
-    };
-    const close = ImageBitmap.prototype.close;
-    ImageBitmap.prototype.close = function () { add(-(sizes.get(this) ?? 0)); sizes.delete(this); close.call(this); };
-    const start = AudioBufferSourceNode.prototype.start;
-    let end = 0;
-    AudioBufferSourceNode.prototype.start = function (at) {
-        const now = this.context.currentTime;
-        if (end && now > end + 0.0005) probe.gaps.push([performance.now(), (now - end) * 1000]);
-        end = Math.max(now, at) + this.buffer.duration;
-        start.call(this, at);
-    };
-    const finished = GPUQueue.prototype.onSubmittedWorkDone;
-    GPUQueue.prototype.onSubmittedWorkDone = function () {
-        const work = finished.call(this);
-        work.then(() => probe.done.push(performance.now()));
-        return work;
-    };
+// The pages of the menu and the maps, on top of what every game is watched for.
+function watchMaps(maps) {
+    const probe = window.probe;
+    Object.assign(probe, {chapter: "", chapters: [], late: []});
     // A page that was written but whose pictures are not there yet.
-    let isPageDue = false;
+    let isPageDue = false, wanted;
     const copy = GPUQueue.prototype.copyExternalImageToTexture;
     GPUQueue.prototype.copyExternalImageToTexture = function (from, ...rest) {
         if (from.source instanceof OffscreenCanvas) isPageDue = false;
         return copy.call(this, from, ...rest);
     };
-    WebAssembly.Instance = new Proxy(WebAssembly.Instance, {construct(Real, [module, {env}]) {
-        const {engine_host_draw: draw, engine_host_write: write, sky_want: want, sky_show: show} = env;
-        let wanted;
-        const instance = new Real(module, {env: {...env,
-            engine_host_write(...args) {
-                isPageDue = true;
-                write(...args);
-            },
-            engine_host_draw(...args) {
-                const drawn = draw(...args);
-                probe.draws.push(performance.now());
-                if (isPageDue) probe.late.push(performance.now());
-                if (traced) performance.mark("sky-draw");
-                return drawn;
-            },
-            sky_want(map, isNow) {
-                wanted = maps[map];
-                want(map, isNow);
-            },
-            sky_show() {
-                probe.chapter = wanted;
-                probe.chapters.push([performance.now(), wanted]);
-                show();
-            },
-        }});
-        const exports = {...instance.exports};
-        probe.wasm = () => exports.memory.buffer.byteLength;
-        exports.sky_start = (...args) => probe.handle = instance.exports.sky_start(...args);
-        exports.sky_tick = (...args) => {
-            const from = performance.now();
-            probe.played += Math.min(0.05, args[1]);
-            probe.state = instance.exports.sky_tick(...args);
-            probe.ticks.push([from, performance.now() - from]);
-            return probe.state;
-        };
-        probe.finish = () => instance.exports.sky_finish(probe.handle);
-        return {exports};
-    }});
+    probe.count = () => { if (isPageDue) probe.late.push(performance.now()); };
+    probe.extend = ({engine_host_write: write, sky_want: want, sky_show: show}) => ({
+        engine_host_write(...args) {
+            isPageDue = true;
+            write(...args);
+        },
+        sky_want(map, isNow) {
+            wanted = maps[map];
+            want(map, isNow);
+        },
+        sky_show() {
+            probe.chapter = wanted;
+            probe.chapters.push([performance.now(), wanted]);
+            show();
+        },
+    });
 }
 
 try { await withChrome(async ({send, tab, evaluate, open, events}) => {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const [width, height, deviceScaleFactor] = phone ? [915, 412, 3.5] : [1920, 1080, 1];
-    await tab("Emulation.setDeviceMetricsOverride", {width, height, deviceScaleFactor, mobile: phone, screenWidth: width, screenHeight: height});
-    if (phone) {
-        await tab("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 5});
-        await tab("Emulation.setCPUThrottlingRate", {rate: 4});
-    }
-    const trace = [];
-    if (traced) {
-        events.on("Tracing.dataCollected", ({value}) => { for (const event of value) trace.push(event); });
-        await send("Tracing.start", {transferMode: "ReportEvents", traceConfig: {recordMode: "recordAsMuchAsPossible", includedCategories: [
-            "devtools.timeline", "v8", "gpu", "blink.user_timing", "cc", "toplevel", "disabled-by-default-devtools.timeline",
-            "disabled-by-default-v8.gc", "disabled-by-default-v8.cpu_profiler", "gpu.dawn", "disabled-by-default-gpu.dawn", "viz",
-        ]}});
-    }
-    await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + watch + ")(" + traced + "," + JSON.stringify(maps) + ")"});
+    await emulate(tab, phone);
+    const finishTrace = traced ? await trace(send, events) : undefined;
+    await tab("Page.addScriptToEvaluateOnNewDocument", {source: injected(watch, traced, "sky") + injected(watchMaps, maps)});
     const HEADER = "correo-del-cielo 1\n";
     const story = HEADER + "map " + maps[first] + "\nbegun 1\nseen 1\n";
     await tab("Page.addScriptToEvaluateOnNewDocument", {source:
@@ -188,21 +105,7 @@ try { await withChrome(async ({send, tab, evaluate, open, events}) => {
 
     // What the operating system charges to the page and to Chrome's GPU process. Asking takes time
     // from both, so no frame times come from such a run.
-    let sampling = has("--memory"), footprints = [];
-    const {processInfo} = await send("SystemInfo.getProcessInfo");
-    const pids = processInfo.filter(({type}) => type === "renderer" || type === "GPU");
-    const sampler = (async () => {
-        while (sampling) {
-            const at = await now().catch(() => 0);
-            const sizes = pids.map(({id}) => {
-                try {
-                    return Number(/phys_footprint: (\d+)/.exec(execFileSync("footprint", ["-f", "bytes", String(id)], {encoding: "utf8", stdio: ["ignore", "pipe", "ignore"]}))?.[1] ?? 0);
-                } catch { return 0; }
-            });
-            footprints.push([at, ...sizes]);
-            await wait(100);
-        }
-    })();
+    const stopSampling = has("--memory") ? await sample(send, now) : () => [];
 
     await until(seen => seen.ready);
     await wait(1000);
@@ -257,37 +160,16 @@ try { await withChrome(async ({send, tab, evaluate, open, events}) => {
             await press("KeyS");
         }
     }
-    sampling = false;
-    await sampler;
-    if (traced) {
-        const complete = new Promise(resolve => events.once("Tracing.tracingComplete", resolve));
-        await send("Tracing.end");
-        await complete;
-        writeFileSync(output + ".trace.gz", gzipSync(JSON.stringify({traceEvents: trace})));
-    }
+    const footprints = await stopSampling();
+    await finishTrace?.(output);
     const {draws, ticks, done, gaps, late, chapters} = await evaluate(() => {
         const {draws, ticks, done, gaps, late, chapters} = window.probe;
         return {draws, ticks, done, gaps, late, chapters};
     });
-    const between = (times, {from, to}) => times.map((at, i) => [at, at - times[i - 1]]).filter(([at, gap]) => gap && at > from && at <= to);
-    const MB = 1024 * 1024;
     for (const span of phases) {
-        const frames = between(draws, span), long = frames.filter(([, gap]) => gap > LONG);
-        const inside = ([at]) => at > span.from && at <= span.to;
-        Object.assign(span, {
-            frames: frames.length, worst: Math.max(...frames.map(([, gap]) => gap)), long: long.length,
-            dropped: frames.filter(([, gap]) => gap > 20).length, freezes: long.map(([at, gap]) => [Math.round(at - gap - span.from), Math.round(gap)]),
-            gpuWorst: Math.max(...between(done, span).map(([, gap]) => gap)),
-            tick: Math.max(...ticks.filter(inside).map(([, ms]) => ms)),
-            silence: gaps.filter(inside).map(([, ms]) => Math.round(ms)),
-            late: late.filter(at => inside([at])).map(at => Math.round(at - span.from)),
-            footprint: Math.max(0, ...footprints.filter(inside).map(([, ...sizes]) => sizes.reduce((sum, size) => sum + size, 0))),
-        });
-        console.log([span.name.padEnd(28), "worst", span.worst.toFixed(0), "ms, over 33 ms", span.long, "of", span.frames,
-            "| tick", span.tick.toFixed(0), "| GPU gap", span.gpuWorst.toFixed(0), "| silences", span.silence.join(" ") || "none",
-            "| frames with a late page", span.late.length,
-            "| art and geometry", (span.peak / MB).toFixed(0), "MB, after", (span.bytes / MB).toFixed(0), "| wasm", (span.wasm / MB).toFixed(0),
-            "| processes", (span.footprint / MB).toFixed(0)].join(" "));
+        summarise(span, {draws, ticks, done, gaps, footprints});
+        span.late = late.filter(at => at > span.from && at <= span.to).map(at => Math.round(at - span.from));
+        console.log(line(span), "| frames with a late page", span.late.length);
     }
     writeFileSync(output, JSON.stringify({phone, phases, chapters, footprints}, null, 1));
 });

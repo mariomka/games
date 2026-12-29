@@ -1,0 +1,172 @@
+/// A wooden railway along the back of a room. The train goes to and fro by itself, takes along whoever presses beside
+/// it, and never runs into anybody: it stops, toots and waits. Without passengers it goes about in silence.
+namespace night_toys.railway
+
+const DWELL: f32 = 4.0
+/// How long it waits once somebody has got on.
+const BOARDING: f32 = 0.8
+const STROLL: f32 = 3.4
+const RUN: f32 = 7.5
+/// From the engine in the middle to each of the two wagons, and to the end of the train.
+const WAGON: f32 = 1.75
+const LENGTH: f32 = 2.75
+/// How far ahead of the train somebody makes it stop.
+const SIGHT: f32 = 2.4
+/// The heroes keep this far away from the middle of the track while the train passes.
+pub const CLEARANCE: f32 = 0.95
+const REACH: math.Vec2 = math.Vec2 { x: 2.8, y: 2.3 }
+/// Whoever pushes the stick for this long gets off.
+const IMPATIENCE: f32 = 0.6
+
+/// Somebody on board.
+@derive(Copy)
+pub struct Rider {
+    pub wagon: u64
+    seconds: f32 = 0.0
+    /// For how long the stick has been pushed.
+    pushes: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Railway {
+    pub z: f32
+    /// Where the engine stops at either end.
+    pub left: f32
+    pub right: f32
+    /// Where the engine is, how fast it goes, and which way it goes next: -1 or 1.
+    pub at: f32
+    pub speed: f32 = 0.0
+    pub way: f32 = 1.0
+    pub yaw: f32 = 0.0
+    pub rolled: f32 = 0.0
+    pub riders: [Option<Rider>; 2] = [.None, .None]
+    /// Since it last tooted.
+    pub tooted: f32 = 100.0
+    rests: f32 = DWELL
+    was_blocked: bool = false
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn Railway.engine(railway: Railway) -> math.Vec3 { v(railway.at, 0.10, railway.z) }
+
+pub fn Railway.wagon(railway: Railway, n: u64) -> math.Vec3 { v(railway.at + (if n == 0 { -WAGON } else { WAGON }), 0.10, railway.z) }
+
+pub fn Railway.has_riders(railway: Railway) -> bool { railway.riders[0].is_some() || railway.riders[1].is_some() }
+
+pub fn Railway.toot(mut railway: Railway, mut stage: night_toys.stage.Stage) {
+    railway.tooted = 0.0
+    stage.say(.Toot, railway.engine())
+    for _ in 0..3u64 { railway.smoke(mut stage) }
+}
+
+priv fn Railway.smoke(railway: Railway, mut stage: night_toys.stage.Stage) {
+    let velocity = v((stage.chance() - 0.5) * 0.6 - railway.speed * railway.way * 0.12, 1.3 + stage.chance() * 0.6, 0.0)
+    let size = 0.16 + stage.chance() * 0.12
+    stage.puffs.push(night_toys.stage.Puff { sign: .Dust, at: railway.engine().add(v(railway.way * 0.48, 1.45, 0.0)), velocity, color: math.Vec3.ONE, size, life: 1.1 })
+}
+
+/// A press beside the train. True when somebody got on.
+pub fn Railway.board(mut railway: Railway, mut stage: night_toys.stage.Stage, n: u64) -> bool {
+    let hero = stage.heroes[n]
+    let is_near = (hero.at.x - railway.at).abs() < REACH.x && hero.at.z < railway.z + REACH.y
+    if !is_near || !hero.is_free() { return false }
+    let nearer: u64 = if hero.at.x < railway.at { 0 } else { 1 }
+    let is_taken = if railway.riders[1 - n] is .Some(other) { other.wagon == nearer } else { false }
+    railway.riders[n] = .Some(Rider { wagon: if is_taken { 1 - nearer } else { nearer } })
+    railway.rests = railway.rests.min(BOARDING)
+    stage.say(.Pop, hero.at, 0.7)
+    railway.toot(mut stage)
+    true
+}
+
+pub fn Railway.alight(mut railway: Railway, mut stage: night_toys.stage.Stage, n: u64) {
+    let .Some(rider) = railway.riders[n] else { return }
+    railway.riders[n] = .None
+    let hero = stage.heroes[n]
+    hero.is_led = false
+    hero.arms = .Down
+    if hero.is_in && hero.bubble.is_none() {
+        let beside = stage.beside_bumps(stage.inside(railway.wagon(rider.wagon).add(v(0.0, 0.0, 1.5)), night_toys.stage.HERO_RADIUS), night_toys.stage.HERO_RADIUS)
+        hero.at = v(beside.x, 0.0, beside.z.max(railway.z + CLEARANCE))
+        hero.velocity = math.Vec3.ZERO
+        hero.landed = 0.0
+        stage.say(.Hop, hero.at, 0.7)
+    }
+    stage.heroes[n] = hero
+}
+
+/// Whether somebody stands on the track just ahead.
+priv fn Railway.is_blocked(railway: Railway, stage: night_toys.stage.Stage) -> bool {
+    for n in 0..2u64 {
+        let hero = stage.heroes[n]
+        let ahead = (hero.at.x - railway.at) * railway.way
+        if hero.is_free() && hero.at.z < railway.z + CLEARANCE && ahead > LENGTH - 0.4 && ahead < LENGTH + SIGHT { return true }
+    }
+    false
+}
+
+pub fn Railway.step(mut railway: Railway, mut stage: night_toys.stage.Stage) {
+    railway.tooted += night_toys.stage.DT
+    railway.yaw = night_toys.stage.turned(railway.yaw, if railway.way > 0.0 { std.f32.PI } else { 0.0 }, night_toys.stage.DT * 5.0)
+    let goal = if railway.way > 0.0 { railway.right } else { railway.left }
+    if railway.rests > 0.0 {
+        railway.rests -= night_toys.stage.DT
+        if railway.rests <= 0.0 && railway.has_riders() { railway.toot(mut stage) }
+    } else {
+        let left = (goal - railway.at).abs()
+        let is_blocked = railway.is_blocked(stage)
+        if is_blocked && !railway.was_blocked { railway.toot(mut stage) }
+        railway.was_blocked = is_blocked
+        let wanted = if is_blocked { 0.0 } else { (if railway.has_riders() { RUN } else { STROLL }).min((left * 9.0).sqrt() + 0.25) }
+        let change = night_toys.stage.DT * (if wanted < railway.speed { 22.0 } else { 5.0 })
+        railway.speed += (wanted - railway.speed).clamp(-change, change)
+        let step = (railway.speed * night_toys.stage.DT).min(left)
+        let before = railway.rolled
+        railway.at += step * railway.way
+        railway.rolled += step
+        if night_toys.stage.ticks(before, railway.rolled, 1.1) {
+            if railway.has_riders() { stage.say(.Chug, railway.engine(), 0.4, 0.9 + railway.speed * 0.03) }
+            railway.smoke(mut stage)
+        }
+        if left - step < 0.02 {
+            railway.at = goal
+            railway.way = -railway.way
+            railway.speed = 0.0
+            railway.rests = DWELL
+            for n in 0..2u64 { railway.alight(mut stage, n) }
+        }
+    }
+    for n in 0..2u64 { railway.carry(mut stage, n) }
+}
+
+priv fn Railway.carry(mut railway: Railway, mut stage: night_toys.stage.Stage, n: u64) {
+    let .Some(rider) = railway.riders[n] else { return }
+    let hero = stage.heroes[n]
+    let is_gone = !hero.is_in || hero.bubble.is_some()
+    rider.seconds += night_toys.stage.DT
+    rider.pushes = if hero.run.length() > 0.5 && rider.seconds > 1.2 { rider.pushes + night_toys.stage.DT } else { 0.0 }
+    railway.riders[n] = .Some(rider)
+    if is_gone || rider.pushes > IMPATIENCE {
+        railway.alight(mut stage, n)
+        return
+    }
+    let bounce = (railway.rolled * 3.0 + n.to_f32()).sin().abs() * 0.10
+    let seat = railway.wagon(rider.wagon).add(v(0.0, 0.42 + bounce, 0.0))
+    hero.is_led = true
+    hero.arms = .Up
+    hero.velocity = math.Vec3.ZERO
+    hero.yaw = night_toys.stage.turned(hero.yaw, railway.way * 0.9, night_toys.stage.DT * 6.0)
+    hero.at = hero.at.lerp(seat, (rider.seconds * 0.4).min(1.0))
+    stage.heroes[n] = hero
+}
+
+/// Nobody walks through the train.
+pub fn Railway.keep_clear(railway: Railway, mut stage: night_toys.stage.Stage, n: u64) {
+    let hero = stage.heroes[n]
+    let is_inside = hero.is_free() && (hero.at.x - railway.at).abs() < LENGTH && hero.at.z < railway.z + CLEARANCE
+    if is_inside { stage.heroes[n].at.z = railway.z + CLEARANCE }
+}
+
+/// Things that lie on the ground lie in front of the track.
+pub fn Railway.beside_track(railway: Railway, at: math.Vec3) -> math.Vec3 { v(at.x, at.y, at.z.max(railway.z + CLEARANCE + 0.35)) }

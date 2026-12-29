@@ -9,7 +9,7 @@ const folder = (process.env.WEB_ROOT ?? "build/web") + "/art";
 mkdirSync(folder + "/phone", {recursive: true});
 let original = 0, packed = 0, mobile = 0;
 const recipe = Math.max(statSync(import.meta.filename).mtimeMs, statSync(new URL("./pictures.mjs", import.meta.url)).mtimeMs);
-const names = readdirSync("sky-post/art").filter(file => file.endsWith(".png") && file !== "icon-quit.png")
+const names = readdirSync("sky-post/art").filter(file => file.endsWith(".png") && !["icon.png", "icon-quit.png"].includes(file))
     .map(file => file.slice(0, -4));
 for (const name of names) {
     const input = "sky-post/art/" + name + ".png";

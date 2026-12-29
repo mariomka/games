@@ -16,9 +16,12 @@ export const languages = {
     },
 };
 
-// `save` is where the game keeps its records in localStorage. See `engine/web/language.js`.
+// `isPublished` is the switch: only those games are on the site. `save` is where a game with a choice of language keeps its
+// records in localStorage. See `engine/web/language.js`. `tests` run on the Wasm of the build before it is published.
 export const games = [{
     folder: "sky-post",
+    isPublished: true,
+    tests: ["sky-post/web/test.mjs", "sky-post/web/faults.mjs"],
     recipe: "web",
     cover: "story-ladder",
     save: "correo-del-cielo.v1",
@@ -36,4 +39,32 @@ export const games = [{
             controls: "Keyboard, controller or touch",
         },
     },
+}, {
+    folder: "night-toys",
+    isPublished: false,
+    tests: ["night-toys/web/test.mjs"],
+    recipe: "night-toys-web",
+    cover: "cover",
+    texts: {
+        es: {
+            title: "Juguetes de noche",
+            line: "Ayuda a los juguetes que se despiertan cuando todos duermen. Sin prisa y sin nada que leer.",
+            players: "1 o 2 jugadores, desde 5 años",
+            controls: "Teclado, mando o pantalla táctil",
+        },
+        en: {
+            title: "Night Toys",
+            line: "Help the toys that wake up when everyone is asleep. No hurry and nothing to read.",
+            players: "1 or 2 players, ages 5 and up",
+            controls: "Keyboard, controller or touch",
+        },
+    },
 }];
+
+export const published = games.filter(game => game.isPublished);
+
+// Each home preview in tools/share is named for exactly the games it shows, in folder order.
+export const previews = {
+    "sky-post": "En Correo del cielo, Pía tiende la mano a Olmo desde la escalera de un dirigible.",
+    "night-toys+sky-post": "Pía y Olmo bajo la aurora en Correo del cielo. El oso y el robot en el dormitorio de Juguetes de noche.",
+};
