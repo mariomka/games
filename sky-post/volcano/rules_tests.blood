@@ -1,0 +1,210 @@
+/// Exercise both ends of a live rope in the 120 Hz world, including a missed turn.
+namespace sky_post.volcano
+
+const IDLE: engine.input.Intent = engine.input.Intent {}
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+const HAUL: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+const RUN: engine.input.Intent = engine.input.Intent { run: math.Vec2 { x: 1.0, y: 0.0 } }
+
+priv fn start_on(point: u64) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Volcano)
+    world.checkpoint = point
+    world.cleared = point
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[point].places[i]) }
+    for _ in 0..7u64 { world.step([IDLE, IDLE]) }
+    world
+}
+
+priv fn stand(mut world: sky_post.world.World, i: u64, n: u64, x: f32, z: f32 = 0.0) {
+    world.crew.place(i, v(x, world.solids[n].max.y + HALF + 0.01, z))
+    world.volcano.stood[i] = n
+}
+
+priv fn feet(world: sky_post.world.World, i: u64) -> f32 { world.crew.bodies[i].center.y - HALF }
+
+test "the first two mouths take turns and carry nobody over the wall without input" {
+    let world = start_on(0)
+    stand(mut world, 0, 0, VENTS[0].x)
+    stand(mut world, 1, 0, VENTS[1].x)
+    let up = [false, false]
+    let down = [false, false]
+    // Include the second rider's descent after both jets have had their turn.
+    for _ in 0..(PERIOD + 100) {
+        world.step([IDLE, IDLE])
+        assert sky_post.volcano.words.hint(world) == .None
+        assert world.falls == 0 && world.checkpoint == 0
+        assert world.volcano.riding[0].is_none() || world.volcano.riding[1].is_none()
+        for i in 0..2u64 {
+            let at_top = feet(world, i) > VENTS[i].lift - 0.1
+            if at_top && world.volcano.riding[i] == .Some(i) { up[i] = true }
+            if up[i] && feet(world, i) < 0.05 { down[i] = true }
+        }
+        let moments = world.take_moments()
+        assert !moments.any(|m| m is .Jumped(_))
+    }
+    assert down[0] && down[1]
+}
+
+test "one place on the foam and a real pull on the rope lift the other carrier" {
+    for rider in 0..2u64 {
+        let world = start_on(0)
+        stand(mut world, rider, 0, VENTS[1].x)
+        stand(mut world, 1 - rider, 0, VENTS[1].x - 0.98)
+        let seen = false
+        let lifted = false
+        for _ in 0..610u64 {
+            let hands = [IDLE, IDLE]
+            if world.volcano.springs[1].height > 1.1 { hands[rider] = HAUL }
+            world.step(hands)
+            if world.volcano.riding[rider] == .Some(1) { seen = true }
+            assert world.volcano.riding[1 - rider] != .Some(1)
+            let on_rope = world.crew.carriers[1 - rider].hanging
+            if seen && on_rope && world.crew.tension() > 0.0 && feet(world, 1 - rider) > 3.0 { lifted = true }
+        }
+        assert seen && lifted
+        assert world.falls == 0
+    }
+}
+
+test "a planted boot diverts one burst and releasing early loses the pressure" {
+    for until in [0u64, 19, 62] {
+        let world = start_on(4)
+        stand(mut world, 0, 8, VENTS[4].x)
+        stand(mut world, 1, 8, VENTS[5].x)
+        let high: f32 = 0.0
+        for t in 0..220u64 {
+            world.step([if t < until { PLANT } else { IDLE }, IDLE])
+            high = high.max(world.volcano.springs[5].height)
+        }
+        assert (high > 8.0) == (until == 62)
+        if until < 62 { assert high < 3.0 }
+        for _ in 0..PERIOD { world.step([IDLE, IDLE]) }
+        assert !world.volcano.springs[5].strong
+    }
+}
+
+priv fn dip(i: u64, runs: bool) -> f32 {
+    let world = start_on(1)
+    stand(mut world, i, 2, ROCKS[2].from + 0.45, 0.0)
+    stand(mut world, 1 - i, 1, ROCKS[1].to - 0.42, 0.0)
+    for _ in 0..55u64 {
+        let hands = [IDLE, IDLE]
+        if runs { hands[i] = RUN }
+        world.step(hands)
+        assert world.falls == 0
+        assert (feet(world, i) - world.solids[2].max.y).abs() < 0.02
+    }
+    ROCKS[2].top - world.solids[2].max.y
+}
+
+test "pumice carries the feet down faster under Olmo and slower under a runner" {
+    let light = dip(0, false)
+    let heavy = dip(1, false)
+    let running = dip(1, true)
+    assert light > 0.21 && heavy > light * 1.35 && running < light * 0.66
+}
+
+test "a sunk rock scorches the trousers and both go back, then the rock floats again" {
+    let world = start_on(1)
+    stand(mut world, 0, 2, 27.1)
+    stand(mut world, 1, 2, 28.5)
+    for _ in 0..390u64 {
+        world.step([IDLE, IDLE])
+        if world.falls > 0 { break }
+    }
+    assert world.returns.len() == 1
+    assert world.volcano.toasted[0] > 0.0 || world.volcano.toasted[1] > 0.0
+    assert world.take_moments().any(|m| m is .Volcano(.Scorched(_)))
+    for i in 0..2u64 { assert world.crew.bodies[i].center.distance(world.route.checkpoints[1].places[i]) < 0.1 }
+    let here = world.crew.bodies[0].center.x
+    for _ in 0..255u64 { world.step([IDLE, IDLE]) }
+    assert world.crew.bodies[0].center.x == here
+    assert world.crew.legs[0].run_speed == sky_post.crew.TUNING.run_speed
+    assert world.volcano.toasted == [0.0, 0.0]
+    assert world.solids[2].max.y == ROCKS[2].top
+}
+
+test "only a crossing takes the partner back after a burn" {
+    for p in 0..(BANKS.len() - 1) {
+        let world = start_on(p)
+        let bank = ROCKS[BANKS[p]]
+        let x = bank.to - 1.05
+        stand(mut world, 0, BANKS[p], x, bank.wide - 0.2)
+        world.crew.place(1, v(x, world.volcano.lava + HALF - 0.1, bank.wide + 0.7))
+        world.step([IDLE, IDLE])
+        assert world.returns.len() == 1 && world.falls == 1
+        assert world.crew.bodies[0].center.distance(world.route.checkpoints[p].places[0]) < 0.1
+    }
+    let world = start_on(0)
+    let here = world.crew.bodies[0].center
+    world.crew.place(1, v(here.x, world.volcano.lava + HALF - 0.2, ROCKS[0].wide + 0.55))
+    world.step([IDLE, IDLE])
+    assert world.falls == 1 && world.returns.is_empty()
+    assert world.crew.bodies[0].center == here
+    assert world.crew.bodies[1].center.distance(here) < 1.5
+}
+
+test "the chimney gives the first jump a second turn but catches anyone who dawdles" {
+    let world = start_on(CHIMNEY)
+    let n = BANKS[CHIMNEY]
+    stand(mut world, 0, n, ROCKS[n].to - 2.92, 1.8)
+    stand(mut world, 1, n, ROCKS[n].to - 2.8, -1.8)
+    for _ in 0..PERIOD { world.step([IDLE, IDLE]) }
+    assert world.volcano.rising && world.falls == 0
+    for _ in 0..PERIOD { world.step([IDLE, IDLE]) }
+    assert world.falls == 1 && world.returns.len() == 1
+    assert !world.volcano.rising
+    assert world.volcano.lava < ROCKS[n].top - 6.0
+}
+
+/// Try stepping off the route. Each player's weight moves their slab differently, so check against
+/// that run's actual support at every step, not a photograph of the bot's slab at the same time.
+test "the pumice still keeps boots out when one carrier stays and the other strays" {
+    let path = sky_post.world.World.on(.Volcano)
+    let bot = sky_post.bot.Bot {}
+    let deepest: f32 = 0.0
+    let steps: u64 = 0
+    for (second, i) in [(9.0f32, 0u64), (18.0, 0), (55.0, 1)] {
+        while path.seconds < second { path.step(bot.play(path)) }
+        let world = path.clone()
+        let holds = false
+        for _ in 0..600u64 {
+            let hands = [IDLE, IDLE]
+            holds = !(world.crew.bodies[i].grounded && holds)
+            hands[i] = engine.input.Intent { run: math.Vec2.new(0.0, -1.0), jump_held: holds }
+            world.step(hands)
+            if world.falls > 0 { break }
+            steps += 1
+            for n in 0..ROCKS.len() {
+                if !ROCKS[n].loose { continue }
+                let box = world.solids[n]
+                for body in world.crew.bodies {
+                    if engine.physics.capsule_box(body.center, sky_post.crew.TUNING, box) is .Some(contact) {
+                        deepest = deepest.max(contact.depth)
+                    }
+                }
+            }
+        }
+    }
+    assert steps >= 90 && deepest < 0.01
+}
+
+test "the companion waits by the lip if the rider lets a whole turn go by" {
+    let n: u64 = 3
+    let spring = VENTS[n]
+    for hero in 0..2u64 {
+        let world = start_on(3)
+        let mate = sky_post.companion.Companion { seat: 1 - hero }
+        stand(mut world, hero, spring.rock, spring.x, spring.z)
+        stand(mut world, 1 - hero, spring.rock, spring.x - 1.8)
+        let carried = false
+        for _ in 0..(PERIOD + 75) {
+            let inputs = [IDLE, IDLE]
+            inputs[1 - hero] = mate.play(mut world, IDLE)
+            world.step(inputs)
+            if world.volcano.riding[hero] == .Some(n) { carried = true }
+            assert world.falls == 0 && world.checkpoint == 3
+        }
+        assert carried
+    }
+}

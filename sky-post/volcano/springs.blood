@@ -1,0 +1,153 @@
+/// One turn each, including when nobody is watching. Only the foam at the top bears a boot.
+/// Water beneath is free to pass through, for the rope as well as a carrier hanging from it.
+namespace sky_post.volcano
+
+pub const PERIOD: u64 = 768
+pub const WARNING: u64 = 156
+pub const RISE: u64 = 144
+pub const CREST: u64 = 292
+pub const EBB: u64 = 368
+pub const RADIUS: f32 = 1.22
+const SEAL_SECONDS: f32 = 0.38
+const WEAK: f32 = 2.4
+
+@derive(Copy)
+pub struct Vent {
+    pub rock: u64
+    pub x: f32
+    pub z: f32 = 0.0
+    pub lift: f32
+    pub late: bool = false
+    pub is_small: bool = false
+    pub valve: Option<u64> = .None
+}
+
+pub const VENTS: [Vent; 12] = [
+    Vent { rock: 0, x: 3.2, lift: 3.1, is_small: true },
+    Vent { rock: 0, x: 7.1, lift: 6.7, late: true },
+    Vent { rock: 5, x: 56.5, lift: 7.65, z: 0.35 },
+    Vent { rock: 6, x: 68.0, lift: 7.4, late: true, z: -0.5 },
+    Vent { rock: 8, x: 89.2, lift: 2.0, late: true, is_small: true },
+    Vent { rock: 8, x: 93.3, lift: 8.45, valve: .Some(4) },
+    Vent { rock: 9, x: 106.3, lift: 2.0, is_small: true },
+    Vent { rock: 10, x: 113.0, lift: 9.0, late: true, valve: .Some(6) },
+    Vent { rock: 11, x: 128.0, lift: 7.35 },
+    Vent { rock: 13, x: 145.6, lift: 7.7, late: true },
+    Vent { rock: 14, x: 153.7, lift: 2.0, late: true, is_small: true },
+    Vent { rock: 14, x: 156.4, lift: 8.8, valve: .Some(10) },
+]
+
+@derive(Copy)
+pub struct Spring {
+    pub height: f32 = 0.0
+    /// The one turn for which the other mouth was closed.
+    pub strong: bool = false
+    pub seal: f32 = 0.0
+    pub shut: bool = false
+}
+
+pub fn Vent.at(vent: Vent, world: sky_post.world.World) -> math.Vec3 {
+    v(vent.x, world.solids[vent.rock].max.y, vent.z)
+}
+
+pub fn Vent.age(vent: Vent, ticks: u64) -> u64 {
+    let first: u64 = if vent.late { PERIOD / 2 + 60 } else { 60 }
+    (ticks + PERIOD - first) % PERIOD
+}
+
+pub fn Vent.away(vent: Vent, center: math.Vec3) -> f32 { math.Vec2.new(vent.x - center.x, vent.z - center.z).length() }
+
+pub fn Vent.is_valve(vent: Vent) -> bool { vent.is_small && vent.rock != 0 }
+
+priv fn spread(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+pub fn wave(age: u64) -> f32 {
+    if age < RISE { spread(age.to_f32() / RISE.to_f32()) }
+    else if age < CREST { 1.0 }
+    else if age < EBB { 1.0 - spread((age - CREST).to_f32() / (EBB - CREST).to_f32()) }
+    else { 0.0 }
+}
+
+/// Closing a mouth before it blows diverts the pressure for a single burst. Once water is moving,
+/// whoever held it can step off, or stay planted and feel the other end tug.
+fn pump(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
+    world.volcano.ticks += 1
+    let bodies = world.crew.bodies
+    for n in 0..VENTS.len() {
+        let vent = VENTS[n]
+        let at = vent.at(world)
+        let age = vent.age(world.volcano.ticks)
+        let spring = world.volcano.springs[n]
+        let old = spring.height
+        let close = (bodies[0].center.x - at.x).abs().min((bodies[1].center.x - at.x).abs()) < 11.0
+        if vent.is_valve() {
+            let covered = false
+            for i in 0..2u64 {
+                let on_floor = bodies[i].grounded && (bodies[i].center.y - HALF - at.y).abs() < 0.15
+                if on_floor && intents[i].brace_held && vent.away(bodies[i].center) < RADIUS { covered = true }
+            }
+            let was_closed = spring.seal == 1.0
+            spring.seal = (spring.seal + (if covered { DT } else { -DT }) / SEAL_SECONDS).clamp(0.0, 1.0)
+            if !was_closed && spring.seal == 1.0 { world.tell(.Volcano(.Plugged(at))) }
+            if age == 0 { spring.shut = covered }
+        }
+        if age == 0 {
+            if vent.valve is .Some(other) { spring.strong = world.volcano.springs[other].seal > 0.8 }
+            if close && !spring.shut { world.tell(.Volcano(.Burst(at, spring.strong))) }
+        }
+        if close && !vent.is_valve() && age == PERIOD - WARNING { world.tell(.Volcano(.Bubbles(at))) }
+        let high = if vent.valve.is_some() && !spring.strong { WEAK } else { vent.lift }
+        spring.height = if spring.shut { 0.0 } else { high * wave(age) }
+        world.volcano.springs[n] = spring
+        for i in 0..2u64 {
+            if world.volcano.riding[i] != .Some(n) { continue }
+            let change = at.y + spring.height + HALF - bodies[i].center.y
+            let rising = spring.height >= old && spring.height > 0.0
+            if !rising || !bodies[i].grounded || change.abs() > 0.2 {
+                world.volcano.riding[i] = .None
+                continue
+            }
+            world.crew.bodies[i].center.y += change
+            world.crew.deck_velocity[i].y = change / DT
+            if sky_post.partner.on_shoulders(bodies[1 - i], bodies[i]) {
+                world.crew.bodies[1 - i].center.y += change
+                world.crew.deck_velocity[1 - i].y = change / DT
+            }
+        }
+    }
+}
+
+/// A boot meets the top from above. Nobody is aimed or jumped from here. The ordinary rules of
+/// planted feet and a moving deck apply until they step away, jump, or the jet dies down.
+fn ride(mut world: sky_post.world.World) {
+    let previous = world.volcano.riding
+    world.volcano.riding = [.None; 2]
+    for n in 0..VENTS.len() {
+        let vent = VENTS[n]
+        let spring = world.volcano.springs[n]
+        let age = vent.age(world.volcano.ticks)
+        if spring.height <= 0.0 || age > CREST { continue }
+        let at = vent.at(world)
+        let top = at.y + spring.height + HALF
+        let best: Option<u64> = .None
+        let closest = RADIUS
+        for i in 0..2u64 {
+            let body = world.crew.bodies[i]
+            let under = top - body.center.y
+            let drop = body.velocity.y.min(0.0).abs() * DT
+            // Until the foam is a step clear of the shore, footing follows the stone below.
+            let step = if previous[i] == .Some(n) { sky_post.tuning.STEP_HEIGHT } else { 0.0 }
+            let meets = under >= -0.002 && under < 0.035 + drop + step && body.velocity.y <= 0.0
+            if !meets || vent.away(body.center) > closest { continue }
+            let spot = math.Vec3 { y: top, ..body.center }
+            if engine.physics.capsule_capsule(spot, world.crew.bodies[1 - i].center, sky_post.crew.TUNING).is_some() { continue }
+            best = .Some(i)
+            closest = if previous[i] == .Some(n) { 0.0 } else { vent.away(body.center) }
+        }
+        let .Some(who) = best else { continue }
+        world.volcano.riding[who] = .Some(n)
+        world.crew.bodies[who].center.y = top
+        world.crew.bodies[who].velocity.y = 0.0
+        world.crew.bodies[who].grounded = true
+    }
+}

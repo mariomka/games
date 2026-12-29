@@ -1,27 +1,201 @@
-/// Who plays the volcano when nobody holds a device: the bot, the companion and the scripted people of
-/// `just sweep-starts volcano`, whose hands do in their own way what the bot knows.
+/// Everybody uses the same three buttons. A person alone chooses the jet or the valve.
+/// The companion will hold a valve, but never pulls the person up the last stretch of rope.
 namespace sky_post.volcano.hands
 
-const BEATS: [sky_post.bot.Beat; 1] = [
-    sky_post.bot.Beat { acts: [.Run(sky_post.volcano.END.x + 0.6, -0.6), .Run(sky_post.volcano.END.x - 0.6, 0.6)], until: .Delivered },
-]
+const STILL: engine.input.Intent = engine.input.Intent {}
+const BRACE: engine.input.Intent = engine.input.Intent { brace_held: true }
+const HAUL: engine.input.Intent = engine.input.Intent { brace_held: true, reel_held: true }
+const HALF: f32 = sky_post.volcano.HALF
+const PERIOD: u64 = sky_post.volcano.PERIOD
 
-/// What the bot presses for both.
-pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] { bot.follow(world, BEATS) }
+priv fn lane(i: u64) -> f32 { if i == 0 { 0.72 } else { -0.72 } }
 
-/// What the companion in `seat` presses where only this will do, on the ground or in the air.
-pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
-    let _ = (world.seconds, seat, human)
-    .None
+priv fn go(body: engine.physics.Body, x: f32, z: f32) -> engine.input.Intent {
+    engine.input.Intent { run: sky_post.bot.steer(body, x, z) }
 }
 
-/// What the companion wants here. Nothing means that it follows the person.
+priv fn leap(body: engine.physics.Body, edge: f32, z: f32) -> engine.input.Intent {
+    let way = math.Vec2.new(1.0, ((z - body.center.z) * 0.45).clamp(-0.4, 0.4)).normalize_or_zero()
+    engine.input.Intent { run: way, jump_held: !body.grounded || body.center.x > edge - 0.52 }
+}
+
+priv fn last_ground(world: sky_post.world.World, i: u64) -> u64 {
+    let seat = world.volcano.stood[i]
+    if world.volcano.ticks == 0 || world.volcano.falls != world.falls { sky_post.volcano.BANKS[world.checkpoint] } else { seat }
+}
+
+/// From a spring or a high ledge one can plant and haul. The companion leaves the climbing to the person.
+priv fn hold(world: sky_post.world.World, i: u64, is_mate: bool) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let rock = sky_post.volcano.ROCKS[last_ground(world, i)]
+    if me.center.x < rock.from + 0.65 { return go(me, rock.from + 1.1, lane(i)) }
+    // A missed jump after a fling leaves spare rope out. A climber on the floor cannot
+    // take in that slack from below, so the companion helps only while asked to reel.
+    let asked = world.crew.carriers[1 - i].holds_reel()
+    if is_mate && !asked { BRACE } else { HAUL }
+}
+
+priv fn follows(world: sky_post.world.World, i: u64, vent: sky_post.volcano.Vent, is_mate: bool) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let to = sky_post.volcano.ROCKS[vent.rock + 1]
+    let over = you.center.y > to.top + HALF - 0.4
+    let is_safe = you.grounded && last_ground(world, 1 - i) > vent.rock
+    let can_climb = world.crew.carriers[1 - i].bracing
+    let at_wall = to.from - me.center.x < 1.1
+    let run = sky_post.bot.steer(me, to.from + 1.8, lane(i))
+    let jump = me.grounded && (is_safe || over && !at_wall && you.center.x > vent.x + 0.6)
+    let climb = can_climb && (!is_mate || world.crew.carriers[1 - i].holds_reel())
+    engine.input.Intent { run, jump_held: jump || !me.grounded && me.velocity.y > 0.0, reel_held: climb }
+}
+
+/// A hop to a loose stone is timed from the bubbles. Stand back from the lip until then,
+/// so a short run gives the jump its full reach.
+priv fn approach(world: sky_post.world.World, i: u64, n: u64, behind: bool) -> engine.input.Intent {
+    let vent = sky_post.volcano.VENTS[n]
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let rock = sky_post.volcano.ROCKS[vent.rock - 1]
+    let age = vent.age(world.volcano.ticks)
+    let time = if behind { 152u64 } else { 223u64 }
+    let run_up = ((vent.x - me.center.x - 0.65) * 20.0).to_u64()
+    let in_time = age >= PERIOD - time && (behind || PERIOD - age > run_up)
+    let is_late = me.center.x > rock.to - 1.15 && me.velocity.x > 3.0
+    let goes = !behind || you.center.x > rock.to || world.volcano.riding[1 - i] == .Some(n)
+    if me.grounded && !is_late && (!in_time || !goes) { return go(me, rock.to - if behind { 2.4 } else { 1.6 }, lane(i)) }
+    leap(me, rock.to, lane(i))
+}
+
+priv fn spring(world: sky_post.world.World, i: u64, n: u64, hero: Option<u64>, human: engine.input.Intent) -> engine.input.Intent {
+    let vent = sky_post.volcano.VENTS[n]
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let from = last_ground(world, i)
+    let other = last_ground(world, 1 - i)
+    let mate = hero == .Some(1 - i)
+    let my_jet = world.volcano.riding[i] == .Some(n)
+    let their_jet = world.volcano.riding[1 - i] == .Some(n)
+    let next = sky_post.volcano.ROCKS[vent.rock + 1]
+    let high = next.top + HALF
+    let leaving = !me.grounded && me.center.x > vent.x - sky_post.volcano.RADIUS
+    let over = me.center.y > high - 1.5 && (me.center.x > vent.x + 0.8 || leaving)
+    let first = if hero is .Some(seat) { seat } else { world.checkpoint % 2 }
+    let leads = i == first
+    if vent.valve is .Some(p) && mate {
+        let valve = sky_post.volcano.VENTS[p]
+        leads = human.brace_held && valve.away(you.center) < sky_post.volcano.RADIUS
+    }
+    if my_jet || over { leads = true }
+    if their_jet || other > vent.rock || you.center.y > high - 1.5 && you.center.x > vent.x + 0.8 { leads = false }
+    if from > vent.rock {
+        if other <= vent.rock && me.grounded { return hold(world, i, mate) }
+        return onward(world, i, hero)
+    }
+    if !leads {
+        let lifted = you.center.y > high - 2.6
+        let charged = their_jet && world.volcano.springs[n].strong && world.volcano.springs[n].height > 0.4
+        // Height alone is no invitation. The person can watch the whole turn from a jet.
+        let across = you.center.x > vent.x + 0.6
+        let goes = !mate || human.reels() || across
+        if other > vent.rock || goes && (lifted || charged) { return follows(world, i, vent, mate) }
+        if vent.valve is .Some(p) {
+            let valve = sky_post.volcano.VENTS[p]
+            let chosen = !mate || you.center.x > valve.x + 0.75
+            if !chosen { return go(me, valve.x - 1.8, lane(i)) }
+            let planted = valve.away(me.center) < 0.78 && me.grounded
+            if planted { return BRACE }
+            if from > valve.rock && me.grounded { return leap_back(me, lane(i)) }
+            return go(me, valve.x, lane(i) * 0.45)
+        }
+        if from < vent.rock { return approach(world, i, n, true) }
+        let under = vent.x - 1.8
+        let wait = if mate { under.min(you.center.x - 1.1) } else { under }
+        return go(me, wait, lane(i))
+    }
+    if from < vent.rock { return approach(world, i, n, false) }
+    if my_jet {
+        let can_reach = me.center.y > high - 0.1
+        let asked = !human.brace_held && human.reels()
+        let ready = !mate || asked
+        if can_reach && ready { return leap(me, me.center.x, lane(i)) }
+        let pulls = world.volcano.springs[n].height > 1.1 && ready
+        return if pulls { HAUL } else { STILL }
+    }
+    if !me.grounded && me.center.y > high - 1.5 {
+        // The water has just dropped away. The brief grace after it is still a jump,
+        // and the companion must not take it while the person is holding the valve.
+        if mate && !world.crew.carriers[i].holds_jump() && !human.reels() { return STILL }
+        return leap(me, me.center.x, lane(i))
+    }
+    go(me, vent.x + 0.15, vent.z + lane(i) * 0.35)
+}
+
+priv fn leap_back(me: engine.physics.Body, z: f32) -> engine.input.Intent {
+    engine.input.Intent { run: math.Vec2.new(-1.0, (z - me.center.z).clamp(-0.4, 0.4)), jump_held: true }
+}
+
+priv fn onward(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let from = last_ground(world, i)
+    let rock = sky_post.volcano.ROCKS[from]
+    let home = sky_post.volcano.END
+    let mate = hero == .Some(1 - i)
+    let finished = world.checkpoint + 1 == sky_post.volcano.BANKS.len() || from + 1 == sky_post.volcano.ROCKS.len()
+    if finished { return go(me, if mate { home.x.min(you.center.x + 0.4) } else { home.x }, lane(i)) }
+    if from >= sky_post.volcano.BANKS[world.checkpoint + 1] {
+        return go(me, rock.from + 2.5, lane(i))
+    }
+    // A hard pull can throw the companion up past the first half of a slab. Land and
+    // take a run at the next gap together, instead of sailing off the far edge.
+    let ahead = me.center.x > you.center.x + 0.8 && you.center.x < rock.to - 1.8
+    if mate && rock.loose && ahead && me.center.x < rock.to - 0.58 {
+        return go(me, (you.center.x + 0.5).clamp(rock.from + 0.8, rock.to - 1.3), lane(i))
+    }
+    let waits = if mate { me.center.x >= you.center.x - 0.6 } else { me.center.x > you.center.x + 4.0 }
+    if waits && me.grounded && !rock.loose { return go(me, (you.center.x - 0.85).clamp(rock.from + 1.0, rock.to - 1.35), lane(i)) }
+    leap(me, rock.to, lane(i))
+}
+
+priv fn able(world: sky_post.world.World, i: u64, hero: Option<u64>, human: engine.input.Intent) -> engine.input.Intent {
+    if world.delivered { return STILL }
+    if world.volcano.ticks < 6 || world.volcano.falls != world.falls { return STILL }
+    let point = world.checkpoint
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let mate = hero == .Some(1 - i)
+    if mate && human == STILL {
+        let home = world.route.checkpoints[point].places
+        let at_rest = you.center.distance(home[1 - i]) < 0.9 && me.center.distance(home[i]) < 1.4
+        if at_rest { return STILL }
+    }
+    let together = mate && me.grounded && you.grounded && last_ground(world, i) == last_ground(world, 1 - i)
+    if together && !world.are_crossing() && human.run.x < -0.1 {
+        return go(me, you.center.x + 1.2, lane(i))
+    }
+    if point + 1 < sky_post.volcano.BANKS.len() {
+        for n in 0..sky_post.volcano.VENTS.len() {
+            let vent = sky_post.volcano.VENTS[n]
+            let ahead = vent.rock >= sky_post.volcano.BANKS[point] && vent.rock < sky_post.volcano.BANKS[point + 1]
+            if ahead && !vent.is_small { return spring(world, i, n, hero, human) }
+        }
+    }
+    onward(world, i, hero)
+}
+
+pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    [able(world, 0, bot.seat, STILL), able(world, 1, bot.seat, STILL)]
+}
+
+pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
+    .Some(able(world, seat, .Some(1 - seat), human))
+}
+
 pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
     let _ = (companion.seat, world.seconds, human)
     .None
 }
 
-/// Whether the companion cannot get on without the person, who went ahead.
 pub fn is_waiting(world: sky_post.world.World, seat: u64) -> bool {
     let _ = (world.seconds, seat)
     false
