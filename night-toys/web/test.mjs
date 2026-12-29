@@ -242,6 +242,16 @@ for (const canFill of [1, 0]) {
     assert.equal(toys.seen.saves.length, 2, "rubbish took something away");
     toys.close();
 }
+{
+    // The Mac closes after a scripted level. A page has to go on.
+    const toys = play({demo: 2, level: 3});
+    toys.wasm.toys_finish(toys.game);
+    await toys.run(60);
+    const {frames} = toys.seen;
+    await toys.run(1);
+    assert.equal(toys.seen.frames, frames + 60, "the picture froze");
+    toys.close();
+}
 const tunesHeard = new Set();
 for (let level = 0; level < 6; level++) {
     // Two scripted toys in every level, with its own tune. They never save.
