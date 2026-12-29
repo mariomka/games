@@ -144,7 +144,9 @@ pub struct Thief {
 pub struct Trick {
     pub wish: u64
     pub seconds: f32 = 0.0
-    pub riders: [bool; 2]
+    pub riders: [Option<night_toys.shows.Rider>; 2] = [.None, .None]
+    /// From where the first one started to dance round the toy.
+    start: f32 = 0.0
 }
 
 /// Help grows from one moment to the other while nothing comes true. Whoever looks on purpose has long found something
@@ -278,6 +280,7 @@ impl night_toys.mode.Mode for Carry {
         for piece in mode.plan.pieces { if mode.has_come(piece.after) { night_toys.looks.props.piece(mut brush, piece) } }
         mode.draw_thread(mut brush, stage)
         for n in 0..mode.plan.items.len() { mode.draw_item(mut brush, stage, n) }
+        for trick in mode.tricks { if mode.plan.wishes[trick.wish].show == .Bath(.Slide) { for n in 0..2u64 { if trick.riders[n].is_some() { night_toys.looks.props.own_soap(mut brush, stage.heroes[n]) } } } }
         mode.draw_light(mut brush, stage)
         if stage.party.is_some() { return }
         // Of those out of the picture one sign tells: whoever misses what somebody carries, or else the first.
@@ -1114,7 +1117,7 @@ priv fn Carry.hatch(mut mode: Carry, mut stage: night_toys.stage.Stage, wish: Wi
 }
 
 pub fn Carry.is_riding(mode: Carry, n: u64) -> bool {
-    for trick in mode.tricks { if trick.riders[n] { return true } }
+    for trick in mode.tricks { if trick.riders[n].is_some() { return true } }
     false
 }
 
@@ -1143,16 +1146,18 @@ priv fn Carry.play(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) -
         if !is_whole { return false }
         for t in 0..mode.tricks.len() {
             if mode.tricks[t].wish != w { continue }
-            // Somebody hops on behind the other.
-            let can_join = wish.show.play() == .Ride && mode.tricks[t].seconds < 0.8 && stage.heroes[n].is_free()
-            if can_join { mode.tricks[t].riders[n] = true }
+            // Somebody hops on behind the other, or takes the other hand.
+            let can_join = wish.show.play() != .Toss && mode.tricks[t].seconds < 0.8 && stage.heroes[n].is_free()
+            if can_join { mode.tricks[t].join(wish.show, n, stage.heroes[n].at.sub(stage.toys[who].at), stage.toys[who].yaw + stage.toys[who].spin) }
             return can_join
         }
         let takes_along = wish.show.play() != .Toss
         // Whoever follows the heroes about starts from where it is now.
         if wish.show == .Float { mode.plan.wishes[w].from = ground(stage.toys[who].at) }
         stage.toys[who].goal = .None
-        mode.tricks.push(Trick { wish: w, riders: [n == 0 && takes_along, n == 1 && takes_along] })
+        let trick = Trick { wish: w }
+        if takes_along { trick.join(wish.show, n, hero.at.sub(stage.toys[who].at), stage.toys[who].yaw) }
+        mode.tricks.push(trick)
         stage.say(stage.toys[who].kind.voice(), stage.toys[who].at)
         stage.toys[who].is_solid = false
         if wish.show.play() == .Toss {
@@ -1182,6 +1187,87 @@ priv fn Carry.take_places(mode: Carry, mut stage: night_toys.stage.Stage) {
     for t in 0..mode.plan.dances.len() { if !stage.toys[t].kind.stays_put() { stage.toys[t].goal = .Some(mode.plan.dances[t]) } }
 }
 
+/// `offset` is where hero `n` is, seen from the middle of the toy, which looks towards `yaw`.
+priv fn Trick.join(mut trick: Trick, show: night_toys.shows.Show, n: u64, offset: math.Vec3, yaw: f32) {
+    let rider = night_toys.shows.Rider { from: offset }
+    // It turns at once to where it goes, and the seats with it.
+    let ahead = show.at(0.1, 1.0, true).yaw ?? yaw
+    let dances = show.play() == .Whirl
+    if trick.riders[1 - n] is .Some(other) {
+        let first = other
+        // Whoever sits astride alone moves up for the other. All the others keep the seat they have.
+        let moves_up = !dances && !show.is_abreast() && show != .Bath(.Slide)
+        if moves_up {
+            let along = offset.x * ahead.sin() + offset.z * ahead.cos()
+            let was = show.seat(0, false, ahead, 0.0).0
+            first = night_toys.shows.Rider { chair: if along > 0.0 { 1 } else { 0 }, from: night_toys.shows.climb(first.from, was, first.seconds / night_toys.shows.CLIMB_SECONDS) }
+            trick.riders[1 - n] = .Some(first)
+        }
+        rider.chair = 1 - first.chair
+    } else if dances {
+        trick.start = offset.x.atan2(offset.z)
+    } else if show == .Bath(.Slide) {
+        rider.chair = 1
+    } else {
+        rider.chair = if offset.x * ahead.cos() - offset.z * ahead.sin() > 0.0 { 1 } else { 0 }
+    }
+    trick.riders[n] = .Some(rider)
+}
+
+/// Where that seat is now from the middle of the toy, and where one looks from there.
+priv fn Trick.seat(trick: Trick, show: night_toys.shows.Show, chair: u64, toy: night_toys.stage.Toy) -> (math.Vec3, f32) {
+    if show.play() == .Whirl { return night_toys.shows.round_dance(chair, trick.start, trick.seconds) }
+    show.seat(chair, trick.riders[0].is_some() && trick.riders[1].is_some(), toy.yaw + toy.spin, toy.at.y)
+}
+
+/// Where hero `n` is on or around the toy that takes them along.
+priv fn Carry.seat(mode: Carry, mut stage: night_toys.stage.Stage, mut trick: Trick, wish: Wish, n: u64) {
+    let .Some(rider) = trick.riders[n] else { return }
+    let toy = stage.toys[wish.toy]
+    let hero = stage.heroes[n]
+    if !hero.is_in || hero.bubble.is_some() {
+        trick.riders[n] = .None
+        stage.heroes[n].is_led = false
+        stage.heroes[n].arms = .Down
+        return
+    }
+    rider.seconds += night_toys.stage.DT
+    let left = wish.trick_seconds() - trick.seconds
+    let is_shared = trick.riders[1 - n].is_some()
+    let seat = trick.seat(wish.show, rider.chair, toy)
+    let offset = night_toys.shows.climb(rider.from, seat.0, rider.seconds / night_toys.shows.CLIMB_SECONDS)
+    if left < night_toys.shows.CLIMB_SECONDS {
+        // The toy may still turn. They hop off from where they were when they began to, each to their own side.
+        let across = if is_shared { offset.x - trick.seat(wish.show, 1 - rider.chair, toy).0.x } else { offset.x }
+        let is_right = across > 0.0 || (across == 0.0 && rider.chair == 1)
+        let leaves = rider.leaves ?? night_toys.shows.Leap { from: offset, side: if is_right { 1.0 } else { -1.0 } }
+        rider.leaves = .Some(leaves)
+        let beside = stage.beside_bumps(stage.inside(wish.from.add(v(leaves.side * 1.9, 0.0, 1.0)), night_toys.stage.HERO_RADIUS), night_toys.stage.HERO_RADIUS)
+        offset = night_toys.shows.climb(ground(beside).sub(toy.at), leaves.from, left / night_toys.shows.CLIMB_SECONDS)
+    }
+    let is_off = left <= 0.0
+    hero.at = toy.at.add(offset)
+    hero.at.y = if is_off { 0.0 } else { hero.at.y.max(0.0) }
+    hero.is_led = !is_off
+    hero.arms = if is_off { .Down } else { .Up }
+    hero.velocity = math.Vec3.ZERO
+    hero.yaw = night_toys.stage.turned(hero.yaw, seat.1, 12.0 * night_toys.stage.DT)
+    if is_off {
+        hero.landed = 0.0
+        stage.say(.Pop, hero.at, 0.7)
+    }
+    stage.heroes[n] = hero
+    trick.riders[n] = .Some(rider)
+}
+
+/// A toy that runs about pushes whoever stands in its way gently aside.
+priv fn keep_off(mut stage: night_toys.stage.Stage, toy: night_toys.stage.Toy) {
+    let is_overhead = toy.at.y > 1.6
+    if is_overhead { return }
+    let bump = night_toys.stage.Bump { at: toy.at, radius: toy.kind.girth() }
+    for n in 0..2u64 { if stage.heroes[n].is_free() { stage.heroes[n].at = bump.beside(stage.heroes[n].at, night_toys.stage.HERO_RADIUS) } }
+}
+
 /// Rides and dances with toys that are whole again. Both can go on the same one.
 priv fn Carry.play_along(mut mode: Carry, mut stage: night_toys.stage.Stage) {
     for t in 0..mode.tricks.len() {
@@ -1189,7 +1275,7 @@ priv fn Carry.play_along(mut mode: Carry, mut stage: night_toys.stage.Stage) {
         let before = trick.seconds
         trick.seconds += night_toys.stage.DT
         let wish = mode.plan.wishes[trick.wish]
-        let has_riders = trick.riders[0] || trick.riders[1]
+        let has_riders = trick.riders[0].is_some() || trick.riders[1].is_some()
         let play = wish.show.play()
         // The mouse has nothing left to eat and the moth has its wings: they start with the circles.
         let ahead = if wish.show == .Nibble { night_toys.shows.EATEN } else if wish.show == .Unfold { night_toys.shows.HATCHED } else { 0.0 }
@@ -1198,45 +1284,9 @@ priv fn Carry.play_along(mut mode: Carry, mut stage: night_toys.stage.Stage) {
         stage.toys[wish.toy].at = mode.on_floor(stage, wish.toy)
         let toy = stage.toys[wish.toy]
         if play == .Ride && night_toys.stage.ticks(before, trick.seconds, 0.25) { stage.dust(ground(toy.at), 2) }
+        keep_off(mut stage, toy)
         let is_over = trick.seconds >= wish.trick_seconds()
-        let is_shared = trick.riders[0] && trick.riders[1]
-        for n in 0..2u64 {
-            if !trick.riders[n] { continue }
-            let hero = stage.heroes[n]
-            if !hero.is_in || hero.bubble.is_some() {
-                trick.riders[n] = false
-                stage.heroes[n].is_led = false
-                stage.heroes[n].arms = .Down
-                continue
-            }
-            let side: f32 = if n == 0 { -1.0 } else { 1.0 }
-            hero.is_led = true
-            hero.arms = .Up
-            hero.velocity = math.Vec3.ZERO
-            let seat = if play == .Ride {
-                hero.yaw = toy.yaw + toy.spin
-                let behind: f32 = if is_shared { side * 0.42 } else { 0.0 }
-                // One behind the other, or side by side under the balloon.
-                let along = if wish.show is .Float | .Unfold { std.f32.PI * 0.5 } else { toy.yaw + toy.spin }
-                let seat = toy.at.add(v(along.sin() * behind * 1.3, wish.show.saddle(), along.cos() * behind * 1.3))
-                v(seat.x, seat.y.max(0.0), seat.z)
-            } else {
-                // Hand in hand round the toy.
-                let angle = trick.seconds * 3.4 + side * (std.f32.PI * 0.5)
-                hero.yaw = angle + (std.f32.PI * 0.5)
-                toy.at.add(v(angle.sin() * 1.5, (trick.seconds * 7.0).sin().abs() * 0.35, angle.cos() * 1.5))
-            }
-            hero.at = hero.at.lerp(seat, (trick.seconds * 0.2).min(1.0))
-            if is_over {
-                let beside = stage.beside_bumps(stage.inside(wish.from.add(v(side * 1.9, 0.0, 1.0)), night_toys.stage.HERO_RADIUS), night_toys.stage.HERO_RADIUS)
-                hero.at = v(beside.x, 0.0, beside.z)
-                hero.is_led = false
-                hero.arms = .Down
-                hero.landed = 0.0
-                stage.say(.Pop, hero.at, 0.7)
-            }
-            stage.heroes[n] = hero
-        }
+        for n in 0..2u64 { mode.seat(mut stage, mut trick, wish, n) }
         if is_over { settle(mut stage.toys[wish.toy], wish.from, wish.home.is_none()) }
         mode.tricks[t] = trick
     }
@@ -1404,7 +1454,7 @@ priv fn Carry.tidy(mut mode: Carry, mut stage: night_toys.stage.Stage) {
     for trick in mode.tricks {
         let wish = mode.plan.wishes[trick.wish]
         settle(mut stage.toys[wish.toy], wish.from, wish.home.is_none())
-        for n in 0..2u64 { if trick.riders[n] { stage.heroes[n].at.y = 0.0 } }
+        for n in 0..2u64 { if trick.riders[n].is_some() { stage.heroes[n].at.y = 0.0 } }
     }
     mode.tricks.clear()
     // The others gather on the rug. Whoever is too big for that goes back to its own place.

@@ -30,7 +30,7 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 
 | Part | Files |
 |---|---|
-| Carry | `carry.blood` (rules), `scenery.blood`, `covers.blood`, `trinkets.blood`, `shows.blood`, `looks/props.blood`, `looks/corners.blood`, `carry_tests.blood` |
+| Carry | `carry.blood` (rules), `scenery.blood`, `covers.blood`, `trinkets.blood`, `shows.blood`, `seats.blood` (who sits where on a toy), `looks/props.blood`, `looks/corners.blood`, `carry_tests.blood`, `seats_tests.blood`, `looks/bodies_tests.blood`, `looks/brush_tests.blood` |
 | Bedroom | `bedroom.blood` (the level), `railway.blood`, `looks/carry_models.blood`, `railway_tests.blood` |
 | Bathroom | `bathroom.blood` (the level), `bath.blood` (the water and what floats), `bath_acts.blood`, `carry_bath.blood`, `looks/bathroom.blood`, `looks/bath_*.blood`, `bath_tests.blood` |
 | Garden | `garden.blood` (the level), `glows.blood` (fireflies that open things), `garden_*.blood`, `looks/garden_*.blood`, `garden_tests.blood` |
@@ -48,6 +48,7 @@ Carry and its helpers ask each level about its own toys, gifts, covers and shows
 A level asks for shared things like this:
 
 - **A toy.** Put a `night_toys.stage.Toy` in the plan. `toy.feel(mood)` changes its face and moves, `goal` makes it walk. `looks/figures.blood` draws it. A new kind of toy is a shared change.
+- **A ride.** Whoever a toy takes along needs a seat in `seats.blood`, where no body goes through another. `seats_tests.blood` measures the models as they are drawn, on every ride of the three levels.
 - **A model.** Add it to your own model file with `looks/shapes.blood`, whose `Clay` makes soft shapes, and draw it with `brush.thing(.Name, at, yaw, size)`.
 - **A sound.** `stage.say(.Name, at, gain, rate)`. The names are in `stage.Sound`. Every name needs its sound in `clips.blood` (`Take.play`, and `loudness` if it is not an ordinary one). A level may add the sounds of its own names there. The audition prints how loud it came out.
 - **Silence.** `Stage.hush` drops the sounds of what the picture does not show and those that repeat too soon (`Sound.rest`). The answer to a press beside it is always heard. Use `stage.announce` for what belongs to no place, such as the ending. `stage.sees(at)` tells a mode whether the picture shows a place, with the picture of the last frame. What nobody has touched should stay silent: `just night-toys-noise` counts it.

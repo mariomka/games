@@ -1,0 +1,128 @@
+/// How much of one figure is inside another, for the tests. It takes the models as they are drawn.
+namespace night_toys.looks.bodies
+
+/// Space is looked at in cubes of this size, and triangles are kept in columns as wide.
+const GRAIN: f32 = 0.12
+
+@derive(Copy)
+struct Triangle { a: math.Vec3, b: math.Vec3, c: math.Vec3 }
+
+pub struct Body {
+    triangles: Vec<Triangle>
+    columns: Vec<Vec<u32>>
+    low: math.Vec3
+    high: math.Vec3
+    wide: u64
+    deep: u64
+}
+
+pub struct Studio {
+    meshes: Vec<engine.mesh.Mesh>
+    pub brush: night_toys.looks.brush.Brush
+    hero_size: f32 = 1.0
+}
+
+pub fn Studio.new() -> Studio {
+    let studio = Studio { meshes: [night_toys.looks.models.mesh_of(std.arena.Ordinal.of(n)) for n in 0..night_toys.looks.models.count()], brush: night_toys.looks.brush.blank() }
+    let bear = studio.hero(0, night_toys.stage.Hero {})
+    studio.hero_size = bear.shared(bear)
+    studio
+}
+
+pub fn Studio.hero(mut studio: Studio, player: u64, hero: night_toys.stage.Hero) -> Body {
+    studio.brush.clear()
+    night_toys.looks.figures.hero(mut studio.brush, player, hero, hero.at)
+    studio.body()
+}
+
+pub fn Studio.toy(mut studio: Studio, toy: night_toys.stage.Toy) -> Body {
+    studio.brush.clear()
+    night_toys.looks.figures.toy(mut studio.brush, toy)
+    studio.body()
+}
+
+/// Everything the brush has drawn.
+pub fn Studio.body(studio: Studio) -> Body {
+    let triangles: Vec<Triangle> = []
+    let low = math.Vec3.splat(1.0e6)
+    let high = math.Vec3.splat(-1.0e6)
+    for draw in studio.brush.scene.draws {
+        for i in draw.first..draw.first + draw.count {
+            let instance = studio.brush.scene.instances[i.to_u64()]
+            let at = std.simd.f32x4.to_array(instance.placement)
+            let size = std.simd.f32x4.to_array(instance.scale)
+            let turn = std.simd.f32x4.to_array(instance.rotation)
+            let rotation = math.Quat { x: turn[0], y: turn[1], z: turn[2], w: turn[3] }
+            let points: Vec<math.Vec3> = []
+            for vertex in studio.meshes[draw.mesh.to_u64()].vertices {
+                let p = std.simd.f32x4.to_array(vertex.position)
+                let point = rotation.mul_vec3(math.Vec3.new(p[0] * size[0], p[1] * size[1], p[2] * size[2])).add(math.Vec3.new(at[0], at[1], at[2]))
+                low = math.Vec3.new(low.x.min(point.x), low.y.min(point.y), low.z.min(point.z))
+                high = math.Vec3.new(high.x.max(point.x), high.y.max(point.y), high.z.max(point.z))
+                points.push(point)
+            }
+            let corners = studio.meshes[draw.mesh.to_u64()].indices
+            for t in 0..corners.len() / 3 { triangles.push(Triangle { a: points[corners[t * 3].to_u64()], b: points[corners[t * 3 + 1].to_u64()], c: points[corners[t * 3 + 2].to_u64()] }) }
+        }
+    }
+    let wide = ((high.x - low.x) / GRAIN).to_u64() + 1
+    let deep = ((high.z - low.z) / GRAIN).to_u64() + 1
+    let columns: Vec<Vec<u32>> = []
+    for _ in 0..wide * deep { columns.push([]) }
+    for n in 0..triangles.len() {
+        let t = triangles[n]
+        let x0 = ((t.a.x.min(t.b.x).min(t.c.x) - low.x) / GRAIN).to_u64()
+        let x1 = ((t.a.x.max(t.b.x).max(t.c.x) - low.x) / GRAIN).to_u64()
+        let z0 = ((t.a.z.min(t.b.z).min(t.c.z) - low.z) / GRAIN).to_u64()
+        let z1 = ((t.a.z.max(t.b.z).max(t.c.z) - low.z) / GRAIN).to_u64()
+        for x in x0..x1 + 1 { for z in z0..z1 + 1 { columns[z * wide + x].push(n.to_u32()) } }
+    }
+    Body { triangles, columns, low, high, wide, deep }
+}
+
+/// Whether `at` is inside: a line straight up from there leaves the body once more than it enters it.
+pub fn Body.holds(body: Body, at: math.Vec3) -> bool {
+    let is_near = at.x > body.low.x && at.x < body.high.x && at.y > body.low.y && at.y < body.high.y && at.z > body.low.z && at.z < body.high.z
+    if !is_near { return false }
+    let column = ((at.z - body.low.z) / GRAIN).to_u64() * body.wide + ((at.x - body.low.x) / GRAIN).to_u64()
+    let turns: f32 = 0.0
+    for n in body.columns[column] {
+        let t = body.triangles[n.to_u64()]
+        let u = side(t.a, t.b, at)
+        let v = side(t.b, t.c, at)
+        let w = side(t.c, t.a, at)
+        let is_crossed = (u > 0.0 && v > 0.0 && w > 0.0) || (u < 0.0 && v < 0.0 && w < 0.0)
+        if !is_crossed { continue }
+        let height = (t.c.y * u + t.a.y * v + t.b.y * w) / (u + v + w)
+        if height > at.y { turns += u.signum() }
+    }
+    turns.abs() > 0.5
+}
+
+priv fn side(a: math.Vec3, b: math.Vec3, at: math.Vec3) -> f32 { (b.x - a.x) * (at.z - a.z) - (b.z - a.z) * (at.x - a.x) }
+
+/// How many cubes of `body` are inside `other` too.
+priv fn Body.shared(body: Body, other: Body) -> f32 {
+    let low = math.Vec3.new(body.low.x.max(other.low.x), body.low.y.max(other.low.y), body.low.z.max(other.low.z))
+    let high = math.Vec3.new(body.high.x.min(other.high.x), body.high.y.min(other.high.y), body.high.z.min(other.high.z))
+    let count: f32 = 0.0
+    // Off the round numbers, where edges of the models tend to be.
+    let y = low.y + GRAIN * 0.37
+    while y < high.y {
+        let z = low.z + GRAIN * 0.57
+        while z < high.z {
+            let x = low.x + GRAIN * 0.43
+            while x < high.x {
+                let at = math.Vec3.new(x, y, z)
+                if body.holds(at) && other.holds(at) { count += 1.0 }
+                x += GRAIN
+            }
+            z += GRAIN
+        }
+        y += GRAIN
+    }
+    count
+}
+
+/// The part of a hero that is inside `other`, from 0 to 1.
+pub fn Studio.inside(studio: Studio, hero: Body, other: Body) -> f32 { hero.shared(other) / studio.hero_size }
