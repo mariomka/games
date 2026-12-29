@@ -51,6 +51,9 @@ const FIREFLY_SECONDS: f32 = 2.8
 @derive(Copy, Eq, std.arena.Ordinal)
 pub enum Gift { Wheel, Button, Crown, Yarn, Tub, Nose, Egg, Wing, Key, Block, Teacup, Cheese, Balloon }
 
+/// Whether it stays where it was given, for everybody to walk around.
+pub fn Gift.stands(gift: Gift) -> bool { gift == .Tub }
+
 pub fn Gift.is_big(gift: Gift) -> bool { gift is .Tub | .Key }
 
 /// Whether it rolls when somebody walks into it.
@@ -134,6 +137,7 @@ pub struct Plan {
     pub scenery: Vec<night_toys.scenery.Scenery>
     pub railway: Option<night_toys.railway.Railway> = .None
     pub place: night_toys.place.Place = night_toys.place.of(.Bedroom)
+    pub air: night_toys.airs.Name = .Tiptoe
 }
 
 /// How many wishes are open at once.
@@ -161,6 +165,7 @@ impl night_toys.mode.Mode for Carry {
     fn stage(mode: Carry) -> night_toys.stage.Stage {
         let stage = night_toys.stage.Stage.new(mode.plan.half, mode.plan.start)
         stage.place = mode.plan.place.clone()
+        stage.air = mode.plan.air
         stage.feast = mode.plan.feast
         stage.toys = mode.plan.toys.clone()
         for piece in mode.plan.scenery { if piece.bump() is .Some(bump) { stage.bumps.push(bump) } }
@@ -294,7 +299,7 @@ pub fn Carry.count_done(mode: Carry) -> u64 {
 /// How many stars burn on the string along the wall. Each lights up a moment after the wish came true.
 priv fn Carry.stars(mode: Carry) -> f32 {
     let lit: f32 = 0.0
-    for wish in mode.plan.wishes { if wish.is_done { lit += ((wish.seconds - (if wish.show == .LiftOff { 3.0 } else { 0.9 })) / 0.5).clamp(0.0, 1.0) } }
+    for wish in mode.plan.wishes { if wish.is_done { lit += ((wish.seconds - wish.show.star_after()) / 0.5).clamp(0.0, 1.0) } }
     lit
 }
 
@@ -444,8 +449,8 @@ priv fn Carry.fulfil(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64)
     let wish = mode.plan.wishes[w]
     for n in 0..2u64 { if mode.holding[n] == .Some(wish.item) { mode.let_go(mut stage, n) } }
     let at = stage.toys[wish.toy].at
-    let is_tub = mode.plan.items[wish.item].gift == .Tub
-    if is_tub { stage.bumps.push(night_toys.stage.Bump { at: mode.plan.items[wish.item].at, radius: 1.5 }) }
+    let gift = mode.plan.items[wish.item].gift
+    if gift.stands() { stage.bumps.push(night_toys.stage.Bump { at: mode.plan.items[wish.item].at, radius: 1.5 }) }
     mode.plan.items[wish.item].hold = .Given
     mode.plan.wishes[w].is_done = true
     mode.plan.wishes[w].from = v(at.x, 0.0, at.z)
@@ -723,9 +728,15 @@ priv fn Carry.catch_thief(mut mode: Carry, mut stage: night_toys.stage.Stage, by
     true
 }
 
+/// What a toy wishes for now, or its last wish when all have come true.
 priv fn Carry.wish_of(mode: Carry, toy: u64) -> Option<u64> {
-    for w in 0..mode.plan.wishes.len() { if mode.plan.wishes[w].toy == toy { return .Some(w) } }
-    .None
+    let last: Option<u64> = .None
+    for w in 0..mode.plan.wishes.len() {
+        if mode.plan.wishes[w].toy != toy { continue }
+        last = .Some(w)
+        if !mode.plan.wishes[w].is_done { break }
+    }
+    last
 }
 
 priv fn Carry.run_train(mut mode: Carry, mut stage: night_toys.stage.Stage) {
@@ -1152,7 +1163,7 @@ priv fn Carry.feel(mut mode: Carry, mut stage: night_toys.stage.Stage) {
         for w in 0..mode.plan.wishes.len() {
             let wish = mode.plan.wishes[w]
             if wish.toy != t { continue }
-            is_wishing = mode.is_open(w)
+            is_wishing = is_wishing || mode.is_open(w)
             is_busy = is_busy || (wish.is_done && wish.seconds < wish.show.seconds())
             for trick in mode.tricks { is_busy = is_busy || trick.wish == w }
         }
@@ -1171,9 +1182,12 @@ priv fn Carry.feel(mut mode: Carry, mut stage: night_toys.stage.Stage) {
 
 /// Whether a toy shows off or plays with somebody just now.
 priv fn Carry.is_showing(mode: Carry, toy: u64) -> bool {
-    let .Some(w) = mode.wish_of(toy) else { return false }
-    let wish = mode.plan.wishes[w]
-    wish.is_done && (wish.seconds <= wish.show.seconds() || mode.has_trick(w))
+    for w in 0..mode.plan.wishes.len() {
+        let wish = mode.plan.wishes[w]
+        let shows = wish.toy == toy && wish.is_done && (wish.seconds <= wish.show.seconds() || mode.has_trick(w))
+        if shows { return true }
+    }
+    false
 }
 
 /// The little one toddles after whoever is near.
@@ -1200,8 +1214,8 @@ priv fn Carry.tidy(mut mode: Carry, mut stage: night_toys.stage.Stage) {
         for n in 0..2u64 { if trick.riders[n] { stage.heroes[n].at.y = 0.0 } }
     }
     mode.tricks.clear()
-    // The others gather on the rug. The music box plays for them from its own place.
-    for wish in mode.plan.wishes { if stage.toys[wish.toy].kind == .MusicBox { stage.toys[wish.toy].goal = wish.home } }
+    // The others gather on the rug. Whoever is too big for that goes back to its own place.
+    for wish in mode.plan.wishes { if stage.toys[wish.toy].kind.stays_put() { stage.toys[wish.toy].goal = wish.home } }
     for n in 0..stage.toys.len() { stage.toys[n].spin = 0.0 }
 }
 
