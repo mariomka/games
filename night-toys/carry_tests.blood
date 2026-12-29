@@ -18,7 +18,7 @@ test "whatever they press first, the level can still be finished" {
     for seed in 1..13u64 { assert night(night_toys.rehearsal.wild(seed, 60.0, seed % 2 == 0), 500.0).is_some() }
 }
 
-test "a wish that follows another waits for its show, and nothing is left over at the end" {
+test "the acts come one after another, and nothing is left over at the end" {
     for seed in 0..4u64 {
         let play = night_toys.mode.Play.new(Carry.of(night_toys.bedroom.plan()))
         while play.stage.party.is_none() && play.stage.seconds < 400.0 {
@@ -28,12 +28,9 @@ test "a wish that follows another waits for its show, and nothing is left over a
             if is_wild { for n in 0..2u64 { input.press[n] = night_toys.hands.wild(seconds.to_f64(), n, seed) } }
             play.advance(input, 1.78, 1.0 / 60.0)
             play.stage.moments.clear()
-            for w in 0..play.mode.plan.wishes.len() {
-                let wish = play.mode.plan.wishes[w]
-                if wish.after is .Some(first) {
-                    let is_early = (play.mode.is_open(w) || wish.is_done) && !play.mode.plan.wishes[first].is_done
-                    assert !is_early
-                }
+            for wish in play.mode.plan.wishes {
+                assert (wish.act > play.mode.act) == (play.mode.plan.items[wish.item].hold == .Absent)
+                assert wish.is_done || wish.act >= play.mode.act
             }
         }
         assert play.stage.party.is_some()
@@ -107,9 +104,147 @@ test "a ball that rolls into the dominoes knocks them over and stays on its side
 test "a toy may wish for a second thing" {
     let plan = night_toys.bedroom.plan()
     plan.items.push(Item { gift: .Teacup, at: v(3.0, 0.0, 2.6) })
-    // The car wishes first of all. Its second wish comes before the last one of the night.
-    let last = plan.wishes.pop() ?? Wish { toy: 0, item: 0, show: .Lap }
-    plan.wishes.push(Wish { toy: 0, item: plan.items.len() - 1, show: .Twirl, after: .Some(0) })
-    plan.wishes.push(last)
+    // The car wishes first of all, and again after the last one.
+    plan.wishes.push(Wish { act: 7, toy: 0, item: plan.items.len() - 1, show: .Twirl })
     assert night_toys.rehearsal.play(Carry.of(move plan), night_toys.rehearsal.together(), 400.0).is_some()
+}
+
+/// The first moment of the night.
+priv fn awake() -> night_toys.mode.Play<Carry> {
+    let play = night_toys.mode.Play.new(Carry.of(night_toys.bedroom.plan()))
+    while play.part != .Night { play.advance(play.hands([true, false]), 1.78, 1.0 / 60.0) }
+    play
+}
+
+/// One press, after letting go for a moment.
+priv fn press(mut play: night_toys.mode.Play<Carry>) {
+    let input = night_toys.devices.Input {}
+    for _ in 0..6u64 { play.advance(input, 1.78, 1.0 / 60.0) }
+    input.press[0].is_down = true
+    for _ in 0..2u64 { play.advance(input, 1.78, 1.0 / 60.0) }
+}
+
+priv fn beside(play: night_toys.mode.Play<Carry>, toy: u64) -> math.Vec3 { play.stage.toys[toy].at.add(v(0.0, 0.0, 1.6)) }
+
+test "a toy laughs at the wrong thing and goes on wishing" {
+    let play = awake()
+    let car = play.mode.plan.wishes[0]
+    let doll = play.mode.plan.wishes[1]
+    play.stage.heroes[0].at = beside(play, doll.toy)
+    play.mode.holding[0] = .Some(car.item)
+    play.mode.plan.items[car.item].hold = .Held
+    let input = night_toys.devices.Input {}
+    for _ in 0..180u64 { play.advance(input, 1.78, 1.0 / 60.0) }
+    input.press[0].is_down = true
+    play.advance(input, 1.78, 1.0 / 60.0)
+    play.advance(input, 1.78, 1.0 / 60.0)
+    assert play.stage.toys[doll.toy].mood == .Laughing
+    assert play.mode.count_done() == 0
+    assert play.mode.holding[0] == .Some(car.item)
+}
+
+test "a firefly leads to what is missing once nobody finds it" {
+    let play = awake()
+    let nearest: f32 = 1000.0
+    while play.stage.seconds < HINT_SECONDS + FIREFLY_SECONDS * 2.0 {
+        play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
+        let light = play.mode.firefly(play.stage)
+        assert light.is_some() == (play.mode.since >= HINT_SECONDS)
+        if light is .Some(at) { nearest = nearest.min(night_toys.stage.flat(at, play.mode.plan.items[play.mode.plan.wishes[0].item].at)) }
+    }
+    assert nearest < 0.6
+}
+
+test "while nobody plays the room is nearly silent and nobody is caught" {
+    let play = night_toys.mode.Play.new(Carry.of(night_toys.bedroom.plan()))
+    let count: u64 = 0
+    while play.stage.seconds < 120.0 {
+        let is_night = play.part == .Night
+        play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
+        if is_night { count += play.stage.moments.len() }
+        play.stage.moments.clear()
+    }
+    assert count < 10
+}
+
+test "whoever does not move never catches the thief" {
+    let play = night_toys.mode.Play.new(Carry.of(night_toys.bedroom.plan()))
+    while play.mode.act < 2 && play.stage.seconds < 200.0 {
+        play.advance(play.hands([true, true]), 1.78, 1.0 / 60.0)
+        play.stage.moments.clear()
+    }
+    assert play.mode.act == 2
+    let until = play.stage.seconds + 90.0
+    while play.stage.seconds < until {
+        play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
+        play.stage.moments.clear()
+        if play.mode.plan.thief is .Some(thief) { assert !thief.is_caught }
+    }
+}
+
+test "the little one with its balloon hardly ever walks in front of the heroes" {
+    let after: f32 = 0.0
+    let hidden: f32 = 0.0
+    for seed in 1..4u64 {
+        let play = night_toys.mode.Play.new(Carry.of(night_toys.bedroom.plan()))
+        while play.stage.party.is_none() && play.stage.seconds < 480.0 {
+            let input = play.hands([true, false])
+            if play.part == .Night { input.press[0] = night_toys.hands.wild(play.stage.seconds.to_f64(), 0, seed) }
+            play.advance(input, 1.78, 1.0 / 60.0)
+            play.stage.moments.clear()
+            for wish in play.mode.plan.wishes {
+                let toy = play.stage.toys[wish.toy]
+                let is_following = toy.kind == .Hatchling && wish.is_done && wish.seconds > wish.show.seconds() + 1.0 && play.mode.tricks.len() == 0
+                if !is_following { continue }
+                let gap = toy.at.sub(play.stage.heroes[0].at)
+                after += 1.0
+                if gap.x.abs() < 0.9 && gap.z > 0.0 && gap.z < 2.5 { hidden += 1.0 }
+            }
+        }
+    }
+    assert after > 0.0
+    assert hidden / after < 0.05
+}
+
+test "at the celebration nobody stands in front of anybody" {
+    let play = night_toys.mode.Play.new(Carry.of(night_toys.bedroom.plan()))
+    while (play.stage.party ?? 0.0) < 10.0 && play.stage.seconds < 400.0 {
+        play.advance(play.hands([true, true]), 1.78, 1.0 / 60.0)
+        play.stage.moments.clear()
+    }
+    assert play.stage.party.is_some()
+    let guests = [toy for toy in play.stage.toys if !toy.kind.stays_put()]
+    for a in guests {
+        assert a.goal.is_none()
+        for b in guests {
+            let is_in_front = a.kind != b.kind && b.at.z >= a.at.z && (a.at.x - b.at.x).abs() < a.kind.girth() + b.kind.girth()
+            if is_in_front { assert b.at.z - a.at.z > 4.0 }
+        }
+    }
+}
+
+test "between two who wish, a thing goes to the one who misses it" {
+    let play = awake()
+    let car = play.mode.plan.wishes[0]
+    let doll = play.mode.plan.wishes[1]
+    play.stage.toys[car.toy].at = play.stage.toys[doll.toy].at.add(v(2.0, 0.0, 0.0))
+    play.stage.heroes[0].at = beside(play, doll.toy)
+    play.mode.holding[0] = .Some(doll.item)
+    play.mode.plan.items[doll.item].hold = .Held
+    press(mut play)
+    assert play.mode.plan.wishes[1].is_done
+    assert !play.mode.plan.wishes[0].is_done
+}
+
+test "a thief beside a closed cover can be caught" {
+    let play = awake()
+    let .Some(thief) = play.mode.plan.thief else { return }
+    play.mode.act = play.mode.plan.wishes[4].act
+    play.mode.plan.items[thief.item].hold = .Hidden
+    let cover = play.mode.plan.covers[2]
+    play.stage.heroes[0].at = cover.at.add(v(0.0, 0.0, cover.look.radius() + 0.5))
+    play.stage.toys[thief.toy].at = play.stage.heroes[0].at.add(v(0.6, 0.0, 0.6))
+    press(mut play)
+    let is_caught = if play.mode.plan.thief is .Some(now) { now.is_caught } else { false }
+    assert is_caught
 }
