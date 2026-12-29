@@ -1,0 +1,181 @@
+/// One call per display frame. The browser supplies the engine_host_* imports behind Host.Mac.
+namespace toys_web
+
+pub extern service Browser {
+    /// One recording or one layer of a tune, from the first to the last.
+    fn heard(n: u32, samples: [f32]) = "toys_heard"
+    /// The tune to get ready, counted from 0, or -1.
+    fn want(tune: i32) = "toys_want"
+    fn save(text: [u8]) = "toys_save"
+    fn error(message: [u8]) = "toys_error"
+}
+
+struct Game {
+    desk: night_toys.desk.Desk
+    /// The levels that the browser was told to remember.
+    kept: [bool; 6]
+    /// The recording that arrives in pieces.
+    coming: Vec<f32> = []
+    /// The size of the picture. The pointer and the stick of a phone count in other pixels.
+    width: f32 = 0.0
+    height: f32 = 0.0
+}
+
+/// Every model on its way to the GPU. It runs in an instance of its own, in a worker of the browser. The ids count from 1.
+@export("toys_meshes")
+pub fn meshes() {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        try {
+            let _ = night_toys.looks.brush.load()?
+        } catch {
+            engine.HostError { message } => Browser.error(message)
+        }
+    }
+}
+
+/// All that is heard besides the tunes of the levels. It runs in a worker too.
+@export("toys_sounds")
+pub fn sounds() {
+    provide { Browser } {
+        let band = night_toys.instruments.Band.new()
+        for n in 0..night_toys.sounds.recordings() { Browser.heard(n.to_u32(), night_toys.sounds.record(band, n)) }
+    }
+}
+
+/// The tune of a level. It runs in a worker too.
+@export("toys_song")
+pub fn song(tune: u32) {
+    provide { Browser } {
+        let band = night_toys.instruments.Band.new()
+        for n in 0..night_toys.airs.LAYERS { Browser.heard(n.to_u32(), night_toys.airs.layer(band, night_toys.airs.NAMES[tune.to_u64()], n)) }
+    }
+}
+
+/// `demo` is how many scripted heroes play. `level` counts from 0, and -1 opens the page. `can_fill` says whether the browser
+/// can fill the screen, which is all the pause of the page has to offer besides going on.
+@export("toys_start")
+pub fn start(saved: [u8], demo: u32, level: i32, can_fill: u32) -> u64 {
+    let done = night_toys.saved.parsed(std.text.from_utf8_lossy(saved))
+    let options = night_toys.desk.Options {
+        demo: demo.to_u64(), level: if level < 0 { .None } else { .Some(level.to_u64()) },
+        way_out: if can_fill != 0 { .Some(.FullScreen) } else { .None }, has_pointer: true,
+    }
+    let ids = [n.to_u32() + 1 for n in 0..night_toys.looks.models.count()]
+    let desk = night_toys.desk.Desk.new(move options, night_toys.looks.brush.with_meshes(move ids), night_toys.sounds.silent(), done)
+    std.hot.box_new(Game { desk, kept: done })
+}
+
+/// A piece of recording `n`, from sample `at` on, out of `total`: of what `toys_sounds` made when `tune` is -1, or else of what
+/// `toys_song` made. Pieces come in order. 0 while the last tune still fades away: try again in the next frame.
+@export("toys_bring")
+pub fn bring(handle: u64, tune: i32, n: u32, at: u32, total: u32, samples: [f32]) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        let is_early = tune >= 0 && !game.desk.sounds.has_room()
+        if is_early { return 0 }
+        // The mixer adds one sample.
+        if at == 0 { game.coming = Vec.with_capacity<f32>(total.to_u64() + 1) }
+        for sample in samples { game.coming.push(sample) }
+        if game.coming.len() < total.to_u64() { return 1 }
+        let whole = std.mem.take(mut game.coming)
+        if tune < 0 { game.desk.sounds.hear(n.to_u64(), move whole) } else { game.desk.sounds.learn_layer(night_toys.airs.NAMES[tune.to_u64()], n.to_u64(), move whole) }
+        1
+    }
+}
+
+/// Draws nothing before the scene is so many seconds old. Only for pictures.
+@export("toys_skip")
+pub fn skip(handle: u64, seconds: f32) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.desk.skip_until = seconds
+        0
+    }
+}
+
+/// The size of the surface of the GPU.
+@export("toys_pixels")
+pub fn pixels(handle: u64, width: u32, height: u32) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.width = width.to_f32()
+        game.height = height.to_f32()
+        0
+    }
+}
+
+/// Another tab of the browser has finished levels too.
+@export("toys_merge")
+pub fn merge(handle: u64, saved: [u8]) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        let other = night_toys.saved.parsed(std.text.from_utf8_lossy(saved))
+        for n in 0..other.len() { game.desk.done[n] = game.desk.done[n] || other[n] }
+        0
+    }
+}
+
+priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Browser } fails { engine.HostError } {
+    let snapshot = engine.Host.poll()
+    // A finger or a mouse chooses, and nothing else needs one.
+    engine.Host.show_pointer(!game.desk.is_in_level() || game.desk.is_paused())
+    // Nothing closes a page of the browser from inside.
+    snapshot.close_requested = 0
+    let made = game.desk.step(snapshot, seconds)
+    if made is .Some(frame) {
+        let drawn = frame
+        let sizes = std.simd.f32x4.to_array(frame.viewport)
+        if game.width > 0.0 { drawn.viewport = std.simd.f32x4.from_array([game.width, game.height, sizes[2], sizes[3]]) }
+        let _ = engine.Host.draw(drawn, game.desk.brush.scene)?
+    }
+    let is_demo = game.desk.options.demo > 0
+    let is_new = game.desk.done != game.kept && !is_demo
+    if is_new {
+        game.kept = game.desk.done
+        Browser.save(night_toys.saved.text(game.kept))
+    }
+    Browser.want(game.wanted())
+    if !game.desk.is_in_level() { 0 } else if game.desk.is_paused() { 2 } else { 1 }
+}
+
+priv fn Game.wanted(game: Game) -> i32 {
+    let .Some(missing) = game.desk.missing_tune() else { return -1 }
+    for n in 0..night_toys.airs.NAMES.len() { if night_toys.airs.NAMES[n] == missing { return n.to_i32() } }
+    -1
+}
+
+/// 0 is the page with the pictures, 1 a level and 2 a level that waits in the pause.
+@export("toys_tick")
+pub fn tick(handle: u64, seconds: f64) -> u32 {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        std.hot.with_box_mut<Game, u32>(handle) { game =>
+            game.frame(seconds) catch {
+                engine.HostError { message } => {
+                    Browser.error(message)
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// Whether the pause is open, in a level or on the page.
+@export("toys_paused")
+pub fn is_paused(handle: u64) -> u32 { std.hot.with_box_mut<Game, u32>(handle) { game => if game.desk.is_paused() { 1 } else { 0 } } }
+
+/// The game went out of sight. A level opens its pause.
+@export("toys_suspend")
+pub fn suspend(handle: u64) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.desk.leave_alone()
+        0
+    }
+}
+
+/// Brings the celebration of the level at once. Only `scenes.mjs` calls it.
+@export("toys_finish")
+pub fn finish(handle: u64) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.desk.celebrate()
+        0
+    }
+}
+
+@export("toys_close")
+pub fn close(handle: u64) { std.hot.box_drop<Game>(handle) }
