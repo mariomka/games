@@ -13,7 +13,7 @@ pub const FEWEST: f32 = 0.6
 pub const MOST: f32 = 2.4
 /// Less than a turn slips off over the top once it holds somebody back this long, with nobody this near.
 const SLIPS: f32 = 0.35
-const AT_IT: f32 = 1.7
+const AT_IT: f32 = 1.35
 /// Metres of rope between the two that a drum never takes: it is elastic and pays out for each turn, or whoever
 /// plants their feet a few steps off would get one turn and no more.
 const FREE: f32 = 5.4
@@ -71,6 +71,8 @@ const CAR_SPEED: f32 = 7.5
 const CAR_PULLS: f32 = 6.5
 /// Whoever plants their feet on it brakes it, and a stamp that lands on it knocks it out from under.
 const CAR_BRAKES: f32 = 13.0
+/// Held for this long it forgets where it was going, and has to be wound again.
+const CAR_FORGETS: f32 = 3.2
 const CAR_KNOCKED: f32 = 5.0
 const CAR_CLEAR: f32 = 0.6
 /// The stamps over the rails rest longer: a car takes its time to get past.
@@ -137,6 +139,7 @@ pub struct Plant {
     car_waits: f32 = 0.0
     /// Out from under a stamp nobody can brake it.
     is_knocked: bool = false
+    car_held: f32 = 0.0
     /// Time left flat, time left safe, and since when the ink dries.
     pub flat: [f32; 2] = [0.0, 0.0]
     pub spared: [f32; 2] = [0.0, 0.0]
@@ -320,6 +323,9 @@ priv fn drive(mut world: sky_post.world.World, mut plant: Plant, first: u64, pla
     let is_free = plant.car_waits == 0.0 && !plant.is_whirling() && !is_braked
     let goal = if is_free && plant.car_left != 0.0 { plant.car_left.signum() * CAR_SPEED.min((2.0 * CAR_PULLS * plant.car_left.abs()).sqrt()) } else { 0.0 }
     plant.car_speed = toward(plant.car_speed, goal, (if is_braked { CAR_BRAKES } else { CAR_PULLS }) * DT)
+    plant.car_held = if is_braked && plant.car_speed == 0.0 { plant.car_held + DT } else { 0.0 }
+    let has_forgotten = plant.car_held > CAR_FORGETS || plant.car_held > 0.0 && plant.car_left.abs() < 1.0
+    if has_forgotten { plant.car_left = 0.0 }
     let by = plant.car_speed * DT
     let wanted = plant.car + by
     plant.car = wanted.clamp(sky_post.sorting.plant.CAR_FROM, sky_post.sorting.plant.CAR_TO)
@@ -334,6 +340,7 @@ priv fn drive(mut world: sky_post.world.World, mut plant: Plant, first: u64, pla
     plant.spins[sky_post.sorting.plant.CALL] += by * 1.6
     let moving: Vec<math.Aabb> = [sky_post.sorting.plant.lift_box(l, plant.lifts[l]) for l in 0..plant.lifts.len()]
     moving.push(sky_post.sorting.plant.car_box(plant.car))
+    for board in sky_post.sorting.plant.car_boards(plant.car) { moving.push(board) }
     // An empty lift that is not on its way up lets the rope through, or it would come down on it and pin it.
     let lifts = world.sorting.lifts
     let is_empty: [bool; 3] = [true; 3]
@@ -631,13 +638,16 @@ pub fn around(world: sky_post.world.World, n: u64) -> Vec<math.Vec3> {
 priv fn slip(mut world: sky_post.world.World, mut plant: Plant, first: u64) {
     let ends = [world.crew.bodies[0].center, world.crew.bodies[1].center]
     let is_taut = world.crew.tension() > 0.05
+    // Both are on the car and their rope has got under it, which no walking undoes.
+    let is_under_car = ends.all(|end| is_aboard(plant, end)) && world.crew.rope.bends.any(|bend| bend.point.y < sky_post.sorting.plant.LINE - 0.3)
+    if is_under_car { world.crew.rope.bends = [] }
     for n in 0..COUNT {
         let axle = plant.axle(n)
         let box = sky_post.sorting.plant.drum_box(n, axle.x)
         let is_far = ends.all(|end| (end.x - axle.x).abs() > 12.0)
         if is_far { plant.lets_go[n] = false }
         if is_far { continue }
-        let is_tended = ends.any(|end| flat(end.sub(axle)).length() < AT_IT)
+        let is_tended = world.crew.tension() < 0.3 && ends.any(|end| flat(end.sub(axle)).length() < AT_IT)
         let is_leaning = is_taut && !is_tended && plant.winds[n].abs() < FEWEST && !plant.is_whirling() && world.crew.rope.bends.any(|bend| bend.on_box(box))
         plant.holding[n] = if is_leaning { plant.holding[n] + DT } else { 0.0 }
         plant.lets_go[n] = plant.holding[n] > SLIPS || plant.lets_go[n] && engine.physics.crosses(ends[0], ends[1], box)
