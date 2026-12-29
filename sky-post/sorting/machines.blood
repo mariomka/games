@@ -77,6 +77,8 @@ const CAR_KNOCKED: f32 = 5.0
 const CAR_CLEAR: f32 = 0.6
 /// The stamps over the rails rest longer: a car takes its time to get past.
 pub const RESTS_RAILS: f32 = 2.3
+/// And this long at least after an empty car has come to rest.
+const LETS_BY: f32 = 0.6
 /// A throw needs so many turns to get where it should, and rises this far over the higher end.
 pub const THROWN_FAR: f32 = 1.45
 const THROWN_HIGH: f32 = 3.0
@@ -133,6 +135,8 @@ pub struct Plant {
     pub lifts: [f32; 3] = [0.0; 3]
     pub punches: [f32; 3] = [0.0, 0.8, 1.4]
     /// The middle of the car, its speed, how far it still has to go and how long it waits before it leaves.
+    /// How many times both had gone back at the last step.
+    returns: u64 = 0
     pub car: f32 = sky_post.sorting.plant.CAR_AT
     pub car_speed: f32 = 0.0
     pub car_left: f32 = 0.0
@@ -153,10 +157,14 @@ pub struct Plant {
     /// How often each drum has run, and how often somebody was stamped, for hints and tests.
     pub starts: [u64; 16] = [0; 16]
     /// How long each has held somebody back with less than a turn, and whether it has let go of the rope.
-    holding: [f32; 16] = [0.0; 16]
-    lets_go: [bool; 16] = [false; 16]
+    pub holding: [f32; 16] = [0.0; 16]
+    pub lets_go: [bool; 16] = [false; 16]
     pub hits: u64 = 0
 }
+
+/// The checkpoint next to the last drum, and the seconds that the clock has left for whoever starts there.
+const LOFT_CHECKPOINT: u64 = 11
+const GIVEN: f32 = 40.0
 
 pub fn fresh() -> Plant {
     let plant = Plant {}
@@ -260,6 +268,14 @@ pub fn Press.step(mut press: Press, is_calm: bool, dt: f32, rests: f32 = RESTS) 
 pub fn run(mut world: sky_post.world.World, first: u64, mut intents: [engine.input.Intent; 2]) {
     let plant = world.sorting.plant
     let dt = DT
+    // Whoever starts up in the loft, from a saved game or after a fall, does not have to go down first to wind the clock.
+    let spring = sky_post.sorting.plant.SPRING
+    let is_new_start = plant.starts[spring] == 0 || world.returns.len() != plant.returns
+    if world.checkpoint == LOFT_CHECKPOINT && is_new_start {
+        if plant.starts[spring] == 0 { plant.starts[spring] = 1 }
+        plant.charges[spring] = plant.charges[spring].max(GIVEN)
+    }
+    plant.returns = world.returns.len()
     for n in 0..COUNT {
         let is_turning = plant.whirls.any(|one| one is .Some(whirl) && whirl.drum == n)
         let was_running = plant.charges[n] > 0.0
@@ -435,10 +451,13 @@ priv fn move_door(mut world: sky_post.world.World, mut plant: Plant, solid: u64)
 }
 
 priv fn stamp(mut world: sky_post.world.World, mut plant: Plant, first: u64) {
+    let is_empty_coming = plant.car_left != 0.0 && !is_aboard(plant, world.crew.bodies[0].center) && !is_aboard(plant, world.crew.bodies[1].center)
     for n in 0..plant.presses.len() {
         let own = sky_post.sorting.plant.STAMPS[n]
         let was_resting = plant.presses[n].stage == .Resting
         let old = plant.presses[n].height
+        // Nobody can look after a car that they have called, so these let an empty one by.
+        if is_empty_coming && own.over == .Rails && was_resting { plant.presses[n].left = plant.presses[n].left.max(LETS_BY) }
         let has_landed = plant.presses[n].step(plant.runs_on(own.drum), DT, if own.over == .Rails { RESTS_RAILS } else { RESTS })
         let height = plant.presses[n].height
         if has_landed { world.tell(.Sorting(.Slammed(n))) }
@@ -593,6 +612,13 @@ priv fn travel(mut world: sky_post.world.World, mut plant: Plant, mut intents: [
         world.crew.bodies[i].grounded = false
         world.crew.rope.length = world.crew.rope.length.max(world.crew.rope.span(world.crew.bodies[0].center, world.crew.bodies[1].center) + 0.4)
         let is_at_mouth = plant.voyages[i] > 0.0 || center.distance(mouth) < 0.4
+        // Round the drum first, or whoever stands right behind it is drawn against it for ever.
+        let launch = plant.axle(sky_post.sorting.plant.LAUNCH)
+        let is_behind_drum = center.x < launch.x && center.x > launch.x - 3.0 && center.z.abs() < 1.3
+        if !is_at_mouth && is_behind_drum {
+            world.crew.bodies[i].velocity = math.Vec3.new(0.0, 0.0, if center.z < 0.0 { -9.0 } else { 9.0 })
+            continue
+        }
         if !is_at_mouth {
             world.crew.bodies[i].velocity = mouth.sub(center).normalize_or_zero().scale(VOYAGE_SPEED.min(center.distance(mouth) / DT * 0.5))
             continue
@@ -637,7 +663,8 @@ pub fn around(world: sky_post.world.World, n: u64) -> Vec<math.Vec3> {
 /// A rope that only leans on a drum and pulls slips off it, so nobody is caught behind one that they have left.
 priv fn slip(mut world: sky_post.world.World, mut plant: Plant, first: u64) {
     let ends = [world.crew.bodies[0].center, world.crew.bodies[1].center]
-    let is_taut = world.crew.tension() > 0.05
+    // Somebody who only leans against the end of the rope hardly pulls.
+    let is_taut = world.crew.tension() > 0.05 || world.crew.rope.length - world.crew.rope.span(ends[0], ends[1]) < 0.05
     // Both are on the car and their rope has got under it, which no walking undoes.
     let is_under_car = ends.all(|end| is_aboard(plant, end)) && world.crew.rope.bends.any(|bend| bend.point.y < sky_post.sorting.plant.LINE - 0.3)
     if is_under_car { world.crew.rope.bends = [] }
