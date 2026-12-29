@@ -11,8 +11,9 @@ const REST: u64 = 4
 pub struct Sounds {
     mixer: engine.mixer.Mixer
     clips: Vec<u64>
-    /// The layers of each tune of `airs.NAMES`.
-    airs: Vec<Vec<u64>>
+    band: night_toys.instruments.Band
+    /// The tune of the page, always ready, and that of the last level.
+    songs: [Song; 2]
     party: u64
     is_party: bool = false
     /// How many sounds there have been, so that no two steps are alike.
@@ -20,26 +21,58 @@ pub struct Sounds {
     /// When each was last heard, in updates.
     now: u64 = REST
     last: Vec<u64>
-    pub levels: engine.mixer.Levels = engine.mixer.Levels { music: 0.80, effects: 0.85 }
+    pub levels: engine.mixer.Levels = engine.mixer.Levels { music: 0.50, effects: 0.85 }
     pub is_paused: bool = false
 }
+
+/// A tune, how much of it is heard now, and how much is wanted.
+@derive(Copy)
+struct Song {
+    name: night_toys.airs.Name
+    layers: [u64; 4]
+    volume: f32 = 0.0
+    band: f32 = 0.0
+    wanted: Option<f32> = .None
+}
+
+/// How long a tune takes to come or go, and an instrument to join in.
+const FADE_SECONDS: f32 = 0.7
+const JOIN_SECONDS: f32 = 2.5
+/// The volumes move on after so many samples.
+const STRIDE: u64 = 512
 
 pub fn load() -> Sounds {
     let mixer = engine.mixer.Mixer.new()
     let clips: Vec<u64> = []
     for n in 0..kinds() { clips.push(mixer.add(night_toys.clips.make(std.arena.Ordinal.of(n)))) }
     let band = night_toys.instruments.Band.new()
-    let airs: Vec<Vec<u64>> = []
-    for name in night_toys.airs.NAMES {
-        let layers: Vec<u64> = []
-        for n in 0..night_toys.airs.LAYERS { layers.push(mixer.add(night_toys.airs.layer(band, name, n))) }
-        airs.push(layers)
+    let page = Song { name: .Tiptoe, layers: [0; 4] }
+    let level = Song { name: .Tiptoe, layers: [0; 4] }
+    for n in 0..night_toys.airs.LAYERS {
+        page.layers[n] = mixer.add(night_toys.airs.layer(band, .Tiptoe, n))
+        level.layers[n] = mixer.add([0.0f32].to_vec())
     }
     let party = mixer.add(night_toys.airs.party(band))
-    Sounds { mixer, clips, airs, party, last: Vec.filled<u64>(kinds(), 0) }
+    Sounds { mixer, clips, band, songs: [page, level], party, last: Vec.filled<u64>(kinds(), 0) }
 }
 
 pub fn kinds() -> u64 { std.arena.Ordinal.index<night_toys.stage.Sound>(.End) }
+
+/// Whether a tune is ready to play.
+pub fn Sounds.knows(sounds: Sounds, name: night_toys.airs.Name) -> bool { name == sounds.songs[0].name || name == sounds.songs[1].name }
+
+/// Gets the tune of a level ready, in the place of the last one.
+pub fn Sounds.learn(mut sounds: Sounds, name: night_toys.airs.Name) {
+    for n in 0..night_toys.airs.LAYERS { sounds.learn_layer(name, n) }
+}
+
+/// One layer of it, from the first to the last. All of them take longer than the sound that waits to be heard lasts, so
+/// whoever has a window flushes after each.
+pub fn Sounds.learn_layer(mut sounds: Sounds, name: night_toys.airs.Name, n: u64) {
+    let layers = sounds.songs[1].layers
+    if n == 0 { sounds.songs[1] = Song { name, layers } }
+    sounds.mixer.replace(layers[n], night_toys.airs.layer(sounds.band, name, n))
+}
 
 /// `middle` is where the camera looks.
 pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], middle: f32, tune: Tune) {
@@ -55,9 +88,11 @@ pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], mid
         let is_foreground = moment.sound is .Give | .Fanfare
         if is_foreground { sounds.mixer.duck_for(0.9) }
     }
-    for a in 0..sounds.airs.len() {
-        let band: f32 = if tune is .Air(name, many) { if name == night_toys.airs.NAMES[a] { many } else { 0.0 } } else { 0.0 }
-        for n in 0..night_toys.airs.LAYERS { sounds.mixer.loop_sound(sounds.airs[a][n], engine.mixer.Play { bus: .Music, gain: share(band, n) }) }
+    for song in mut sounds.songs { song.wanted = .None }
+    if tune is .Air(name, many) {
+        if !sounds.knows(name) { sounds.learn(name) }
+        let which: u64 = if name == sounds.songs[0].name { 0 } else { 1 }
+        sounds.songs[which].wanted = .Some(many)
     }
     let is_party = tune is .Party
     if is_party && !sounds.is_party { sounds.mixer.play(sounds.party, engine.mixer.Play { bus: .Music, gain: PARTY_GAIN, delay: 0.7 }) }
@@ -66,7 +101,7 @@ pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], mid
     sounds.is_party = is_party
 }
 
-const PARTY_GAIN: f32 = 0.9
+const PARTY_GAIN: f32 = 1.1
 
 /// The gain of one layer. While anything plays none is ever quite silent, so that all start together and stay in time.
 priv fn share(band: f32, n: u64) -> f32 {
@@ -77,9 +112,34 @@ priv fn share(band: f32, n: u64) -> f32 {
 /// How much of the music is left in the pause.
 const PAUSE_MUSIC: f32 = 0.35
 
+/// Moves the volumes of the tunes on by so many seconds.
+priv fn Sounds.fade(mut sounds: Sounds, seconds: f32) {
+    for s in 0..sounds.songs.len() {
+        let song = sounds.songs[s]
+        let is_wanted = song.wanted.is_some()
+        let step = seconds / FADE_SECONDS
+        // It begins with those who play at that moment, and the others join in one after another.
+        if song.volume == 0.0 { song.band = song.wanted ?? 0.0 }
+        song.volume = if is_wanted { (song.volume + step).min(1.0) } else { (song.volume - step).max(0.0) }
+        let join = seconds / JOIN_SECONDS
+        if song.wanted is .Some(band) { song.band += (band - song.band).clamp(-join, join) }
+        for n in 0..night_toys.airs.LAYERS {
+            let gain = share(song.band, n) * night_toys.stage.eased(song.volume)
+            sounds.mixer.loop_sound(song.layers[n], engine.mixer.Play { bus: .Music, gain })
+        }
+        sounds.songs[s] = song
+    }
+}
+
 pub fn Sounds.render(mut sounds: Sounds, mut out: [f32]) {
     let music = sounds.levels.music * (if sounds.is_paused { PAUSE_MUSIC } else { 1.0 })
-    sounds.mixer.render(engine.mixer.Levels { music, ..sounds.levels }, mut out)
+    let from: u64 = 0
+    while from < out.len() {
+        let until = std.num.min(from + STRIDE, out.len())
+        sounds.fade((until - from).to_f32() * 0.5 / engine.sound.RATE)
+        sounds.mixer.render(engine.mixer.Levels { music, ..sounds.levels }, mut out[from..until])
+        from = until
+    }
 }
 
 pub fn Sounds.flush(mut sounds: Sounds) needs { engine.Host } {
