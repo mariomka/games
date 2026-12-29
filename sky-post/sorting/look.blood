@@ -45,7 +45,7 @@ const LIGHT: engine.look.Look = engine.look.Look {
 
 pub fn look(world: sky_post.world.World, x: f32) -> engine.look.Look {
     let _ = world.seconds
-    LIGHT.towards(NOON, smooth(51.0, 62.0, x)).towards(LIGHT, smooth(110.0, 121.0, x))
+    LIGHT.towards(SHAFTS, smooth(28.0, 37.0, x)).towards(NOON, smooth(51.0, 62.0, x)).towards(LIGHT, smooth(110.0, 121.0, x))
 }
 
 priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
@@ -54,23 +54,34 @@ priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
 }
 
 priv fn has_hall(x: f32) -> bool {
-    x < 56.0 || x >= 112.0
+    x < 32.0 || x >= 112.0
 }
 
 priv fn upstairs(x: f32) -> f32 { sky_post.sorting.plant.height(x) }
 
-priv fn lamp_at(n: f32) -> math.Vec3 { v(n * LAMP_STEP, LAMP_Y + upstairs(n * LAMP_STEP), LAMP_Z) }
+priv fn lamp_at(n: f32) -> math.Vec3 {
+    let x = if n == 4.0 { 34.0 } else if n == 6.0 { 46.5 } else { n * LAMP_STEP }
+    v(x, LAMP_Y + upstairs(x), LAMP_Z)
+}
+
+priv fn has_lamp(x: f32) -> bool { has_hall(x) || x == 34.0 || x == 46.5 }
 
 /// Up to eight lamps near `x`: position, then strength.
 pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] {
-    let _ = world.seconds
     let out: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
     let middle = (x / LAMP_STEP).round()
     for n in 0..5u64 {
         let lamp = lamp_at(middle + n.to_f32() - 2.0)
-        if has_hall(lamp.x) { out[n] = engine.mesh.lanes(lamp.sub(v(0.0, 0.3, 0.0)), 0.55) }
+        if has_lamp(lamp.x) { out[n] = engine.mesh.lanes(lamp.sub(v(0.0, 0.3, 0.0)), 0.55) }
     }
     out[5] = engine.mesh.lanes(sky_post.sorting.END.add(LAMP).add(v(0.0, 2.4, 0.6)), 0.5)
+    for n in 0..sky_post.sorting.plant.LIFTS.len() {
+        let lift = sky_post.sorting.plant.LIFTS[n]
+        let .Some(high) = lift.punch else { continue }
+        if (lift.x - x).abs() > 14.0 || !warns(world.sorting.plant.punches[n]) { continue }
+        let lamp = v(lift.x, lift.base + high, 1.2).add(sky_post.sorting.models.warning())
+        out[6] = engine.mesh.lanes(lamp, 0.90)
+    }
     out
 }
 
@@ -100,8 +111,8 @@ pub struct Kit {
     drums: Vec<u32>
     signs: Vec<u32>
     lamp_rail: u32
-    lift: u32
-    punch: u32
+    shafts: Shafts
+    stone: u32
     line: Line
     spoked: u32
     short_stand: u32
@@ -174,8 +185,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         lamp_beam: engine.Host.upload(sky_post.sorting.models.lamp_beam(LAMP_Z - sky_post.sorting.models.BACK))?,
         bulb: engine.Host.upload(sky_post.sorting.models.bulb())?,
         drum_stand: engine.Host.upload(sky_post.sorting.models.drum_stand())?,
-        lift: engine.Host.upload(sky_post.sorting.models.lift())?,
-        punch: engine.Host.upload(sky_post.sorting.models.punch())?,
+        shafts: shafts()?, stone: paint.stone,
         line: line()?,
         spoked: engine.Host.upload(sky_post.sorting.models.spoked())?,
         short_stand: engine.Host.upload(sky_post.sorting.models.drum_stand(true))?,
@@ -240,7 +250,7 @@ priv fn Kit.lamps(kit: Kit, mut scene: engine.render.Scene, x: f32, first: u64) 
     let middle = (x / LAMP_STEP).round()
     for n in 0..11u64 {
         let at = lamp_at(middle + n.to_f32() - 5.0)
-        if !has_hall(at.x) { continue }
+        if !has_lamp(at.x) { continue }
         scene.add(kit.lamp, thing(at, group).made_of(engine.render.GLOSS, 0.0, 0.0))
         scene.add(kit.lamp_beam, thing(at.add(v(0.0, 5.0, 0.0)), group + 1))
         scene.add_unshaded(kit.bulb, engine.render.Instance.at(at.add(v(0.0, 0.02, 0.0)), math.Quat.IDENTITY, math.Vec3.splat(1.4), v(1.0, 0.92, 0.66), engine.render.NO_OUTLINE).glowing(1.5))
@@ -290,12 +300,11 @@ priv fn waning(left: f32, time: f32) -> (math.Vec3, bool) {
 }
 
 /// A hand of light round the sign over a drum: the lamps go out one by one, clockwise.
-priv fn Kit.clock(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, left: f32, most: f32, time: f32) {
-    let (color, is_on) = waning(left, time)
+priv fn Kit.dial(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, share: f32, color: math.Vec3, is_on: bool) {
     for k in 0..CLOCK {
         let around = std.f32.HALF_PI - (k.to_f32() + 0.5) / CLOCK.to_f32() * std.f32.TAU
         // The first lamps go out first.
-        let is_lit = left > 0.0 && is_on && (CLOCK - k).to_f32() - 1.0 < left / most * CLOCK.to_f32()
+        let is_lit = is_on && (CLOCK - k).to_f32() - 1.0 < share * CLOCK.to_f32()
         kit.light(mut scene, at.add(v(around.cos() * 0.74, around.sin() * 0.74, 0.0)), if is_lit { color } else { ASLEEP }, if is_lit { 0.8 } else { 0.0 }, 1.25)
     }
 }
@@ -324,7 +333,7 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
         let at = plant.axle(n)
         if (at.x - x).abs() > REACH { continue }
         let on_rails = drum.job is .Rail
-        let is_behind = on_rails && world.crew.bodies.any(|body| body.center.z < 0.0 && (body.center.x - at.x).abs() < 1.65)
+        let is_behind = n > 1 && world.crew.bodies.any(|body| body.center.z < 0.0 && (body.center.x - at.x).abs() < 1.65)
         let stand = thing(at, group)
         scene.add(if on_rails { kit.short_stand } else { kit.drum_stand }, if is_behind { stand.clearing_players(sky_post.sorting.plant.HALF) } else { stand })
         // While somebody winds it turns a little with the rope.
@@ -334,7 +343,15 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
         let face = at.add(v(0.0, if on_rails { 2.56 } else { 3.55 }, 0.16))
         let spin = if on_rails && points_left(world, n) { math.Quat.from_rotation_z(std.f32.PI) } else { math.Quat.IDENTITY }
         scene.add(kit.signs[n], engine.render.Instance.at(face, spin, WHITE, WHITE, group + 2))
-        if !on_rails { kit.clock(mut scene, face.add(v(0.0, 0.0, 0.04)), plant.charges[n], drum.most, time) }
+        let lamps = face.add(v(0.0, 0.0, 0.04))
+        if drum.job is .Lift(l) {
+            let raised = plant.lifts[l] / sky_post.sorting.plant.LIFTS[l].rise
+            kit.dial(mut scene, lamps, raised, COUNTS, true)
+        } else if !on_rails {
+            let left = plant.charges[n]
+            let (color, is_on) = waning(left, time)
+            kit.dial(mut scene, lamps, left / drum.most, color, is_on)
+        }
         let rail = at.add(v(0.0, if on_rails { 2.18 } else { 2.72 }, 0.24))
         let arm = thing(rail, group + 3)
         scene.add(kit.lamp_rail, if is_behind { arm.clearing_players(sky_post.sorting.plant.HALF) } else { arm })
@@ -375,20 +392,8 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
 
 priv fn sign_of(n: u64) -> sky_post.sorting.models.Sign {
     if sky_post.sorting.plant.DRUMS[n].job is .Rail { return .Rail }
+    if sky_post.sorting.plant.DRUMS[n].job is .Lift(_) { return .Lift }
     if n == sky_post.sorting.plant.DOOR { .Door } else if n == 1 || n == 6 || n == 8 { .Belt } else if n == 7 || n == 9 { .Stamp } else { .Tube }
-}
-
-/// The lifts and the stamps in their shafts.
-priv fn Kit.platforms(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.sorting.machines.Plant, x: f32, first: u64) -> u64 {
-    let group = first
-    for l in 0..plant.lifts.len() {
-        let lift = sky_post.sorting.plant.LIFTS[l]
-        if (lift.x - x).abs() > REACH { continue }
-        scene.add(kit.lift, thing(v(lift.x, lift.base + plant.lifts[l], 0.0), group))
-        if lift.punch is .Some(high) { scene.add(kit.punch, thing(v(lift.x, lift.base + high, sky_post.sorting.machines.punch_face(plant.punches[l])), group + 1)) }
-        group += 2
-    }
-    group
 }
 
 /// What moves on the belts: arrows that show where they go, wheels, and letters that get their postmark.
