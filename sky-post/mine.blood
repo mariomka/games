@@ -1,110 +1,297 @@
-/// The rules of the crystal mines: the light that bridges exist in.
-/// A test stretch: where everything stands, what the map remembers and what it does to the two.
+/// The lamp hangs from one belt or travels along the line between the two. The same crystal
+/// that makes a footbridge carries the wheels further down the mine.
 namespace sky_post.mine
 
-const STAND: f32 = 0.87
-const FROM: f32 = -6.0
-pub const END: math.Vec3 = math.Vec3 { x: 44.0, y: 0.0, z: 0.0 }
-/// From, to and height of each floor.
-const FLOORS: [(f32, f32, f32); 3] = [(FROM, 12.0, 0.0), (14.4, 28.0, 0.5), (30.4, 48.0, 0.0)]
-const WIDE: f32 = 4.0
-const DEEP: f32 = 2.4
+const DT: f32 = sky_post.world.DT
+const HALF: f32 = 0.85
+pub const SLIDE: f32 = 0.60
+pub const WARNING: f32 = 0.88
+const POOL: f32 = 6.35
+const GONE: f32 = 400.0
 
-/// What the map remembers.
-@derive(Copy)
-pub struct State {}
-
-/// Something worth a sound or a puff that only happens here. Report it with `world.tell(.Mine(...))`.
 @derive(Copy, Eq)
 pub enum News {
-    /// Something came down hard here.
-    Thudded(math.Vec3)
+    Sent(math.Vec3)
+    Caught(math.Vec3)
+    Woke(math.Vec3)
+    Cracking(math.Vec3)
+    Departed(math.Vec3)
+    Signal(math.Vec3)
+    Broken(math.Vec3)
+    Docked(math.Vec3)
+}
+
+pub struct State {
+    /// Until the clasp reaches the other end this is the belt it left.
+    pub holder: u64 = 0
+    pub sliding: f32 = 0.0
+    pub locked: bool = false
+    /// On a keyboard a held reel is also jump. Letting go of brace must not invent a jump.
+    used_key: [bool; 2] = [false; 2]
+    pub passes: u64 = 0
+    pub since_pass: f32 = 100.0
+    pub tiles: Vec<Tile> = []
+    first: u64 = 0
+    /// First pair of crystal track sections for each run, in tiles.
+    rails: [u64; 2] = [0; 2]
+    wagons: u64 = 0
+    pub rides: [Ride; 2] = [Ride {}; 2]
+    /// How far the light has spread from each lip of the first bridge.
+    reach: [f32; 2] = [0.0; 2]
+    pub waited: f32 = 0.0
+    last_bank: u64 = 0
+    falls: u64 = 0
+    quiet: f32 = 0.0
 }
 
 priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
-pub fn floors() -> Vec<math.Aabb> { [math.Aabb { min: v(floor.0, floor.2 - DEEP, -WIDE), max: v(floor.1, floor.2, WIDE) } for floor in FLOORS] }
-
-priv fn checkpoint(from: f32, at: f32, top: f32) -> sky_post.level.Checkpoint {
-    sky_post.level.Checkpoint { from, places: [v(at, top + STAND, -0.8), v(at - 1.2, top + STAND, 0.8)] }
+pub fn start(mut world: sky_post.world.World) {
+    world.mine.first = world.solids.len()
+    world.mine.tiles = crystals()
+    for n in 0..world.mine.tiles.len() {
+        let tile = world.mine.tiles[n]
+        if tile.kind is .Rail(r, 0, _) && tile.box.min.z < 0.0 { world.mine.rails[r] = n }
+        world.solids.push(away(tile.box))
+    }
+    world.mine.wagons = world.solids.len()
+    for r in 0..RUNS.len() {
+        let ride = RUNS[r].ready()
+        world.mine.rides[r] = ride
+        for i in 0..2u64 { world.solids.push(ride.wagon(i)) }
+    }
+    shine(mut world)
 }
 
-pub fn route() -> sky_post.maps.Route {
-    sky_post.maps.Route {
-        map: .Mine,
-        blocks: [sky_post.level.Block { solid: floor, ground: .Stone } for floor in floors()],
-        props: sky_post.mine.look.belongings(),
-        checkpoints: [checkpoint(FROM, 0.0, 0.0), checkpoint(15.4, 17.6, 0.5)],
-        crossings: [],
-        borders: [-100.0],
-        letters: [],
-        stamps: [],
-        gusts: [],
-        fall_depth: 10.0,
-        finish: sky_post.maps.Finish { place: END.add(v(0.0, STAND, 0.0)), reach: 3.0, needs_letter: false },
+priv fn away(solid: math.Aabb) -> math.Aabb { sky_post.level.moved(solid, v(0.0, -GONE, 0.0)) }
+
+/// Where one has to wait on the first bridge, before and after the pass.
+pub fn on_pad(body: engine.physics.Body, bank: u64) -> bool {
+    let edge = if bank == 0 { BRIDGE.0 } else { BRIDGE.1 }
+    let inside = (body.center.x - edge) * if bank == 0 { -1.0f32 } else { 1.0 }
+    body.grounded && inside >= -0.02 && inside < PAD && body.center.z.abs() < 2.65 && (body.center.y - HALF).abs() < 0.15
+}
+
+/// A prism on each bank of a gallery splits the beam only when the rope spans both veins.
+pub fn divided(bodies: [engine.physics.Body; 2]) -> bool {
+    let a = bodies[0].center
+    let b = bodies[1].center
+    a.z * b.z < 0.0 && a.z.abs().min(b.z.abs()) > 2.5 && a.y.min(b.y) > 0.0
+}
+
+pub fn State.in_flight(state: State) -> bool { state.sliding > 0.0 }
+
+/// Fraction of the visible line from Pía to Olmo.
+pub fn State.along(state: State) -> f32 {
+    let t = (state.sliding / SLIDE).clamp(0.0, 1.0)
+    let eased = t * t * (3.0 - 2.0 * t)
+    if state.holder == 0 { eased } else { 1.0 - eased }
+}
+
+/// Both feet planted at both ends, either person taking up the slack. A single pull can only
+/// send the lamp once. The reel is still an ordinary rescue reel when somebody dangles.
+priv fn pass(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    let bodies = world.crew.bodies
+    let span = world.crew.rope.span(bodies[0].center, bodies[1].center)
+    let jumping = intents.any(|input| input.only_jumps && input.jump_held && !input.reel_held)
+    let planted = !jumping && bodies[0].grounded && bodies[1].grounded && intents[0].brace_held && intents[1].brace_held
+    let pulls = intents[0].reels() || intents[1].reels()
+    if !pulls { world.mine.locked = false }
+    world.mine.since_pass += DT
+    if world.mine.in_flight() {
+        world.mine.sliding += DT
+        if world.mine.sliding >= SLIDE {
+            world.mine.sliding = 0.0
+            world.mine.holder = 1 - world.mine.holder
+            world.mine.since_pass = 0.0
+            world.mine.passes += 1
+            world.tell(.Mine(.Caught(bodies[world.mine.holder].center)))
+        }
+    }
+    let sending = planted && pulls && !world.mine.locked && !world.mine.in_flight() && world.mine.since_pass > 0.12
+    let taut = world.crew.rope.stretch(bodies[0].center, bodies[1].center) >= -0.06
+    if sending && taut {
+        world.mine.sliding = DT
+        world.mine.locked = true
+        world.tell(.Mine(.Sent(bodies[world.mine.holder].center)))
+    }
+    // Both ends stay at the same distance for the slide, even if somebody releases the reel.
+    let pinned = planted && (world.mine.in_flight() || world.mine.locked)
+    for i in 0..2u64 {
+        let shared = intents[i].jump_held && !intents[i].only_jumps
+        world.mine.used_key[i] = shared && (pinned || world.mine.used_key[i])
+        if world.mine.used_key[i] { intents[i].jump_held = false }
+        if pinned { intents[i].reel_held = false }
+    }
+    if pinned {
+        world.crew.rope.length = span.max(sky_post.tuning.SHORTEST)
+        return
+    }
+    // There is spare line on a lit crossing. Pay it out as they walk, never into a fall.
+    let low = bodies[0].center.y.min(bodies[1].center.y)
+    let bank = on_pad(bodies[world.mine.holder], 0) || on_pad(bodies[world.mine.holder], 1)
+    let may_extend = !sending && low > 0.15 && !(pulls && !planted && (intents[0].brace_held || intents[1].brace_held))
+    if may_extend && (bank || divided(bodies)) {
+        let most: f32 = if bank { 17.8 } else { 10.8 }
+        world.crew.rope.length = world.crew.rope.length.max((span + 0.1).min(most))
     }
 }
 
-pub fn start(mut world: sky_post.world.World) { let _ = world }
-
-pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) { let _ = (world.seconds, intents) }
-
-pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) { let _ = (world.seconds, intents) }
-
-pub fn path_height(x: f32) -> f32 {
-    let top: f32 = 0.0
-    for floor in FLOORS { if x >= floor.0 { top = floor.2 } }
-    top
+fn Tile.powered(tile: Tile, world: sky_post.world.World) -> bool {
+    let bodies = world.crew.bodies
+    let holder = bodies[world.mine.holder].center
+    let at = tile.box.center()
+    let near = (holder.x - at.x).abs() <= POOL
+    let above = side(holder.z) == side(at.z)
+    let shines = !world.mine.in_flight() && holder.y > 0.0
+    match tile.kind {
+        .Seam => shines && (holder.x - at.x).abs() < 2.8
+        .Bridge => world.mine.reach[0] > at.x - BRIDGE.0 || world.mine.reach[1] > BRIDGE.1 - at.x
+        .Sun => shines && near && above && divided(bodies)
+        .Reflection => shines && near && !above && divided(bodies)
+        .Moon => !shines || !near || !above
+        .Rail(r, p, _) => {
+            let ride = world.mine.rides[r]
+            let points_here = RUNS[r].sections[p].sun == side(holder.z)
+            let within = at.x > ride.x - 7.0 && at.x < ride.x + 14.0
+            shines && within && points_here && divided(bodies) && ride.stage != .Dropping
+        }
+    }
 }
 
-/// What the camera keeps in the picture next to the two.
+/// A crystal may come back under the soles, but never around an ankle or through a taut line.
+priv fn room(world: sky_post.world.World, solid: math.Aabb) -> bool {
+    let a = world.crew.bodies[0].center
+    let b = world.crew.bodies[1].center
+    if !sky_post.crew.is_free(a, [solid]) || !sky_post.crew.is_free(b, [solid]) { return false }
+    let last = a
+    for bend in world.crew.rope.bends {
+        if engine.physics.crosses(last, bend.point, solid) { return false }
+        last = bend.point
+    }
+    !engine.physics.crosses(last, b, solid)
+}
+
+priv fn shine(mut world: sky_post.world.World) {
+    let bodies = world.crew.bodies
+    for bank in 0..2u64 {
+        // The travelling light connects the two inlays until it reaches its new belt.
+        let from_here = on_pad(bodies[world.mine.holder], bank) || world.mine.in_flight() && on_pad(bodies[1 - world.mine.holder], bank)
+        world.mine.reach[bank] = if from_here { (world.mine.reach[bank] + 21.0 * DT).min(BRIDGE.1 - BRIDGE.0) } else { 0.0 }
+    }
+    world.mine.quiet = (world.mine.quiet - DT).max(0.0)
+    for n in 0..world.mine.tiles.len() {
+        let tile = world.mine.tiles[n]
+        let was = tile.left
+        let lit = tile.powered(world)
+        if lit && was == WARNING {
+            world.mine.tiles[n].age += DT
+            continue
+        }
+        if !lit && was == 0.0 { continue }
+        if was == 0.0 && !room(world, tile.box) { continue }
+        tile.left = if lit { WARNING } else { (was - DT).max(0.0) }
+        tile.age = if was == 0.0 { 0.0 } else { tile.age + DT }
+        world.mine.tiles[n] = tile
+        let slot = world.mine.first + n
+        world.solids[slot] = if tile.left > 0.0 { tile.box } else { away(tile.box) }
+        let at = tile.box.center()
+        let underfoot = bodies.any(|body| (body.center.x - at.x).abs() < 2.4 && (body.center.z - at.z).abs() < 2.0)
+        if world.mine.quiet > 0.0 || !underfoot || world.seconds == 0.0 { continue }
+        if was == 0.0 {
+            world.tell(.Mine(.Woke(at)))
+            world.mine.quiet = 0.28
+        } else if was == WARNING && !world.mine.in_flight() && tile.kind != .Seam {
+            world.tell(.Mine(.Cracking(at)))
+            world.mine.quiet = 0.32
+        }
+    }
+}
+
+pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
+    if world.mine.falls != world.falls {
+        world.mine.falls = world.falls
+        world.mine.sliding = 0.0
+        world.mine.locked = true
+        for r in 0..RUNS.len() {
+            let back = world.crew.bodies.all(|body| body.center.x < RUNS[r].from)
+            if back && world.mine.rides[r].stage != .Waiting { park(mut world, r) }
+        }
+    }
+    pass(mut world, mut intents)
+    shine(mut world)
+    for r in 0..RUNS.len() { drive(mut world, intents, r) }
+}
+
+pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
+    let _ = intents
+    if world.mine.last_bank != world.checkpoint {
+        world.mine.last_bank = world.checkpoint
+        world.mine.waited = 0.0
+    }
+    world.mine.waited += DT
+}
+
+pub fn path_height(x: f32) -> f32 { let _ = x; 0.0 }
+
+/// Keep the next few steps of both tracks in view, including the side that needs the light.
 pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bool) -> Vec<math.Vec3> {
-    let _ = (world.seconds, centers, is_early)
-    []
+    let middle = centers[0].lerp(centers[1], 0.5)
+    let reach: f32 = if is_early { 8.0 } else { 7.0 }
+    let ahead = (middle.x + reach).min(END.x)
+    if world.checkpoint == 0 {
+        let near = centers[0].x.max(centers[1].x) > BRIDGE.0 - PAD
+        return if near { [v(ahead.max(BRIDGE.0 + 5.0), 0.0, 0.0)] } else { [] }
+    }
+    if world.checkpoint == BANKS.len() - 1 { return [END] }
+    if world.checkpoint >= station(0) {
+        return [v(ahead, -WAGON_HEIGHT, -LANE - RAIL_WIDTH), v(ahead, -WAGON_HEIGHT, LANE + RAIL_WIDTH)]
+    }
+    [v(ahead, 0.0, -LANE), v(ahead, 0.0, LANE)]
 }
 
-/// The one picture the camera settles on, at a place that needs it.
 pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.View> {
-    let _ = (world.seconds, is_held)
-    .None
+    let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+    let entering = first > BRIDGE.0 - if is_held { 5.0 } else { PAD }
+    if world.checkpoint != 0 || !entering { return .None }
+    // Both inlays stay in shot while the lamp changes hands.
+    .Some(sky_post.film.View { low: v(BRIDGE.0 - PAD, -0.5, -2.0), high: v(BRIDGE.1 + PAD, 2.45, 2.0), yaw: 0.054 })
 }
 
-/// All of it: the camera hardly turns here.
-pub fn stretches() -> Vec<sky_post.film.Stretch> { [sky_post.film.Stretch { from: -20.0, to: END.x + 20.0 }] }
+pub fn stretches() -> Vec<sky_post.film.Stretch> { [sky_post.film.Stretch { from: -20.0, to: END.x + 20.0, pitch: 0.52 }] }
 
-/// Where somebody who fell comes back beside the partner, if the usual rules do not know.
 pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
-    let _ = (world.seconds, i)
-    .None
+    // Before the next crossing a split bank has two halves. Stand abreast of the partner
+    // on the other half. Returning both to the same strip would strand the lamp there.
+    let bank = BANKS[world.checkpoint]
+    let other = world.crew.bodies[1 - i]
+    let x = other.center.x
+    if !other.grounded || !bank.split || x < bank.from || x > bank.to { return .None }
+    .Some(v(x.clamp(bank.from + 0.45, bank.to - 0.45), 0.87, lane(1 - side(other.center.z))))
 }
 
-/// Whether somebody in the air is flying, and not falling.
 pub fn is_aloft(world: sky_post.world.World, i: u64) -> bool {
     let _ = (world.seconds, i)
     false
 }
 
-/// Whether the companion in the air is for the person to save or to lose.
 pub fn is_theirs_to_save(world: sky_post.world.World, i: u64) -> bool { is_aloft(world, i) }
 
-/// Ropes that are not the one between them, from end to end.
 pub fn other_ropes(session: sky_post.session.Session, x: f32) -> Vec<Vec<math.Vec3>> {
     let _ = (session.clock_seconds, x)
     []
 }
 
-/// How brightly the rope shines, from 0 to 1.
 pub fn rope_glow(world: sky_post.world.World) -> f32 {
-    let _ = world.seconds
-    0.0
+    if world.mine.in_flight() { 1.0 } else { (1.0 - world.mine.since_pass / 0.38).max(0.0) }
 }
 
 pub fn floor(feet: math.Vec3) -> sky_post.floors.Floor {
-    let _ = feet
+    if feet.x > RUNS[0].from && feet.x < RUNS[1].to { return .Metal }
+    for gallery in GALLERIES { if feet.x > gallery.from && feet.x < gallery.to { return .Ice } }
     .Stone
 }
 
-/// Borrowed from another map until this one has its own.
 pub fn air(area: u64) -> sky_post.music.Area {
     let _ = area
     .Moon

@@ -1,0 +1,166 @@
+/// Every bank, leap and crystal in the mines, in the order the two carriers meet them.
+namespace sky_post.mine
+
+pub const SEAM: (f32, f32) = (2.5, 7.0)
+pub const BRIDGE: (f32, f32) = (14.0, 27.0)
+pub const PAD: f32 = 3.2
+pub const WIDTH: f32 = 1.55
+pub const LANE: f32 = 4.5
+pub const END: math.Vec3 = math.Vec3 { x: 247.0, y: 0.0, z: 0.0 }
+
+pub fn lane(n: u64) -> f32 { if n == 0 { -LANE } else { LANE } }
+
+pub fn side(z: f32) -> u64 { if z < 0.0 { 0 } else { 1 } }
+
+@derive(Copy)
+pub struct Gap { pub from: f32, pub to: f32, pub lane: u64 }
+
+/// The gold vein carries the light. The other one catches its reflection in the first gallery,
+/// then holds only in the dark. On the islands between galleries the two can trade places or light.
+@derive(Copy)
+pub struct Gallery {
+    pub from: f32
+    pub to: f32
+    pub sun: u64
+    pub gaps: [Gap; 2]
+}
+
+const NONE: Gap = Gap { from: 0.0, to: 0.0, lane: 2 }
+pub const GALLERIES: [Gallery; 4] = [
+    Gallery { from: 40.0, to: 64.0, sun: 0, gaps: [Gap { from: 47.0, to: 49.8, lane: 1 }, Gap { from: 56.0, to: 59.0, lane: 1 }] },
+    Gallery { from: 75.0, to: 91.0, sun: 1, gaps: [Gap { from: 82.0, to: 85.0, lane: 0 }, NONE] },
+    Gallery { from: 98.0, to: 115.0, sun: 0, gaps: [Gap { from: 105.0, to: 108.2, lane: 0 }, NONE] },
+    Gallery { from: 122.0, to: 140.0, sun: 1, gaps: [Gap { from: 127.0, to: 130.0, lane: 1 }, Gap { from: 132.0, to: 135.2, lane: 0 }] },
+]
+
+/// Each crossing ends on rock, at a checkpoint. Only the two islands halfway through the dark
+/// gallery are divided. A restart there must put one carrier on each, within reach of the other.
+@derive(Copy)
+pub struct Bank {
+    pub from: f32
+    pub to: f32
+    pub start: f32
+    pub split: bool = false
+}
+
+pub const BANKS: [Bank; 8] = [
+    Bank { from: -6.0, to: BRIDGE.0, start: 0.0 },
+    Bank { from: BRIDGE.1, to: GALLERIES[0].from, start: 32.0 },
+    Bank { from: GALLERIES[0].to, to: GALLERIES[1].from, start: 68.5 },
+    Bank { from: GALLERIES[1].to, to: GALLERIES[2].from, start: 94.0, split: true },
+    Bank { from: GALLERIES[2].to, to: GALLERIES[3].from, start: 118.0, split: true },
+    Bank { from: GALLERIES[3].to, to: 151.0, start: 144.5 },
+    Bank { from: 187.0, to: 197.0, start: 191.0 },
+    Bank { from: 239.0, to: 253.0, start: 242.0 },
+]
+
+fn Bank.at(bank: Bank, x: f32) -> [math.Vec3; 2] {
+    let z: f32 = if bank.split { LANE } else { 0.9 }
+    [v(x + 0.55, 0.87, -z), v(x - 0.55, 0.87, z)]
+}
+
+fn Bank.begins(bank: Bank) -> f32 { bank.from + 0.55 }
+
+/// With the tiptoe lesson behind them, nobody has to repeat it.
+fn Bank.restart(bank: Bank, n: u64) -> sky_post.level.Crossing {
+    let at = if n == 0 { BRIDGE.0 - 4.0 } else { bank.start }
+    // On a split landing the two are already working the next handoff at opposite ends.
+    let from = if bank.split { bank.start + 0.65 } else { bank.to - 1.5 }
+    sky_post.level.Crossing { from, to: BANKS[n + 1].begins(), places: bank.at(at) }
+}
+
+priv fn slab(from: f32, to: f32, top: f32, depth: f32, z: f32, half: f32) -> math.Aabb {
+    math.Aabb.new(v(from, top - depth, z - half), v(to, top, z + half))
+}
+
+/// No gaps around the first crystals. Even asleep, they are only a step down into the rock.
+pub fn floors() -> Vec<math.Aabb> {
+    let out = [slab(BANKS[0].from, SEAM.0, 0.0, 11.0, 0.0, 3.8), slab(SEAM.0, SEAM.1, -0.22, 10.78, 0.0, 3.8), slab(SEAM.1, BRIDGE.0, 0.0, 11.0, 0.0, 3.8)].to_vec()
+    for n in 1..BANKS.len() {
+        let bank = BANKS[n]
+        if bank.split {
+            for i in 0..2u64 { out.push(slab(bank.from, bank.to, 0.0, 11.0, lane(i), WIDTH + 0.24)) }
+        } else { out.push(slab(bank.from, bank.to, 0.0, 11.0, 0.0, LANE + WIDTH + 0.32)) }
+    }
+    out
+}
+
+pub fn route() -> sky_post.maps.Route {
+    let rock = floors()
+    for track in iron() { rock.push(track) }
+    sky_post.maps.Route {
+        map: .Mine,
+        blocks: [sky_post.level.Block { solid: floor, ground: .Stone } for floor in rock],
+        props: [],
+        checkpoints: [sky_post.level.Checkpoint { from: bank.begins(), places: bank.at(bank.start) } for bank in BANKS],
+        crossings: [BANKS[n].restart(n) for n in 0..BANKS.len() - 1],
+        borders: [-100.0],
+        letters: [],
+        stamps: [],
+        gusts: [],
+        fall_depth: 8.5,
+        finish: sky_post.maps.Finish { place: END.add(v(0.0, 0.85, 0.0)), reach: 2.6, needs_letter: false },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Seam
+    Bridge
+    Sun
+    Reflection
+    Moon
+    /// The run, the section of track, and whether it needs the lamp.
+    Rail(u64, u64, bool)
+}
+
+@derive(Copy)
+pub struct Tile {
+    pub box: math.Aabb
+    pub kind: Kind
+    /// How long it can still bear somebody, and how long since it last grew.
+    pub left: f32 = 0.0
+    pub age: f32 = 0.0
+}
+
+/// Divide a ledge evenly so the last shard is never a sliver.
+priv fn row(mut tiles: Vec<Tile>, from: f32, to: f32, z: f32, width: f32, kind: Kind) {
+    let length: f32 = if kind == .Seam { 1.5 } else if kind == .Bridge { 1.9 } else { 3.1 }
+    let depth: f32 = if kind == .Seam { 0.21 } else { 0.48 }
+    let count = ((to - from) / length).round().max(1.0).to_u64()
+    let last = from
+    for n in 1..=count {
+        let next = if n == count { to } else { from.lerp(to, n.to_f32() / count.to_f32()) }
+        tiles.push(Tile { box: slab(last, next, 0.0, depth, z, width), kind })
+        last = next
+    }
+}
+
+fn crystals() -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    row(mut out, SEAM.0, SEAM.1, 0.0, 3.8, .Seam)
+    row(mut out, BRIDGE.0, BRIDGE.1, 0.0, 1.95, .Bridge)
+    for n in 0..GALLERIES.len() {
+        let gallery = GALLERIES[n]
+        for i in 0..2u64 {
+            let kind: Kind = if i == gallery.sun { .Sun } else if n == 0 { .Reflection } else { .Moon }
+            let last = gallery.from
+            for gap in gallery.gaps {
+                if gap.lane != i { continue }
+                row(mut out, last, gap.from, lane(i), WIDTH, kind)
+                last = gap.to
+            }
+            row(mut out, last, gallery.to, lane(i), WIDTH, kind)
+        }
+    }
+    for r in 0..RUNS.len() {
+        let run = RUNS[r]
+        for p in 0..run.count {
+            let section = run.sections[p]
+            for i in 0..2u64 {
+                out.push(Tile { box: slab(section.from, section.to, -WAGON_HEIGHT, 0.36, lane(i), RAIL_WIDTH), kind: .Rail(r, p, section.sun == i) })
+            }
+        }
+    }
+    out
+}

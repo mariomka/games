@@ -1,27 +1,162 @@
-/// Who plays the crystal mines when nobody holds a device: the bot, the companion and the scripted people of
-/// `just sweep-starts mine`, whose hands do in their own way what the bot knows.
+/// The bot knows the way. A companion only takes the other lane, keeps pace and holds the
+/// far end of the line. Every pull that moves the lamp belongs to a person.
 namespace sky_post.mine.hands
 
-const BEATS: [sky_post.bot.Beat; 1] = [
-    sky_post.bot.Beat { acts: [.Run(sky_post.mine.END.x + 0.6, -0.6), .Run(sky_post.mine.END.x - 0.6, 0.6)], until: .Delivered },
-]
+const STILL: engine.input.Intent = engine.input.Intent {}
+const PLANT: engine.input.Intent = engine.input.Intent { brace_held: true }
+const EDGE: f32 = 1.65
 
-/// What the bot presses for both.
-pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] { bot.follow(world, BEATS) }
-
-/// What the companion in `seat` presses where only this will do, on the ground or in the air.
-pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
-    let _ = (world.seconds, seat, human)
-    .None
+priv fn go(body: engine.physics.Body, x: f32, z: f32) -> engine.input.Intent {
+    engine.input.Intent { run: sky_post.bot.steer(body, x, z) }
 }
 
-/// What the companion wants here. Nothing means that it follows the person.
+priv fn hold(world: sky_post.world.World, sends: bool) -> engine.input.Intent {
+    let pulls = sends && !world.mine.locked && !world.mine.in_flight() && world.mine.since_pass > 0.25
+    engine.input.Intent { brace_held: true, reel_held: pulls }
+}
+
+priv fn bridge(world: sky_post.world.World, i: u64, helps: bool) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let z: f32 = if i == 0 { -0.86 } else { 0.86 }
+    let near = sky_post.mine.BRIDGE.0 - EDGE
+    let far = sky_post.mine.BRIDGE.1 + EDGE
+    let across = me.center.x > sky_post.mine.BRIDGE.1
+    let has_lamp = world.mine.holder == i
+    if world.mine.in_flight() { return PLANT }
+    if across || has_lamp {
+        let spot = if across { far } else { near }
+        let ready = sky_post.mine.on_pad(me, if across { 1 } else { 0 }) && (me.center.x - spot).abs() < 0.42
+        if !ready {
+            let at = if helps && !across { spot.min(you.center.x + 2.0) } else { spot }
+            return go(me, at, z)
+        }
+        let trade = sky_post.mine.on_pad(you, if across { 0 } else { 1 }) && has_lamp != across
+        return hold(world, trade && !helps && you.velocity.length() < 0.5)
+    }
+    let lit = sky_post.mine.on_pad(you, 0) || sky_post.mine.on_pad(you, 1)
+    if lit { return go(me, far, z) }
+    let waits = if helps { (you.center.x + 1.4).min(near) } else { near }
+    go(me, waits, z)
+}
+
+/// On common ground the person can choose either way. Once there is a gap down the middle,
+/// or somebody is already over it, nobody tries to change sides.
+priv fn lane_of(world: sky_post.world.World, i: u64, helps: bool) -> u64 {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let bank = sky_post.mine.BANKS[world.checkpoint]
+    if bank.split || me.x >= bank.to - 0.5 { return sky_post.mine.side(me.z) }
+    if helps && you.z.abs() > 2.1 { return 1 - sky_post.mine.side(you.z) }
+    i
+}
+
+/// When the person chooses the side the companion was walking to, leave room to pass.
+priv fn approach(me: engine.physics.Body, you: engine.physics.Body, x: f32, z: f32, helps: bool) -> engine.input.Intent {
+    let changing = helps && me.center.z * z < 0.0 && me.center.z * you.center.z > 0.0
+    let nose_to_nose = (me.center.x - you.center.x).abs() < 1.1 && (me.center.z - you.center.z).abs() < 1.85
+    if changing && nose_to_nose { return go(me, x.min(you.center.x - 1.42), me.center.z) }
+    go(me, x, z)
+}
+
+priv fn walking(world: sky_post.world.World, i: u64, n: u64, helps: bool, human: engine.input.Intent) -> engine.input.Intent {
+    let gallery = sky_post.mine.GALLERIES[n]
+    let bodies = world.crew.bodies
+    let me = bodies[i]
+    let you = bodies[1 - i]
+    let side = lane_of(world, i, helps)
+    let z = sky_post.mine.lane(side)
+    let x = me.center.x
+    let bound = gallery.from - EDGE
+    let spot = if helps { bound.min(you.center.x + 1.6) } else { bound }
+    let across = x > gallery.to + 0.75
+    if across { return go(me, gallery.to + 1.6, z) }
+    if !me.grounded && me.center.y > 0.0 {
+        let holds = me.velocity.y > 0.0 && world.crew.carriers[i].holds_jump()
+        return engine.input.Intent { jump_held: holds, only_jumps: true, ..go(me, x + 3.0, z) }
+    }
+    if world.mine.in_flight() { return PLANT }
+    let inside = x > gallery.from - 0.75
+    let aligned = (me.center.z - z).abs() < 0.45
+    if !inside && (!aligned || x < spot - 0.40) { return approach(me, you, spot, z, helps) }
+    if !sky_post.mine.divided(bodies) { return go(me, spot, z) }
+    let lamp = sky_post.mine.side(bodies[world.mine.holder].center.z)
+    let both_here = you.center.x > bound - 1.25 && you.grounded
+    if lamp != gallery.sun {
+        return hold(world, !helps && both_here)
+    }
+    if helps && human.brace_held { return PLANT }
+    let ahead = x - you.center.x
+    let waits = if helps { ahead > 1.15 && human.run.x < 0.4 } else { false }
+    if ahead > 2.6 || waits || !inside && you.center.x < bound - 0.8 { return STILL }
+    let forward = go(me, x + 3.0, z)
+    for gap in gallery.gaps {
+        if gap.lane != side || x > gap.to - 0.25 { continue }
+        // Wait on the approach until the light can actually reach the landing.
+        if helps && x > gap.from - 1.65 && x < gap.from - 0.65 && you.center.x < gap.from - 0.95 { return STILL }
+        if x < gap.from - 0.65 { continue }
+        return engine.input.Intent { jump_held: true, only_jumps: true, ..forward }
+    }
+    forward
+}
+
+priv fn wagons(world: sky_post.world.World, i: u64, r: u64, helps: bool) -> engine.input.Intent {
+    let run = sky_post.mine.RUNS[r]
+    let ride = world.mine.rides[r]
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let x = me.center.x
+    let z = sky_post.mine.lane(lane_of(world, i, helps))
+    if ride.stage == .Docked { return go(me, run.to + 2.4, z) }
+    if ride.stage == .Dropping { return STILL }
+    if ride.stage == .Waiting {
+        let spot = run.from - EDGE
+        let aligned = (me.center.z - z).abs() < 0.5
+        if x < spot - 0.2 || !aligned && x < run.from {
+            return approach(me, you, if helps { spot.min(you.center.x + 1.6) } else { spot }, z, helps)
+        }
+        if helps && you.center.x < spot - 0.2 { return STILL }
+        if (x - ride.x).abs() > 0.4 || !ride.aboard(me) { return go(me, ride.x, z) }
+    }
+    if !ride.aboard(me) { return go(me, ride.x, z) }
+    let next = run.ahead(ride)
+    let wrong = next is .Some(section) && sky_post.mine.side(world.crew.bodies[world.mine.holder].center.z) != section.sun
+    hold(world, !helps && wrong && ride.together(world.crew.bodies))
+}
+
+priv fn press_for(world: sky_post.world.World, i: u64, helps: bool, human: engine.input.Intent) -> engine.input.Intent {
+    if world.delivered { return STILL }
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let at = world.checkpoint
+    if me.center.y < 0.0 {
+        let climbs = world.crew.carriers[i].hanging && human.brace_held
+        return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), reel_held: climbs }
+    }
+    if !you.grounded && you.center.y < 0.0 {
+        return if helps && (human.reels() || human.brace_held) { PLANT } else { STILL }
+    }
+    if at == 0 { return bridge(world, i, helps) }
+    if at <= sky_post.mine.GALLERIES.len() { return walking(world, i, at - 1, helps, human) }
+    for r in 0..sky_post.mine.RUNS.len() { if at == sky_post.mine.station(r) { return wagons(world, i, r, helps) } }
+    let end = sky_post.mine.END
+    go(me, if helps { end.x.min(you.center.x + 1.3) } else { end.x }, if i == 0 { -0.8 } else { 0.8 })
+}
+
+pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    let _ = bot.seat
+    [press_for(world, 0, false, STILL), press_for(world, 1, false, STILL)]
+}
+
+pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
+    .Some(press_for(world, seat, true, human))
+}
+
 pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
     let _ = (companion.seat, world.seconds, human)
     .None
 }
 
-/// Whether the companion cannot get on without the person, who went ahead.
 pub fn is_waiting(world: sky_post.world.World, seat: u64) -> bool {
     let _ = (world.seconds, seat)
     false
