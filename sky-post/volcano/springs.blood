@@ -8,6 +8,7 @@ pub const RISE: u64 = 144
 pub const CREST: u64 = 292
 pub const EBB: u64 = 368
 pub const RADIUS: f32 = 1.22
+pub const PRIME: u64 = 22
 const SEAL_SECONDS: f32 = 0.38
 const WEAK: f32 = 2.4
 
@@ -43,7 +44,10 @@ pub struct Spring {
     /// The one turn for which the other mouth was closed.
     pub strong: bool = false
     pub seal: f32 = 0.0
-    pub shut: bool = false
+    /// Free jets follow the lake clock. Valve jets start their own stroke when a boot lands.
+    pub age: u64 = EBB
+    pub priming: u64 = 0
+    pub base: f32 = 0.0
 }
 
 pub fn Vent.at(vent: Vent, world: sky_post.world.World) -> math.Vec3 {
@@ -68,37 +72,72 @@ pub fn wave(age: u64) -> f32 {
     else { 0.0 }
 }
 
-/// Closing a mouth before it blows diverts the pressure for a single burst. Once water is moving,
-/// whoever held it can step off, or stay planted and feel the other end tug.
+/// A blocked spring never tosses the person holding it. Its bubbles bleed around their heels.
+priv fn seal(mut world: sky_post.world.World, n: u64, intents: [engine.input.Intent; 2]) {
+    let valve = VENTS[n]
+    let at = valve.at(world)
+    let covered = for i in 0..2u64 {
+        let body = world.crew.bodies[i]
+        let on_floor = body.grounded && (body.center.y - HALF - at.y).abs() < 0.15
+        if on_floor && intents[i].brace_held && valve.away(body.center) < RADIUS { break true }
+    } else { false }
+    let old = world.volcano.springs[n].seal
+    let fill = (old + (if covered { DT } else { -DT }) / SEAL_SECONDS).clamp(0.0, 1.0)
+    if old < 1.0 && fill == 1.0 { world.tell(.Volcano(.Plugged(at))) }
+    world.volcano.springs[n].seal = fill
+}
+
+/// Boots on blue get a short, weak spout. Plug yellow to turn that same spout into a
+/// full stroke, even part way up. A new pair of boots need not wait for the other springs.
+priv fn diverted(mut world: sky_post.world.World, n: u64, p: u64, at: math.Vec3) {
+    let spring = world.volcano.springs[n]
+    let underfoot = world.volcano.riding.any(|seat| seat == .Some(n))
+    let ready = world.crew.bodies.any(|body| body.grounded && (body.center.y - HALF - at.y).abs() < 0.15 && VENTS[n].away(body.center) < RADIUS)
+    let charged = world.volcano.springs[p].seal == 1.0
+    if spring.age < EBB { spring.age += 1 }
+    if spring.age == EBB {
+        spring.strong = false
+        spring.base = 0.0
+        if ready && spring.priming == 0 { world.tell(.Volcano(.Bubbles(at))) }
+        spring.priming = if ready { spring.priming + 1 } else { 0 }
+    }
+    let starts = spring.age == EBB && spring.priming >= PRIME
+    let builds = !spring.strong && charged && underfoot && spring.age < CREST
+    if starts || builds {
+        spring.strong = charged
+        spring.priming = 0
+        spring.base = if builds { spring.height } else { 0.0 }
+        spring.age = 0
+        world.tell(.Volcano(.Burst(at, charged)))
+    }
+    let high = if spring.strong { VENTS[n].lift } else { WEAK }
+    let low = if spring.age < RISE { spring.base } else { 0.0 }
+    spring.height = low + (high - low) * wave(spring.age)
+    world.volcano.springs[n] = spring
+}
+
 fn pump(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
     world.volcano.ticks += 1
     let bodies = world.crew.bodies
     for n in 0..VENTS.len() {
         let vent = VENTS[n]
-        let at = vent.at(world)
-        let age = vent.age(world.volcano.ticks)
-        let spring = world.volcano.springs[n]
-        let old = spring.height
-        let close = (bodies[0].center.x - at.x).abs().min((bodies[1].center.x - at.x).abs()) < 11.0
         if vent.is_valve() {
-            let covered = false
-            for i in 0..2u64 {
-                let on_floor = bodies[i].grounded && (bodies[i].center.y - HALF - at.y).abs() < 0.15
-                if on_floor && intents[i].brace_held && vent.away(bodies[i].center) < RADIUS { covered = true }
-            }
-            let was_closed = spring.seal == 1.0
-            spring.seal = (spring.seal + (if covered { DT } else { -DT }) / SEAL_SECONDS).clamp(0.0, 1.0)
-            if !was_closed && spring.seal == 1.0 { world.tell(.Volcano(.Plugged(at))) }
-            if age == 0 { spring.shut = covered }
+            seal(mut world, n, intents)
+            continue
         }
-        if age == 0 {
-            if vent.valve is .Some(other) { spring.strong = world.volcano.springs[other].seal > 0.8 }
-            if close && !spring.shut { world.tell(.Volcano(.Burst(at, spring.strong))) }
+        let at = vent.at(world)
+        let old = world.volcano.springs[n].height
+        if vent.valve is .Some(p) {
+            diverted(mut world, n, p, at)
+        } else {
+            let age = vent.age(world.volcano.ticks)
+            let close = bodies.any(|body| (body.center.x - at.x).abs() < 11.0)
+            if close && age == 0 { world.tell(.Volcano(.Burst(at, false))) }
+            if close && age == PERIOD - WARNING { world.tell(.Volcano(.Bubbles(at))) }
+            world.volcano.springs[n].age = age
+            world.volcano.springs[n].height = vent.lift * wave(age)
         }
-        if close && !vent.is_valve() && age == PERIOD - WARNING { world.tell(.Volcano(.Bubbles(at))) }
-        let high = if vent.valve.is_some() && !spring.strong { WEAK } else { vent.lift }
-        spring.height = if spring.shut { 0.0 } else { high * wave(age) }
-        world.volcano.springs[n] = spring
+        let spring = world.volcano.springs[n]
         for i in 0..2u64 {
             if world.volcano.riding[i] != .Some(n) { continue }
             let change = at.y + spring.height + HALF - bodies[i].center.y
@@ -125,8 +164,7 @@ fn ride(mut world: sky_post.world.World) {
     for n in 0..VENTS.len() {
         let vent = VENTS[n]
         let spring = world.volcano.springs[n]
-        let age = vent.age(world.volcano.ticks)
-        if spring.height <= 0.0 || age > CREST { continue }
+        if spring.height <= 0.0 || spring.age > CREST { continue }
         let at = vent.at(world)
         let top = at.y + spring.height + HALF
         let best: Option<u64> = .None
