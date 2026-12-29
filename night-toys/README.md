@@ -10,6 +10,7 @@ One stick and one button. The first device used moves the first toy, and the nex
 |---|---|---|---|
 | Walk | WASD | Arrows | Stick or D-pad |
 | Everything else | Space | Return | Any face or shoulder button |
-| Leave | Q | Backspace | Short press of the menu button |
+| Pause | Esc | Esc | Menu button (+ or - on a Joy-Con) |
+| Leave the other one playing | Q | Backspace | The sleeping toy in the pause |
 
-Esc, or holding the menu button, goes back to the pictures. Esc there quits. F fills the screen.
+The pause shows big pictures: go on, start again, or back to the page with the pictures. On that page it has a door that closes the game. Any button hurries the scenes that go on by themselves. Hold it for a second in the final party, where short presses are hops. F fills the screen.

@@ -14,6 +14,10 @@ pub struct Options {
     /// When the second scripted one comes and goes, in seconds of the night.
     pub joins: f32 = 0.0
     pub leaves: f32 = 100000.0
+    /// When a scripted hand pauses, in seconds since the level or the page began. It moves on every second.
+    pub pauses: Option<f32> = .None
+    /// Which sign it picks, counted from 0. Without one, none.
+    pub picks: Option<u64> = .None
     /// Starts this level at once, counted from 0.
     pub level: Option<u64> = .None
     /// Where to save pictures, and at which seconds since the level began. Then it quits.
@@ -37,6 +41,8 @@ pub struct Desk {
     brush: night_toys.looks.brush.Brush
     sounds: night_toys.sounds.Sounds
     devices: night_toys.devices.Devices = night_toys.devices.Devices {}
+    watch: night_toys.devices.Watch = night_toys.devices.Watch {}
+    pause: Option<night_toys.pause.Pause> = .None
     rests: engine.joy_con.Rests = engine.joy_con.Rests {}
     wake: engine.wake.Wake = engine.wake.Wake {}
     report: engine.report.Report
@@ -55,7 +61,9 @@ pub struct Desk {
 
 @derive(Copy)
 struct Tick {
+    /// Nothing while the game is paused.
     input: night_toys.devices.Input
+    touch: night_toys.devices.Touch
     elapsed: f64
     aspect: f32
     width: f32
@@ -83,11 +91,44 @@ pub fn run(move options: Options) needs { engine.Host, engine.MacHost, std.sys.F
 }
 
 priv fn Desk.start(mut desk: Desk) needs { engine.Host, engine.MacHost, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
-    match night_toys.levels.plan(desk.chosen) {
-        .Some(.Carry(plan)) => desk.play(night_toys.carry.Carry.of(move plan))?
-        .Some(.Paint(plan)) => desk.play(night_toys.paint.Paint.of(move plan))?
-        .None => ()
+    let is_again = true
+    while is_again {
+        is_again = match night_toys.levels.plan(desk.chosen) {
+            .Some(.Carry(plan)) => desk.play(night_toys.carry.Carry.of(move plan))?
+            .Some(.Paint(plan)) => desk.play(night_toys.paint.Paint.of(move plan))?
+            .None => false
+        }
     }
+}
+
+/// Opens the pause, moves about in it and closes it. It returns what was chosen just now.
+priv fn Desk.ask(mut desk: Desk, tick: Tick, move offered: night_toys.pause.Pause, seconds: f32, mut moments: Vec<night_toys.stage.Moment>) -> Option<night_toys.pause.Choice> {
+    let touch = tick.touch
+    if desk.options.pauses is .Some(due) {
+        let since = seconds - due
+        let before = since - tick.elapsed.to_f32()
+        let picks = if desk.pause is .Some(open) { desk.options.picks == .Some(open.chosen) && open.seconds > 0.8 } else { false }
+        touch = night_toys.devices.Touch { is_menu: since >= 0.0 && desk.pause.is_none(), is_down: picks, way: if before > 0.5 && night_toys.stage.ticks(before, since, 1.0) { 1 } else { 0 } }
+        if picks { desk.options.pauses = .None }
+    }
+    let .Some(open) = desk.pause else {
+        if touch.is_menu {
+            desk.pause = .Some(offered)
+            moments.push(night_toys.stage.Moment { sound: .Move, at: desk.brush.shot.target })
+        }
+        return .None
+    }
+    let pause = open.clone()
+    let answer = pause.step(touch, tick.elapsed.to_f32())
+    desk.pause = .Some(pause)
+    if answer == .Moved { moments.push(night_toys.stage.Moment { sound: .Move, at: desk.brush.shot.target }) }
+    let .Chosen(choice) = answer else { return .None }
+    desk.pause = .None
+    desk.devices.resume()
+    moments.push(night_toys.stage.Moment { sound: .Choose, at: desk.brush.shot.target })
+    if choice is .Rest(player) { desk.devices.leave(player) }
+    if choice == .Quit { desk.is_closing = true }
+    .Some(choice)
 }
 
 /// Remembers that the level has been finished. A full disk must not stop the game.
@@ -119,22 +160,36 @@ priv fn Desk.tick(mut desk: Desk) -> Tick needs { engine.Host } {
     let width = snapshot.width.to_f32().max(1.0)
     let height = snapshot.height.to_f32().max(1.0)
     let is_scripted = desk.options.shots.len() > 0
-    Tick { input: desk.devices.update(snapshot, measured), elapsed: if is_scripted { SCRIPT_FRAME } else { measured.min(LONGEST_FRAME) }, aspect: width / height, width, height }
+    let touch = desk.watch.read(snapshot, desk.devices)
+    let input = if desk.pause.is_some() { night_toys.devices.Input { is_in: desk.devices.are_in() } } else { desk.devices.update(snapshot, measured) }
+    Tick { input, touch, elapsed: if is_scripted { SCRIPT_FRAME } else { measured.min(LONGEST_FRAME) }, aspect: width / height, width, height }
 }
 
 /// Sounds what happened and shows what was drawn.
 priv fn Desk.finish(mut desk: Desk, tick: Tick, moments: [night_toys.stage.Moment], tune: night_toys.sounds.Tune, look: engine.look.Look, closed: f32) needs { engine.Host } fails { engine.HostError } {
+    desk.sounds.is_paused = desk.pause.is_some()
+    let seen = look
+    let hidden = closed
+    let heard = tune
+    if desk.pause is .Some(pause) {
+        seen = night_toys.looks.pause.dimmed(look, pause)
+        night_toys.looks.pause.signs(mut desk.brush, pause, seen)
+        // Even while the picture was closed.
+        hidden *= 1.0 - night_toys.looks.pause.arrival(pause)
+        // The tune of the celebration cannot wait. It begins again afterwards.
+        if tune is .Party { heard = .Air(.Tiptoe, PAGE_BAND) }
+    }
     let is_quiet = desk.options.mute || desk.options.shots.len() > 0
     if !is_quiet {
-        desk.sounds.update(moments, desk.brush.shot.target.x, tune)
+        desk.sounds.update(moments, desk.brush.shot.target.x, heard)
         desk.sounds.flush()
     }
     let view = engine.look.View {
         rig: desk.brush.rig, shot: desk.brush.shot, width: tick.width, height: tick.height, seconds: desk.brush.seconds, feet: desk.brush.feet, lamps: desk.brush.nearest_lamps(),
-        curtain: engine.look.Curtain { closed, color: math.Vec3.new(0.035, 0.035, 0.11) },
+        curtain: engine.look.Curtain { closed: hidden, color: math.Vec3.new(0.035, 0.035, 0.11) },
     }
     let game_ns = std.perf.now_ns() - desk.began
-    let timing = engine.Host.draw(look.frame(view), desk.brush.scene)?
+    let timing = engine.Host.draw(seen.frame(view), desk.brush.scene)?
     desk.report.add(desk.interval, game_ns, std.perf.now_ns() - desk.began, timing)
     let has_enough = desk.options.frames > 0 && desk.report.frames() >= desk.options.frames
     if has_enough { desk.is_closing = true }
@@ -162,46 +217,61 @@ priv fn Desk.begin(mut desk: Desk, tick: Tick, rig: engine.camera.Rig, shot: eng
     desk.brush.seconds = seconds
 }
 
-priv fn Desk.play<G: night_toys.mode.Mode>(mut desk: Desk, move mode: G) needs { engine.Host, engine.MacHost, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
+/// Plays a level. It returns whether somebody wants it again from the start.
+priv fn Desk.play<G: night_toys.mode.Mode>(mut desk: Desk, move mode: G) -> bool needs { engine.Host, engine.MacHost, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
     let play = night_toys.mode.Play.new(move mode)
     let light = night_toys.looks.light.look(play.stage.place.light)
     let evening = night_toys.looks.light.look(play.stage.place.evening)
     let dark = night_toys.looks.light.look(play.stage.place.dark)
     let morning = night_toys.looks.light.look(play.stage.place.morning)
+    // Of the level, which waits during a pause, and since it began, which does not.
     let seconds: f32 = 0.0
+    let shown: f32 = 0.0
+    let moments: Vec<night_toys.stage.Moment> = []
     desk.last = std.perf.now_ns()
     while !play.is_over() {
         let tick = desk.tick()
-        if tick.input.goes_back || desk.is_closing { return }
-        seconds += tick.elapsed.to_f32()
-        let input = desk.hands(play, tick)
-        let was_night = play.stage.party.is_none()
-        play.advance(input, tick.aspect, tick.elapsed)
-        if was_night && play.stage.party.is_some() { desk.finished() }
-        if !desk.is_skipping(seconds) {
-            if play.part == .Night {
-                desk.begin(tick, play.stage.rig, play.stage.shot, play.stage.seconds)
-                for n in 0..2u64 { if play.stage.heroes[n].is_in { desk.brush.feet[n] = play.stage.shown_at(n, play.blend()) } }
-                night_toys.mode.Mode.draw(play.mode, play.stage, mut desk.brush)
-                night_toys.looks.scene.company(mut desk.brush, play.stage, play.blend())
-                desk.shoot(seconds, "level-${desk.chosen + 1}")
-                let opening = (1.0 - play.stage.seconds / night_toys.tale.FADE_SECONDS).max((play.stage.party ?? 0.0) - night_toys.stage.PARTY_SECONDS + night_toys.tale.FADE_SECONDS).clamp(0.0, 1.0)
-                desk.finish(tick, play.stage.moments, play.tune(), light, opening.max(tick.input.going_back))?
-            } else {
-                let is_bedtime = play.part == .Bedtime
-                desk.begin(tick, night_toys.looks.scene.TALE_RIG, night_toys.looks.scene.tale_shot(play.stage.place.tale, is_bedtime, play.seconds), seconds)
-                night_toys.looks.scene.tale(mut desk.brush, play.stage.place, is_bedtime, play.seconds)
-                desk.shoot(seconds, "level-${desk.chosen + 1}")
-                let look = if is_bedtime { evening.towards(dark, night_toys.tale.darkness(play.seconds)) } else { dark.towards(morning, night_toys.tale.daylight(play.seconds)) }
-                desk.finish(tick, play.stage.moments, .Quiet, look, night_toys.tale.curtain(is_bedtime, play.seconds).max(tick.input.going_back))?
-            }
+        if desk.is_closing { return false }
+        shown += tick.elapsed.to_f32()
+        moments.clear()
+        let was_paused = desk.pause.is_some()
+        let are_in = if desk.options.demo > 0 { [true, desk.options.demo == 2] } else { desk.devices.are_in() }
+        let choice = desk.ask(tick, night_toys.pause.in_level(are_in, tick.touch.player), shown, mut moments)
+        if choice == .Some(.Again) { return true }
+        if choice == .Some(.Pictures) { return false }
+        let is_paused = was_paused || desk.pause.is_some()
+        if !is_paused {
+            seconds += tick.elapsed.to_f32()
+            let input = desk.hands(play, tick)
+            let was_night = play.stage.party.is_none()
+            play.advance(input, tick.aspect, tick.elapsed)
+            if was_night && play.stage.party.is_some() { desk.finished() }
+            for moment in play.stage.moments { moments.push(moment) }
+            play.stage.moments.clear()
         }
-        play.stage.moments.clear()
+        if desk.is_skipping(shown) { continue }
+        if play.part == .Night {
+            desk.begin(tick, play.stage.rig, play.stage.shot, play.stage.seconds)
+            for n in 0..2u64 { if play.stage.heroes[n].is_in { desk.brush.feet[n] = play.stage.shown_at(n, play.blend()) } }
+            night_toys.mode.Mode.draw(play.mode, play.stage, mut desk.brush)
+            night_toys.looks.scene.company(mut desk.brush, play.stage, play.blend())
+            desk.shoot(shown, "level-${desk.chosen + 1}")
+            let opening = (1.0 - play.stage.seconds / night_toys.tale.FADE_SECONDS).max((play.stage.party ?? 0.0) - night_toys.stage.PARTY_SECONDS + night_toys.tale.FADE_SECONDS).clamp(0.0, 1.0)
+            desk.finish(tick, moments, play.tune(), light, opening.max(play.veil))?
+        } else {
+            let is_bedtime = play.part == .Bedtime
+            desk.begin(tick, night_toys.looks.scene.TALE_RIG, night_toys.looks.scene.tale_shot(play.stage.place.tale, is_bedtime, play.seconds), seconds)
+            night_toys.looks.scene.tale(mut desk.brush, play.stage.place, is_bedtime, play.seconds)
+            desk.shoot(shown, "level-${desk.chosen + 1}")
+            let look = if is_bedtime { evening.towards(dark, night_toys.tale.darkness(play.seconds)) } else { dark.towards(morning, night_toys.tale.daylight(play.seconds)) }
+            desk.finish(tick, moments, .Quiet, look, night_toys.tale.curtain(is_bedtime, play.seconds).max(play.veil))?
+        }
     }
     if desk.options.demo > 0 {
         std.sys.Stdio.eprintln("night-toys: level ${desk.chosen + 1} took ${play.stage.seconds.to_u64()} s with the celebration")
         desk.is_closing = true
     }
+    false
 }
 
 priv fn Desk.hands<G: night_toys.mode.Mode>(desk: Desk, play: night_toys.mode.Play<G>, tick: Tick) -> night_toys.devices.Input {
@@ -217,6 +287,7 @@ priv fn Desk.hands<G: night_toys.mode.Mode>(desk: Desk, play: night_toys.mode.Pl
 priv fn Desk.choose(mut desk: Desk) needs { engine.Host, engine.MacHost } fails { engine.HostError } {
     let ready = night_toys.levels.ready()
     let seconds: f32 = 0.0
+    let shown: f32 = 0.0
     let leaving: Option<f32> = .None
     let was_down: [bool; 2] = [true, true]
     let was_pushed: [bool; 2] = [true, true]
@@ -228,14 +299,18 @@ priv fn Desk.choose(mut desk: Desk) needs { engine.Host, engine.MacHost } fails 
     desk.last = std.perf.now_ns()
     loop {
         let tick = desk.tick()
-        if tick.input.goes_back { desk.is_closing = true }
+        moments.clear()
+        shown += tick.elapsed.to_f32()
+        let was_paused = desk.pause.is_some()
+        let _ = desk.ask(tick, night_toys.pause.on_page(), shown, mut moments)
         if desk.is_closing { return }
-        let step = tick.elapsed.to_f32()
+        let is_paused = was_paused || desk.pause.is_some()
+        let step = if is_paused { 0.0 } else { tick.elapsed.to_f32() }
         let before = seconds
         seconds += step
-        moments.clear()
         let starts = false
         for n in 0..2u64 {
+            if is_paused { break }
             let press = tick.input.press[n]
             let is_new = press.is_down && !was_down[n]
             was_down[n] = press.is_down
@@ -280,8 +355,8 @@ priv fn Desk.choose(mut desk: Desk) needs { engine.Host, engine.MacHost } fails 
             let hop = if leaving is .Some(since) { ((since * 9.0).sin().abs() * 0.6) } else { 0.0 }
             night_toys.looks.figures.hero(mut desk.brush, n, heroes[n], at[n].add(math.Vec3.new(0.0, hop, 0.0)))
         }
-        desk.shoot(seconds, "choose")
-        let closed = (1.0 - seconds / 0.6).max((leaving ?? 0.0) / 0.7).max(tick.input.going_back).clamp(0.0, 1.0)
+        desk.shoot(shown, "choose")
+        let closed = (1.0 - seconds / 0.6).max((leaving ?? 0.0) / 0.7).clamp(0.0, 1.0)
         desk.finish(tick, moments, if leaving.is_some() { .Quiet } else { .Air(.Tiptoe, PAGE_BAND) }, night_toys.looks.light.look(.Night), closed)?
         if (leaving ?? 0.0) > 0.75 { return }
     }
