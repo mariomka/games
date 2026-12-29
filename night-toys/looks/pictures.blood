@@ -10,14 +10,14 @@ priv fn about_z(angle: f32) -> math.Quat { math.Quat.from_rotation_z(angle) }
 
 /// A picture is drawn around the origin, about 3 to each side, and may be 4 high.
 /// `helped` as in `page`.
-priv fn picture(mut brush: night_toys.looks.brush.Brush, level: u64, helped: Option<f32>) {
+priv fn picture(mut brush: night_toys.looks.brush.Brush, level: u64, helped: Option<f32>, is_asleep: bool) {
     match level {
-        0 => bedroom(mut brush, helped)
-        1 => bathroom(mut brush, helped)
-        2 => garden(mut brush, helped)
-        3 => first_page(mut brush, helped)
-        4 => journey(mut brush, helped)
-        5 => storybook(mut brush, helped)
+        0 => bedroom(mut brush, helped, is_asleep)
+        1 => bathroom(mut brush, helped, is_asleep)
+        2 => garden(mut brush, helped, is_asleep)
+        3 => first_page(mut brush, helped, is_asleep)
+        4 => journey(mut brush, helped, is_asleep)
+        5 => storybook(mut brush, helped, is_asleep)
         _ => asleep(mut brush, level)
     }
 }
@@ -73,11 +73,48 @@ const HOP_SECONDS: f32 = 0.55
 const PAINT_SECONDS: f32 = 0.5
 const PAINT_GAP: f32 = 0.18
 
+/// The night when nobody misses anything any more, in seconds since the last star: every picture hops, the moon smiles, the
+/// stars on the wall light up one after another, and the toys fall asleep. The moon and the stars stay so.
+@derive(Copy)
+pub struct Peace {
+    pub since: f32
+    /// Somebody chose again, and the toys are awake.
+    pub is_stirred: bool = false
+}
+
+const HOPS: f32 = 1.4
+const HOPS_GAP: f32 = 0.32
+const SMILE: f32 = 3.5
+const STARS: f32 = 4.0
+const STARS_GAP: f32 = 0.2
+const SLEEP: f32 = 7.2
+const SLEEP_GAP: f32 = 0.25
+
+/// Where those stars are on the wall, and how big: beside the window and the lamp, and clear of those that always shine. The
+/// last ones show only where the window is narrow.
+const WALL_STARS: [(f32, f32, f32); 14] = [
+    (-6.9, 4.0, 0.30), (-5.4, 3.3, 0.30), (-4.1, 3.9, 0.34), (-6.6, 2.8, 0.26), (-3.9, 2.2, 0.28), (6.0, 1.7, 0.26), (6.2, 3.9, 0.32),
+    (7.7, 3.8, 0.30), (8.4, 2.4, 0.32), (10.4, 1.9, 0.28), (10.2, 3.0, 0.34), (9.8, 4.9, 0.30), (7.5, 5.2, 0.36), (-5.0, 5.4, 0.34),
+]
+
+/// How high the picture of a level is in its hop.
+priv fn hop_of(peace: Option<Peace>, level: u64) -> f32 {
+    let .Some(now) = peace else { return 0.0 }
+    let t = (now.since - HOPS - level.to_f32() * HOPS_GAP) / HOP_SECONDS
+    if t > 0.0 && t < 1.0 { (t * std.f32.PI).sin() * 0.6 } else { 0.0 }
+}
+
+priv fn sleeps(peace: Option<Peace>, level: u64) -> bool {
+    let .Some(now) = peace else { return false }
+    !now.is_stirred && now.since > SLEEP + level.to_f32() * SLEEP_GAP
+}
+
 /// `helped` says for how many seconds each level has had its star, if it has one. The toy gets what it wanted, or the book
-/// its colours, together with it.
-pub fn page(mut brush: night_toys.looks.brush.Brush, chosen: u64, helped: [Option<f32>; 6]) {
+/// its colours, together with it. `peace` comes with the last star.
+pub fn page(mut brush: night_toys.looks.brush.Brush, chosen: u64, helped: [Option<f32>; 6], peace: Option<Peace>) {
     let half = math.Vec2.new(22.0, 6.5)
     night_toys.looks.room.place(mut brush, night_toys.place.of(.Bedroom), half)
+    if peace is .Some(now) { peaceful(mut brush, now.since, half) }
     brush.dullness = 0.6
     brush.stand(v(0.0, STEP * 0.5, STEP_EDGE - 3.0))
     brush.part(.Pebble, math.Vec3.ZERO, math.Quat.IDENTITY, v(8.9, STEP * 0.5, 3.0), night_toys.looks.shapes.rgb(0xc98a52))
@@ -85,7 +122,7 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, chosen: u64, helped: [Optio
     for n in 0..night_toys.levels.COUNT {
         let is_chosen = n == chosen
         let lift = if is_chosen { 0.22 + (brush.seconds * 2.6).sin().abs() * 0.12 } else { 0.0 }
-        brush.origin = place_of(n).add(v(0.0, lift, 0.0))
+        brush.origin = place_of(n).add(v(0.0, lift + hop_of(peace, n), 0.0))
         brush.scale = SIZE * (if is_chosen { 1.14 } else { 0.94 })
         if is_chosen {
             brush.lamps.push((place_of(n).add(v(0.0, 3.0, 1.8)), 0.20))
@@ -96,11 +133,37 @@ pub fn page(mut brush: night_toys.looks.brush.Brush, chosen: u64, helped: [Optio
             brush.part(.Ring, v(0.0, 0.12, 0.0), math.Quat.from_rotation_x(std.f32.PI * 0.5), v(3.35, 2.65, 1.3), night_toys.looks.shapes.rgb(0xfff4d8))
             brush.matter()
         }
-        picture(mut brush, n, helped[n])
+        picture(mut brush, n, helped[n], sleeps(peace, n))
         if helped[n] is .Some(since) { star(mut brush, night_toys.stage.eased(since / STAR_SECONDS)) }
     }
     brush.origin = math.Vec3.ZERO
     brush.scale = 1.0
+}
+
+/// The moon lamp smiles in its sleep, and the wall is full of stars.
+priv fn peaceful(mut brush: night_toys.looks.brush.Brush, since: f32, half: math.Vec2) {
+    let lamp = night_toys.place.of(.Bedroom).lamp
+    let smile = night_toys.stage.eased((since - SMILE) / 0.6)
+    brush.light(0.10)
+    if smile > 0.0 {
+        let moon = lamp.at.add(v(0.0, lamp.height, -half.y))
+        let old = brush.place
+        brush.stand(moon, about_y(0.42).mul(brush.towards_viewer()), lamp.size)
+        brush.eyes(v(0.0, 0.12, 0.93), 0.36, 0.17 * smile, 0.0)
+        brush.part(.Smile, v(0.0, -0.18, 1.0), math.Quat.IDENTITY, math.Vec3.splat(0.24 * smile))
+        for side in [-1.0f32, 1.0] { brush.ball(0xff8f7a, v(side * 0.60, -0.12, 0.80), v(0.15, 0.09, 0.05).scale(smile)) }
+        brush.place = old
+    }
+    for n in 0..WALL_STARS.len() {
+        let place = WALL_STARS[n]
+        let lit = night_toys.stage.eased((since - STARS - n.to_f32() * STARS_GAP) / 0.45)
+        if lit == 0.0 { continue }
+        let twinkle = (brush.seconds * 1.6 + n.to_f32() * 2.1).sin() * 0.08
+        brush.glow = 0.38 + twinkle + (lit * std.f32.PI).sin() * 0.5
+        brush.stand(v(place.0, place.1, -half.y - night_toys.looks.room.WALL + 0.14), about_z(n.to_f32() * 1.3), place.2 * (lit + (lit * std.f32.PI).sin() * 0.5))
+        brush.part(.Star, math.Vec3.ZERO, math.Quat.IDENTITY, v(1.0, 1.0, 0.5), night_toys.looks.shapes.rgb(0xffe06a))
+    }
+    brush.matter()
 }
 
 /// It springs up in front of the picture, between the heroes.
@@ -122,8 +185,9 @@ priv fn asleep(mut brush: night_toys.looks.brush.Brush, level: u64) {
 }
 
 /// A toy as it is there: it misses something, or has it back and hops twice for joy.
-priv fn resident(kind: night_toys.stage.Kind, at: math.Vec3, helped: Option<f32>) -> night_toys.stage.Toy {
+priv fn resident(kind: night_toys.stage.Kind, at: math.Vec3, helped: Option<f32>, is_asleep: bool) -> night_toys.stage.Toy {
     let .Some(since) = helped else { return night_toys.stage.Toy { kind, at, mood: .Wishing } }
+    if is_asleep { return night_toys.stage.Toy { kind, at, mood: .Asleep, is_mended: true } }
     let is_hopping = since < HOP_SECONDS * 2.0
     let hop = if is_hopping { (since / HOP_SECONDS * std.f32.PI).sin().abs() * 0.55 } else { 0.0 }
     night_toys.stage.Toy { kind, at: at.add(v(0.0, hop, 0.0)), is_mended: true }
@@ -141,10 +205,10 @@ priv fn think(mut brush: night_toys.looks.brush.Brush, cloud: math.Vec3, lost: n
 }
 
 /// The car, which has lost its wheel.
-priv fn bedroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
+priv fn bedroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
     brush.stand(math.Vec3.ZERO)
     brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(3.0, 0.22, 2.35), night_toys.looks.shapes.rgb(0x57c4a4))
-    let car = resident(.Car, v(0.35, 0.22, 0.1), helped)
+    let car = resident(.Car, v(0.35, 0.22, 0.1), helped, is_asleep)
     let old = brush.place
     night_toys.looks.figures.toy(mut brush, car)
     brush.place = old
@@ -154,12 +218,12 @@ priv fn bedroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
 }
 
 /// The snail, which has lost its house, among flowers that a firefly has just woken.
-priv fn garden(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
+priv fn garden(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
     brush.dullness = 1.0
     brush.stand(math.Vec3.ZERO)
     brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(3.0, 0.22, 2.35), night_toys.looks.shapes.rgb(0x5b9a4a))
     brush.dullness = 0.0
-    let snail = resident(.Snail, v(-0.9, 0.22, 0.2), helped)
+    let snail = resident(.Snail, v(-0.9, 0.22, 0.2), helped, is_asleep)
     let old = brush.place
     night_toys.looks.figures.toy(mut brush, snail)
     brush.place = old
@@ -177,7 +241,7 @@ priv fn garden(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
 }
 
 /// A tub full of foam, with the boat, which has lost its sail.
-priv fn bathroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
+priv fn bathroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
     brush.stand(math.Vec3.ZERO)
     brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(2.95, 0.80, 2.15), night_toys.looks.shapes.rgb(0xfdfbff))
     brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(3.05, 0.22, 2.25), night_toys.looks.shapes.rgb(0xffb8cf))
@@ -185,7 +249,7 @@ priv fn bathroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
     brush.part(.Tube, v(0.0, 0.74, 0.0), math.Quat.IDENTITY, v(2.68, 0.09, 1.90), night_toys.looks.shapes.rgb(0x4fb8e0))
     brush.glow = 0.0
     let old = brush.place
-    night_toys.looks.figures.toy(mut brush, resident(.Bath(.Boat), v(0.30, 0.62, 0.15), helped))
+    night_toys.looks.figures.toy(mut brush, resident(.Bath(.Boat), v(0.30, 0.62, 0.15), helped, is_asleep))
     brush.place = old
     for heap in [(-1.95f32, 0.75f32, 0.62f32), (-1.55, -0.85, 0.80), (2.05, -0.55, 0.66), (1.85, 0.95, 0.42)] {
         brush.stand(v(heap.0, 0.74, heap.1), about_y(heap.0), heap.2)
@@ -193,6 +257,15 @@ priv fn bathroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
     }
     let cloud = v(-1.15, 3.55 + (brush.seconds * 2.0 + 1.0).sin() * 0.06, -0.2)
     think(mut brush, cloud, .Bath(.Sail), helped)
+}
+
+/// Draws the creature of a book. Asleep, it keeps still with its eyes shut: a creature closes them only to blink, so the time
+/// is set to a blink of `phase`, the one its drawing has.
+priv fn creature(mut brush: night_toys.looks.brush.Brush, being: night_toys.creatures.Being, is_asleep: bool, phase: f32) {
+    let seconds = brush.seconds
+    if is_asleep { brush.seconds = (1.015 - (phase * 0.37).fract()) / 0.29 }
+    night_toys.looks.beings.being(mut brush, being)
+    brush.seconds = seconds
 }
 
 /// A book with one half painted, and the other one as soon as its level has its star. Somebody has just come off it.
@@ -203,7 +276,7 @@ priv fn open_book(mut brush: night_toys.looks.brush.Brush, cover: u32) {
     brush.dullness = 1.0
 }
 
-priv fn journey(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
+priv fn journey(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
     open_book(mut brush, 0x199478)
     // An explorer's map. A path of red dots leads from the island to the pass.
     page_patch(mut brush, 0x5bcfbc, -1.42, 0.04, 1.16, 1.68, 0)
@@ -223,13 +296,13 @@ priv fn journey(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
     }
     loop_of_ink(mut brush, ink, 2.24, 1.02, 0.22)
     brush.dullness = 0.0
-    night_toys.looks.beings.being(mut brush, night_toys.creatures.Being {
-        seconds: 5.0 + brush.seconds, size: 1.02, at: v(-0.49, 0.38, 0.02),
+    creature(mut brush, night_toys.creatures.Being {
+        seconds: if is_asleep { 4.6 } else { 5.0 + brush.seconds }, size: 1.02, at: v(-0.49, 0.38, 0.02),
         ..night_toys.creatures.Being.new(.Journey(.Toucan), math.Vec3.ZERO, [night_toys.paint.ORANGE, night_toys.paint.BLUE])
-    })
+    }, is_asleep, 1.0)
 }
 
-priv fn storybook(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
+priv fn storybook(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
     open_book(mut brush, 0x9b48cc)
     page_patch(mut brush, 0xa2e9dd, 1.42, 0.02, 1.16, 1.68, 0)
     page_patch(mut brush, 0x42c5b5, 1.44, 0.77, 1.1, 0.81, 1)
@@ -244,13 +317,13 @@ priv fn storybook(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) 
     stroke(mut brush, ink, gate[1], gate[3])
     loop_of_ink(mut brush, ink, -1.84, 0.19, 0.21)
     brush.dullness = 0.0
-    night_toys.looks.beings.being(mut brush, night_toys.creatures.Being {
-        seconds: 1.55, size: 0.98, at: v(0.03, 0.38, 0.02),
+    creature(mut brush, night_toys.creatures.Being {
+        seconds: if is_asleep { 4.6 } else { 1.55 }, size: 0.98, at: v(0.03, 0.38, 0.02),
         ..night_toys.creatures.Being.new(.Story(.Dragon), math.Vec3.ZERO, [night_toys.paint.GREEN, night_toys.paint.VIOLET])
-    })
+    }, is_asleep, 0.07)
 }
 
-priv fn first_page(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>) {
+priv fn first_page(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
     open_book(mut brush, 0x3a5bd0)
     // The left page is done: sky, a hill and the sun. On the right the same hill goes on, only lines until somebody helps.
     page_patch(mut brush, 0x7cc8f8, -1.42, -0.62, 1.16, 1.10, 0)
@@ -276,7 +349,9 @@ priv fn first_page(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>)
     loop_of_ink(mut brush, ink, 2.05, -1.05, 0.34)
     brush.dullness = 0.0
     let angle = brush.seconds * 0.8
-    night_toys.looks.beings.being(mut brush, night_toys.creatures.Being { seconds: 10.0, size: 0.95, at: v(0.15 + angle.sin() * 0.25, 1.55 + (angle * 2.0).sin() * 0.12, 0.1), ..night_toys.creatures.Being.new(.Butterfly, math.Vec3.ZERO, [night_toys.paint.RED, night_toys.paint.RED]) })
+    // Asleep, it sits on the paper.
+    let at = if is_asleep { v(0.15, 1.15, 0.1) } else { v(0.15 + angle.sin() * 0.25, 1.55 + (angle * 2.0).sin() * 0.12, 0.1) }
+    creature(mut brush, night_toys.creatures.Being { seconds: 10.0, size: 0.95, at, ..night_toys.creatures.Being.new(.Butterfly, math.Vec3.ZERO, [night_toys.paint.RED, night_toys.paint.RED]) }, is_asleep, 1.0)
 }
 
 /// How high a place on the pages of the little book is. They rise towards the outside.

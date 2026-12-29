@@ -85,7 +85,7 @@ Escape, or the menu button of any controller, pauses at any moment, also in the 
 
 ## The page and what it remembers
 
-All levels are open from the start. A finished one gets a star, kept in `~/Library/Application Support/Juguetes de noche/partida.txt` by the names in `levels.NAMES`. The line `sound` in the same file keeps the choice of the speaker. Scripted players keep nothing. `--keep DIR` uses `DIR` instead of the home folder.
+All levels are open from the start. A finished one gets a star, kept in `~/Library/Application Support/Juguetes de noche/partida.txt` by the names in `levels.NAMES`. The line `sound` in the same file keeps the choice of the speaker. The page that shows the sixth star plays `Peace` in `looks/pictures.blood` once, and its moon and stars stay. Scripted players keep nothing. `--keep DIR` uses `DIR` instead of the home folder.
 
 ## Add a level
 
