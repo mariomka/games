@@ -31,6 +31,8 @@ for (const name of ["gathered", "snowy", "icy", "woven", "barren", "northern_lig
 const module = new WebAssembly.Module(readFileSync("build/game.wasm"));
 const decoder = new TextDecoder();
 const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+// The page of maps also has the test stretches, which are in no story and have no stamps.
+const listed = [...maps, "circus", "sorting", "volcano", "mine"];
 const {load, save} = saveSlots("correo-del-cielo.v1", maps.length);
 const memory = new Map();
 Object.defineProperty(globalThis, "localStorage", {value: {getItem: key => memory.get(key) ?? null,
@@ -242,7 +244,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             // It asks in every frame, and delivering twice does no harm.
             wanted = map < 0 || map === adopted ? undefined : map;
             const last = wants.at(-1);
-            if (map >= 0 && (last?.[0] !== maps[map] || last[1] !== isNow)) wants.push([maps[map], isNow]);
+            if (map >= 0 && (last?.[0] !== listed[map] || last[1] !== isNow)) wants.push([listed[map], isNow]);
         },
         sky_show() {
             const {geometry, plan} = landscape(shown = adopted);
@@ -456,10 +458,10 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             press(49); // Maps
             const sizes = new Map();
             let warm;
-            for (let i = 0; i <= maps.length * 3; i++) {
+            for (let i = 0; i <= listed.length * 3; i++) {
                 if (i) press(2); // D advances one preview.
                 step();
-                const name = maps[i % maps.length];
+                const name = listed[i % listed.length];
                 assert.equal(art.map, name);
                 assert.equal(art.panorama, name === "storm" ? "harbour-storm" : null);
                 const counts = [meshes, batches, art.large.length, art.small.length];
@@ -467,12 +469,12 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
                 for (const small of art.small) assert.deepEqual(phoneLayer(small), [256, 256], small);
                 if (art.panorama) assert.deepEqual(phoneLayer(art.panorama), [1536, 0]);
                 const stamps = art.small.filter(file => file.startsWith("stamp-"));
-                assert.equal(stamps.length, 10);
+                assert.equal(stamps.length, maps.includes(name) ? 10 : 0);
                 const prefix = name === "islands" ? /^stamp-\d/ : new RegExp("^stamp-" + name + "-");
                 for (const file of stamps) assert.match(file, prefix);
-                if (i < maps.length) sizes.set(name, counts);
+                if (i < listed.length) sizes.set(name, counts);
                 else assert.deepEqual(counts, sizes.get(name));
-                if (i === maps.length * 2) warm = game.memory.buffer.byteLength;
+                if (i === listed.length * 2) warm = game.memory.buffer.byteLength;
             }
             assert.equal(game.memory.buffer.byteLength, warm, "a third tour grew Wasm memory");
             const before = page;
@@ -482,7 +484,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             assert.equal(game.sky_present(handle, 0), 1);
             assert.equal(page, before, "rebuilding the GPU changed the page");
             game.sky_close(handle);
-            console.log("Three tours, eight maps, stable Wasm bytes", warm);
+            console.log("Three tours, every listed map, stable Wasm bytes", warm);
             continue;
         }
         press(1);
