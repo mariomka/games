@@ -42,34 +42,29 @@ pub fn company(mut brush: night_toys.looks.brush.Brush, stage: night_toys.stage.
     brush.matter()
 }
 
-/// Where the heroes sit when somebody is awake, beside the moon lamp.
-priv fn seat(n: u64) -> math.Vec3 { v(if n == 0 { -4.9 } else { -3.0 }, 0.0, -8.4) }
-
 /// What the camera shows in the two scenes.
-pub fn tale_shot(is_bedtime: bool, seconds: f32) -> engine.camera.Shot {
-    let wide = engine.camera.Shot { target: v(-5.4, 2.1, -9.0), distance: 13.5 }
-    if is_bedtime {
-        let near = night_toys.stage.eased((seconds - 1.0) / 5.0)
-        return engine.camera.Shot { target: wide.target.lerp(v(-4.3, 1.5, -8.6), near), distance: 13.5f32.lerp(9.0, near) }
-    }
-    // The window has to be in the picture when the sun comes up in it.
-    let near = night_toys.stage.eased((seconds - night_toys.tale.CLUE) / 1.6)
-    engine.camera.Shot { target: v(-2.2, 2.9, -9.0).lerp(v(-4.2, 1.35, -8.4), near), distance: 15.0f32.lerp(7.0, near) }
+pub fn tale_shot(tale: night_toys.place.Tale, is_bedtime: bool, seconds: f32) -> engine.camera.Shot {
+    if is_bedtime { return between(tale.wide, tale.near, night_toys.stage.eased((seconds - 1.0) / 5.0)) }
+    between(tale.dawn, tale.close, night_toys.stage.eased((seconds - night_toys.tale.CLUE) / 1.6))
+}
+
+priv fn between(a: engine.camera.Shot, b: engine.camera.Shot, t: f32) -> engine.camera.Shot {
+    engine.camera.Shot { target: a.target.lerp(b.target, t), distance: a.distance.lerp(b.distance, t) }
 }
 
 pub const TALE_RIG: engine.camera.Rig = engine.camera.Rig { pitch: 0.24, fov_y: 0.54 }
 
-pub fn tale(mut brush: night_toys.looks.brush.Brush, is_bedtime: bool, seconds: f32, clue: night_toys.tale.Clue) {
-    let half = math.Vec2.new(22.0, 9.5)
+pub fn tale(mut brush: night_toys.looks.brush.Brush, place: night_toys.place.Place, is_bedtime: bool, seconds: f32) {
+    let clue = place.tale.clue
     // It goes out at bedtime, all but a glimmer that the toys need, and nobody sees it by day.
     brush.daylight = if is_bedtime { 0.0 } else { night_toys.tale.daylight(seconds) }
     brush.moonlight = if is_bedtime { 1.7f32.lerp(0.8, night_toys.tale.darkness(seconds)) } else { 0.8 * (1.0 - brush.daylight) }
-    night_toys.looks.room.floor(mut brush, half)
-    if clue == .Footprints && !is_bedtime { footprints(mut brush) }
-    if brush.daylight == 0.0 { night_toys.looks.room.moonbeam(mut brush, half) }
-    shelf_row(mut brush, is_bedtime, seconds, clue)
+    night_toys.looks.room.place(mut brush, place, night_toys.place.SCENE)
+    if clue == .Footprints && !is_bedtime { footprints(mut brush, place.tale.seats) }
+    if brush.daylight == 0.0 { night_toys.looks.room.moonbeam(mut brush, place, night_toys.place.SCENE) }
+    guests(mut brush, place.tale, is_bedtime, seconds)
     for n in 0..2u64 {
-        let home = seat(n)
+        let home = place.tale.seats[n]
         let hero = night_toys.stage.Hero { is_in: true, yaw: if n == 0 { 0.22 } else { -0.16 } }
         let at = home
         if is_bedtime {
@@ -91,37 +86,38 @@ pub fn tale(mut brush: night_toys.looks.brush.Brush, is_bedtime: bool, seconds: 
         let open = night_toys.tale.eyes(is_bedtime, seconds, n)
         let is_winking = !is_bedtime && n == 0 && seconds > night_toys.tale.WINK && seconds < night_toys.tale.WINK + 0.35
         night_toys.looks.figures.hero(mut brush, n, hero, at, if is_winking { 0.0 } else { open })
-        let wears_crown = n == 0 && clue == .Crown && !is_bedtime
-        if wears_crown {
+        if n == 0 && !is_bedtime && clue is .Worn(model) {
             brush.stand(at.add(v(0.02, 1.70, -0.02)), about_y(hero.yaw).mul(about_z(-0.16)), 0.95)
-            brush.part(.Crown)
+            brush.part(model)
         }
     }
 }
 
-/// The others beside the wall. They wake after the heroes, one by one, and are toys again before the sun comes.
-priv fn shelf_row(mut brush: night_toys.looks.brush.Brush, is_bedtime: bool, seconds: f32, clue: night_toys.tale.Clue) {
-    let row: [(night_toys.stage.Kind, f32); 5] = [(.Duck, -0.9), (.Queen, 0.9), (.Rocket, 2.8), (.Lamb, 4.6), (.Dino, 6.8)]
-    for n in 0..row.len() {
+/// The others. They wake after the heroes, one by one, and are toys again before the sun comes.
+priv fn guests(mut brush: night_toys.looks.brush.Brush, tale: night_toys.place.Tale, is_bedtime: bool, seconds: f32) {
+    let misses_something = is_bedtime && tale.clue is .Worn(_)
+    for n in 0..tale.guests.len() {
+        let guest = tale.guests[n]
         let since = seconds - night_toys.tale.EYES[1] - 0.5 - n.to_f32() * 0.35
         let is_awake = if is_bedtime { since > 0.0 } else { seconds < night_toys.tale.FREEZE }
-        // Before Carry they already miss what they will ask for, and after it only the crown is not where it was.
-        let is_whole = clue != .Crown || (!is_bedtime && row[n].0 != .Queen)
+        // Before Carry they already miss what they will ask for, and after it only one thing is not where it was.
+        let is_loser = !is_bedtime && tale.loser == .Some(guest.kind)
+        let is_whole = !misses_something && !is_loser
         let mood: night_toys.stage.Mood = if !is_awake { .Asleep } else if is_bedtime { .Waving } else { .Dancing }
-        let toy = night_toys.stage.Toy { kind: row[n].0, at: v(row[n].1, 0.0, -10.6), yaw: -0.18, mood, mood_seconds: since.max(0.0), is_mended: is_whole }
+        let toy = night_toys.stage.Toy { kind: guest.kind, at: guest.at, yaw: -0.18, mood, mood_seconds: since.max(0.0), is_mended: is_whole }
         night_toys.looks.figures.toy(mut brush, toy)
     }
 }
 
 /// Coloured feet that come from the book, blue ones and yellow ones.
-priv fn footprints(mut brush: night_toys.looks.brush.Brush) {
+priv fn footprints(mut brush: night_toys.looks.brush.Brush, seats: [math.Vec3; 2]) {
     brush.dullness = 1.0
     for hero in 0..2u64 {
         let color = if hero == 0 { night_toys.looks.shapes.rgb(0xffcf2e) } else { night_toys.looks.shapes.rgb(0x3d9cf0) }
         for n in 0..12u64 {
             let side: f32 = if n % 2 == 0 { -0.17 } else { 0.17 }
             let t = n.to_f32() / 11.0
-            let at = seat(hero).add(v(0.7 + t * 7.0, 0.035, 0.45 + side + t * t * 3.4 + hero.to_f32() * 0.5))
+            let at = seats[hero].add(v(0.7 + t * 7.0, 0.035, 0.45 + side + t * t * 3.4 + hero.to_f32() * 0.5))
             brush.stand(at, about_y(-1.9))
             brush.has_shadow = false
             brush.part(.Ball, math.Vec3.ZERO, math.Quat.IDENTITY, v(0.13, 0.022, 0.15), color)
