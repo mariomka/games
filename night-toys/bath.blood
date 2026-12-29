@@ -37,7 +37,9 @@ const RAFT_SPEED: f32 = 6.2
 const RAFT_TOGETHER: f32 = 1.35
 pub const RAFT_ROOM: f32 = 1.25
 pub const RAFT_TOP: f32 = 0.92
-const BOARD_REACH: f32 = 1.25
+/// Half of the sponge, and how near to its edge somebody hops on.
+const RAFT_HALF: math.Vec2 = math.Vec2 { x: 1.32, y: 0.94 }
+const BOARD_REACH: f32 = 0.45
 /// Whoever got off waits so long before getting on again.
 const BOARD_REST: f32 = 1.1
 /// Foam grows again after this long.
@@ -71,6 +73,10 @@ pub struct Raft {
     pub velocity: math.Vec3 = math.Vec3.ZERO
     pub riders: [bool; 2] = [false, false]
     alighted: [f32; 2] = [BOARD_REST; 2]
+    /// Who stands on the left when both are on it, and where each came from, seen from its middle, how long ago.
+    left: u64 = 0
+    from: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    boarded: [f32; 2] = [0.0; 2]
     /// Since somebody last squeezed it.
     pub squeezed: f32 = 10.0
 }
@@ -256,9 +262,19 @@ priv fn Bath.sail(mut bath: Bath, mut stage: night_toys.stage.Stage, is_busy: [b
             if !is_busy[n] { stage.heroes[n].is_led = false }
             continue
         }
-        let boards = !raft.riders[n] && !is_away && hero.is_free() && raft.alighted[n] > BOARD_REST && bath.lake.gap(hero.at) < -0.7 && night_toys.stage.flat(hero.at, raft.at) < BOARD_REACH
+        let boards = !raft.riders[n] && !is_away && hero.is_free() && raft.alighted[n] > BOARD_REST && bath.lake.gap(hero.at) < -0.7 && raft.edge(hero.at) < BOARD_REACH
         if boards {
+            let is_second = raft.riders[1 - n]
+            if is_second {
+                // The first one makes room on the other side.
+                let is_left = hero.at.x < raft.at.x
+                raft.left = if is_left { n } else { 1 - n }
+                raft.from[1 - n] = stage.heroes[1 - n].at.sub(raft.at)
+                raft.boarded[1 - n] = 0.0
+            }
             raft.riders[n] = true
+            raft.from[n] = hero.at.sub(raft.at)
+            raft.boarded[n] = 0.0
             raft.squeezed = 0.0
             stage.say(.Squish, raft.at, 0.7, if n == 0 { 0.9 } else { 1.1 })
             bath.ripple(raft.at, 2.2)
@@ -290,19 +306,27 @@ priv fn Bath.sail(mut bath: Bath, mut stage: night_toys.stage.Stage, is_busy: [b
             raft.alighted[n] = 0.0
             hero.is_led = false
             hero.at.y = RAFT_TOP
-            hero.velocity = out.scale(5.4).add(v(0.0, 5.4, 0.0))
+            // Two hop off a little apart.
+            let apart = if is_shared { v(out.z, 0.0, -out.x).scale(if n == raft.left { -1.3 } else { 1.3 }) } else { math.Vec3.ZERO }
+            hero.velocity = out.scale(5.4).add(apart).add(v(0.0, 5.4, 0.0))
             stage.say(.Hop, hero.at, 0.8, if n == 0 { 0.85 } else { 1.12 })
         } else {
-            let side: f32 = if is_shared { if n == 0 { -0.52 } else { 0.52 } } else { 0.0 }
-            let seat = raft.at.add(v(side, RAFT_TOP - raft.dip() + bob(stage.seconds, raft.at), 0.0))
+            let side: f32 = if is_shared { if n == raft.left { -0.52 } else { 0.52 } } else { 0.0 }
+            let seat = v(side, RAFT_TOP - raft.dip() + bob(stage.seconds, raft.at), 0.0)
+            raft.boarded[n] += night_toys.stage.DT
             hero.is_led = true
             hero.velocity = raft.velocity
-            hero.at = hero.at.lerp(seat, night_toys.stage.DT * 14.0)
+            hero.at = raft.at.add(night_toys.shows.climb(raft.from[n], seat, raft.boarded[n] / night_toys.shows.CLIMB_SECONDS))
             if hero.run.length() > 0.1 { hero.yaw = night_toys.stage.turned(hero.yaw, hero.run.x.atan2(hero.run.y), 12.0 * night_toys.stage.DT) }
         }
         stage.heroes[n] = hero
     }
     bath.raft = raft
+}
+
+/// How far somebody is from its edge.
+priv fn Raft.edge(raft: Raft, at: math.Vec3) -> f32 {
+    math.Vec2.new(((at.x - raft.at.x).abs() - RAFT_HALF.x).max(0.0), ((at.z - raft.at.z).abs() - RAFT_HALF.y).max(0.0)).length()
 }
 
 /// How far a squeeze presses it down.
