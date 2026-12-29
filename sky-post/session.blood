@@ -370,13 +370,15 @@ pub fn Session.finish_map(mut session: Session) {
     session.world.finish()
 }
 
-/// Whether the first season is over in the game to go on with and nobody has seen how the second one
-/// begins. Whoever got there before there was a second one has nothing left to do on the roofs.
-priv fn Session.has_season_ahead(session: Session) -> bool {
+/// How the next season begins, when the one before it is over in the game to go on with and nobody has
+/// seen that yet. Whoever got there before there was another season has nothing left to do in that map.
+priv fn Session.season_ahead(session: Session) -> Option<sky_post.tale.Tale> {
     let last = session.world.route.checkpoints[session.world.route.checkpoints.len() - 1].from
-    let is_at_end = session.world.route.map == .Roofs && session.progress.place >= (last * 10.0).to_u64()
-    let has_seen_end = session.story.seen[sky_post.tale.number(.Ending)] && !session.story.seen[sky_post.tale.number(.Parcels)]
-    is_at_end && has_seen_end && sky_post.tale.leads_to(.Ending, session.season) == .Tale(.Parcels)
+    let is_at_end = session.progress.place >= (last * 10.0).to_u64()
+    let end: sky_post.tale.Tale = match session.world.route.map { .Roofs => .Ending, .Moon => .Gift, _ => return .None }
+    let .Tale(opening) = sky_post.tale.leads_to(end, session.season) else { return .None }
+    let is_new = session.story.seen[sky_post.tale.number(end)] && !session.story.seen[sky_post.tale.number(opening)]
+    if is_at_end && is_new { .Some(opening) } else { .None }
 }
 
 /// Opens a page of the menu over a game with a few things found, for looking at it.
@@ -404,7 +406,7 @@ pub fn Session.show_page(mut session: Session, name: str) {
         _ => .Pause
     }
     let is_on_title = session.menu.place == .Title || session.menu.place == .Solo || session.menu.place == .Keepsakes
-    session.menu.seen = [true; 10]
+    session.menu.seen = [true; 16]
     if is_on_title {
         session.stage = .Title
         session.menu.root = .Title
@@ -422,19 +424,22 @@ pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) 
     session.menu.last_start = sky_post.level.area_at(progress.reached.to_f32() / 10.0 + 6.0)
 }
 
-/// The finished maps of the shelf: a test stretch leaves nothing in the saved games.
-pub fn Session.shelved(session: Session) -> [sky_post.save.Progress; 8] {
-    let out = [sky_post.save.Progress {}; 8]
-    for n in 0..out.len() { out[n] = session.shelf[n] }
+/// The shelf without the test stretches, which leave nothing in the saved games.
+pub fn Session.shelved(session: Session) -> [sky_post.save.Progress; 12] {
+    let out = session.shelf
+    for n in 0..out.len() { if sky_post.maps.is_on_trial(sky_post.maps.ALL[n]) { out[n] = sky_post.save.Progress {} } }
     out
 }
 
 /// What to keep of every finished map. All share the same settings.
-pub fn Session.kept(session: Session) -> [sky_post.save.Progress; 8] {
+pub fn Session.kept(session: Session) -> [sky_post.save.Progress; 12] {
     let shelf = session.shelved()
-    let playing = sky_post.maps.chapter(session.world.route.map)
-    if playing < shelf.len() { shelf[playing] = session.progress }
-    for n in 0..shelf.len() { shelf[n].settings = session.menu.settings }
+    for n in 0..shelf.len() {
+        let map = sky_post.maps.ALL[n]
+        if sky_post.maps.is_on_trial(map) { continue }
+        if map == session.world.route.map { shelf[n] = session.progress }
+        shelf[n].settings = session.menu.settings
+    }
     shelf
 }
 
@@ -540,18 +545,19 @@ fn Session.carry_out(mut session: Session, order: sky_post.menu.Order, from: sky
         .Start(hero) => {
             session.play_as(hero)
             let is_new_game = from == .Solo && !session.menu.is_testing && session.menu.start == 0 && !session.story.seen[0]
-            let is_new_season = from == .Maps && session.world.route.map == .Desert && session.season.is_desert_whole && !session.story.seen[sky_post.tale.number(.Parcels)]
-            if is_new_game { session.tell(.Intro, .GoOn) } else if is_new_season { session.tell(.Parcels, .GoOn) } else {
+            let opening = if from == .Maps { sky_post.tale.opening(session.world.route.map, session.season) } else { Option<sky_post.tale.Tale>.None }
+            let new_season: Option<sky_post.tale.Tale> = if opening is .Some(tale) && !session.story.seen[sky_post.tale.number(tale)] { .Some(tale) } else { .None }
+            if is_new_game { session.tell(.Intro, .GoOn) } else if new_season is .Some(tale) { session.tell(tale, .GoOn) } else {
                 session.start_at(session.menu.checkpoint())
                 session.show_map()
             }
         }
         .Continue => {
             if from == .Title { session.go_to(session.story.map) }
-            let is_new_season = from == .Title && session.has_season_ahead()
-            if is_new_season {
+            let opening = if from == .Title { session.season_ahead() } else { Option<sky_post.tale.Tale>.None }
+            if opening is .Some(tale) {
                 session.play_as(session.progress.hero)
-                session.tell(.Parcels, .GoOn)
+                session.tell(tale, .GoOn)
             } else { session.go_on() }
         }
         .Tell => session.tell(sky_post.tale.TALES[session.menu.tale], .Return)
@@ -812,7 +818,7 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
     } else if !is_blocked { .Center } else if across > STRIP_ASIDE { .Left } else if across < -STRIP_ASIDE { .Right } else { .Hidden }
     let scale = sky_post.title.scale(aspect)
     let fixed = session.tip == .Well || session.tip == .LetGo
-    let can_move = aside == .Center && !fixed && !sky_post.maps.is_later(session.world.route.map)
+    let can_move = aside == .Center && !fixed && sky_post.maps.season_of(session.world.route.map) == 0
     let finds = if can_move { behind_advice(session.world, view, strip, scale) } else { UnderAdvice {} }
     let over_find = finds.above.is_some() && !finds.below
     let rise = if over_find { LAST_CLEAR } else { TOO_LOW }

@@ -19,7 +19,7 @@ priv fn tap(mut session: Session, key: u64) {
 }
 
 /// The second season once every map of it is whole.
-const WHOLE: sky_post.maps.Season = sky_post.maps.Season { is_open: true, is_desert_whole: true, is_forest_whole: true, is_sea_whole: true, is_moon_whole: true }
+const WHOLE: sky_post.maps.Season = sky_post.maps.Season { is_open: true, is_desert_whole: true, is_forest_whole: true, is_sea_whole: true, is_moon_whole: true, is_third_open: true }
 
 /// Watches a tale to its end, and what follows it without a map in between.
 priv fn watch(mut session: Session) {
@@ -44,12 +44,12 @@ test "every tale is as long as it should be and has something to say in each sce
     for tale in sky_post.tale.TALES {
         let seconds: f32 = 0.0
         for n in 0..sky_post.tale.count(tale) { seconds += sky_post.tale.scene(tale, n).seconds }
-        let is_long = tale == .Intro || tale == .Ending || tale == .Parcels || tale == .Gift
+        let is_long = tale == .Intro || tale == .Ending || tale == .Parcels || tale == .Gift || tale == .Wanted
         assert seconds >= if is_long { 25.0f32 } else { 10.0 }
         assert seconds <= if is_long { 45.0f32 } else { 20.0 }
         assert sky_post.tale.named(sky_post.tale.name(tale)) == .Some(tale)
         for n in 0..sky_post.tale.count(tale) {
-            let line = sky_post.tale.line(tale, sky_post.languages.SPANISH.tale, n)
+            let line = sky_post.tale.line(tale, sky_post.languages.SPANISH, n)
             let may_be_silent = tale == .Gift
             assert line.len() > 10 && line.len() < 84 || may_be_silent && line == ""
         }
@@ -402,7 +402,7 @@ test "while the second season is on trial nothing leads into it, and playing it 
     assert session.stage == .Title && !session.story.seen[sky_post.tale.number(.Parcels)]
     for map in [sky_post.maps.Map.Desert, .Forest, .Sea, .Moon] {
         let tried = at_end(map)
-        tried.season = sky_post.maps.Season { is_open: false, is_desert_whole: false, is_forest_whole: false, is_sea_whole: false, is_moon_whole: false }
+        tried.season = sky_post.maps.Season { is_open: false, is_desert_whole: false, is_forest_whole: false, is_sea_whole: false, is_moon_whole: false, is_third_open: false }
         let story = tried.story
         tap(mut tried, engine.input.LEFT_HAND.jump)
         assert tried.stage == .Title && tried.telling.is_none() && tried.story == story
@@ -432,7 +432,9 @@ test "the second season follows the first one, map by map, to the last parcel" {
         watch(mut over)
         // No scene gives away a stamp.
         assert over.kept()[sky_post.maps.chapter(leg.0)].stamps == found
-        if sky_post.tale.leads_to(leg.1, WHOLE) is .Map(next) { assert over.world.route.map == next && over.story.map == next } else { assert over.stage == .Title }
+        let next = sky_post.tale.leads_to(leg.1, WHOLE)
+        while next is .Tale(tale) { next = sky_post.tale.leads_to(tale, WHOLE) }
+        if next is .Map(map) { assert over.world.route.map == map && over.story.map == map } else { assert over.stage == .Title }
     }
 }
 
@@ -459,14 +461,46 @@ test "one game goes from the end of the roofs to the last parcel and back to the
     assert session.telling is .Some(telling) && telling.tale == .Gift
     watch(mut session)
     assert session.stage == .Title && session.menu.can_continue
-    for n in sky_post.tale.number(.Ending)..sky_post.tale.TALES.len() { assert session.menu.seen[n] }
+    for n in sky_post.tale.number(.Ending)..(sky_post.tale.number(.Gift) + 1) { assert session.menu.seen[n] }
+}
+
+test "the third season follows the last parcel, map by map, to the new pair" {
+    let session = at_end(.Moon)
+    session.season = WHOLE
+    for n in 8..sky_post.maps.ALL.len() {
+        let map = sky_post.maps.ALL[n]
+        tap(mut session, engine.input.LEFT_HAND.jump)
+        assert session.telling.is_some()
+        watch(mut session)
+        pass(mut session, QUIET, 5.0)
+        assert session.stage == .Playing && session.world.route.map == map && session.story.map == map
+        session.finish_map()
+        pass(mut session, QUIET, 2.0)
+    }
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.telling is .Some(telling) && telling.tale == .Wanted
+    watch(mut session)
+    assert session.stage == .Title
+    for n in sky_post.tale.number(.Gift)..sky_post.tale.TALES.len() { assert session.menu.seen[n] }
+}
+
+test "whoever finished the second season before there was a third one goes on with its opening" {
+    let session = at_end(.Moon)
+    session.season = WHOLE
+    session.story = sky_post.save.Story { map: .Moon, has_begun: true, ..session.story }
+    session.story.seen[sky_post.tale.number(.Gift)] = true
+    let route = session.world.route
+    session.progress.place = (route.checkpoints[route.checkpoints.len() - 1].from * 10.0).to_u64()
+    session.open_title()
+    tap(mut session, engine.input.LEFT_HAND.jump)
+    assert session.telling is .Some(telling) && telling.tale == .Notices
 }
 
 test "from the delivery on, every map the story leads to is known before they get there" {
     for has_seen_all in [false, true] {
         let session = at_end(.Islands)
         session.season = WHOLE
-        if has_seen_all { session.story.seen = [true; 10] }
+        if has_seen_all { session.story.seen = [true; 16] }
         let been: Vec<sky_post.maps.Map> = [.Islands]
         let map = session.world.route.map
         while session.stage != .Title {
@@ -485,7 +519,7 @@ test "from the delivery on, every map the story leads to is known before they ge
                 pass(mut session, QUIET, 2.0)
             }
         }
-        for each in sky_post.maps.FINISHED { assert been.contains(each) }
+        for each in sky_post.maps.ALL { assert been.contains(each) }
         assert been[been.len() - 1] == .Islands
     }
 }
@@ -608,7 +642,7 @@ test "jumping between maps mixes up neither their games nor the one to go on wit
 test "what lies over a scene stays inside windows of every shape" {
     let icons: [u32; 16] = [1; 16]
     let chart: u32 = 2
-    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[1; 10]; 12], mount: 1, pictures: [[1; 6]; 12], lettered: sky_post.languages.Lettered {}, bough: 1, fence: 1, board: 1, postcards: [1; 16], journeys: [chart; 2], marks: [1; 8], icons }
+    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[1; 10]; 12], mount: 1, pictures: [[1; 6]; 12], lettered: sky_post.languages.Lettered {}, bough: 1, fence: 1, board: 1, postcards: [1; 23], journeys: [chart; 3], marks: [1; 12], icons }
     for size in [
         (1600.0f32, 900.0f32, false), (1024.0, 768.0, false), (900.0, 1200.0, false), (2560.0, 1080.0, false),
         (568.0, 320.0, true), (667.0, 375.0, true), (844.0, 390.0, true), (915.0, 412.0, true),

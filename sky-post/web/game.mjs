@@ -45,7 +45,7 @@ export async function openGame(canvas, options) {
     const paint = painter(phone);
     const art = pictures(paint);
     const listen = {signal: events.signal};
-    const {load, save, conflict} = choice.follow(SAVE, saveSlots(SAVE, 8));
+    const {load, save, conflict} = choice.follow(SAVE, saveSlots(SAVE, 12, [8]));
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     // The page can give up before there is a game, even while the GPU is still on its way.
     events.signal.addEventListener("abort", () => {
