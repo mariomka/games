@@ -1,0 +1,185 @@
+/// Scripted people of every kind in the circus: how long they take, how often they trip or fall, and
+/// whether anybody is ever stuck. They know what to do, and their hands are late or wrong in their own way.
+namespace sky_post.circus.sweep
+
+const DT: f32 = sky_post.world.DT
+const LIMIT: f32 = 900.0
+const PARTIES: [str; 3] = ["two", "pia and companion", "olmo and companion"]
+const NAMES: [str; 4] = ["normal", "slow", "clumsy", "mashing"]
+const REMEMBERS: u64 = 48
+
+@derive(Copy, Eq)
+pub enum Manner { Normal, Slow, Clumsy, Mashing }
+
+pub const MANNERS: [Manner; 4] = [.Normal, .Slow, .Clumsy, .Mashing]
+
+struct Hands {
+    manner: Manner
+    seed: u64
+    drawn: u64 = 0
+    /// What they meant to press, the latest last.
+    meant: Vec<engine.input.Intent> = []
+    /// How many steps behind that the fingers are, and what they press instead, for how long.
+    lag: u64 = 0
+    wrong: Option<engine.input.Intent> = .None
+    left: f32 = 0.0
+}
+
+priv fn Hands.luck(mut hands: Hands) -> f32 {
+    hands.drawn += 1
+    engine.shape.chance(hands.seed * 7919 + hands.drawn * 31)
+}
+
+priv fn Hands.any_key(mut hands: Hands) -> engine.input.Intent {
+    let angle = hands.luck() * std.f32.PI * 2.0
+    engine.input.Intent { run: math.Vec2.new(angle.cos(), angle.sin()), jump_held: hands.luck() < 0.45, brace_held: hands.luck() < 0.3 }
+}
+
+fn Hands.play(mut hands: Hands, able: engine.input.Intent) -> engine.input.Intent {
+    hands.meant.push(able)
+    let count = hands.meant.len()
+    if count > REMEMBERS * 20 { hands.meant = [hands.meant[n] for n in (count - REMEMBERS)..count] }
+    hands.left -= DT
+    if hands.left <= 0.0 {
+        let luck = hands.luck()
+        // Seconds between changes, how late at most, and how often it is something else.
+        let (lasts, late, errs): (f32, f32, f32) = match hands.manner {
+            .Normal => (0.7, 0.09, 0.0)
+            .Slow => (0.9, 0.24, 0.10)
+            .Clumsy => (0.6, 0.18, 0.26)
+            .Mashing => (0.22, 0.10, 0.42)
+        }
+        hands.left = lasts * (0.5 + hands.luck())
+        hands.lag = (hands.luck() * late / DT).to_u64()
+        let is_wrong = luck < errs
+        hands.wrong = if !is_wrong { .None } else if hands.manner == .Slow { .Some(engine.input.Intent {}) } else { .Some(hands.any_key()) }
+    }
+    if hands.wrong is .Some(intent) { return intent }
+    let known = hands.meant.len()
+    if hands.lag + 1 > known { engine.input.Intent {} } else { hands.meant[known - 1 - hands.lag] }
+}
+
+pub struct Outcome {
+    pub is_done: bool = false
+    pub seconds: f32 = 0.0
+    /// Falls and the time spent, by the last checkpoint.
+    pub back: [u64; 5] = [0; 5]
+    pub spent: [f32; 5] = [0.0; 5]
+    /// Animals that tripped, and carriers that did.
+    pub trips: u64 = 0
+    pub own_trips: u64 = 0
+    /// Times in the net of the first trapeze, and in the one that is rolled out under the gap.
+    pub bounced: u64 = 0
+    pub spared: u64 = 0
+    /// The fastest that anybody was moved without being put back, in metres per second.
+    pub fastest: f32 = 0.0
+    pub x: f32 = 0.0
+}
+
+struct Game {
+    world: sky_post.world.World
+    mate: sky_post.companion.Companion
+    hands: [Hands; 2]
+    hero: Option<u64>
+}
+
+/// Two people, or one and the companion, from the start of a part on.
+fn Game.new(stop: u64, manner: Manner, hero: Option<u64>, seed: u64) -> Game {
+    let world = sky_post.world.World.on(.Circus)
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    Game { world, mate: sky_post.companion.Companion { seat: if hero == .Some(0) { 1 } else { 0 } }, hands: [Hands { manner, seed }, Hands { manner, seed: seed + 500 }], hero }
+}
+
+fn Game.step(mut game: Game) {
+    let intents: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+    for i in 0..2u64 { intents[i] = game.hands[i].play(sky_post.circus.hands.know(game.world, i, game.hero ?? 0, i)) }
+    if game.hero is .Some(h) { intents[1 - h] = game.mate.play(mut game.world, intents[h]) }
+    game.world.step(intents)
+}
+
+/// One game from the start of a part to the end.
+pub fn played(stop: u64, manner: Manner, hero: Option<u64>, seed: u64) -> Outcome {
+    let game = Game.new(stop, manner, hero, seed)
+    let out = Outcome {}
+    while !game.world.delivered && game.world.seconds < LIMIT {
+        let before = [game.world.crew.bodies[0].center, game.world.crew.bodies[1].center]
+        game.step()
+        let is_put_back = false
+        for moment in game.world.take_moments() {
+            if moment is .Respawned(_) { is_put_back = true }
+            if moment is .Circus(.Bounced(at)) { if at.x < sky_post.circus.EDGE - 1.0 { out.bounced += 1 } else { out.spared += 1 } }
+            if moment is .Circus(.Tripped(at)) { if at.x < sky_post.circus.EDGE { out.trips += 1 } else { out.own_trips += 1 } }
+        }
+        out.spent[game.world.checkpoint] += DT
+        if is_put_back { out.back[game.world.checkpoint] += 1 } else { for i in 0..2u64 { out.fastest = out.fastest.max(game.world.crew.bodies[i].center.distance(before[i]) / DT) } }
+    }
+    out.is_done = game.world.delivered
+    out.seconds = game.world.seconds
+    out.x = game.world.crew.bodies[0].center.x.min(game.world.crew.bodies[1].center.x)
+    out
+}
+
+priv fn tenth(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+/// Prints one game four times a second for a minute.
+priv fn trace(manner: Manner, hero: Option<u64>, seed: u64, from: f32) needs { std.sys.Stdio } {
+    let game = Game.new(0, manner, hero, seed)
+    let next = from
+    while !game.world.delivered && game.world.seconds < from + 60.0 {
+        game.step()
+        for moment in game.world.take_moments() { if moment is .Respawned(who) && game.world.seconds > from { std.sys.Stdio.eprintln("  back $who") } }
+        if game.world.seconds < next { continue }
+        next += 0.25
+        let line = "${tenth(game.world.seconds)} part ${game.world.checkpoint}"
+        for i in 0..2u64 {
+            let body = game.world.crew.bodies[i]
+            let carrier = game.world.crew.carriers[i]
+            let how = if game.world.crew.grips[i] == .Carried { "carried" } else if game.world.crew.grips[i] == .Thrown { "thrown" } else if carrier.bracing { "brace" } else if carrier.hanging { "hang" } else if body.grounded { "ground" } else { "air" }
+            line = "$line | ${tenth(body.center.x)} ${tenth(body.center.y - 0.85)} ${tenth(body.center.z)} $how"
+        }
+        std.sys.Stdio.eprintln("$line | rope ${tenth(game.world.crew.rope.length)} sunk ${tenth(game.world.circus.sunk)}")
+    }
+}
+
+priv fn number(text: str) -> u64 { for n in 0..1000u64 { if text == "$n" { break n } } else { 12 } }
+
+priv fn share(n: u64, of: u64) -> f32 { (n.to_f32() / of.to_f32() * 10.0).round() / 10.0 }
+
+/// How many games of each kind. One number changes it.
+/// A second one plays only that party, from 0 to 2. Four trace one game: party, manner, seed and from when.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 4 {
+        let party = number(args[0])
+        return trace(MANNERS[number(args[1])], if party == 0 { .None } else { .Some(party - 1) }, number(args[2]), number(args[3]).to_f32())
+    }
+    let seeds: u64 = if args.len() > 0 { number(args[0]) } else { 12 }
+    for p in 0..3u64 {
+        let is_wanted = args.len() < 2 || args[1] == "$p"
+        if !is_wanted { continue }
+        for m in 0..4u64 {
+            let done: u64 = 0
+            let (sum, most, fastest): (f32, f32, f32) = (0.0, 0.0, 0.0)
+            let spent: [f32; 5] = [0.0; 5]
+            let falls: [u64; 5] = [0; 5]
+            let (trips, own, bounced, spared): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            for seed in 1..(seeds + 1) {
+                let game = played(0, MANNERS[m], if p == 0 { .None } else { .Some(p - 1) }, seed)
+                if game.is_done { done += 1 } else { std.sys.Stdio.eprintln("STUCK ${PARTIES[p]}, ${NAMES[m]}, seed $seed at ${game.x.round()}") }
+                sum += game.seconds
+                most = most.max(game.seconds)
+                fastest = fastest.max(game.fastest)
+                for n in 0..5u64 {
+                    falls[n] += game.back[n]
+                    spent[n] += game.spent[n] / seeds.to_f32()
+                }
+                trips += game.trips
+                own += game.own_trips
+                bounced += game.bounced
+                spared += game.spared
+            }
+            std.sys.Stdio.eprintln("${PARTIES[p]}, ${NAMES[m]}: $done of $seeds arrive, ${(sum / seeds.to_f32()).round()} s on average, ${most.round()} at most | each game: ${share(trips, seeds)} animals tripped, ${share(own, seeds)} own trips | seconds and falls in each part: ${spent[0].round()} ${share(falls[0], seeds)}, ${spent[1].round()} ${share(falls[1], seeds)}, ${spent[2].round()} ${share(falls[2], seeds)}, ${spent[3].round()} ${share(falls[3], seeds)}, ${spent[4].round()} ${share(falls[4], seeds)} | ${share(bounced, seeds)} times in the first net, ${share(spared, seeds)} in the second | fastest ${fastest.round()} m/s")
+        }
+    }
+}

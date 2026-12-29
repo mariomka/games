@@ -23,6 +23,10 @@ const CLAP_OUT: f32 = 0.14
 const CLAP_NEARER: f32 = 0.02
 const GLOVE_THICK: f32 = 0.045
 pub const ANSWER_SECONDS: f32 = 0.7
+/// Hanging from a bar: how straight the arms are, and how far each hand is from the middle.
+const STRETCHED: f32 = 0.86
+const BEHIND_BAR: f32 = 0.30
+const GRIPS_APART: f32 = 0.20
 
 pub struct Actor {
     action: sky_post.models.Action = .Idle
@@ -397,6 +401,16 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     let is_holding = actor.grasp.way.is_some() && actor.grasp.share > 0.0
     if is_holding { correction = correction.add(actor.grasp.stand_off(center, math.Vec3.new(actor.yaw.sin(), 0.0, actor.yaw.cos()))) }
     let upright = if is_holding { math.Quat.from_rotation_arc(math.Vec3.Y, actor.grasp.upright(center)) } else { math.Quat.IDENTITY }
+    let bar = sky_post.maps.bar_of(world, player)
+    if bar is .Some(at) {
+        let up = at.sub(center).normalize_or_zero()
+        let hangs = sky_post.models.reach_of(if player == 0 { .Pia } else { .Olmo })
+        let below = (hangs.shoulder + hangs.arm * STRETCHED) * SIZE - HALF_HEIGHT
+        // The bar is in front of the cap and not in it.
+        let facing = math.Vec3.new(actor.yaw.sin(), 0.0, actor.yaw.cos())
+        correction = at.sub(up.scale(below)).sub(facing.scale(BEHIND_BAR)).sub(center)
+        upright = math.Quat.from_rotation_arc(math.Vec3.Y, up)
+    }
     actor.lean = actor.lean.slerp(upright, 1.0 - (-12.0 * dt).exp())
     let is_strolling = actor.since_antic < 0.5
     let rate: f32 = if is_strolling { 9.0 } else if action == .Sit { 10.0 } else { 23.0 }
@@ -445,12 +459,25 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     actor.joints = if is_joining { sky_post.models.blend(who, actor.from, pose.parts, actor.joining / duration) } else { pose.parts }
     let (feet, turn) = actor.stance(center)
     actor.grasp.hold(who, mut actor.joints, center, feet, turn, SIZE)
+    if bar is .Some(at) { grip_bar(who, mut actor.joints, at, feet, turn) }
     if !actor.ready {
         actor.from = actor.joints
         actor.elapsed = duration
         actor.joining = duration
         actor.ready = true
     }
+}
+
+/// Both gloves on a bar across the way.
+priv fn grip_bar(who: sky_post.models.Carrier, mut joints: [sky_post.models.Transform; 28], at: math.Vec3, feet: math.Vec3, turn: math.Quat) {
+    let hands: [sky_post.models.Hold; 2] = [sky_post.models.Hold {}; 2]
+    let back = turn.inverse()
+    for side in [-1.0f32, 1.0] {
+        let point = back.mul_vec3(at.add(math.Vec3.new(0.0, 0.0, side * GRIPS_APART)).sub(feet)).scale(1.0 / SIZE)
+        let hand: u64 = if point.x < 0.0 { 0 } else { 1 }
+        hands[hand] = sky_post.models.Hold { at: point, turn: math.Quat.from_rotation_x(std.f32.PI), share: 1.0 }
+    }
+    sky_post.models.hold_on(who, mut joints, hands, [sky_post.models.Hold {}; 2])
 }
 
 /// Where the palms meet in a high five, from the carriers in order: on the side of the camera, at a
