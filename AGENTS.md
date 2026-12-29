@@ -5,7 +5,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | Folder and package | In Blood | What players see | Runs on | Its rules, recipes and checks |
 |---|---|---|---|---|
 | `sky-post` | `sky_post` | **Correo del cielo** | Mac and browser | [sky-post/AGENTS.md](sky-post/AGENTS.md) |
-| `night-toys` | `night_toys` | **Juguetes de noche** | Mac. Not published: keep it out of the README and the public site | [night-toys/AGENTS.md](night-toys/AGENTS.md) |
+| `night-toys` | `night_toys` | **Juguetes de noche** | Mac and browser. Not published: keep it out of the README, and `isPublished` false in `tools/games.mjs` | [night-toys/AGENTS.md](night-toys/AGENTS.md) |
 
 Code uses the first two names and players only see the third. The English name of `sky-post` may appear once beside its title in its English README.
 
@@ -25,7 +25,7 @@ Code uses the first two names and players only see the third. The English name o
 | `just types` | Regenerates `engine/mac/types.h` |
 | `just pages` | Build the public site, which has the published games, in `build/pages/` without deploying |
 | `just test-pages` | Check the home page of the site in every language |
-| `just serve-web` | Serve `build/web/` on loopback |
+| `just serve-web` | Serve `build/web/` on loopback. Takes `--port`, `--address` and `--root` |
 
 Each game adds its own recipes in its `justfile`. `just --list` shows them all by game.
 

@@ -1,11 +1,19 @@
 // The home page in every language, with its script running in a page made of stubs.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { games, languages } from "../games.mjs";
+import { games, languages, published } from "../games.mjs";
 import { home } from "../home.mjs";
 
-const cards = games.map(game => ({...game, href: game.folder + "/", cover: game.folder + "/cover.webp"}));
+const carded = list => list.map(game => ({...game, href: game.folder + "/", cover: game.folder + "/cover.webp"}));
+// The checks below hold for the whole list, whichever games are on the site today.
+const cards = carded(games);
+const site = home(languages, carded(published), "nunito.woff2", "icon.webp");
+for (const {folder, isPublished, tests} of games) {
+    assert.equal(typeof isPublished, "boolean", folder + " does not say whether it is published");
+    assert.equal(site.includes(`href="${folder}/"`), isPublished, folder);
+    for (const test of tests) assert.ok(existsSync(test), test);
+}
 const html = home(languages, cards, "nunito.woff2", "icon.webp");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const tags = Object.keys(languages);
@@ -98,4 +106,4 @@ for (const broken of ["", "null", "7", "{}", "[7]", '{"tag":"fr"}', '{"tag":"toS
 const denied = openPage(["es"], "denied");
 denied.press("en");
 assert.equal(denied.lang, "en", "the switch works without storage");
-console.log("Home page:", tags.length, "languages,", games.length, "games");
+console.log("Home page:", tags.length, "languages,", published.length, "of", games.length, "games on the site");

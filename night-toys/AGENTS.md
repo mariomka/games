@@ -2,7 +2,7 @@
 
 Follow the [workspace rules](../AGENTS.md). Run commands from the repository root. File names below are relative to this folder.
 
-Two games for a five-year-old and a parent, at night, when the toys wake up: Carry and Paint, with room for three levels each. Copy from `sky-post`, never depend on it. Native Mac for now. Anything new in `engine/shader.blood` still has to be written in `engine/web/scene.wgsl` before a browser build.
+Two games for a five-year-old and a parent, at night, when the toys wake up: Carry and Paint, with room for three levels each. Copy from `sky-post`, never depend on it. It runs on the Mac and in a [browser](web/README.md). Anything new in `engine/shader.blood` has to be written in `engine/web/scene.wgsl` too, or the browser build stops.
 
 ## Commands
 
@@ -15,6 +15,8 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 | `just night-toys-audition DIR` | Writes every tune to its own file, every sound, and every level as two scripted players hear them, as WAV files. Prints how loud each is. Add `songs` for the tunes alone, in a few seconds |
 | `just night-toys-noise 1` | Counts how often each sound is heard in a minute, by name, when nobody plays, at random, alone and together. Without a number, all levels |
 | `just night-toys-pace 1 2` | How many seconds level 1 lasts with two players, for those who play well and for eight who press anything, with the longest pause in which nothing came true. Without numbers, every level, alone and together |
+| `just night-toys-web` | Builds the browser game in `build/toys-web/`, and `just night-toys-serve` serves it at [localhost:18995](http://localhost:18995/) |
+| `just night-toys-test-web` | Plays the browser build in Node, and its page in Chrome |
 | `just test night-toys/carry_tests.blood` | The tests of one mode. `paint_tests.blood` has the other and `base_tests.blood` the base |
 
 ## Rules of the game
@@ -42,6 +44,7 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 | Tale | `storybook.blood` (the level), `story_ink.blood`, `story_play.blood`, `carpet.blood`, `looks/story_*.blood`, `looks/carpet.blood`, `story_tests.blood` |
 | Pause | `pause.blood` (what there is to choose), `Watch` in `devices.blood` (who asks), `Desk.ask`, `looks/pause.blood`, `pause_tests.blood`. Shared |
 | Places | `place.blood` (data), `looks/room.blood`, `looks/grounds.blood`. Shared |
+| Browser | `web/`. Shared |
 | Shared | Everything else here, and `engine/` |
 
 `looks/models.blood` lists every model. Its enum has a stretch for each mode, and each mode may add its own names there. The shape goes in `paint_models.blood`, or in the model file of the level.
@@ -78,7 +81,7 @@ A level asks for shared things like this:
 
 One child alone has the whole keyboard. Two on it become two players when both halves steer at once, or both press, for 0.3 seconds. A controller that is unplugged takes its hero away, and a press brings them back.
 
-Escape, or the menu button of any controller, pauses at any moment, also in the scenes and for a controller nobody plays with. Any device moves the choice and picks. The signs are: go on, this level again, the page with the pictures and, while there are two, the toy of whoever opened the pause, asleep, which leaves the other one playing. From Escape that is the robot. On the page the pause has only going on and the door, which closes the game. Escape or the menu closes the pause too. What is held when it closes counts for nothing until somebody lets go (`Devices.resume`). There are no words, because the players cannot read.
+Escape, or the menu button of any controller, pauses at any moment, also in the scenes and for a controller nobody plays with. Any device moves the choice and picks. The signs are: go on, this level again, the page with the pictures and, while there are two, the toy of whoever opened the pause, asleep, which leaves the other one playing. From Escape that is the robot. On the page the pause has only going on and the door, which closes the game. A browser has four blue corners instead, which fill the screen. Escape or the menu closes the pause too. What is held when it closes counts for nothing until somebody lets go (`Devices.resume`). There are no words, because the players cannot read.
 
 ## The page and what it remembers
 
@@ -88,4 +91,4 @@ All levels are open from the start. A finished one gets a star, kept in `~/Libra
 
 A level is data. Write a file with a `plan()` that returns `night_toys.carry.Plan` or `night_toys.paint.Plan`, put its line in `plan` in `levels.blood` and draw its picture in `looks/pictures.blood`, where a match has one arm for each level. The page, the saved stars, the commands and the tools take it from there. A new way to play is a type that implements `night_toys.mode.Mode`. Test both with `night_toys.rehearsal.play`: alone, together, with a visitor and wild. `rehearsal.standing` and `hold` set up a single moment of Carry.
 
-Steps are `night_toys.stage.DT` long. Keep all but `desk.blood` and `main.blood` pure.
+Steps are `night_toys.stage.DT` long. Keep all but `desk.blood`, `window.blood` and `main.blood` pure. `Desk.step` runs one frame for any host.

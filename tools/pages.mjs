@@ -2,9 +2,11 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildGame } from "../engine/web/tools/pages.mjs";
-import { games, languages } from "./games.mjs";
+import { games, languages, published } from "./games.mjs";
 import { home } from "./home.mjs";
 
+// SITE_ALL=1 also builds the games that are not published, to look at the whole site on this machine.
+const chosen = process.env.SITE_ALL ? games : published;
 const base = new URL(process.env.SITE_URL ?? "https://mariomka.github.io/games/");
 if (base.protocol !== "https:" || !base.pathname.endsWith("/") || base.search || base.hash || base.username || base.password) {
     throw Error("SITE_URL must be an HTTPS directory ending in /");
@@ -14,7 +16,7 @@ if (base.protocol !== "https:" || !base.pathname.endsWith("/") || base.search ||
 mkdirSync("build", {recursive: true});
 const staging = mkdtempSync("build/pages-");
 try {
-    const cards = games.map(game => {
+    const cards = chosen.map(game => {
         const href = game.folder + "/";
         const directory = join(staging, game.folder);
         const release = buildGame(game.recipe, directory, new URL(href, base));

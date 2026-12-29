@@ -1,6 +1,6 @@
 # Web builds
 
-Run commands from the workspace root. Each game supplies a web recipe. The shared renderer, input, audio and storage live here, along with the [build tools](tools/).
+Run commands from the workspace root. Each game supplies a web recipe. `loop.mjs` runs its `game.mjs` in the page, watches for freezes and tells the player when it cannot go on, `device.mjs` keeps a GPU at hand, and `worker.mjs` hires workers. The shared renderer, input, audio and storage live here, along with the [build tools](tools/).
 
 The local build uses the following tools on Apple Silicon.
 
@@ -16,7 +16,7 @@ The local build uses the following tools on Apple Silicon.
 
 On a clean checkout run `blood pkg fetch` to verify the two dependencies in `package.lock`, then `just pages`. Only `build/pages/` goes to the host. A fresh build excludes Brotli sidecars. The static server needs the normal JavaScript and WebAssembly MIME types for `.mjs` and `.wasm`. The game uses a single Wasm memory without threads or SharedArrayBuffer, so it needs no cross-origin isolation headers.
 
-The [site builder](../../tools/pages.mjs) fills the [home page](../../tools/home.html) from the lists in [games.mjs](../../tools/games.mjs). To list a game, add one entry to `games` with its folder, build recipe, cover painting, save key and texts in every language. To add a language, add its texts to `languages` and to each game. A missing or empty text stops the build. The recipe builds into `WEB_ROOT` and uses [bundle.mjs](tools/bundle.mjs) to include the runtime. The site builder asks it to skip local Brotli copies. The home page uses a 1080-pixel WebP cover at quality 85. Stable links lead to the latest game even from a cached home page.
+The [site builder](../../tools/pages.mjs) fills the [home page](../../tools/home.html) from the lists in [games.mjs](../../tools/games.mjs). To list a game, add one entry to `games` with its folder, build recipe, cover painting, tests and texts in every language. Only those with `isPublished: true` get on the site. `SITE_ALL=1 just pages` builds the others too, to look at them here. To add a language, add its texts to `languages` and to each game. A missing or empty text stops the build. The recipe builds into `WEB_ROOT` and uses [bundle.mjs](tools/bundle.mjs) to include the runtime. The site builder asks it to skip local Brotli copies. The home page uses a 1080-pixel WebP cover at quality 85. Stable links lead to the latest game even from a cached home page.
 
 The home page carries its texts in every language and [a small script](../../tools/home-language.js) in the head picks one before the first paint. The page and the games share [one rule](language.js), so they never disagree. The latest choice wins, whether the player made it on this page or in the options of a game. A game set to Automatic follows this page. Without a choice it is the first supported language of the browser, or English. The page reads the `language` line in the first record of each `save` and never writes there. Without JavaScript the page is in Spanish. `just test-pages` checks all this, and `just pages` runs it first.
 
