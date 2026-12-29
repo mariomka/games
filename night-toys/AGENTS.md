@@ -9,12 +9,12 @@ Two games for a five-year-old in a bedroom at night, where the toys wake up. Cop
 | Command | Does |
 |---|---|
 | `just night-toys` | The page with the pictures |
-| `just night-toys --level 1 --demo 2` | Two scripted players play that level. `--demo 1` for one, `--wild` for random presses, `--joins S --leaves S` for a second one who comes and goes. `--mute` silences it. Level 1 is Carry, level 2 is Paint |
+| `just night-toys --level 1 --demo 2` | Two scripted players play that level. `--demo 1` for one, `--wild` for random presses, `--joins S --leaves S` for a second one who comes and goes. `--mute` silences it. Levels 1 to 3 are Carry, 4 to 6 are Paint |
 | `just night-toys --level 1 --demo 2 --shots DIR --times 14,40` | Saves a picture at each of those seconds, off screen, and quits. `DIR` must exist. The first 10 seconds are bedtime. Without `--level`, pictures of the first page |
 | `just night-toys --level 1 --demo 2 --frames 1800` | Prints the frame times |
-| `just night-toys-audition DIR` | Writes every sound, and both levels as two scripted players hear them, as WAV files. Prints how loud each is |
-| `just night-toys-noise` | Counts how often each sound is heard in a minute, by name, when nobody plays, at random, alone and together |
-| `just night-toys-pace` | How many seconds each level lasts for those who play well and for eight who press anything, with the longest pause in which nothing came true |
+| `just night-toys-audition DIR` | Writes every sound, and every level as two scripted players hear them, as WAV files. Prints how loud each is |
+| `just night-toys-noise 1` | Counts how often each sound is heard in a minute, by name, when nobody plays, at random, alone and together. Without a number, all levels |
+| `just night-toys-pace 1 2` | How many seconds level 1 lasts with two players, for those who play well and for eight who press anything, with the longest pause in which nothing came true. Without numbers, every level, alone and together |
 | `just test night-toys/carry_tests.blood` | The tests of one mode. `paint_tests.blood` has the other and `base_tests.blood` the base |
 
 ## Rules of the game
@@ -50,8 +50,12 @@ A level asks for shared things like this:
 - **Signs.** `stage.burst`, `confetti`, `dust` and `spatter`.
 - **Engine.** Ask. `sky-post` must look the same afterwards.
 
+## The page and what it remembers
+
+All levels are open from the start. A finished one gets a star, kept in `~/Library/Application Support/Juguetes de noche/partida.txt` by the names in `levels.NAMES`. Scripted players keep nothing. `--keep DIR` uses `DIR` instead of the home folder.
+
 ## Add a level
 
-A level is data. Write a file with a `plan()` that returns `night_toys.carry.Plan` or `night_toys.paint.Plan`, and add a line to `levels.blood`. A new way to play is a type that implements `night_toys.mode.Mode`. Test both with `night_toys.rehearsal.play`: alone, together, with a visitor and wild.
+A level is data. Write a file with a `plan()` that returns `night_toys.carry.Plan` or `night_toys.paint.Plan`, put its line in `plan` in `levels.blood` and draw its picture in `looks/pictures.blood`, where a match has one arm for each level. The page, the saved stars, the commands and the tools take it from there. A new way to play is a type that implements `night_toys.mode.Mode`. Test both with `night_toys.rehearsal.play`: alone, together, with a visitor and wild.
 
 Steps are `night_toys.stage.DT` long. Keep all but `desk.blood` and `main.blood` pure.
