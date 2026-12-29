@@ -1,0 +1,106 @@
+/// One on the bar holds the other on the rope: it is taut, it carries a weight and nothing jerks.
+namespace sky_post.circus.catching
+
+const DT: f32 = sky_post.world.DT
+
+/// What was seen from the catch until the hands let go.
+struct Seen {
+    ticks: u64 = 0
+    /// The most loose rope, in metres, and the most it was stretched.
+    loosest: f32 = 0.0
+    tightest: f32 = 0.0
+    /// The furthest that the two were apart.
+    longest: f32 = 0.0
+    /// The most that the speed of the one below changed in one step.
+    yank: f32 = 0.0
+    /// How far the one below swung to each side of whoever holds them.
+    left: f32 = 0.0
+    right: f32 = 0.0
+}
+
+/// From the cannon on, with one who knows how, but who only lets go of the bar after so many seconds.
+fn caught(swings_for: f32) -> Seen {
+    let world = sky_post.world.World.on(.Circus)
+    let stop = world.route.checkpoints.len() - 1
+    world.checkpoint = stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+    let seen = Seen {}
+    let speed = math.Vec3.ZERO
+    let has_held = false
+    for _ in 0..6000u64 {
+        let intents: [engine.input.Intent; 2] = [sky_post.circus.hands.know(world, 0, 0, 0), sky_post.circus.hands.know(world, 1, 0, 1)]
+        let is_early = world.circus.hold is .Held(_) && seen.ticks.to_f32() * DT < swings_for
+        for i in 0..2u64 { if is_early { intents[i].jump_held = false } }
+        world.step(intents)
+        let is_held = world.circus.hold is .Held(_)
+        if !is_held {
+            if has_held { break }
+            continue
+        }
+        has_held = true
+        let .Some(i) = world.circus.bars[1].rider else { break }
+        let above = world.crew.bodies[i]
+        let below = world.crew.bodies[1 - i]
+        let span = above.center.distance(below.center)
+        let slack = world.crew.rope.length - span
+        seen.ticks += 1
+        // One step for the rope to go from loose to held.
+        if seen.ticks > 1 {
+            seen.loosest = seen.loosest.max(slack)
+            seen.tightest = seen.tightest.max(-slack)
+            seen.yank = seen.yank.max(below.velocity.distance(speed))
+        }
+        speed = below.velocity
+        seen.longest = seen.longest.max(span)
+        seen.left = seen.left.min(below.center.x - above.center.x)
+        seen.right = seen.right.max(below.center.x - above.center.x)
+    }
+    seen
+}
+
+test "whoever is caught in the air hangs from a taut rope until both let go" {
+    let seen = caught(3.0)
+    assert seen.ticks > 300
+    assert seen.loosest < 0.02 && seen.tightest < 0.30
+    assert seen.longest < 3.2
+}
+
+test "the catch neither jerks nor stretches" {
+    let seen = caught(3.0)
+    // Metres per second in one step.
+    assert seen.yank < 2.5
+}
+
+test "whoever hangs below swings with a weight of their own" {
+    let seen = caught(4.0)
+    assert seen.left < -0.35 && seen.right > 0.35
+}
+
+/// One falls beside the podium at the gap while the other stands braced on the far side. What comes back is
+/// the most loose rope, along its bends, from half a second after it first held them, and how long it held them.
+fn fallen_at(x: f32) -> (f32, f32) {
+    let world = sky_post.world.World.on(.Circus)
+    world.checkpoint = 2
+    world.crew.place(0, math.Vec3.new(16.6, 0.87, 0.0))
+    world.crew.place(1, math.Vec3.new(sky_post.circus.FAR + 1.2, sky_post.circus.HIGH + 0.87, 0.0))
+    for _ in 0..30u64 { world.step([engine.input.Intent {}, engine.input.Intent { brace_held: true }]) }
+    world.crew.bodies[0].center = math.Vec3.new(x, 0.2, 0.0)
+    world.crew.bodies[0].grounded = false
+    let loosest: f32 = 0.0
+    let held: f32 = 0.0
+    for _ in 0..360u64 {
+        world.step([engine.input.Intent {}, engine.input.Intent { brace_held: true }])
+        if world.crew.carriers[0].hanging { held += DT }
+        if held < 0.5 || world.crew.bodies[0].grounded { continue }
+        loosest = loosest.max(world.crew.rope.length - world.crew.rope.span(world.crew.bodies[0].center, world.crew.bodies[1].center))
+    }
+    (loosest, held)
+}
+
+test "whoever falls at the gap hangs from a taut rope too" {
+    for x in [22.0f32, 25.0, 27.6, 31.8] {
+        let (loosest, held) = fallen_at(x)
+        assert held > 1.0
+        assert loosest < 0.02
+    }
+}

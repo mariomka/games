@@ -27,6 +27,9 @@ pub const ANSWER_SECONDS: f32 = 0.7
 const STRETCHED: f32 = 0.86
 const BEHIND_BAR: f32 = 0.30
 const GRIPS_APART: f32 = 0.20
+/// How far from their middle the hand is that holds somebody on the rope.
+const HOLDS_LOW: f32 = 0.50
+const LOW_HAND: u64 = 1
 
 pub struct Actor {
     action: sky_post.models.Action = .Idle
@@ -78,6 +81,8 @@ pub struct Actor {
     lying: f32 = 0.0
     /// How tall they are drawn, as a share. The rope on their belt goes down with it.
     tall: f32 = 1.0
+    /// From 0 to 1, how much one hand holds the rope while the other one is on a bar.
+    holds_low: f32 = 0.0
     /// What they climb or hang from, and which way is up for them on it.
     grasp: sky_post.climbing.Grasp = sky_post.climbing.Grasp {}
     lean: math.Quat = math.Quat.IDENTITY
@@ -405,7 +410,8 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     if is_holding { correction = correction.add(actor.grasp.stand_off(center, math.Vec3.new(actor.yaw.sin(), 0.0, actor.yaw.cos()))) }
     let upright = if is_holding { math.Quat.from_rotation_arc(math.Vec3.Y, actor.grasp.upright(center)) } else { math.Quat.IDENTITY }
     let bar = sky_post.maps.bar_of(world, player)
-    if bar is .Some(at) {
+    if bar is .Some(grasp) {
+        let at = grasp.bar
         let up = at.sub(center).normalize_or_zero()
         let hangs = sky_post.models.reach_of(if player == 0 { .Pia } else { .Olmo })
         let below = (hangs.shoulder + hangs.arm * STRETCHED) * SIZE - HALF_HEIGHT
@@ -462,7 +468,9 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     actor.joints = if is_joining { sky_post.models.blend(who, actor.from, pose.parts, actor.joining / duration) } else { pose.parts }
     let (feet, turn) = actor.stance(center)
     actor.grasp.hold(who, mut actor.joints, center, feet, turn, SIZE)
-    if bar is .Some(at) { grip_bar(who, mut actor.joints, at, feet, turn) }
+    let holds_other = if bar is .Some(grasp) { grasp.load.is_some() } else { false }
+    actor.holds_low = if bar.is_none() { 0.0 } else { chase(actor.holds_low, if holds_other { 1.0 } else { 0.0 }, 24.0, dt) }
+    if bar is .Some(grasp) { grip_bar(who, mut actor.joints, grasp, center, feet, turn) }
     if !actor.ready {
         actor.from = actor.joints
         actor.elapsed = duration
@@ -471,14 +479,20 @@ pub fn Actor.update(mut actor: Actor, player: u64, world: sky_post.world.World, 
     }
 }
 
-/// Both gloves on a bar across the way.
-priv fn grip_bar(who: sky_post.models.Carrier, mut joints: [sky_post.models.Transform; 28], at: math.Vec3, feet: math.Vec3, turn: math.Quat) {
+/// Both gloves on a bar across the way, or one on it and the other on the rope with somebody below.
+priv fn grip_bar(who: sky_post.models.Carrier, mut joints: [sky_post.models.Transform; 28], grasp: sky_post.circus.Grasp, center: math.Vec3, feet: math.Vec3, turn: math.Quat) {
     let hands: [sky_post.models.Hold; 2] = [sky_post.models.Hold {}; 2]
     let back = turn.inverse()
+    let apart: f32 = if grasp.load.is_some() { 0.0 } else { GRIPS_APART }
     for side in [-1.0f32, 1.0] {
-        let point = back.mul_vec3(at.add(math.Vec3.new(0.0, 0.0, side * GRIPS_APART)).sub(feet)).scale(1.0 / SIZE)
-        let hand: u64 = if point.x < 0.0 { 0 } else { 1 }
+        let point = back.mul_vec3(grasp.bar.add(math.Vec3.new(0.0, 0.0, side * apart)).sub(feet)).scale(1.0 / SIZE)
+        let hand: u64 = if grasp.load.is_some() { 1 - LOW_HAND } else if point.x < 0.0 { 0 } else { 1 }
         hands[hand] = sky_post.models.Hold { at: point, turn: math.Quat.from_rotation_x(std.f32.PI), share: 1.0 }
+    }
+    if grasp.load is .Some(load) {
+        let way = load.sub(center).normalize_or_zero()
+        let turned = math.Quat.from_rotation_arc(math.Vec3.Y.neg(), back.mul_vec3(way))
+        hands[LOW_HAND] = sky_post.models.Hold { at: back.mul_vec3(center.add(way.scale(HOLDS_LOW)).sub(feet)).scale(1.0 / SIZE), turn: turned, share: 1.0 }
     }
     sky_post.models.hold_on(who, mut joints, hands, [sky_post.models.Hold {}; 2])
 }
@@ -539,7 +553,8 @@ pub fn Actor.ties(actor: Actor, center: math.Vec3) -> [math.Vec3; 2] {
     let press = math.Vec3.new(1.0, actor.tall, 1.0)
     let tie = feet.add(turn.mul_vec3(belt.lerp(hands, actor.hold).scale(SIZE)).mul(press))
     let held = if actor.grasp.is_on_rope() && !actor.grasp.is_on_other_rope() { tie.lerp(actor.grasp.upper(center), actor.grasp.share) } else { tie }
-    [feet.add(turn.mul_vec3(belt.scale(SIZE)).mul(press)), held]
+    let low = feet.add(turn.mul_vec3(sky_post.models.grip(actor.joints, LOW_HAND).scale(SIZE)))
+    [feet.add(turn.mul_vec3(belt.scale(SIZE)).mul(press)), held.lerp(low, actor.holds_low)]
 }
 
 /// The rope between those two, from the belt on, when more than one hand holds it.

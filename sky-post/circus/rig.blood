@@ -21,8 +21,18 @@ pub const KICK: f32 = 3.0
 const SETTLES: f32 = 0.30
 /// Nobody grabs the bar again right after letting go.
 const LETS_BE: f32 = 0.7
-/// From the hands on the bar down to the middle of whoever is held on the rope below.
+/// From the middle of whoever is on the bar to the middle of whoever they hold on the rope, once it is at rest.
 pub const HELD: f32 = 2.5
+/// Whoever is nearer than this drops past the other first. The line holds nobody up beside them.
+const NEAREST: f32 = 1.9
+/// How fast hands let the rope out or take it in, and how soon a rope that runs out stops, per second.
+const HANDS: f32 = 2.2
+const GRIPS: f32 = 11.0
+/// How much of the pull of whoever hangs below gets to the bar.
+const HEFT: f32 = 0.6
+/// What the air takes off their swing, and off the one towards the camera, per second.
+const AIR: f32 = 0.25
+const STEADIES: f32 = 4.0
 
 @derive(Copy)
 pub struct Trapeze {
@@ -53,9 +63,6 @@ pub fn Trapeze.velocity(trapeze: Trapeze) -> math.Vec3 { trapeze.along().scale(t
 
 /// How whoever lets go now flies off.
 pub fn Trapeze.throw(trapeze: Trapeze) -> math.Vec3 { trapeze.velocity().add(math.Vec3.new(0.0, KICK, 0.0)) }
-
-/// The same for whoever is held on the rope below: further out, so faster.
-pub fn Trapeze.throw_below(trapeze: Trapeze) -> math.Vec3 { trapeze.velocity().scale((ROPES + ARMS + HELD) / (ROPES + ARMS)).add(math.Vec3.new(0.0, KICK, 0.0)) }
 
 /// Swings on for one step. `push` is where whoever hangs from it leans, from -1 to 1.
 pub fn Trapeze.step(mut trapeze: Trapeze, push: f32, dt: f32) {
@@ -107,6 +114,64 @@ pub fn Trapeze.is_settled(trapeze: Trapeze) -> bool { trapeze.held > SETTLES }
 pub fn Trapeze.let_go(mut trapeze: Trapeze) {
     trapeze.rider = .None
     trapeze.rest = LETS_BE
+}
+
+/// Somebody who hangs on the rope under somebody on a bar: a weight on a line that only pulls. The hands
+/// above take in all that is loose, and let some run when the weight comes.
+@derive(Copy)
+pub struct Load {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub speed: math.Vec3 = math.Vec3.ZERO
+    pub long: f32 = HELD
+    /// How fast the rope still runs through the hands.
+    runs: f32 = 0.0
+    is_loose: bool = true
+}
+
+/// Takes hold of somebody who flies past, as they are.
+pub fn caught(at: math.Vec3, speed: math.Vec3, top: math.Vec3, top_speed: math.Vec3) -> Load {
+    let away = at.sub(top)
+    Load { at, speed, long: away.length().max(NEAREST), runs: 0.0 }
+}
+
+/// Moves them on for one step, while whoever holds them gets to `top` at `top_speed`. What comes back is
+/// how the line changed their speed.
+pub fn Load.step(mut load: Load, top: math.Vec3, top_speed: math.Vec3, dt: f32) -> math.Vec3 {
+    load.speed.y -= GRAVITY * dt
+    load.speed = load.speed.scale(1.0 - AIR * dt)
+    load.speed.z -= load.speed.z * STEADIES * dt
+    load.runs *= (-GRIPS * dt).exp()
+    let goes = load.runs + if load.long > HELD { (-(load.long - HELD) * 4.0).max(-HANDS) } else { ((HELD - load.long) * 4.0).min(HANDS) }
+    load.at = load.at.add(load.speed.scale(dt))
+    let away = load.at.sub(top)
+    let far = away.length()
+    let allowed = load.long + goes * dt
+    let is_loose = far < allowed
+    if is_loose {
+        load.long = far.max(NEAREST)
+        load.is_loose = true
+        return math.Vec3.ZERO
+    }
+    let way = away.normalize_or_zero()
+    if load.is_loose {
+        // The weight comes on, and the rope runs through the hands.
+        load.is_loose = false
+        load.runs = load.speed.sub(top_speed).dot(way).max(0.0)
+        goes = load.runs
+        allowed = far
+    }
+    load.long = allowed
+    load.at = top.add(way.scale(allowed))
+    let parting = load.speed.sub(top_speed).dot(way) - goes
+    let pull = way.scale(-parting.max(0.0))
+    load.speed = load.speed.add(pull)
+    pull
+}
+
+/// The weight of whoever hangs below, on the bar.
+pub fn Trapeze.bear(mut trapeze: Trapeze, pull: math.Vec3) {
+    trapeze.rate -= pull.dot(trapeze.along()) * HEFT / (ROPES + ARMS)
+    trapeze.hold_back(WIDEST)
 }
 
 // The cannon.
