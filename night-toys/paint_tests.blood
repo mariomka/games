@@ -55,6 +55,18 @@ test "one walk across the petals wakes the flower without chasing the tips" {
     }
 }
 
+test "both parts of the tree in the background answer a passing foot without a sound" {
+    let play = ready()
+    play.stage.heroes[0].at = v(16.0, 0.0, 5.0)
+    let tree = play.mode.plan.pages[0].scenery.washes
+    let leaves = tree[tree.len() - 1].group
+    let trunk = tree[tree.len() - 2].group
+    assert play.mode.washed[leaves].is_none() && play.mode.washed[trunk].is_none()
+    play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
+    assert play.mode.washed[leaves].is_some() && play.mode.washed[trunk].is_some()
+    assert play.stage.moments.len() == 0
+}
+
 test "two distant jumps send the mixed colour across the paper" {
     let play = ready()
     play.mode.pigment = [YELLOW, BLUE]
@@ -192,15 +204,14 @@ test "the firefly can point out a waiting drawing on the far page without waking
     assert play.stage.sees(at)
 }
 
-test "a widening brush under a still player never calls the hint again" {
+test "the firefly guides a still player in silence" {
     let play = ready()
-    let hints: u64 = 0
     for _ in 0..3600u64 {
         play.advance(night_toys.devices.Input {}, 1.78, 1.0 / 60.0)
-        for moment in play.stage.moments { if moment.sound == .Hint { hints += 1 } }
-        play.stage.moments.clear()
+        assert play.stage.moments.len() == 0
     }
-    assert hints <= 1 && play.mode.count_alive() == 0
+    assert play.mode.count_alive() == 0
+    assert play.mode.drawings[0].phase == .Ready || play.mode.drawings[1].phase == .Ready
 }
 
 test "the helpful pencil steps off the drawing and leaves the surprise for the player" {
@@ -315,12 +326,18 @@ test "all eighteen pictures wake in view with just one sound each" {
                         assert clip.x.abs() < clip.w && clip.y.abs() < clip.w
                     }
                 }
-                // The whale's tail and the rocket's nose reach higher than the ink.
                 for being in play.mode.beings {
                     if being.seconds >= night_toys.creatures.entrance(being.creature) { continue }
-                    if being.creature != .Whale && being.creature != .Rocket { continue }
-                    let high: f32 = if being.creature == .Whale { 3.15 } else { 3.45 }
-                    let top = being.at.add(v(0.0, high + night_toys.looks.brush.page_height(being.at.x), -0.65))
+                    let high: f32 = match being.creature {
+                        .Whale => 3.15
+                        .Rocket | .Flower | .House | .Tree => 3.45
+                        .Butterfly | .Kite => 1.0
+                        .Balloon => 3.86
+                        .Boat | .Octopus => 2.85
+                        .Owl => 2.4
+                        _ => 1.84
+                    }
+                    let top = being.at.add(v(0.0, high * being.size + night_toys.looks.brush.page_height(being.at.x), -0.65))
                     let clip = view.mul_vec4(top.extend(1.0))
                     assert clip.x.abs() < clip.w && clip.y.abs() < clip.w
                 }
@@ -359,7 +376,7 @@ test "all eighteen pictures wake in view with just one sound each" {
         assert play.mode.turned == 1.0 && play.stage.bumps.len() == 0
         assert play.mode.drawings.len() == 0 && play.mode.cells.len() == 0
         assert play.mode.beings.len() == 0 && play.mode.solid.len() == 0
-        assert play.mode.sparks.len() == 0 && play.mode.smalls.len() == 0
+        assert play.mode.sparks.len() == 0 && play.mode.smalls.len() == 0 && play.mode.washed.len() == 0
         assert play.mode.splashes.len() == 0 && play.mode.prints.len() == 0
         assert play.mode.duet.is_none() && play.mode.jump.is_none() && play.mode.glide.is_none()
     }
@@ -407,21 +424,47 @@ priv fn in_picture(being: night_toys.creatures.Being, eye: math.Vec3) -> math.Ve
     flat(eye.lerp(at, scale))
 }
 
-test "after their entrances the toys play clear of the six pictures and one another" {
+/// Look for ink under the face and body, including in the space which
+/// looks blank until the pencil finishes its work.
+priv fn check_perch(page: Page, at: math.Vec2, radius: f32, last: bool) {
+    let pencil = flat(page.pencil)
+    assert distance_to_line(at, pencil, pencil.sub(math.Vec2.Y.scale(2.0))) > radius + 0.30
+    for pot in page.pots { assert at.sub(flat(pot.0)).length() > radius + night_toys.looks.paint_models.PAN_RADIUS }
+    for little in page.doodles { assert at.sub(flat(little.1)).length() > radius + 0.62 }
+    for line in page.scenery.lines {
+        for n in 1..line.len() { assert distance_to_line(at, line[n - 1], line[n]) > radius }
+    }
+    if last { return }
+    for mark in page.trail {
+        let front = flat(mark)
+        assert distance_to_line(at, front, front.sub(math.Vec2.Y.scale(1.4))) > radius + 0.81 + page.theme.drift()
+    }
+}
+
+test "after their entrances the toys play clear of all the ink, the prizes, the dishes and one another" {
     let play = ready()
     let eye = play.stage.rig.eye(engine.camera.Shot { target: v(0.0, 0.8, 1.6), distance: 50.0 })
     for page in play.mode.plan.pages {
         let toys = [night_toys.creatures.Being.new(item.0, item.1, [RED, BLUE], item.2) for item in page.creatures]
         let drawings = [night_toys.drawings.outline(item.0) for item in page.creatures]
-        for frame in 0..1800u64 {
+        let ink = [night_toys.drawings.strokes(picture) for picture in drawings]
+        for frame in 0..5280u64 {
             for toy in mut toys { let _ = toy.step(mut play.stage) }
-            if frame < 420 || frame % 24 != 0 { continue }
+            if frame < 480 || frame % 24 != 0 { continue }
             let places = [in_picture(toy, eye) for toy in toys]
             for i in 0..places.len() {
                 for j in 0..i { assert places[i].sub(places[j]).length() > 2.2 }
+                let radius: f32 = match toys[i].creature {
+                    .Sun => 1.72
+                    .Whale | .Balloon | .House | .Tree => 1.0
+                    .Boat | .Kite | .Crab | .Snail | .Octopus | .Turtle => 0.82
+                    _ => 0.70
+                }
+                check_perch(page, places[i], radius, i + 1 == places.len())
                 for n in 0..drawings.len() {
                     let local = places[i].sub(flat(page.creatures[n].1))
                     for part in drawings[n].parts { assert !night_toys.drawings.has(part, local) }
+                    for line in ink[n] { assert distance_to_line(local, line.from, line.to) > radius }
                 }
             }
         }
@@ -472,6 +515,12 @@ test "the whole foot of each porcelain dish rests on the page" {
 test "all three spreads keep the dishes and little things clear of ink and the fold" {
     let plan = night_toys.first_page.plan()
     for page in plan.pages {
+        for line in page.scenery.lines {
+            for point in line {
+                assert point.x.abs() > 0.6 && line[0].x * point.x > 0.0
+                assert point.x.abs() < 20.5 && point.y.abs() < 11.35
+            }
+        }
         // Viewed from the front, the eraser and the hovering prizes also
         // need a strip of clear paper behind the place where they stand.
         let places: Vec<(math.Vec2, f32)> = [(flat(page.pencil), 0.4)]
@@ -504,6 +553,35 @@ test "all three spreads keep the dishes and little things clear of ink and the f
                 assert at.x.abs() > 0.90 && at.x.abs() < 20.4 && at.y.abs() < 10.92
                 for line in page.scenery.lines {
                     for i in 1..line.len() { assert distance_to_line(at, line[i - 1], line[i]) > 0.31 }
+                }
+            }
+        }
+    }
+}
+
+test "the pencil has two clear shapes to paint in every picture" {
+    let plan = night_toys.first_page.plan()
+    for page in plan.pages {
+        let mode = Paint.of(Plan { paper: plan.paper, start: plan.start, pages: [page.clone()] })
+        let used = Vec.filled<bool>(mode.cells.len(), false)
+        for i in 0..mode.drawings.len() {
+            let picture = mode.drawings[i]
+            assert picture.parts.len() == 2
+            for part in picture.parts {
+                assert part.cells.len() > 0
+                for c in part.cells {
+                    assert !used[c]
+                    used[c] = true
+                }
+            }
+            for j in 0..i {
+                let other = mode.drawings[j]
+                let apart = flat(picture.at).sub(flat(other.at))
+                let room = picture.extent.add(other.extent)
+                if apart.x.abs() > room.x + 0.5 || apart.y.abs() > room.y + 0.5 { continue }
+                for line in picture.strokes {
+                    let at = apart.add(line.from)
+                    for ink in other.strokes { assert distance_to_line(at, ink.from, ink.to) > 0.5 }
                 }
             }
         }
