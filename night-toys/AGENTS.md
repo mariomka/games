@@ -30,12 +30,20 @@ Two games for a five-year-old and a parent, at night, when the toys wake up: Car
 
 | Part | Files |
 |---|---|
-| Carry | `carry.blood` (rules), `bedroom.blood` (the level), `scenery.blood`, `railway.blood`, `covers.blood`, `trinkets.blood`, `shows.blood`, `looks/props.blood`, `looks/corners.blood`, `looks/carry_models.blood`, `carry_tests.blood`, `railway_tests.blood` |
-| Paint | `paint.blood` (rules), `first_page.blood` (the level), `drawings.blood`, `creatures.blood`, `looks/book.blood`, `looks/beings.blood`, `looks/paint_models.blood`, `paint_tests.blood` |
+| Carry | `carry.blood` (rules), `scenery.blood`, `covers.blood`, `trinkets.blood`, `shows.blood`, `looks/props.blood`, `looks/corners.blood`, `carry_tests.blood` |
+| Bedroom | `bedroom.blood` (the level), `railway.blood`, `looks/carry_models.blood`, `railway_tests.blood` |
+| Bathroom | `bathroom.blood` (the level), `bath.blood` (the water and what floats), `bath_acts.blood`, `carry_bath.blood`, `looks/bathroom.blood`, `looks/bath_*.blood`, `bath_tests.blood` |
+| Garden | `garden.blood` (the level), `glows.blood` (fireflies that open things), `garden_*.blood`, `looks/garden_*.blood`, `garden_tests.blood` |
+| Paint | `paint.blood` (rules), `drawings.blood`, `creatures.blood`, `illustration.blood`, `looks/book.blood`, `looks/beings.blood`, `looks/paint_models.blood`, `paint_tests.blood`, `looks/book_tests.blood` |
+| First book | `first_page.blood` (the level) |
+| Journey | `journey.blood` (the level), `journey_ink.blood`, `journey_play.blood`, `stamps.blood`, `looks/journey_*.blood`, `looks/stamps.blood`, `journey_tests.blood` |
+| Tale | `storybook.blood` (the level), `story_ink.blood`, `story_play.blood`, `carpet.blood`, `looks/story_*.blood`, `looks/carpet.blood`, `story_tests.blood` |
 | Places | `place.blood` (data), `looks/room.blood`, `looks/grounds.blood`. Shared |
 | Shared | Everything else here, and `engine/` |
 
-`looks/models.blood` lists every model. Its enum has a stretch for each mode, and each mode may add its own names there. The shape goes in `carry_models.blood` or `paint_models.blood`.
+`looks/models.blood` lists every model. Its enum has a stretch for each mode, and each mode may add its own names there. The shape goes in `paint_models.blood`, or in the model file of the level.
+
+Carry and its helpers ask each level about its own toys, gifts, covers and shows in one of two ways. The bathroom has one nested name in each list, such as `Gift.Bath(thing)`, and answers in `bath*.blood`. The garden has its names in the lists themselves, and the last arm of each match goes to a function that starts with `garden_`. For a new level take the nested way: the compiler then finds every place that is missing.
 
 A level asks for shared things like this:
 
@@ -44,7 +52,7 @@ A level asks for shared things like this:
 - **A sound.** `stage.say(.Name, at, gain, rate)`. The names are in `stage.Sound`. Every name needs its sound in `clips.blood` (`Take.play`, and `loudness` if it is not an ordinary one). A level may add the sounds of its own names there. The audition prints how loud it came out.
 - **Silence.** `Stage.hush` drops the sounds of what the picture does not show and those that repeat too soon (`Sound.rest`). The answer to a press beside it is always heard. Use `stage.announce` for what belongs to no place, such as the ending. `stage.sees(at)` tells a mode whether the picture shows a place, with the picture of the last frame. What nobody has touched should stay silent: `just night-toys-noise` counts it.
 - **Music.** `stage.band`, from 0 to 1, says how many instruments play. `air` in the plan is the tune. A new one is a name in `airs.NAMES` and its notes there.
-- **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. The mood of a whole level is `light` in its place.
+- **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. Pale things right beside a lamp bleach: look at them. The mood of a whole level is `light` in its place.
 - **Help.** It grows while nothing comes true (`Carry.help_given`), and whoever plays well never sees it. Check both with `just night-toys-pace` after changing where things are.
 - **Night.** `looks/room.blood` draws the place dark and makes lamps stronger. Whatever a level draws after `room.place` gets `brush.lift`, a little light of its own, so that it stands out. Set it to 0 for scenery that should stay in the dark, and put it back.
 - **Whoever plays, behind things.** They hide behind what is in front of them, like everything else. Set `brush.clears_heroes = true` while drawing something tall enough to cover them whole, and back to `false` after: it opens a soft window over them. Clouds of thought shrink by themselves. For a toy out of the picture use `figures.waiting`, a sign at the edge with an arrow, and only one at a time.
@@ -71,6 +79,6 @@ All levels are open from the start. A finished one gets a star, kept in `~/Libra
 
 ## Add a level
 
-A level is data. Write a file with a `plan()` that returns `night_toys.carry.Plan` or `night_toys.paint.Plan`, put its line in `plan` in `levels.blood` and draw its picture in `looks/pictures.blood`, where a match has one arm for each level. The page, the saved stars, the commands and the tools take it from there. A new way to play is a type that implements `night_toys.mode.Mode`. Test both with `night_toys.rehearsal.play`: alone, together, with a visitor and wild.
+A level is data. Write a file with a `plan()` that returns `night_toys.carry.Plan` or `night_toys.paint.Plan`, put its line in `plan` in `levels.blood` and draw its picture in `looks/pictures.blood`, where a match has one arm for each level. The page, the saved stars, the commands and the tools take it from there. A new way to play is a type that implements `night_toys.mode.Mode`. Test both with `night_toys.rehearsal.play`: alone, together, with a visitor and wild. `rehearsal.standing` and `hold` set up a single moment of Carry.
 
 Steps are `night_toys.stage.DT` long. Keep all but `desk.blood` and `main.blood` pure.
