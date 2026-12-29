@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildGame } from "../engine/web/tools/pages.mjs";
-import { games, languages, published } from "./games.mjs";
+import { games, languages, previews, published } from "./games.mjs";
 import { home } from "./home.mjs";
+import { checkPage } from "./tests/share.mjs";
 
 // SITE_ALL=1 also builds the games that are not published, to look at the whole site on this machine.
 const chosen = process.env.SITE_ALL ? games : published;
@@ -29,9 +30,19 @@ try {
     for (const file of ["nunito.woff2", "nunito-OFL.txt"]) {
         copyFileSync(join(resources, "fonts", file), join(staging, file));
     }
-    copyFileSync(join(resources, "art/icon-play.webp"), join(staging, "icon.webp"));
-    const html = home(languages, cards, "nunito.woff2?" + first.release, "icon.webp?" + first.release);
+    cpSync("tools/icons", join(staging, "icons"), {recursive: true});
+    // A group picture may only show games that are on the page. A new list can use its first game's preview.
+    const group = cards.map(game => game.folder).sort().join("+");
+    const picture = previews[group];
+    const preview = picture ? join("tools/share", group + ".jpg") : join(resources, "share.jpg");
+    copyFileSync(preview, join(staging, "share.jpg"));
+    const html = home(languages, cards, {
+        font: "nunito.woff2?" + first.release, url: base.href,
+        image: new URL("share.jpg", base).href, picture: picture ?? first.texts.es.title,
+    });
     writeFileSync(join(staging, "index.html"), html);
+    checkPage(staging, base);
+    for (const {folder, href, release} of cards) checkPage(join(staging, folder), new URL(href, base), release);
     const files = readdirSync(staging, {recursive: true, withFileTypes: true}).filter(file => file.isFile());
     const bytes = files.reduce((total, file) => total + statSync(join(file.parentPath, file.name)).size, 0);
     rmSync("build/pages", {recursive: true, force: true});

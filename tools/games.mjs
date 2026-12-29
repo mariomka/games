@@ -62,3 +62,9 @@ export const games = [{
 }];
 
 export const published = games.filter(game => game.isPublished);
+
+// Each home preview in tools/share is named for exactly the games it shows, in folder order.
+export const previews = {
+    "sky-post": "En Correo del cielo, Pía tiende la mano a Olmo desde la escalera de un dirigible.",
+    "night-toys+sky-post": "Pía y Olmo bajo la aurora en Correo del cielo. El oso y el robot en el dormitorio de Juguetes de noche.",
+};

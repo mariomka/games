@@ -335,6 +335,28 @@ void engine_host_stay_behind(void) { staysBehind = YES; }
 
 void engine_host_rename(const uint8_t *title, size_t length) { window.title = text(title, length); }
 
+void engine_host_set_icon(const uint8_t *path, size_t length) {
+    if (staysBehind) return;
+    NSURL *url = [NSURL fileURLWithPath:text(path, length)];
+    // Decode the icon alongside the game's own pictures. Only AppKit's main thread changes the Dock.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+      if (!source) return;
+      NSDictionary *options = @{
+          (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+          (id)kCGImageSourceThumbnailMaxPixelSize : @512,
+          (id)kCGImageSourceShouldCacheImmediately : @YES
+      };
+      CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+      CFRelease(source);
+      if (!image) return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        NSApp.applicationIconImage = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(256, 256)];
+        CGImageRelease(image);
+      });
+    });
+}
+
 // Image 0 is transparent. A missing image or an id belonging only to a page reads it too.
 static BOOL startPaints(void) {
     MTLTextureDescriptor *wanted = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
