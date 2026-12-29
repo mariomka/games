@@ -41,7 +41,7 @@ export const games = [{
     },
 }, {
     folder: "night-toys",
-    isPublished: false,
+    isPublished: true,
     tests: ["night-toys/web/test.mjs"],
     recipe: "night-toys-web",
     cover: "cover",
