@@ -19,9 +19,29 @@ pub struct Place {
     pub size: f32 = 1.0
 }
 
+/// Where the camera is and what it sees, once for each frame.
+@derive(Copy)
+struct Gaze {
+    eye: math.Vec3 = math.Vec3.ZERO
+    ahead: math.Vec3 = math.Vec3.NEG_Z
+    up: math.Vec3 = math.Vec3.Y
+    /// Half of the height and of the width of the picture, one step ahead.
+    tall: f32 = 1.0
+    wide: f32 = 1.0
+}
+
+/// A thing whose radius is less than this part of half the height of the picture gets the copy.
+const SMALL: f32 = 0.10
+/// Whatever is out of sight by less than this may still throw its shadow into the picture.
+const SHADOW_REACH: f32 = 4.0
+
 pub struct Brush {
     pub scene: engine.render.Scene
     meshes: Vec<u32>
+    /// How far each model reaches from its middle, on a small screen: what is small in the picture gets the copy with fewer
+    /// corners, and what is out of it nothing. A big screen draws everything as finely as it can.
+    reach: Option<Vec<f32>> = .None
+    gaze: Gaze = Gaze {}
     pub place: Place = Place { at: math.Vec3.ZERO }
     /// These last until they are changed.
     pub glow: f32 = 0.0
@@ -60,14 +80,68 @@ pub struct Brush {
 
 priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
+/// What a picture has by the dozen, each small, and the boards and tiles of the floors. Faces and furniture would show their
+/// corners.
+priv fn is_crowd(model: night_toys.looks.models.Model) -> bool {
+    model is .Boards | .FloorTiles | .WallTiles | .Planks | .Track | .Limb | .Star | .Domino | .Crayon | .FoamHeap | .BathRug | .Pasture | .Roads
+        | .Petal | .Tuft | .Blade | .Stalk | .Seeds | .Fern | .FeltFlower | .Toadstool | .Bush
+}
+
 pub fn load() -> Brush needs { engine.Host } fails { engine.HostError } {
     let meshes: Vec<u32> = []
     for n in 0..night_toys.looks.models.count() { meshes.push(engine.Host.upload(night_toys.looks.models.mesh_of(std.arena.Ordinal.of(n)))?) }
     with_meshes(move meshes)
 }
 
+/// The models for a small screen, and then a coarser copy of each, `detail` as fine. Crowds only need the coarse one. It
+/// returns how far each reaches.
+pub fn load_thrifty(detail: f32) -> Vec<f32> needs { engine.Host } fails { engine.HostError } {
+    let reach: Vec<f32> = []
+    for is_copy in [false, true] {
+        for n in 0..night_toys.looks.models.count() {
+            let model: night_toys.looks.models.Model = std.arena.Ordinal.of(n)
+            let mesh = night_toys.looks.models.mesh_of(model, if is_copy || is_crowd(model) { detail } else { 1.0 })
+            let _ = engine.Host.upload(mesh)?
+            if is_copy { continue }
+            let far: f32 = 0.0
+            for vertex in mesh.vertices {
+                let at = std.simd.f32x4.to_array(vertex.position)
+                far = far.max(math.Vec3.new(at[0], at[1], at[2]).length())
+            }
+            reach.push(far)
+        }
+    }
+    reach
+}
+
 /// With what `load` got from the host for each model, in their order.
 pub fn with_meshes(move meshes: Vec<u32>) -> Brush { Brush { scene: engine.render.Scene.new(), meshes } }
+
+/// Saves triangles from now on, with what `load_thrifty` returned.
+pub fn Brush.save(mut brush: Brush, move reach: Vec<f32>) { brush.reach = .Some(move reach) }
+
+/// Call it once the camera of the frame stands.
+pub fn Brush.look(mut brush: Brush) {
+    let turn = brush.towards_viewer()
+    let tall = (brush.rig.fov_y * 0.5).tan()
+    brush.gaze = Gaze { eye: brush.rig.eye(brush.shot), ahead: turn.mul_vec3(math.Vec3.NEG_Z), up: turn.mul_vec3(math.Vec3.Y), tall, wide: tall * brush.aspect }
+}
+
+/// Which mesh to draw for a model that is `size` as big at `at`, or none when nobody can see it.
+priv fn Brush.mesh_for(brush: Brush, model: u64, at: math.Vec3, size: f32) -> Option<u32> {
+    let .Some(reach) = brush.reach else { return .Some(brush.meshes[model]) }
+    let gaze = brush.gaze
+    let radius = reach[model] * size
+    let gap = at.sub(gaze.eye)
+    let deep = gap.dot(gaze.ahead)
+    // Half as much again, since the sides of what it sees slant.
+    let room = radius * 1.5 + (if brush.has_shadow { SHADOW_REACH } else { 0.0 })
+    let is_seen = deep > -room && gap.x.abs() < deep.max(0.0) * gaze.wide + room && gap.dot(gaze.up).abs() < deep.max(0.0) * gaze.tall + room
+    if !is_seen { return .None }
+    let is_small = radius < SMALL * deep * gaze.tall
+    // The copies come after all the models, in the same order.
+    .Some(if is_small { brush.meshes[model] + brush.meshes.len().to_u32() } else { brush.meshes[model] })
+}
 
 pub fn Brush.clear(mut brush: Brush) {
     brush.scene.clear()
@@ -114,13 +188,14 @@ pub fn Place.point(place: Place, at: math.Vec3) -> math.Vec3 { place.at.add(plac
 /// A model in its own colours, or tinted. `size` stretches it.
 pub fn Brush.part(mut brush: Brush, model: night_toys.looks.models.Model, at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ONE, color: math.Vec3 = math.Vec3.ONE) {
     let place = brush.origin.add(brush.place.point(at).scale(brush.scale))
+    let whole = brush.place.size * brush.scale
+    let .Some(mesh) = brush.mesh_for(std.arena.Ordinal.index(model), place, size.x.abs().max(size.y.abs()).max(size.z.abs()) * whole) else { return }
     let material = if brush.is_star { engine.render.STAR } else { engine.render.VINYL }
     let without_lamps = if brush.is_on_pages { 1.0 } else { brush.daylight.max(brush.without_lamps) }
     let seen = if brush.is_star { color.mul(math.Vec3.ONE.lerp(HERO_WARMTH, without_lamps)) } else { color }
-    let made = engine.render.Instance.at(place, brush.place.turn.mul(turn), size.scale(brush.place.size * brush.scale), seen, engine.render.FIRST_GROUP)
+    let made = engine.render.Instance.at(place, brush.place.turn.mul(turn), size.scale(whole), seen, engine.render.FIRST_GROUP)
         .made_of(material, brush.dullness, 0.0).glowing(brush.glow + (if brush.is_star { 0.0 } else { brush.lift }))
     if brush.clears_heroes { made = made.clearing_players(0.85) }
-    let mesh = brush.meshes[std.arena.Ordinal.index(model)]
     if brush.has_shadow { brush.scene.add(mesh, made) } else { brush.scene.add_unshaded(mesh, made) }
 }
 

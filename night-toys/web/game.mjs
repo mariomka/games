@@ -1,5 +1,5 @@
 import { graphics } from "./device.mjs";
-import { isPhone } from "./display.mjs";
+import { isHandheld } from "./display.mjs";
 import { downloadWasm, fetchFile } from "./files.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
@@ -22,7 +22,7 @@ export async function openGame(canvas, options) {
     const {demo = 0, level = -1, progress = () => {}, muted = false} = options;
     const events = options.lifetime ?? new AbortController();
     const listen = {signal: events.signal};
-    const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
+    const phone = isHandheld();
     const touch = phone && !demo;
     let game, wasm, models, tunes, land, isSaved = false, isBlocked = false, sizeChanged = false, state = PAGE;
     const memory = () => wasm.memory.buffer;
@@ -30,7 +30,7 @@ export async function openGame(canvas, options) {
     const sound = audio(memory, events.signal);
     const keys = input(canvas, memory, sound.unlock, events.signal, touch, layout);
     const slots = saveSlots(SAVE, 1);
-    const load = () => demo ? "" : slots.load()[0];
+    const load = () => new TextEncoder().encode(demo ? "" : slots.load()[0]);
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     const card = graphics(canvas, {memory, code, phone, signal: events.signal,
         measure: (wide, high) => { if (game) wasm.toys_pixels(game, wide, high); }});
@@ -45,9 +45,8 @@ export async function openGame(canvas, options) {
     events.signal.throwIfAborted();
     progress(1 / 6);
 
-    // Borrows a text for one call.
-    function lend(text, call) {
-        const bytes = new TextEncoder().encode(text);
+    // Borrows bytes for one call.
+    function lend(bytes, call) {
         const at = bytes.length ? wasm.blood_alloc(bytes.length, 16) : 0;
         new Uint8Array(memory(), at, bytes.length).set(bytes);
         const result = call(at, bytes.length);
@@ -71,7 +70,7 @@ export async function openGame(canvas, options) {
     const canFill = document.fullscreenEnabled ? 1 : 0;
     game = lend(load(), (at, length) => wasm.toys_start(at, length, demo, level, canFill));
     wasm.toys_pixels(game, canvas.width, canvas.height);
-    tunes = recordings({module, wasm, game});
+    if (!muted) tunes = recordings({module, wasm, game});
 
     // The models go to the GPU piece by piece. A new GPU needs them once more.
     async function furnish() {
@@ -84,6 +83,7 @@ export async function openGame(canvas, options) {
             const made = models.look(seconds);
             if (!made) continue;
             if (!land) {
+                if (made.reach) lend(new Uint8Array(made.reach.buffer), at => wasm.toys_thrift(game, at, made.reach.length));
                 land = card.gpu.landscape(made, [0, 0]);
                 total = land.writes.length;
             }
@@ -152,7 +152,7 @@ export async function openGame(canvas, options) {
             sizeChanged = false;
             card.resize();
         }
-        tunes.tend(Math.min(0.1, seconds));
+        tunes?.tend(Math.min(0.1, seconds));
         state = frame(seconds);
         if (touch) {
             const isPaused = wasm.toys_paused(game) === 1;
@@ -169,6 +169,6 @@ export async function openGame(canvas, options) {
         recover: card.lose, isWaiting: false, hasMenu: false,
         get isSaved() { return isSaved; }, get queue() { return card.queue; },
         skip: seconds => wasm.toys_skip(game, seconds),
-        get isComplete() { return !tunes.isComing; },
+        get isComplete() { return !tunes?.isComing; },
     };
 }

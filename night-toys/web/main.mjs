@@ -4,4 +4,4 @@ import { run } from "./loop.mjs";
 const asked = new URLSearchParams(location.search);
 const demo = asked.has("demo") ? Number(asked.get("demo")) === 2 ? 2 : 1 : 0;
 const level = Math.trunc(Number(asked.get("level"))) || 0;
-run({demo, level: level >= 1 && level <= 6 ? level - 1 : -1});
+run({hasTablets: true, demo, level: level >= 1 && level <= 6 ? level - 1 : -1});

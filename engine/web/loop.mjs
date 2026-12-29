@@ -114,9 +114,10 @@ export async function run(options) {
         });
         requestAnimationFrame(frame);
         // Watch even the first requests for the modules, fonts, Wasm and GPU.
-        const [{isPhone}, {openGame}] = await Promise.all([import("./display.mjs"), import("./game.mjs")]);
+        const [{isPhone, isHandheld}, {openGame}] = await Promise.all([import("./display.mjs"), import("./game.mjs")]);
         lifetime.signal.throwIfAborted();
-        document.body.classList.toggle("phone", isPhone(navigator.maxTouchPoints, screen.width, screen.height));
+        const isTouched = options.hasTablets ? isHandheld() : isPhone(navigator.maxTouchPoints, screen.width, screen.height);
+        document.body.classList.toggle("phone", isTouched);
         game = await openGame(canvas, {progress, lifetime, ...options});
     } catch (error) {
         failed(error);
