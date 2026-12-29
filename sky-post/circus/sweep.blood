@@ -62,13 +62,13 @@ fn Hands.play(mut hands: Hands, able: engine.input.Intent) -> engine.input.Inten
 pub struct Outcome {
     pub is_done: bool = false
     pub seconds: f32 = 0.0
-    /// Falls and the time spent, by the last checkpoint.
-    pub back: [u64; 5] = [0; 5]
-    pub spent: [f32; 5] = [0.0; 5]
+    /// Falls and the time spent, in each area.
+    pub back: [u64; 6] = [0; 6]
+    pub spent: [f32; 6] = [0.0; 6]
     /// Animals that tripped, and carriers that did.
     pub trips: u64 = 0
     pub own_trips: u64 = 0
-    /// Times in the net of the first trapeze, and in the one that is rolled out under the gap.
+    /// Times in the nets of the practice tent, and in the one that is rolled out under the gap.
     pub bounced: u64 = 0
     pub spared: u64 = 0
     /// The fastest that anybody was moved without being put back, in metres per second.
@@ -108,11 +108,12 @@ pub fn played(stop: u64, manner: Manner, hero: Option<u64>, seed: u64) -> Outcom
         let is_put_back = false
         for moment in game.world.take_moments() {
             if moment is .Respawned(_) { is_put_back = true }
-            if moment is .Circus(.Bounced(at)) { if at.x < sky_post.circus.EDGE - 1.0 { out.bounced += 1 } else { out.spared += 1 } }
-            if moment is .Circus(.Tripped(at)) { if at.x < sky_post.circus.EDGE { out.trips += 1 } else { out.own_trips += 1 } }
+            if moment is .Circus(.Bounced(at)) { if at.x < sky_post.circus.NO_NET { out.bounced += 1 } else { out.spared += 1 } }
+            if moment is .Circus(.Tripped(at)) { if at.x < sky_post.circus.CURTAINS[1].0 { out.trips += 1 } else { out.own_trips += 1 } }
         }
-        out.spent[game.world.checkpoint] += DT
-        if is_put_back { out.back[game.world.checkpoint] += 1 } else { for i in 0..2u64 { out.fastest = out.fastest.max(game.world.crew.bodies[i].center.distance(before[i]) / DT) } }
+        let area = game.world.route.area_at(game.world.route.checkpoints[game.world.checkpoint].from + 2.0)
+        out.spent[area] += DT
+        if is_put_back { out.back[area] += 1 } else { for i in 0..2u64 { out.fastest = out.fastest.max(game.world.crew.bodies[i].center.distance(before[i]) / DT) } }
     }
     out.is_done = game.world.delivered
     out.seconds = game.world.seconds
@@ -127,7 +128,13 @@ priv fn trace(manner: Manner, hero: Option<u64>, seed: u64, from: f32) needs { s
     let game = Game.new(0, manner, hero, seed)
     let next = from
     while !game.world.delivered && game.world.seconds < from + 60.0 {
+        let before = [game.world.crew.bodies[0].center, game.world.crew.bodies[1].center]
         game.step()
+        for i in 0..2u64 {
+            let moved = game.world.crew.bodies[i].center.sub(before[i])
+            let is_jolt = moved.length() / DT > 60.0 && game.world.seconds > from
+            if is_jolt { std.sys.Stdio.eprintln("  jolt of $i at ${tenth(game.world.seconds)} by ${tenth(moved.x)} ${tenth(moved.y)} ${tenth(moved.z)} from ${tenth(before[i].x)} ${tenth(before[i].y - 0.85)}") }
+        }
         for moment in game.world.take_moments() { if moment is .Respawned(who) && game.world.seconds > from { std.sys.Stdio.eprintln("  back $who") } }
         if game.world.seconds < next { continue }
         next += 0.25
@@ -138,7 +145,7 @@ priv fn trace(manner: Manner, hero: Option<u64>, seed: u64, from: f32) needs { s
             let how = if game.world.crew.grips[i] == .Carried { "carried" } else if game.world.crew.grips[i] == .Thrown { "thrown" } else if carrier.bracing { "brace" } else if carrier.hanging { "hang" } else if body.grounded { "ground" } else { "air" }
             line = "$line | ${tenth(body.center.x)} ${tenth(body.center.y - 0.85)} ${tenth(body.center.z)} $how"
         }
-        std.sys.Stdio.eprintln("$line | rope ${tenth(game.world.crew.rope.length)} sunk ${tenth(game.world.circus.sunk)}")
+        std.sys.Stdio.eprintln("$line | rope ${tenth(game.world.crew.rope.length)} sunk ${tenth(game.world.circus.sunk[sky_post.circus.LONE])}")
     }
 }
 
@@ -161,8 +168,8 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
         for m in 0..4u64 {
             let done: u64 = 0
             let (sum, most, fastest): (f32, f32, f32) = (0.0, 0.0, 0.0)
-            let spent: [f32; 5] = [0.0; 5]
-            let falls: [u64; 5] = [0; 5]
+            let spent: [f32; 6] = [0.0; 6]
+            let falls: [u64; 6] = [0; 6]
             let (trips, own, bounced, spared): (u64, u64, u64, u64) = (0, 0, 0, 0)
             for seed in 1..(seeds + 1) {
                 let game = played(0, MANNERS[m], if p == 0 { .None } else { .Some(p - 1) }, seed)
@@ -170,7 +177,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
                 sum += game.seconds
                 most = most.max(game.seconds)
                 fastest = fastest.max(game.fastest)
-                for n in 0..5u64 {
+                for n in 0..6u64 {
                     falls[n] += game.back[n]
                     spent[n] += game.spent[n] / seeds.to_f32()
                 }
@@ -179,7 +186,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
                 bounced += game.bounced
                 spared += game.spared
             }
-            std.sys.Stdio.eprintln("${PARTIES[p]}, ${NAMES[m]}: $done of $seeds arrive, ${(sum / seeds.to_f32()).round()} s on average, ${most.round()} at most | each game: ${share(trips, seeds)} animals tripped, ${share(own, seeds)} own trips | seconds and falls in each part: ${spent[0].round()} ${share(falls[0], seeds)}, ${spent[1].round()} ${share(falls[1], seeds)}, ${spent[2].round()} ${share(falls[2], seeds)}, ${spent[3].round()} ${share(falls[3], seeds)}, ${spent[4].round()} ${share(falls[4], seeds)} | ${share(bounced, seeds)} times in the first net, ${share(spared, seeds)} in the second | fastest ${fastest.round()} m/s")
+            std.sys.Stdio.eprintln("${PARTIES[p]}, ${NAMES[m]}: $done of $seeds arrive, ${(sum / seeds.to_f32()).round()} s on average, ${most.round()} at most | each game: ${share(trips, seeds)} animals tripped, ${share(own, seeds)} own trips | seconds and falls in each area: ${spent[0].round()} ${share(falls[0], seeds)}, ${spent[1].round()} ${share(falls[1], seeds)}, ${spent[2].round()} ${share(falls[2], seeds)}, ${spent[3].round()} ${share(falls[3], seeds)}, ${spent[4].round()} ${share(falls[4], seeds)}, ${spent[5].round()} ${share(falls[5], seeds)} | ${share(bounced, seeds)} times in the nets, ${share(spared, seeds)} under the gap | fastest ${fastest.round()} m/s")
         }
     }
 }
