@@ -1,0 +1,114 @@
+/// The drums, the stamps, the door and the tube of the sorting office, each by itself.
+namespace sky_post.sorting.machines_tests
+
+const STILL: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+const HAULS: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+
+priv fn world_with(a: math.Vec3, b: math.Vec3) -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Sorting)
+    for i in 0..2u64 {
+        world.crew.bodies[i].center = if i == 0 { a } else { b }
+        world.crew.bodies[i].velocity = math.Vec3.ZERO
+    }
+    world
+}
+
+priv fn wait(mut world: sky_post.world.World, intents: [engine.input.Intent; 2], seconds: f32) {
+    for _ in 0..(seconds / sky_post.world.DT).to_u64() { world.step(intents) }
+}
+
+/// The second carrier walks round the first drum while the first one stands braced, and stops after `turns`.
+priv fn wound_up(turns: f32) -> sky_post.world.World {
+    let x = sky_post.sorting.plant.DRUMS[0].x
+    let world = world_with(math.Vec3.new(x - 2.2, 0.86, 0.6), math.Vec3.new(x - 0.9, 0.86, 0.9))
+    for _ in 0..3600u64 {
+        if world.sorting.plant.wound.abs() >= turns { break }
+        let arm = world.crew.bodies[1].center.sub(math.Vec3.new(x, 0.86, 0.0))
+        let ahead = arm.z.atan2(arm.x) - 0.6
+        let goal = math.Vec3.new(x + ahead.cos() * 1.05, 0.86, ahead.sin() * 1.05)
+        let way = goal.sub(world.crew.bodies[1].center).normalize_or_zero()
+        world.step([engine.input.Intent { brace_held: true }, engine.input.Intent { run: math.Vec2.new(way.x, way.z) }])
+    }
+    world
+}
+
+test "a rope that only passes a drum is not wound" {
+    let points = [math.Vec3.new(-3.0, 0.85, 0.4), math.Vec3.new(0.2, 0.85, 0.2), math.Vec3.new(3.0, 0.85, 0.4)]
+    assert sky_post.sorting.winding.turns(points, 0.0) == 0.0
+}
+
+test "walking round a drum winds the rope on, and more turns run it longer" {
+    let few = wound_up(0.8)
+    let many = wound_up(1.8)
+    assert few.sorting.plant.wound.abs() >= 0.8 && many.sorting.plant.wound.abs() >= 1.8
+    // Winding by itself starts nothing.
+    assert few.sorting.plant.starts[0] == 0
+    wait(mut few, [HAULS, engine.input.Intent {}], 0.5)
+    wait(mut many, [HAULS, engine.input.Intent {}], 0.5)
+    assert few.sorting.plant.starts[0] == 1 && many.sorting.plant.starts[0] == 1
+    assert many.sorting.plant.charges[0] > few.sorting.plant.charges[0] + 0.8
+}
+
+test "the coil that is drawn stays round the axle and never leaves the drum" {
+    let world = wound_up(1.8)
+    let .Some(drawn) = sky_post.sorting.coiled(world, [world.crew.bodies[0].center, world.crew.bodies[1].center]) else {
+        assert false
+        return
+    }
+    let x = sky_post.sorting.plant.DRUMS[0].x
+    let nearest: f32 = 100.0
+    for point in drawn { nearest = nearest.min(math.Vec2.new(point.x - x, point.z).length()) }
+    assert nearest > sky_post.sorting.winding.COIL - 0.02
+}
+
+test "a stamp hammers without its drum and takes its time with it" {
+    let blows: [u64; 2] = [0, 0]
+    for k in 0..2u64 {
+        let press = sky_post.sorting.machines.Press {}
+        for _ in 0..1200u64 { if press.step(k == 0, sky_post.world.DT) { blows[k] += 1 } }
+    }
+    assert blows[0] >= 3 && blows[1] > blows[0] * 2
+}
+
+test "a stamp flattens whoever is under it, leaves ink and lets them get up" {
+    let x = sky_post.sorting.plant.STAMPS[5].x
+    let world = world_with(math.Vec3.new(x, 0.86, 0.0), math.Vec3.new(64.0, 0.86, 0.0))
+    for _ in 0..240u64 {
+        // The belt would take them out from under it.
+        if world.sorting.plant.hits == 0 { world.crew.bodies[0].center.x = x }
+        world.step(STILL)
+        if world.sorting.plant.hits > 0 { break }
+    }
+    assert world.sorting.plant.flat[0] > 0.0 && sky_post.maps.tall(world, 0) < 0.4
+    wait(mut world, STILL, sky_post.sorting.machines.FLAT_SECONDS + 0.8)
+    assert world.sorting.plant.flat[0] <= 0.0 && sky_post.maps.tall(world, 0) > 0.8
+    assert world.sorting.plant.inked[0] < sky_post.sorting.machines.INK_SECONDS
+}
+
+test "the door does not shut on a rope" {
+    let x = sky_post.sorting.plant.DOOR_X
+    let across = world_with(math.Vec3.new(x - 1.6, 0.86, 0.0), math.Vec3.new(x + 1.6, 0.86, 0.0))
+    let behind = world_with(math.Vec3.new(x - 3.0, 0.86, 0.0), math.Vec3.new(x - 1.6, 0.86, 0.0))
+    across.sorting.plant.door = sky_post.sorting.plant.DOOR_TALL
+    behind.sorting.plant.door = sky_post.sorting.plant.DOOR_TALL
+    wait(mut across, STILL, 2.0)
+    wait(mut behind, STILL, 2.0)
+    assert across.sorting.plant.door > 0.9 && behind.sorting.plant.door == 0.0
+}
+
+test "the tube takes people up only while its drum runs" {
+    let mouth = math.Vec3.new(sky_post.sorting.plant.TUBE_X, 0.86, 0.0)
+    for is_running in [false, true] {
+        let world = world_with(mouth, mouth.sub(math.Vec3.new(2.0, 0.0, 0.0)))
+        if is_running { world.sorting.plant.charges[sky_post.sorting.plant.LAST] = 3.0 }
+        wait(mut world, STILL, 0.8)
+        assert (world.crew.bodies[0].center.y > 3.0) == is_running
+    }
+}
+
+test "nobody hops at the start as if a stamp had just let them go" {
+    let world = sky_post.world.World.on(.Sorting)
+    world.step(STILL)
+    for moment in world.take_moments() { assert !(moment is .Sorting(.Popped(_))) }
+    assert world.sorting.plant.spared == [0.0f32, 0.0]
+}
