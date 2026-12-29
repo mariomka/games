@@ -1,0 +1,111 @@
+/// Everything that goes on by itself can be hurried. `Play.skip` and each `Mode.skip` name every part and chapter, so a
+/// new one does not compile until it says how. These tests play all levels and hurry whatever they come across.
+namespace night_toys.skip_tests
+
+const FRAME: f64 = 1.0 / 60.0
+const ASPECT: f32 = 1.78
+
+/// Plays a level well, and player `who` hurries everything. It returns how many times that was, and fails when
+/// something takes longer than it may.
+priv fn hurried<G: night_toys.mode.Mode>(move mode: G, who: u64) -> u64 {
+    let play = night_toys.mode.Play.new(move mode)
+    let count: u64 = 0
+    let since: f32 = -1.0
+    let shown = (night_toys.mode.Skip.Never, play.part, false)
+    while !play.is_over() && play.stage.seconds < 400.0 {
+        let now = (play.skip(), play.part, play.stage.party.is_some())
+        if now != shown {
+            if now.0 != .Never { count += 1 }
+            since = 0.0
+            shown = now
+        }
+        let input = play.hands([true, who == 1])
+        if now.0 != .Never {
+            for n in 0..2u64 { input.press[n].is_down = false }
+            // They let go of everything first. A tap is enough where a press skips.
+            let presses = since > 0.05 && (now.0 == .Hold || since < 0.08)
+            input.press[who].is_down = presses
+            assert since < (if now.0 == .Hold { 1.2 } else { 0.6 })
+        }
+        play.advance(input, ASPECT, FRAME)
+        if now.0 == .Press { for moment in play.stage.moments { assert moment.sound != .Hop } }
+        play.stage.moments.clear()
+        since += FRAME.to_f32()
+    }
+    assert play.is_over()
+    count
+}
+
+test "everything that goes on by itself in the six levels ends soon after somebody hurries it" {
+    let counts: Vec<u64> = []
+    let expected: Vec<u64> = []
+    for level in 0..night_toys.levels.COUNT {
+        for who in 0..2u64 {
+            match night_toys.levels.plan(level) {
+                .Some(.Carry(plan)) => {
+                    // Bedtime, the last toy, the feast and the morning.
+                    expected.push(4)
+                    counts.push(hurried(night_toys.carry.Carry.of(move plan), who))
+                }
+                .Some(.Paint(plan)) => {
+                    // Bedtime, every page that turns, the feast and the morning.
+                    expected.push(plan.pages.len() + 3)
+                    counts.push(hurried(night_toys.paint.Paint.of(move plan), who))
+                }
+                .None => ()
+            }
+        }
+    }
+    assert counts.len() == 12 && counts == expected
+}
+
+/// Seconds that a scene lasts for whoever presses in this way.
+priv fn scene(part: night_toys.mode.Part, pressing: fn(f32) -> bool) -> f32 {
+    let play = night_toys.mode.Play.new(night_toys.paint.Paint.of(night_toys.first_page.plan()))
+    play.part = part
+    let seconds: f32 = 0.0
+    while play.part == part && !play.is_over() {
+        let input = night_toys.devices.Input {}
+        input.press[0].is_down = pressing(seconds)
+        play.advance(input, ASPECT, FRAME)
+        seconds += FRAME.to_f32()
+    }
+    seconds
+}
+
+test "a scene lasts while nobody presses, and a button that is still down from before does not count" {
+    assert scene(.Bedtime, { _ => false }) > 9.9
+    assert scene(.Bedtime, { _ => true }) > 9.9
+    assert scene(.Morning, { _ => true }) > 12.9
+    // Too early, then in time.
+    assert scene(.Bedtime, { t => t > 0.5 && t < 0.6 }) > 9.9
+    assert scene(.Bedtime, { t => t > 2.0 }) < 2.5
+    assert scene(.Morning, { t => t > 2.0 }) < 2.5
+}
+
+test "whoever still holds the button that ended bedtime does not hop" {
+    let play = night_toys.mode.Play.new(night_toys.paint.Paint.of(night_toys.first_page.plan()))
+    let input = night_toys.devices.Input {}
+    for n in 0..240u64 {
+        input.press[0].is_down = n > 90
+        play.advance(input, ASPECT, FRAME)
+        assert play.stage.heroes[0].at.y <= 0.0
+    }
+    assert play.part == .Night
+}
+
+test "short presses in the feast are hops and end nothing" {
+    let play = night_toys.mode.Play.new(night_toys.paint.Paint.of(night_toys.first_page.plan()))
+    play.part = .Night
+    play.stage.celebrate()
+    let hops: u64 = 0
+    let input = night_toys.devices.Input {}
+    for n in 0..600u64 {
+        input.press[0].is_down = n % 50 < 12
+        play.advance(input, ASPECT, FRAME)
+        for moment in play.stage.moments { if moment.sound == .Hop { hops += 1 } }
+        play.stage.moments.clear()
+        assert play.veil == 0.0
+    }
+    assert play.part == .Night && hops > 8
+}
