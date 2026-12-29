@@ -1,5 +1,7 @@
-// engine/shader.blood dbb58cbb1e50d6e19dd85fcfed85c65722169fe9bff0956e32ccdc1a9820bfdb
+// engine/shader.blood 2395db8f099d017ed3c9e43b63ed6237ce1f622ad6eed9d254fb851745af7cb2
 // The build supplies Frame, material IDs and the shared Metal math.
+// CLAY is true in a game made only of VINYL, STAR and CRAYON, and false in one without them. Each gets a shader
+// without the materials of the other.
 // All sample and derivative branches depend on flat, per-primitive material data.
 const FAR_AWAY = 5000.0;
 @group(0) @binding(1) var large: texture_2d_array<f32>;
@@ -186,6 +188,23 @@ fn sunlit(world: vec3f, normal: vec3f) -> f32 {
     return smoothstep(0.25, 0.75, sum / 9.0);
 }
 
+// The same with a wide soft edge, for smooth toys in a room. Neighbouring pixels look at other places, which
+// the eye blends into one. The edge is as wide on the smaller map of a phone.
+fn softly_lit(world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
+    let at = through(frame.sun_projection, world + normal * 0.10);
+    let uv = at.xy * vec2f(0.5, -0.5) + 0.5;
+    if max(abs(at.x), abs(at.y)) > 0.98 || at.z > 1.0 { return 1.0; }
+    let turn = 6.2832 * fract(52.9829189 * fract(dot(floor(pixel), vec2f(0.06711056, 0.00583715))));
+    var sum = 0.0;
+    const TAPS = 16;
+    for (var n = 0; n < TAPS; n++) {
+        let angle = turn + f32(n) * 2.39996;
+        let off = vec2f(cos(angle), sin(angle)) * sqrt((f32(n) + 0.5) / f32(TAPS)) * 15.0 / 4096.0;
+        sum += textureSampleCompareLevel(shade_map, shadow_filter, uv + off, at.z - 0.0016);
+    }
+    return sum / f32(TAPS);
+}
+
 fn overcast(world: vec3f) -> f32 {
     let at = (world.xz + frame.light.xz * world.y) * 0.085 - frame.wind.xy * frame.eye.w * 0.028;
     let cover = noise(at) * 0.65 + noise(at * 2.3 + 7.0) * 0.35;
@@ -296,11 +315,21 @@ fn shade(v: Varying, holes: bool) -> Painted {
     let time = frame.eye.w;
     var albedo = v.color;
     var kept = 15u;
-    let is_water = holes && v.material == WATER;
-    let is_card = holes && (v.material == CARD || v.material == BLADES || v.material == PUFF);
+    let is_water = !CLAY && holes && v.material == WATER;
+    let is_card = !CLAY && holes && (v.material == CARD || v.material == BLADES || v.material == PUFF);
     var foamy = vec2f(0);
-    let is_woven = holes && v.material == WOVEN;
-    if is_woven || (holes && v.material == BARE) {
+    let is_woven = !CLAY && holes && v.material == WOVEN;
+    if CLAY {
+        if holes && v.material == CRAYON {
+            // The edge of a dab is ragged. Its offset says how fresh it is, from 0 to 1.
+            let ragged = length(v.local.xz) + (noise(v.world.xz * 5.0) - 0.5) * 0.30;
+            let wax = waxy(v.world.xz, 0.0, albedo);
+            albedo = wax.rgb;
+            let solid = max(wax.a, v.phase) * (1.0 - smoothstep(0.86, 1.0, ragged));
+            kept = (1u << u32(saturate(solid) * 4.0 + scattered(v.clip.xy))) - 1u;
+            if kept == 0u { discard; }
+        }
+    } else if is_woven || (holes && v.material == BARE) {
         var surface: vec4f;
         if is_woven { surface = woven(v.local, v.world, v.span, v.phase, time, albedo); }
         else { surface = barren(v.local.xz, v.world.xz, albedo); }
@@ -349,7 +378,7 @@ fn shade(v: Varying, holes: bool) -> Painted {
         albedo *= grain(v.world, normal, v.paint, false);
     }
 
-    if v.material == ROPE {
+    if !CLAY && v.material == ROPE {
         let around = atan2(v.local.x, v.local.z) / 6.2832;
         let along = (v.phase + (v.local.y + 0.5) * v.span) * 9.5;
         // Three strands laid together. Each is round, so the light rolls over it.
@@ -362,10 +391,16 @@ fn shade(v: Varying, holes: bool) -> Painted {
     var lit: f32;
     var tone: f32;
     var shadow = 1.0;
-    if v.material != CLOUD && v.material != PUFF && v.material != FAR {
+    if CLAY {
+        shadow = softly_lit(v.world, normal, v.clip.xy);
+    } else if v.material != CLOUD && v.material != PUFF && v.material != FAR {
         shadow = sunlit(v.world, normal);
     }
-    if v.material == GRASS {
+    if CLAY {
+        // Light wraps round a soft thing without any edge.
+        lit = smoothstep(-0.35, 0.90, facing) * shadow;
+        tone = 1.0;
+    } else if v.material == GRASS {
         lit = shadow;
         let drift = noise(v.world.xz * 0.35 + time * 0.12 * frame.wind.xy);
         tone = 0.78 + 0.22 * smoothstep(0.35, 0.65, drift);
@@ -384,19 +419,20 @@ fn shade(v: Varying, holes: bool) -> Painted {
     }
 
     // Cloud shadows drift over everything that stands on the ground.
-    let is_airborne = v.material == PUFF || v.material == CLOUD || v.material == GLOW || v.material == ROPE || is_water || is_woven;
-    let open_sky = select(overcast(v.world), 1.0, is_airborne);
+    let is_airborne = CLAY || v.material == PUFF || v.material == CLOUD || v.material == GLOW || v.material == ROPE || is_water || is_woven;
+    var open_sky = 1.0;
+    if !is_airborne { open_sky = overcast(v.world); }
     lit *= mix(select(0.40, 0.75, v.material == CAST), 1.0, open_sky);
 
     // The rope is what matters most, so it stays light in the shade.
-    if v.material == ROPE { lit = max(lit, 0.6); }
+    if !CLAY && v.material == ROPE { lit = max(lit, 0.6); }
     if is_water { lit = max(lit, 0.8); }
 
     // Shade is cooler and a little richer than light, never just darker.
     let up = normal.y * 0.5 + 0.5;
     var ambient = mix(frame.bounce.rgb, frame.shade.rgb, up);
     // The bright clouds below light the cliffs.
-    let is_cliff = v.paint > 0 && v.material == 0;
+    let is_cliff = !CLAY && v.paint > 0 && v.material == 0;
     if is_cliff { ambient *= mix(1.78, 1.42, up) * vec3f(1.00, 1.00, 0.90); }
     if is_cliff {
         // Moss creeps over the ledges, and sun has bleached the corners that stick out.
@@ -408,14 +444,24 @@ fn shade(v: Varying, holes: bool) -> Painted {
     let grey = dot(albedo, vec3f(0.3, 0.59, 0.11));
     var deep = max(mix(vec3f(grey), albedo, select(1.18, 0.78, is_cliff)), vec3f(0)) * ambient;
     // The carriers never sink into the dark.
-    if v.material == CAST { deep *= max(1.16, 0.72 / dot(ambient, vec3f(0.3, 0.59, 0.11))); }
+    let is_star = CLAY && v.material == STAR;
+    if v.material == CAST || is_star { deep *= max(1.16, 0.72 / dot(ambient, vec3f(0.3, 0.59, 0.11))); }
     // Pale walls and coats keep their colour better than leaves do under a yellow sun.
     var sunlight = frame.sun_color.rgb;
     let is_green = is_card || v.material == GRASS || v.material == FOLIAGE || v.material == TURF;
     if !is_green { sunlight = mix(vec3f(dot(sunlight, vec3f(0.33))), sunlight, 0.68); }
-    if v.material == CAST { sunlight *= max(1.0, 0.95 / dot(sunlight, vec3f(0.3, 0.59, 0.11))); }
+    if v.material == CAST || is_star { sunlight *= max(1.0, 0.95 / dot(sunlight, vec3f(0.3, 0.59, 0.11))); }
+    if is_star {
+        // Whoever plays keeps their own colours in a blue night, and does not outshine it.
+        sunlight = mix(sunlight, vec3f(dot(sunlight, vec3f(0.3, 0.59, 0.11))), 0.75) * 0.88;
+        let dim = dot(ambient, vec3f(0.3, 0.59, 0.11));
+        deep = mix(deep, albedo * dim * max(1.16, 0.60 / dim), 0.75);
+    }
     let bright = albedo * sunlight * tone;
     var color = mix(deep, bright, lit);
+    // Light that has gone through the clay warms its dark side, so that yellow never turns to mud.
+    let has_polish = CLAY && v.material != CRAYON;
+    if has_polish { color += albedo * albedo * vec3f(0.20, 0.16, 0.11) * (1.0 - lit); }
 
     // The picture has the light and shade of a cloud. The sky decides their colours.
     if v.material == PUFF { color = mix(frame.cloud_shade.rgb, frame.cloud.rgb, smoothstep(0.62, 0.97, grey)) * v.glow; }
@@ -424,12 +470,19 @@ fn shade(v: Varying, holes: bool) -> Painted {
     if is_water { color = mix(color, mix(frame.cloud_shade.rgb, frame.cloud.rgb, foamy.y), foamy.x); }
 
     let edge = 1.0 - max(dot(normal, view), 0.0);
-    let has_rim = (v.paint == 0 || v.material == WORN || v.material == BUILT) && !is_water && !is_woven && v.material != GRASS && v.material != FAR && normal.y < 0.8;
+    let has_rim = !CLAY && (v.paint == 0 || v.material == WORN || v.material == BUILT) && !is_water && !is_woven && v.material != GRASS && v.material != FAR && normal.y < 0.8;
     if has_rim {
         let rim = smoothstep(0.62, 0.74, edge) * smoothstep(-0.35, 0.35, dot(normal, normalize(sun + vec3f(0, 0.4, -0.7))));
         color += frame.rim.rgb * rim * (0.35 + 0.65 * lit) * select(0.35, 0.8, v.material == CAST) * (0.25 + albedo);
     }
-    let is_polished = v.material == GLOSS || v.material == ICE;
+    if has_polish {
+        // A broad gleam, a small bright one in it, and a pale edge that parts it from what is behind.
+        let polish = 1.0 - saturate(v.span);
+        let gleam = max(dot(normal, normalize(sun + view)), 0.0);
+        color += frame.sun_color.rgb * (pow(gleam, 14.0) * 0.10 + pow(gleam, 70.0) * 0.26) * polish * (0.25 + 0.75 * shadow);
+        color += (albedo * 0.7 + 0.3) * frame.rim.rgb * pow(edge, 3.0) * select(0.34, 0.60, is_star) * polish * saturate(1.35 - normal.y);
+    }
+    let is_polished = !CLAY && (v.material == GLOSS || v.material == ICE);
     if is_polished {
         let shine = pow(max(dot(normal, normalize(sun + view)), 0.0), 60.0);
         color += frame.sun_color.rgb * smoothstep(0.30, 0.42, shine) * 0.65 * shadow;
@@ -444,7 +497,7 @@ fn shade(v: Varying, holes: bool) -> Painted {
         let star = max(0.0, 1.0 - length(inside * vec2f(2.2, 2.2))) * wink;
         color += frame.sun_color.rgb * smoothstep(0.25, 0.7, star) * 0.9 * shadow * (1.0 - foamy.x);
     }
-    if v.material == FOLIAGE || v.material == GRASS || v.material == CARD || v.material == BLADES {
+    if !CLAY && (v.material == FOLIAGE || v.material == GRASS || v.material == CARD || v.material == BLADES) {
         // Leaves turned away from the sun let some of it through, yellower than it came.
         let behind = select(0.0, (1.0 - smoothstep(-0.55, 0.10, facing)) * smoothstep(0.0, 0.7, shadow + 0.25), is_card);
         let glow = pow(max(dot(-view, sun), 0.0), 3.0) * 0.35 * shadow;
@@ -452,6 +505,7 @@ fn shade(v: Varying, holes: bool) -> Painted {
     }
     if v.material != PUFF && !is_water { color += albedo * v.glow; }
     var lamplight = 0.0;
+    var gleams = 0.0;
     for (var n = 0; n < 8; n++) {
         let strength = frame.lamps[n].w;
         if strength <= 0.0 { continue; }
@@ -461,9 +515,22 @@ fn shade(v: Varying, holes: bool) -> Painted {
         let lit_side = select(0.35 + 0.65 * smoothstep(-0.15, 0.45, dot(normal, way / max(gap, 0.01))),
                               0.8, is_card || v.material == PUFF);
         lamplight += near * near * lit_side * strength;
+        if has_polish {
+            let gleam = max(dot(normal, normalize(way / max(gap, 0.01) + view)), 0.0);
+            gleams += pow(gleam, 26.0) * near * strength;
+        }
     }
+    if is_star {
+        // Whoever plays walks from lamp to lamp, and keeps their colours between two of them.
+        lamplight = min(lamplight, 0.30);
+        gleams = min(gleams, 0.80);
+    }
+    if CLAY { color += frame.lamp_color.rgb * gleams * 0.16 * (1.0 - saturate(v.span)); }
     // Many lamps together never blind: the sum levels off.
-    color += albedo * frame.lamp_color.rgb * (1.0 - exp(-lamplight * 1.3)) * 0.95;
+    var lamps = albedo * frame.lamp_color.rgb * (1.0 - exp(-lamplight * 1.3)) * 0.95;
+    // What is pale and well lit already takes less, or it would burn out.
+    if CLAY { lamps *= 1.0 - 0.65 * saturate(dot(color, vec3f(0.3, 0.59, 0.11))); }
+    color += lamps;
 
     if frame.light.w > 0.0 && !is_airborne && v.material != FAR {
         let bent = v.world.xz + (noise(v.world.xz * 0.6 + time * 0.15) - 0.5) * 0.9 + v.world.y * vec2f(0.35, 0.12);

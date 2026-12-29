@@ -1,0 +1,97 @@
+/// Plays whole levels without a window, for the tests of both modes.
+namespace night_toys.rehearsal
+
+const FRAME: f64 = 1.0 / 60.0
+const ASPECT: f32 = 1.78
+const ALWAYS: f32 = 100000.0
+
+pub struct Party {
+    /// Whether the second player is there from this second to that one.
+    pub joins: f32 = 0.0
+    pub leaves: f32 = 0.0
+    /// The first one is away from this second to that one, while the second plays on.
+    pub first_leaves: f32 = 0.0
+    pub first_returns: f32 = 0.0
+    /// Until this second they press anything instead of playing well.
+    pub wild_until: f32 = 0.0
+    pub seed: u64 = 1
+}
+
+/// Plays from bedtime to the end of the morning, for `limit` seconds of the night at most, and returns how long it
+/// took to get to the celebration. Nobody may ever leave the level. Nothing when it never got to the end.
+pub fn play<G: night_toys.mode.Mode>(move mode: G, party: Party, limit: f32) -> Option<f32> {
+    let play = night_toys.mode.Play.new(mode)
+    let celebrated: Option<f32> = .None
+    let morning: f32 = 0.0
+    while play.stage.seconds < limit && !play.is_over() {
+        let seconds = play.stage.seconds
+        let has_second = seconds >= party.joins && seconds < party.leaves
+        let has_first = !has_second || seconds < party.first_leaves || seconds >= party.first_returns
+        let input = play.hands([has_first, has_second])
+        let is_wild = seconds < party.wild_until || (party.wild_until > 0.0 && play.part != .Night)
+        if is_wild { for n in 0..2u64 { input.press[n] = night_toys.hands.wild((seconds + play.seconds).to_f64(), n, party.seed) } }
+        play.advance(input, ASPECT, FRAME)
+        play.stage.moments.clear()
+        if play.part == .Morning && !play.is_over() { morning += FRAME.to_f32() }
+        assert is_inside(play.stage)
+        if celebrated.is_none() && play.stage.party.is_some() { celebrated = .Some(play.stage.seconds) }
+    }
+    // Only a press may hurry the morning.
+    if play.is_over() && party.wild_until == 0.0 { assert morning > night_toys.tale.WINK }
+    if play.is_over() { celebrated } else { .None }
+}
+
+priv fn is_inside(stage: night_toys.stage.Stage) -> bool {
+    for hero in stage.heroes {
+        let is_here = hero.at.x.abs() <= stage.half.x && hero.at.z.abs() <= stage.half.y
+        // A bubble may come from outside.
+        if hero.is_in && hero.bubble.is_none() && !is_here { return false }
+    }
+    true
+}
+
+pub fn alone() -> Party { Party {} }
+pub fn together() -> Party { Party { leaves: ALWAYS } }
+/// The first one goes away and comes back, while the second plays on.
+pub fn deserted(first_leaves: f32, first_returns: f32) -> Party { Party { leaves: ALWAYS, first_leaves, first_returns } }
+/// The second one comes late and goes early.
+pub fn visited(joins: f32, leaves: f32) -> Party { Party { joins, leaves } }
+pub fn wild(seed: u64, wild_until: f32, is_alone: bool) -> Party { Party { leaves: if is_alone { 0.0 } else { ALWAYS }, wild_until, seed } }
+
+/// A night of Carry in which the first player stands at `at` and nobody else is there.
+pub fn standing(move plan: night_toys.carry.Plan, at: math.Vec3) -> night_toys.mode.Play<night_toys.carry.Carry> {
+    let play = night_toys.mode.Play.new(night_toys.carry.Carry.of(move plan))
+    while play.part != .Night { step(mut play, night_toys.devices.Press {}) }
+    // The night has to begin before anybody can be moved.
+    step(mut play, night_toys.devices.Press {})
+    play.stage.heroes[0].at = at
+    play
+}
+
+/// The same plan from this act on, with everything before it given back.
+pub fn from_act(move plan: night_toys.carry.Plan, act: u64) -> night_toys.carry.Plan {
+    for w in 0..plan.wishes.len() {
+        let wish = plan.wishes[w]
+        let is_past = wish.act < act
+        if is_past {
+            wish.is_done = true
+            wish.seconds = 100.0
+            plan.items[wish.item].hold = .Given
+        }
+        wish.act = if is_past { 0 } else { wish.act - act }
+        plan.wishes[w] = wish
+    }
+    plan
+}
+
+/// One frame in which the first player does this.
+pub fn step(mut play: night_toys.mode.Play<night_toys.carry.Carry>, press: night_toys.devices.Press) {
+    let input = night_toys.devices.Input { is_in: [true, false] }
+    input.press[0] = press
+    play.advance(input, ASPECT, FRAME)
+    play.stage.moments.clear()
+}
+
+pub fn hold(mut play: night_toys.mode.Play<night_toys.carry.Carry>, press: night_toys.devices.Press, seconds: f32) {
+    for _ in 0..(seconds * 60.0).to_u64() { step(mut play, press) }
+}

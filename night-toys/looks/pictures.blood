@@ -1,0 +1,412 @@
+/// The page to choose: a picture for each level of `levels.blood`. The toys of Carry stand on a step at the back, and
+/// the books of Paint lie in front of them. A finished level has a golden star, and nobody there wants anything any more.
+namespace night_toys.looks.pictures
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn about_y(angle: f32) -> math.Quat { math.Quat.from_rotation_y(angle) }
+
+priv fn about_z(angle: f32) -> math.Quat { math.Quat.from_rotation_z(angle) }
+
+/// A picture is drawn around the origin, about 3 to each side, and may be 4 high.
+/// `helped` as in `page`.
+fn picture(mut brush: night_toys.looks.brush.Brush, level: u64, helped: Option<f32>, is_asleep: bool) {
+    match level {
+        0 => bedroom(mut brush, helped, is_asleep)
+        1 => bathroom(mut brush, helped, is_asleep)
+        2 => garden(mut brush, helped, is_asleep)
+        3 => first_page(mut brush, helped, is_asleep)
+        4 => journey(mut brush, helped, is_asleep)
+        5 => storybook(mut brush, helped, is_asleep)
+        _ => asleep(mut brush, level)
+    }
+}
+
+pub const RIG: engine.camera.Rig = engine.camera.Rig { pitch: 0.44, fov_y: 0.50 }
+
+/// All six pictures, however narrow the window is.
+pub fn shot(aspect: f32) -> engine.camera.Shot { engine.camera.Shot { target: v(0.0, 1.35, -0.9), distance: 19.6 * (1.78 / aspect).max(1.0) } }
+
+/// How high the step is, and how far to the front it reaches.
+const STEP: f32 = 1.0
+const STEP_EDGE: f32 = -1.7
+const SIZE: f32 = 0.76
+/// How much bigger the chosen picture is.
+const CHOSEN: f32 = 1.14
+
+/// Where the picture of a level stands.
+pub fn place_of(level: u64) -> math.Vec3 {
+    let column = (level % night_toys.levels.ROW).to_f32() - 1.0
+    if level < night_toys.levels.ROW { v(column * 5.6, STEP, -4.6) } else { v(column * 5.2, 0.0, 1.5) }
+}
+
+/// Where a hero stands to choose it: one to each side, nearer to the middle in the front row, where the picture is
+/// narrower.
+pub fn before(level: u64, hero: u64) -> math.Vec3 {
+    let place = place_of(level)
+    let side: f32 = if hero == 0 { -1.0 } else { 1.0 }
+    if level < night_toys.levels.ROW { place.add(v(side * 1.75, 0.0, 2.2)) } else { v(place.x * 0.88 + side * 1.5, 0.0, place.z + 2.4) }
+}
+
+/// The picture that somebody touches at `point`, which goes from -1 to 1 to the right and upwards: the nearest one.
+pub fn level_at(aspect: f32, point: math.Vec2) -> Option<u64> {
+    let view = RIG.view_projection(shot(aspect), aspect)
+    let best: Option<u64> = .None
+    let least = TOUCHED
+    for n in 0..night_toys.levels.COUNT {
+        let middle = place_of(n).add(v(0.0, SIZE * 1.5, 0.0))
+        let seen = view.mul_vec4(math.Vec4 { x: middle.x, y: middle.y, z: middle.z, w: 1.0 })
+        let gap = math.Vec2.new((seen.x / seen.w - point.x) * aspect, seen.y / seen.w - point.y).length() * seen.w
+        if gap < least {
+            least = gap
+            best = .Some(n)
+        }
+    }
+    best
+}
+
+/// How far from the middle of a picture a touch still counts, a little more than what is drawn.
+const TOUCHED: f32 = 2.9 / 0.2553
+
+/// How long the star takes to grow, and a hop of whoever was helped.
+const STAR_SECONDS: f32 = 0.6
+const HOP_SECONDS: f32 = 0.55
+/// The colours of a book come one after another.
+const PAINT_SECONDS: f32 = 0.5
+const PAINT_GAP: f32 = 0.18
+
+/// The night when nobody misses anything any more, in seconds since the last star: every picture hops, the moon smiles, the
+/// stars on the wall light up one after another, and the toys fall asleep. The moon and the stars stay so.
+@derive(Copy)
+pub struct Peace {
+    pub since: f32
+    /// Somebody chose again, and the toys are awake.
+    pub is_stirred: bool = false
+}
+
+const HOPS: f32 = 1.4
+const HOPS_GAP: f32 = 0.32
+const SMILE: f32 = 3.5
+const STARS: f32 = 4.0
+const STARS_GAP: f32 = 0.2
+const SLEEP: f32 = 7.2
+const SLEEP_GAP: f32 = 0.25
+
+/// Where those stars are on the wall, and how big: beside the window and the lamp, and clear of those that always shine. The
+/// last ones show only where the window is narrow.
+const WALL_STARS: [(f32, f32, f32); 14] = [
+    (-6.9, 4.0, 0.30), (-5.4, 3.3, 0.30), (-4.1, 3.9, 0.34), (-6.6, 2.8, 0.26), (-3.9, 2.2, 0.28), (6.0, 1.7, 0.26), (6.2, 3.9, 0.32),
+    (7.7, 3.8, 0.30), (8.4, 2.4, 0.32), (10.4, 1.9, 0.28), (10.2, 3.0, 0.34), (9.8, 4.9, 0.30), (7.5, 5.2, 0.36), (-5.0, 5.4, 0.34),
+]
+
+/// How high the picture of a level is in its hop.
+priv fn hop_of(peace: Option<Peace>, level: u64) -> f32 {
+    let .Some(now) = peace else { return 0.0 }
+    let t = (now.since - HOPS - level.to_f32() * HOPS_GAP) / HOP_SECONDS
+    if t > 0.0 && t < 1.0 { (t * std.f32.PI).sin() * 0.6 } else { 0.0 }
+}
+
+priv fn sleeps(peace: Option<Peace>, level: u64) -> bool {
+    let .Some(now) = peace else { return false }
+    !now.is_stirred && now.since > SLEEP + level.to_f32() * SLEEP_GAP
+}
+
+/// `helped` says for how many seconds each level has had its star, if it has one. The toy gets what it wanted, or the book
+/// its colours, together with it. `peace` comes with the last star.
+pub fn page(mut brush: night_toys.looks.brush.Brush, chosen: u64, helped: [Option<f32>; 6], peace: Option<Peace>) {
+    let half = math.Vec2.new(22.0, 6.5)
+    night_toys.looks.room.place(mut brush, night_toys.place.of(.Bedroom), half)
+    if peace is .Some(now) { peaceful(mut brush, now.since, half) }
+    brush.dullness = 0.6
+    brush.stand(v(0.0, STEP * 0.5, STEP_EDGE - 3.0))
+    brush.part(.Pebble, math.Vec3.ZERO, math.Quat.IDENTITY, v(8.9, STEP * 0.5, 3.0), night_toys.looks.shapes.rgb(0xc98a52))
+    brush.dullness = 0.0
+    for n in 0..night_toys.levels.COUNT {
+        let is_chosen = n == chosen
+        let lift = if is_chosen { 0.22 + (brush.seconds * 2.6).sin().abs() * 0.12 } else { 0.0 }
+        enter(mut brush, n, is_chosen, lift + hop_of(peace, n))
+        if is_chosen {
+            brush.lamps.push((place_of(n).add(v(0.0, 3.0, 1.8)), 0.20))
+            // The moon lamp is far from the front row.
+            brush.without_lamps = if n < night_toys.levels.ROW { 0.0 } else { 1.0 }
+            brush.light(0.10)
+            brush.stand(math.Vec3.ZERO)
+            brush.part(.Ring, v(0.0, 0.12, 0.0), math.Quat.from_rotation_x(std.f32.PI * 0.5), v(3.35, 2.65, 1.3), night_toys.looks.shapes.rgb(0xfff4d8))
+            brush.matter()
+        }
+        picture(mut brush, n, helped[n], sleeps(peace, n))
+        if helped[n] is .Some(since) { star(mut brush, star_at(n, chosen), night_toys.stage.eased(since / STAR_SECONDS)) }
+    }
+    brush.origin = math.Vec3.ZERO
+    brush.scale = 1.0
+}
+
+/// What is drawn from here on belongs to this picture.
+fn enter(mut brush: night_toys.looks.brush.Brush, level: u64, is_chosen: bool, lift: f32) {
+    brush.origin = place_of(level).add(v(0.0, lift, 0.0))
+    brush.scale = SIZE * (if is_chosen { CHOSEN } else { 0.94 })
+}
+
+/// The moon lamp smiles in its sleep, and the wall is full of stars.
+priv fn peaceful(mut brush: night_toys.looks.brush.Brush, since: f32, half: math.Vec2) {
+    let lamp = night_toys.place.of(.Bedroom).lamp
+    let smile = night_toys.stage.eased((since - SMILE) / 0.6)
+    brush.light(0.10)
+    if smile > 0.0 {
+        let moon = lamp.at.add(v(0.0, lamp.height, -half.y))
+        let old = brush.place
+        brush.stand(moon, about_y(0.42).mul(brush.towards_viewer()), lamp.size)
+        brush.eyes(v(0.0, 0.12, 0.93), 0.36, 0.17 * smile, 0.0)
+        brush.part(.Smile, v(0.0, -0.18, 1.0), math.Quat.IDENTITY, math.Vec3.splat(0.24 * smile))
+        for side in [-1.0f32, 1.0] { brush.ball(0xff8f7a, v(side * 0.60, -0.12, 0.80), v(0.15, 0.09, 0.05).scale(smile)) }
+        brush.place = old
+    }
+    for n in 0..WALL_STARS.len() {
+        let place = WALL_STARS[n]
+        let lit = night_toys.stage.eased((since - STARS - n.to_f32() * STARS_GAP) / 0.45)
+        if lit == 0.0 { continue }
+        let twinkle = (brush.seconds * 1.6 + n.to_f32() * 2.1).sin() * 0.08
+        brush.glow = 0.38 + twinkle + (lit * std.f32.PI).sin() * 0.5
+        brush.stand(v(place.0, place.1, -half.y - night_toys.looks.room.WALL + 0.14), about_z(n.to_f32() * 1.3), place.2 * (lit + (lit * std.f32.PI).sin() * 0.5))
+        brush.part(.Star, math.Vec3.ZERO, math.Quat.IDENTITY, v(1.0, 1.0, 0.5), night_toys.looks.shapes.rgb(0xffe06a))
+    }
+    brush.matter()
+}
+
+/// Where the star of a picture is, seen from it: in front, between the heroes, who stand nearer to the middle of the page
+/// than a book at a side. The big dragon would hide the one of the garden, which makes room to the left.
+fn star_at(level: u64, chosen: u64) -> math.Vec3 {
+    let is_book = level >= night_toys.levels.ROW
+    if is_book && level == chosen {
+        let between = (before(level, 0).x + before(level, 1).x) * 0.5
+        return v((between - place_of(level).x) / (SIZE * CHOSEN), 0.62, 3.05)
+    }
+    if level == 2 && chosen == 5 { return v(-2.35, 0.62, 2.45) }
+    v(0.0, 0.62, 3.05)
+}
+
+/// It springs up in front of the picture.
+priv fn star(mut brush: night_toys.looks.brush.Brush, at: math.Vec3, grown: f32) {
+    let size = grown * (1.0 + (grown * std.f32.PI).sin() * 0.8)
+    brush.light(0.20)
+    brush.stand(at.add(v(0.0, (brush.seconds * 1.4).sin() * 0.05, 0.0)), brush.towards_viewer().mul(about_y((brush.seconds * 0.9).sin() * 0.25)), size)
+    brush.part(.Star, math.Vec3.ZERO, about_z(-0.12), v(0.62, 0.62, 0.7), night_toys.looks.shapes.rgb(0xffcb2e))
+    brush.matter()
+}
+
+/// A level that is not there yet: a low mat and a folded blanket.
+priv fn asleep(mut brush: night_toys.looks.brush.Brush, level: u64) {
+    let colors: [u32; 6] = [0x57c4a4, 0x5b7fd0, 0x5b9a6a, 0x3a5bd0, 0x8a6ac8, 0xb0607c]
+    brush.dullness = 1.0
+    brush.stand(math.Vec3.ZERO)
+    brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(2.6, 0.18, 2.0), night_toys.looks.shapes.rgb(colors[level]))
+    brush.dullness = 0.0
+}
+
+/// A toy as it is there: it misses something, or has it back and hops twice for joy.
+priv fn resident(kind: night_toys.stage.Kind, at: math.Vec3, helped: Option<f32>, is_asleep: bool) -> night_toys.stage.Toy {
+    let .Some(since) = helped else { return night_toys.stage.Toy { kind, at, mood: .Wishing } }
+    if is_asleep { return night_toys.stage.Toy { kind, at, mood: .Asleep, is_mended: true } }
+    let is_hopping = since < HOP_SECONDS * 2.0
+    let hop = if is_hopping { (since / HOP_SECONDS * std.f32.PI).sin().abs() * 0.55 } else { 0.0 }
+    night_toys.stage.Toy { kind, at: at.add(v(0.0, hop, 0.0)), is_mended: true }
+}
+
+/// The cloud in which a toy thinks of what it has lost. Whoever has it back thinks of nothing.
+priv fn think(mut brush: night_toys.looks.brush.Brush, cloud: math.Vec3, lost: night_toys.carry.Gift, helped: Option<f32>) {
+    if helped.is_some() { return }
+    brush.light(0.10)
+    brush.stand(cloud, brush.towards_viewer(), 0.95)
+    for lump in [(0.0f32, 0.0f32, 1.0f32), (-0.62, -0.18, 0.66), (0.64, -0.16, 0.66), (-0.36, 0.44, 0.62), (0.40, 0.42, 0.62)] { brush.ball(0xfffcf4, v(lump.0, lump.1, -0.12), v(lump.2, lump.2 * 0.92, 0.12)) }
+    brush.ball(0xfffcf4, v(0.30, -1.10, 0.0), math.Vec3.splat(0.15))
+    brush.matter()
+    night_toys.looks.props.pictured(mut brush, lost, night_toys.looks.brush.Place { at: cloud.add(v(0.0, 0.0, 0.42)), turn: brush.towards_viewer(), size: 0.95 })
+}
+
+/// The car, which has lost its wheel.
+priv fn bedroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
+    brush.stand(math.Vec3.ZERO)
+    brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(3.0, 0.22, 2.35), night_toys.looks.shapes.rgb(0x57c4a4))
+    let car = resident(.Car, v(0.35, 0.22, 0.1), helped, is_asleep)
+    let old = brush.place
+    night_toys.looks.figures.toy(mut brush, car)
+    brush.place = old
+    let bob = (brush.seconds * 2.0).sin() * 0.06
+    let cloud = v(-0.35, 3.05 + bob, -0.2)
+    think(mut brush, cloud, .Wheel, helped)
+}
+
+/// The snail, which has lost its house, among flowers that a firefly has just woken.
+priv fn garden(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
+    brush.dullness = 1.0
+    brush.stand(math.Vec3.ZERO)
+    brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(3.0, 0.22, 2.35), night_toys.looks.shapes.rgb(0x5b9a4a))
+    brush.dullness = 0.0
+    let snail = resident(.Snail, v(-0.9, 0.22, 0.2), helped, is_asleep)
+    let old = brush.place
+    night_toys.looks.figures.toy(mut brush, snail)
+    brush.place = old
+    brush.thing(.Toadstool, v(1.75, 0.22, -0.7), 0.3, 1.5)
+    let flowers: [(f32, f32, f32); 4] = [(2.0, 0.75, 0.6), (1.15, 1.35, 2.1), (-2.35, -0.6, 1.1), (0.55, -1.2, 3.2)]
+    for flower in flowers {
+        night_toys.looks.props.piece(mut brush, night_toys.trinkets.Piece { trinket: .Moonflower, at: v(flower.0, 0.22, flower.1), yaw: flower.2, count: 2 })
+    }
+    let angle = brush.seconds * 0.9
+    let fly = night_toys.glows.Glow { at: v(1.55 + angle.sin() * 0.45, 2.75 + (angle * 2.0).sin() * 0.15, 0.5), home: v(1.75, 0.22, -0.7), leader: .Some(0), since: 10.0 }
+    night_toys.looks.garden_room.firefly(mut brush, fly, 0, 0.0, 1.7)
+    let bob = (brush.seconds * 2.0 + 1.0).sin() * 0.06
+    let cloud = v(-0.75, 3.15 + bob, -0.2)
+    think(mut brush, cloud, .Shell, helped)
+}
+
+/// A tub full of foam, with the boat, which has lost its sail.
+priv fn bathroom(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
+    brush.stand(math.Vec3.ZERO)
+    brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(2.95, 0.80, 2.15), night_toys.looks.shapes.rgb(0xfdfbff))
+    brush.part(.Tube, math.Vec3.ZERO, math.Quat.IDENTITY, v(3.05, 0.22, 2.25), night_toys.looks.shapes.rgb(0xffb8cf))
+    brush.glow = 0.06
+    brush.part(.Tube, v(0.0, 0.74, 0.0), math.Quat.IDENTITY, v(2.68, 0.09, 1.90), night_toys.looks.shapes.rgb(0x4fb8e0))
+    brush.glow = 0.0
+    let old = brush.place
+    night_toys.looks.figures.toy(mut brush, resident(.Bath(.Boat), v(0.30, 0.62, 0.15), helped, is_asleep))
+    brush.place = old
+    for heap in [(-1.95f32, 0.75f32, 0.62f32), (-1.55, -0.85, 0.80), (2.05, -0.55, 0.66), (1.85, 0.95, 0.42)] {
+        brush.stand(v(heap.0, 0.74, heap.1), about_y(heap.0), heap.2)
+        brush.part(.FoamHeap)
+    }
+    let cloud = v(-1.15, 3.55 + (brush.seconds * 2.0 + 1.0).sin() * 0.06, -0.2)
+    think(mut brush, cloud, .Bath(.Sail), helped)
+}
+
+/// Draws the creature of a book. Asleep, it keeps still with its eyes shut: a creature closes them only to blink, so the time
+/// is set to a blink of `phase`, the one its drawing has.
+priv fn creature(mut brush: night_toys.looks.brush.Brush, being: night_toys.creatures.Being, is_asleep: bool, phase: f32) {
+    let seconds = brush.seconds
+    if is_asleep { brush.seconds = (1.015 - (phase * 0.37).fract()) / 0.29 }
+    night_toys.looks.beings.being(mut brush, being)
+    brush.seconds = seconds
+}
+
+/// A book with one half painted, and the other one as soon as its level has its star. Somebody has just come off it.
+priv fn open_book(mut brush: night_toys.looks.brush.Brush, cover: u32) {
+    brush.stand(math.Vec3.ZERO)
+    brush.part(.Pebble, v(0.0, 0.10, 0.0), math.Quat.IDENTITY, v(3.0, 0.10, 2.15), night_toys.looks.shapes.rgb(cover))
+    for side in [-1.0f32, 1.0] { brush.part(.Pebble, v(side * 1.40, 0.24, 0.0), about_z(side * PAGE_TILT), v(1.40, 0.13, 1.98), night_toys.looks.shapes.rgb(0xfffaf0)) }
+    brush.dullness = 1.0
+}
+
+priv fn journey(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
+    open_book(mut brush, 0x199478)
+    // An explorer's map. A path of red dots leads from the island to the pass.
+    page_patch(mut brush, 0x5bcfbc, -1.42, 0.04, 1.16, 1.68, 0)
+    page_patch(mut brush, 0xffd871, -1.53, 0.42, 0.9, 1.02, 1)
+    page_paint(mut brush, helped, 0, .Pebble, 0x9adf7a, 1.42, 0.62, 1.12, 0.98, 0)
+    page_paint(mut brush, helped, 1, .Cone, 0x8f7bf0, 1.27, -0.01, 0.85, 1.45, 1)
+    page_paint(mut brush, helped, 2, .Cone, 0xb9a8ff, 2.24, -0.10, 0.31, 0.71, 2)
+    page_paint(mut brush, helped, 3, .Ball, 0xffc733, 2.24, 1.02, 0.22, 0.22, 2)
+    let ink = night_toys.looks.shapes.rgb(0x493450)
+    for n in 0..10u64 {
+        let t = n.to_f32() / 9.0
+        let x = -1.52 + t * 3.46
+        if x.abs() > 0.18 { page_patch(mut brush, 0xf25a50, x, 0.96 - (t * 6.28).sin() * 0.41, 0.105, 0.115, 2) }
+    }
+    for line in [((0.42f32, 0.0f32), (1.25f32, -1.46f32)), ((1.25, -1.46), (2.12, -0.02)), ((1.94, -0.31), (2.3, -0.81)), ((2.3, -0.81), (2.55, -0.11))] {
+        stroke(mut brush, ink, line.0, line.1)
+    }
+    loop_of_ink(mut brush, ink, 2.24, 1.02, 0.22)
+    brush.dullness = 0.0
+    creature(mut brush, night_toys.creatures.Being {
+        seconds: if is_asleep { 4.6 } else { 5.0 + brush.seconds }, size: 1.02, at: v(-0.49, 0.38, 0.02),
+        ..night_toys.creatures.Being.new(.Journey(.Toucan), math.Vec3.ZERO, [night_toys.paint.ORANGE, night_toys.paint.BLUE])
+    }, is_asleep, 1.0)
+}
+
+priv fn storybook(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
+    open_book(mut brush, 0x9b48cc)
+    page_patch(mut brush, 0xa2e9dd, 1.42, 0.02, 1.16, 1.68, 0)
+    page_patch(mut brush, 0x42c5b5, 1.44, 0.77, 1.1, 0.81, 1)
+    page_patch(mut brush, 0xffc851, 2.12, -0.82, 0.38, 0.38, 2)
+    page_paint(mut brush, helped, 0, .Pebble, 0xf6b7d8, -0.92, 0.72, 0.48, 0.48, 0)
+    page_paint(mut brush, helped, 1, .Pebble, 0xc9a2f2, -1.84, 0.375, 0.43, 0.83, 1)
+    page_paint(mut brush, helped, 2, .Cone, 0xf25a7c, -1.84, -0.46, 0.43, 0.77, 2)
+    page_paint(mut brush, helped, 3, .Ball, 0xffd23c, -1.84, 0.19, 0.21, 0.21, 2)
+    let ink = night_toys.looks.shapes.rgb(0x462e56)
+    let gate: [(f32, f32); 8] = [(-2.27, 1.21), (-2.27, -0.46), (-1.84, -1.23), (-1.41, -0.46), (-1.41, 0.24), (-0.44, 0.24), (-0.44, 1.21), (-2.27, 1.21)]
+    for i in 0..gate.len() - 1 { stroke(mut brush, ink, gate[i], gate[i + 1]) }
+    stroke(mut brush, ink, gate[1], gate[3])
+    loop_of_ink(mut brush, ink, -1.84, 0.19, 0.21)
+    brush.dullness = 0.0
+    creature(mut brush, night_toys.creatures.Being {
+        seconds: if is_asleep { 4.6 } else { 1.55 }, size: 0.98, at: v(0.03, 0.38, 0.02),
+        ..night_toys.creatures.Being.new(.Story(.Dragon), math.Vec3.ZERO, [night_toys.paint.GREEN, night_toys.paint.VIOLET])
+    }, is_asleep, 0.07)
+}
+
+priv fn first_page(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, is_asleep: bool) {
+    open_book(mut brush, 0x3a5bd0)
+    // The left page is done: sky, a hill and the sun. On the right the same hill goes on, only lines until somebody helps.
+    page_patch(mut brush, 0x7cc8f8, -1.42, -0.62, 1.16, 1.10, 0)
+    page_patch(mut brush, 0x86d25c, -1.42, 0.95, 1.16, 0.72, 1)
+    page_patch(mut brush, 0x6cc24a, -1.95, 0.72, 0.60, 0.42, 2)
+    page_patch(mut brush, 0xffd23c, -0.85, -1.02, 0.36, 0.36, 3)
+    page_patch(mut brush, 0xfffaf0, -2.02, -1.00, 0.34, 0.18, 4)
+    page_paint(mut brush, helped, 0, .Ball, 0x7cc8f8, 1.42, -0.62, 1.16, 1.10, 0)
+    page_paint(mut brush, helped, 1, .Ball, 0x86d25c, 1.42, 0.98, 1.20, 0.84, 1)
+    page_paint(mut brush, helped, 2, .Ball, 0xff8fb0, 0.85, 1.05, 0.46, 0.46, 2)
+    page_paint(mut brush, helped, 3, .Ball, 0xffa53c, 2.05, 1.25, 0.37, 0.37, 2)
+    page_paint(mut brush, helped, 4, .Ball, 0xf25a50, 2.05, -1.05, 0.34, 0.34, 2)
+    let ink = v(0.05, 0.045, 0.07)
+    let hill: [(f32, f32); 6] = [(0.28, 0.42), (0.75, 0.20), (1.25, 0.12), (1.75, 0.20), (2.20, 0.42), (2.52, 0.66)]
+    for n in 0..hill.len() - 1 { stroke(mut brush, ink, hill[n], hill[n + 1]) }
+    for flower in [(0.85f32, 1.05f32, 0.30f32), (2.05, 1.25, 0.24)] {
+        for n in 0..5u64 {
+            let angle = n.to_f32() / 5.0 * std.f32.TAU
+            loop_of_ink(mut brush, ink, flower.0 + angle.sin() * flower.2, flower.1 + angle.cos() * flower.2, flower.2 * 0.62)
+        }
+        loop_of_ink(mut brush, ink, flower.0, flower.1, flower.2 * 0.42)
+    }
+    loop_of_ink(mut brush, ink, 2.05, -1.05, 0.34)
+    brush.dullness = 0.0
+    let angle = brush.seconds * 0.8
+    // Asleep, it sits on the paper.
+    let at = if is_asleep { v(0.15, 1.15, 0.1) } else { v(0.15 + angle.sin() * 0.25, 1.55 + (angle * 2.0).sin() * 0.12, 0.1) }
+    creature(mut brush, night_toys.creatures.Being { seconds: 10.0, size: 0.95, at, ..night_toys.creatures.Being.new(.Butterfly, math.Vec3.ZERO, [night_toys.paint.RED, night_toys.paint.RED]) }, is_asleep, 1.0)
+}
+
+/// How high a place on the pages of the little book is. They rise towards the outside.
+priv fn paper(x: f32) -> f32 { 0.372 + (x.abs() - 1.40) * PAGE_TILT }
+
+const PAGE_TILT: f32 = 0.05
+
+/// A flat patch of colour. A higher `layer` lies on top.
+priv fn page_patch(mut brush: night_toys.looks.brush.Brush, color: u32, x: f32, z: f32, wide: f32, deep: f32, layer: u64) {
+    brush.has_shadow = false
+    brush.part(.Ball, v(x, paper(x) + layer.to_f32() * 0.007, z), about_z(x.signum() * PAGE_TILT), v(wide, 0.02, deep), night_toys.looks.shapes.rgb(color))
+    brush.has_shadow = true
+}
+
+/// A colour of the half that a child has painted, the `turn`th to come: a round, square or pointed `shape` that grows on the
+/// paper from its middle.
+priv fn page_paint(mut brush: night_toys.looks.brush.Brush, helped: Option<f32>, turn: u64, shape: night_toys.looks.models.Model, color: u32, x: f32, z: f32, wide: f32, deep: f32, layer: u64) {
+    let .Some(since) = helped else { return }
+    let grown = night_toys.stage.eased((since - turn.to_f32() * PAINT_GAP) / PAINT_SECONDS)
+    if grown == 0.0 { return }
+    let at = v(x, paper(x) + layer.to_f32() * 0.007, z)
+    let slant = about_z(x.signum() * PAGE_TILT)
+    brush.has_shadow = false
+    // A cone stands on its foot, so it lies down with its point to the top of the page.
+    if shape == .Cone { brush.part(shape, at, slant.mul(math.Quat.from_rotation_x(-std.f32.PI * 0.5)), v(wide * grown, deep * grown, 0.02), night_toys.looks.shapes.rgb(color)) } else { brush.part(shape, at, slant, v(wide * grown, 0.02, deep * grown), night_toys.looks.shapes.rgb(color)) }
+    brush.has_shadow = true
+}
+
+priv fn stroke(mut brush: night_toys.looks.brush.Brush, ink: math.Vec3, from: (f32, f32), to: (f32, f32)) {
+    brush.has_shadow = false
+    brush.limb(ink, v(from.0, paper(from.0), from.1), v(to.0, paper(to.0), to.1), 0.035)
+    brush.has_shadow = true
+}
+
+priv fn loop_of_ink(mut brush: night_toys.looks.brush.Brush, ink: math.Vec3, x: f32, z: f32, radius: f32) {
+    brush.has_shadow = false
+    brush.part(.Ring, v(x, paper(x), z), math.Quat.from_rotation_x(std.f32.PI * 0.5), v(radius, radius, 0.45), ink)
+    brush.has_shadow = true
+}

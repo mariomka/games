@@ -166,8 +166,8 @@ export async function renderer(canvas, device, memory, source, phone) {
     function landscape(parcel, layers) {
         const sides = phone ? [512, 256] : [1024, 512];
         const mesh = geometry(device, parcel);
-        const large = paintings(device, sides[0], sides[0], layers[0] + 1);
-        const small = paintings(device, sides[1], sides[1], layers[1] + 1);
+        // A game without paintings only needs something to bind.
+        const [large, small] = layers.map((count, n) => paintings(device, count ? sides[n] : 1, count ? sides[n] : 1, count + 1));
         let panorama;
         function place(array, n, bitmap) {
             if (array === "panorama") {
@@ -177,7 +177,8 @@ export async function renderer(canvas, device, memory, source, phone) {
         }
         function finish() {
             const wide = (panorama ?? large).createView({dimension: "2d", arrayLayerCount: 1});
-            const cards = {0: uniform, 1: large.createView(), 2: small.createView(), 3: edge, 13: wide};
+            const layered = texture => texture.createView({dimension: "2d-array"});
+            const cards = {0: uniform, 1: layered(large), 2: layered(small), 3: edge, 13: wide};
             const paints = {...cards, 4: repeating, 5: shadow, 6: comparison};
             made.cut = binding(device, pipe.shade_cut, cards);
             made.scene = binding(device, pipe.scene, paints);

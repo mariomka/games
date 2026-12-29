@@ -6,6 +6,9 @@
 /// shoots both at a trapeze.
 namespace sky_post.circus
 
+/// Turn this on when the map is finished: it gets a saved game and loses its sign of a trial.
+pub const IS_WHOLE: bool = false
+
 const DT: f32 = sky_post.world.DT
 const STAND: f32 = 0.87
 const HALF: f32 = 0.85
@@ -104,13 +107,19 @@ pub enum Hold {
     None
     /// In the air beside somebody who has just grabbed the bar, for so long.
     Slips(f32)
-    /// On the rope below, with the angle and how long the hands above have been off it.
-    Held(f32, f32)
+    /// On the rope below, and how long the hands above have been off it.
+    Held(f32)
     Lost
 }
 
 /// So long the one on the bar has to plant their hands on the rope.
 const CATCHES: f32 = 0.55
+/// How much loose rope there is between two who fly, and how fast they let it out.
+const LOOSE: f32 = 0.35
+const LEAST_LOOSE: f32 = 0.05
+const LETS_OUT: f32 = 14.0
+/// How far the rope gives under whoever hangs from it, as it does everywhere else.
+const TAUT: f32 = 0.14
 /// A hand that is off the rope for less than this lets nobody down.
 const FUMBLES: f32 = 0.16
 
@@ -166,6 +175,8 @@ pub struct State {
     /// Who flies out of the cannon, or on from the last bar.
     pub shot: [bool; 2] = [false, false]
     pub hold: Hold = .None
+    /// Whoever hangs on the rope below, while somebody holds them.
+    pub load: sky_post.circus.rig.Load = sky_post.circus.rig.Load {}
     /// Seconds since the crowd last had something to clap at.
     pub cheer: f32 = 99.0
 }
@@ -509,6 +520,15 @@ priv fn pay_out(mut crew: sky_post.crew.Crew) {
     crew.rope.length = crew.rope.length.max(span + 0.5).max(sky_post.tuning.FULL_LENGTH)
 }
 
+/// The rope between two who fly side by side: they have the rest of it in their hands, and let it out as
+/// they part.
+priv fn gather(mut crew: sky_post.crew.Crew) {
+    let span = crew.rope.span(crew.bodies[0].center, crew.bodies[1].center)
+    let most = LETS_OUT * DT
+    let wanted = crew.rope.length + (span + LOOSE - crew.rope.length).clamp(-most, most)
+    crew.rope.length = wanted.max(span + LEAST_LOOSE)
+}
+
 priv fn presses(world: sky_post.world.World, intents: [engine.input.Intent; 2], i: u64) -> bool { intents[i].jump_held && !world.crew.carriers[i].holds_jump() }
 
 priv fn swing(mut world: sky_post.world.World, mut state: State, intents: [engine.input.Intent; 2]) {
@@ -592,7 +612,6 @@ priv fn load(mut world: sky_post.world.World, mut state: State, intents: [engine
             }
             state.hold = .None
             state.cheer = 0.0
-            pay_out(mut world.crew)
             say(mut world, .Fired(state.cannon.muzzle()))
             return
         }
@@ -600,14 +619,11 @@ priv fn load(mut world: sky_post.world.World, mut state: State, intents: [engine
     for i in 0..2u64 { if state.cannon.is_in[i] { take(mut world.crew, i, state.cannon.seat(i), math.Vec3.ZERO) } }
 }
 
-/// Where the middle of whoever is held on the rope below the last bar belongs.
-priv fn below(bar: sky_post.circus.rig.Trapeze, angle: f32, i: u64) -> math.Vec3 { bar.seat().add(v(angle.sin(), -angle.cos(), 0.0).scale(sky_post.circus.rig.HELD)).add(aside(i)) }
-
 priv fn aside(i: u64) -> math.Vec3 { v(0.0, 0.0, if i == 0 { -ASIDE } else { ASIDE }) }
 
 /// From the shot on: one grabs the bar, holds the other on the rope, and lets both go.
 priv fn shoot(mut world: sky_post.world.World, mut state: State, intents: [engine.input.Intent; 2]) {
-    if state.shot[0] || state.shot[1] || state.bars[1].rider.is_some() { pay_out(mut world.crew) }
+    if state.shot[0] || state.shot[1] || state.bars[1].rider.is_some() { gather(mut world.crew) }
     let who = state.cannon.last_in
     if state.shot[who] && state.hold == .None && state.bars[1].is_reached(world.crew.bodies[who].center) {
         state.bars[1].grab(who, world.crew.bodies[who].velocity)
@@ -621,30 +637,26 @@ priv fn shoot(mut world: sky_post.world.World, mut state: State, intents: [engin
     match state.hold {
         .Slips(gone) => {
             if holds && state.shot[other] {
-                let from = world.crew.bodies[other].center.sub(state.bars[1].seat())
-                state.hold = .Held(from.x.atan2((-from.y).max(0.3)), 0.0)
+                state.hold = .Held(0.0)
+                state.load = sky_post.circus.rig.caught(world.crew.bodies[other].center, world.crew.bodies[other].velocity, world.crew.bodies[i].center, world.crew.bodies[i].velocity)
                 state.shot[other] = false
                 state.cheer = 0.0
                 say(mut world, .Caught(world.crew.bodies[other].center))
             } else { state.hold = if gone > CATCHES { .Lost } else { .Slips(gone + DT) } }
         }
-        .Held(angle, off) => {
-            let next = angle + (state.bars[1].angle - angle) * (1.0 - (-4.5 * DT).exp())
-            state.hold = .Held(next, if holds { 0.0 } else { off + DT })
-        }
+        .Held(off) => state.hold = .Held(if holds { 0.0 } else { off + DT })
         _ => ()
     }
-    let has_other = state.hold is .Held(_, _)
+    let has_other = state.hold is .Held(_)
     let lets_go = presses(world, intents, i)
     if lets_go {
         let velocity = state.bars[1].throw()
-        let lower = state.bars[1].throw_below()
         state.bars[1].let_go()
         world.crew.throw(i, velocity.add(aside(i)))
         world.crew.grips[i] = .Thrown
         state.shot[i] = true
         if has_other {
-            world.crew.throw(other, lower.add(aside(other)))
+            world.crew.throw(other, state.load.speed.add(v(0.0, sky_post.circus.rig.KICK, 0.0)).add(aside(other)))
             world.crew.grips[other] = .Thrown
             state.shot[other] = true
         }
@@ -653,13 +665,20 @@ priv fn shoot(mut world: sky_post.world.World, mut state: State, intents: [engin
         return
     }
     take(mut world.crew, i, state.bars[1].seat().add(aside(i)), state.bars[1].velocity())
-    if state.hold is .Held(angle, off) {
-        if off > FUMBLES {
-            state.hold = .Lost
-            world.crew.grips[other] = .Thrown
-            state.shot[other] = true
-        } else { take(mut world.crew, other, below(state.bars[1], angle, other), state.bars[1].throw_below().sub(v(0.0, sky_post.circus.rig.KICK, 0.0))) }
+    let .Held(off) = state.hold else { return }
+    if off > FUMBLES {
+        state.hold = .Lost
+        world.crew.grips[other] = .Thrown
+        state.shot[other] = true
+        return
     }
+    let above = world.crew.bodies[i]
+    let pull = state.load.step(above.center.add(above.velocity.scale(DT)), above.velocity, DT)
+    state.bars[1].bear(pull)
+    world.crew.grips[other] = .Carried
+    world.crew.carriers[other].flying = false
+    world.crew.bodies[other].velocity = state.load.at.sub(world.crew.bodies[other].center).scale(1.0 / DT)
+    world.crew.rope.length = state.load.at.distance(above.center.add(above.velocity.scale(DT))) - TAUT
 }
 
 /// How fast somebody who flies up at this speed has to go to come down there.
@@ -724,6 +743,9 @@ pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
     } else { state.whirl = sky_post.circus.skip.Whirl {} }
     skip_for_them(mut world, mut state)
     toss(mut world, mut state)
+    // They hang from their own rope, and hold on to it as they do everywhere else.
+    let has_other = state.hold is .Held(_)
+    if has_other && state.bars[1].rider is .Some(i) { world.crew.carriers[1 - i].hanging = true }
     for i in 0..2u64 {
         let has_come_down = state.shot[i] && world.crew.bodies[i].grounded
         if !has_come_down { continue }
@@ -832,13 +854,20 @@ pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
 /// Whether somebody in the air is flying, and not falling.
 pub fn is_aloft(world: sky_post.world.World, i: u64) -> bool {
     let state = world.circus
-    let is_held = state.hold is .Held(_, _) && state.bars[1].rider.is_some()
-    state.bars.any(|bar| bar.rider == .Some(i)) || is_held || state.tossed[i]
+    state.bars.any(|bar| bar.rider == .Some(i)) || state.tossed[i]
 }
 
-/// The middle between the hands of somebody on a trapeze.
-pub fn bar_of(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
-    for bar in world.circus.bars { if bar.rider == .Some(i) { return .Some(bar.bar().add(v(0.0, 0.0, world.crew.bodies[i].center.z))) } }
+/// What somebody on a trapeze holds: the bar, and in the other hand the rope with whoever hangs from it.
+@derive(Copy)
+pub struct Grasp {
+    pub bar: math.Vec3
+    pub load: Option<math.Vec3> = .None
+}
+
+pub fn grasp_of(world: sky_post.world.World, i: u64) -> Option<Grasp> {
+    let holds_other = world.circus.hold is .Held(_)
+    let load: Option<math.Vec3> = if holds_other { .Some(world.crew.bodies[1 - i].center) } else { .None }
+    for bar in world.circus.bars { if bar.rider == .Some(i) { return .Some(Grasp { bar: bar.bar().add(v(0.0, 0.0, world.crew.bodies[i].center.z)), load }) } }
     .None
 }
 

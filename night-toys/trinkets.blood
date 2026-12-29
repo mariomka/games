@@ -1,0 +1,353 @@
+/// Small things all over the room that answer when somebody touches them. None is needed for anything.
+namespace night_toys.trinkets
+
+@derive(Copy, Eq)
+pub enum Trinket {
+    /// A bar of a xylophone. The number is its note, from 0.
+    Bar(u64),
+    /// Falls when the one before it in the list falls, and stands up again after a while.
+    Domino,
+    Ball, Marble,
+    /// Hums and wanders in circles.
+    Top,
+    /// A night light: every touch is another colour.
+    Lantern,
+    /// Whoever steps on it flies up.
+    Pillow,
+    /// A ball of dust with eyes that hides from people.
+    Fluff,
+    /// A felt flower that swings.
+    Flower,
+    /// The number says which one. Its window lights up, and who lives there comes out for a look.
+    House(u64),
+    /// Booms, and whoever steps on it flies up.
+    Drum,
+    /// Hops away, wound up.
+    Frog,
+    /// Walks about, and flies off when somebody comes.
+    Ladybird,
+    /// A striped sock that crawls like a caterpillar.
+    Sock,
+    /// A star that has come off the ceiling. It shines again once somebody has stepped on it.
+    FallenStar,
+    /// Rings by itself when the last domino hits it.
+    Bell,
+    /// The dark door of a cardboard house. Every time somebody else looks out.
+    Den,
+    // The garden: `garden_life.blood`. The first two sleep until light falls on them.
+    Moonflower, SunLamp, Puddle, Seesaw,
+    /// Its seeds fly off and grow again.
+    Dandelion,
+    Windmill,
+}
+
+@derive(Copy)
+pub struct Piece {
+    pub trinket: Trinket
+    pub at: math.Vec3
+    pub yaw: f32 = 0.0
+    /// Since it was last touched, and how often it has been.
+    pub since: f32 = 100.0
+    pub count: u64 = 0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// How far a ball has rolled.
+    pub rolled: f32 = 0.0
+    /// It appears when this wish comes true.
+    pub after: Option<u64> = .None
+    /// It has grown where water fell.
+    pub is_sprout: bool = false
+    is_touched: bool = false
+}
+
+const PUSH: f32 = 7.5
+const KICK: f32 = 12.0
+/// How thick the row is for a ball.
+const DOMINO_ROOM: f32 = 0.25
+const DOMINO_DELAY: f32 = 0.09
+pub const DOMINO_FALL: f32 = 0.3
+pub const DOMINO_REST: f32 = 9.0
+pub const TOP_SECONDS: f32 = 5.0
+const PILLOW_SPEED: f32 = 8.6
+const DRUM_SPEED: f32 = 6.6
+/// Two on the same pillow or drum fly this much faster.
+const TOGETHER: f32 = 1.3
+/// The frog hops three times.
+pub const FROG_SECONDS: f32 = 1.5
+pub const FLIGHT_SECONDS: f32 = 1.8
+pub const CRAWL_SECONDS: f32 = 2.4
+/// How long somebody looks out of a house.
+pub const VISIT_SECONDS: f32 = 3.2
+/// The major scale of the xylophone.
+const SCALE: [f32; 8] = [1.0, 1.1225, 1.2599, 1.3348, 1.4983, 1.6818, 1.8877, 2.0]
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn Trinket.radius(trinket: Trinket) -> f32 {
+    match trinket {
+        .Bar(_) => 0.62
+        .Domino => 0.30
+        .Ball => 0.7
+        .Marble => 0.35
+        .Top => 0.55
+        .Lantern => 0.5
+        .Pillow => 1.3
+        .Fluff => 2.6
+        .Flower => 0.55
+        .House(_) => 0.95
+        .Drum => 0.95
+        .Frog | .Bell => 0.5
+        .Ladybird => 0.45
+        .Sock => 0.7
+        .FallenStar => 0.6
+        .Den => 1.6
+        _ => trinket.garden_radius()
+    }
+}
+
+/// Whether one walks around it.
+pub fn Trinket.is_solid(trinket: Trinket) -> bool { trinket is .House(_) | .SunLamp }
+
+/// Whether a press beside it does something that a touch does not.
+priv fn Trinket.answers(trinket: Trinket) -> bool { trinket is .Ball | .Marble | .Top | .Lantern | .House(_) | .Den | .Frog | .Bell | .Sock }
+
+/// Whether a toy that shows off sets it going too.
+priv fn Trinket.heeds_toys(trinket: Trinket) -> bool { trinket is .Bar(_) | .Domino | .Flower | .Drum | .Lantern | .Moonflower | .Dandelion }
+
+priv fn Trinket.is_ball(trinket: Trinket) -> bool { trinket is .Ball | .Marble }
+
+/// Everything reacts to whoever touches it. `movers` are toys that rush about.
+pub fn step(mut pieces: Vec<Piece>, mut stage: night_toys.stage.Stage, movers: [math.Vec3]) {
+    let had_all = has_all_stars(pieces)
+    let balls = [night_toys.stage.Bump { at: piece.at, radius: piece.trinket.radius() } for piece in pieces if piece.trinket.is_ball()]
+    let dominoes = [night_toys.stage.Bump { at: piece.at, radius: DOMINO_ROOM } for piece in pieces if piece.trinket == .Domino]
+    for n in 0..pieces.len() {
+        let piece = pieces[n]
+        piece.since += night_toys.stage.DT
+        let reach = piece.trinket.radius() + (if piece.trinket.is_solid() { night_toys.stage.HERO_RADIUS + 0.08 } else { 0.2 })
+        let toucher: Option<u64> = .None
+        for h in 0..2u64 {
+            let hero = stage.heroes[h]
+            let is_low = hero.at.y < 0.25 && hero.bubble.is_none() && hero.is_in
+            if is_low && night_toys.stage.flat(hero.at, piece.at) < reach { toucher = .Some(h) }
+        }
+        let is_run_over = false
+        if piece.trinket.heeds_toys() { for at in movers { is_run_over = is_run_over || night_toys.stage.flat(at, piece.at) < reach + 0.4 } }
+        if piece.trinket == .Domino { for ball in balls { is_run_over = is_run_over || night_toys.stage.flat(ball.at, piece.at) < ball.radius + DOMINO_ROOM + 0.05 } }
+        let was_touched = piece.is_touched
+        piece.is_touched = toucher.is_some() || is_run_over
+        if toucher is .Some(h) { piece.touch(mut stage, h, !was_touched) } else if is_run_over && !was_touched && piece.can_start() { piece.start(mut stage) }
+        piece.wander(stage)
+        piece.roll(stage, dominoes)
+        let is_next = n > 0 && piece.trinket is .Domino | .Bell && pieces[n - 1].trinket == .Domino
+        let falls_after = is_next && night_toys.stage.passes(pieces[n - 1].since - night_toys.stage.DT, pieces[n - 1].since, DOMINO_DELAY)
+        let falls_before = n + 1 < pieces.len() && piece.trinket == .Domino && pieces[n + 1].trinket == .Domino && night_toys.stage.passes(pieces[n + 1].since, pieces[n + 1].since + night_toys.stage.DT, DOMINO_DELAY)
+        if (falls_after || falls_before) && piece.can_start() { piece.start(mut stage) }
+        pieces[n] = piece
+    }
+    // With the last star the whole sky of them dances.
+    if !had_all && has_all_stars(pieces) {
+        for n in 0..pieces.len() {
+            if pieces[n].trinket != .FallenStar { continue }
+            pieces[n].since = 0.0
+            stage.burst(.Star, pieces[n].at.add(v(0.0, 0.5, 0.0)), 7)
+            stage.say(.Star, pieces[n].at, 0.6, SCALE[n % 8])
+        }
+        stage.say(.Cheer, stage.heroes[0].at, 0.8)
+    }
+}
+
+/// Whether every star that fell shines again.
+pub fn has_all_stars(pieces: [Piece]) -> bool {
+    let count: u64 = 0
+    for piece in pieces {
+        if piece.trinket != .FallenStar { continue }
+        if piece.count == 0 { return false }
+        count += 1
+    }
+    count > 0
+}
+
+/// What lies down needs time to stand up, and what is on its way finishes first.
+priv fn Piece.can_start(piece: Piece) -> bool {
+    if piece.trinket.is_garden() { return piece.garden_can_start() }
+    piece.since > (match piece.trinket {
+        .Domino => DOMINO_REST
+        .Top => TOP_SECONDS
+        .Frog => FROG_SECONDS
+        .Ladybird => FLIGHT_SECONDS
+        .Sock => CRAWL_SECONDS
+        .Den => VISIT_SECONDS
+        .Drum | .Bell => 0.4
+        _ => 0.0
+    })
+}
+
+/// The whole town wakes up at once, and so do the night lights near by.
+pub fn wake(mut pieces: Vec<Piece>, mut stage: night_toys.stage.Stage, at: math.Vec3, reach: f32) {
+    for n in 0..pieces.len() {
+        let is_one = pieces[n].trinket is .House(_) | .Lantern
+        if is_one && night_toys.stage.flat(pieces[n].at, at) < reach { pieces[n].start(mut stage) }
+    }
+}
+
+fn Piece.start(mut piece: Piece, mut stage: night_toys.stage.Stage) {
+    piece.since = 0.0
+    piece.count += 1
+    let rate = 0.94 + stage.chance() * 0.14
+    let above = piece.at.add(v(0.0, 1.0, 0.0))
+    match piece.trinket {
+        .Bar(note) => stage.say(.Chime, piece.at, 0.8, SCALE[note % 8])
+        .Domino => stage.say(.Clack, piece.at, 0.35, rate)
+        .Top => stage.say(.WindUp, piece.at, 0.8)
+        .Lantern => {
+            stage.say(.Star, piece.at, 0.8, 0.8 + (piece.count % 4).to_f32() * 0.12)
+            stage.burst(.Star, above, 4)
+        }
+        .Fluff => stage.say(.Peep, piece.at, 0.4, 1.4)
+        // It only bends: there are many, and everybody walks through them.
+        .Flower => ()
+        .House(n) => {
+            stage.say(.Giggle, piece.at, 0.7, 0.8 + n.to_f32() * 0.16)
+            stage.burst(.Heart, above.add(v(0.0, 0.8, 0.0)), 2)
+        }
+        .Drum => {
+            stage.say(.Drum, piece.at, 0.9, rate)
+            stage.dust(piece.at, 5)
+        }
+        .Frog => stage.say(.Ribbit, piece.at, 0.8, rate)
+        .Ladybird => stage.say(.Buzz, piece.at, 0.4, rate)
+        .Sock => stage.say(.Squeak, piece.at, 0.5, 0.7)
+        .FallenStar => {
+            stage.say(.Star, piece.at, 0.8, 0.9 + stage.chance() * 0.3)
+            stage.burst(.Star, piece.at.add(v(0.0, 0.4, 0.0)), 3)
+        }
+        .Bell => {
+            stage.say(.Bell, piece.at)
+            stage.confetti(above, 14)
+        }
+        .Den => {
+            stage.say(.Boing, piece.at, 0.8, rate)
+            stage.say(.Giggle, piece.at, 0.6, 0.7 + (piece.count % 3).to_f32() * 0.25)
+        }
+        .Ball | .Marble | .Pillow => stage.say(.Roll, piece.at, 0.5, rate)
+        _ => piece.garden_start(mut stage)
+    }
+}
+
+priv fn Piece.touch(mut piece: Piece, mut stage: night_toys.stage.Stage, h: u64, is_new: bool) {
+    let hero = stage.heroes[h]
+    match piece.trinket {
+        .Ball | .Marble => {
+            let way = v(piece.at.x - hero.at.x, 0.0, piece.at.z - hero.at.z).normalize_or_zero()
+            let speed = v(hero.velocity.x, 0.0, hero.velocity.z).length()
+            let pushed = way.scale((speed * 1.25).min(PUSH))
+            if pushed.length() > piece.velocity.length() { piece.velocity = pushed }
+            if is_new && speed > 1.0 { piece.start(mut stage) }
+        }
+        .Pillow | .Drum => {
+            if !hero.is_free() { return }
+            let other = stage.heroes[1 - h]
+            let is_shared = other.is_free() && night_toys.stage.flat(other.at, piece.at) < piece.trinket.radius() + 0.5
+            let is_drum = piece.trinket == .Drum
+            stage.heroes[h].velocity.y = (if is_drum { DRUM_SPEED } else { PILLOW_SPEED }) * (if is_shared { TOGETHER } else { 1.0 })
+            stage.heroes[h].at.y = 0.26
+            if is_shared { stage.burst(.Star, piece.at.add(v(0.0, 1.2, 0.0)), 5) }
+            if is_drum { piece.start(mut stage) } else {
+                piece.since = 0.0
+                piece.count += 1
+                stage.say(.Boing, piece.at, 0.7, 0.9 + stage.chance() * 0.25)
+            }
+        }
+        .Frog | .Ladybird => {
+            if !is_new || !piece.can_start() { return }
+            piece.flee(stage, hero.at)
+            piece.start(mut stage)
+        }
+        // Both may be in it or on it at once.
+        .Puddle | .Seesaw => for n in 0..2u64 { piece.garden_touch(mut stage, n) }
+        // They wait for light.
+        .Moonflower | .SunLamp => if is_new && piece.count > 0 && piece.can_start() { piece.start(mut stage) }
+        _ => if is_new && piece.can_start() { piece.start(mut stage) }
+    }
+}
+
+/// Away from somebody, but rather into the level than against its edge.
+priv fn Piece.flee(mut piece: Piece, stage: night_toys.stage.Stage, from: math.Vec3) {
+    let away = v(piece.at.x - from.x, 0.0, piece.at.z - from.z).normalize_or_zero()
+    let home = v(-piece.at.x / stage.half.x, 0.0, -piece.at.z / stage.half.y)
+    let way = away.add(home.scale(home.length())).normalize_or_zero()
+    piece.velocity = (if way.length() < 0.5 { math.Vec3.X } else { way }).scale(if piece.trinket == .Frog { 3.4 } else { 4.2 })
+    piece.yaw = piece.velocity.x.atan2(piece.velocity.z)
+}
+
+/// Those that have a will of their own.
+priv fn Piece.wander(mut piece: Piece, stage: night_toys.stage.Stage) {
+    match piece.trinket {
+        .Ladybird => {
+            if piece.since < FLIGHT_SECONDS { return }
+            piece.yaw += (stage.seconds * 0.9 + piece.at.x).sin() * night_toys.stage.DT * 1.6
+            piece.velocity = v(piece.yaw.sin(), 0.0, piece.yaw.cos()).scale(0.35)
+        }
+        .Frog => if piece.since > FROG_SECONDS { piece.velocity = math.Vec3.ZERO }
+        .Sock => {
+            // It pulls itself together and stretches, and turns round at the end.
+            let is_crawling = piece.since < CRAWL_SECONDS
+            let pull = (piece.since * 7.0).sin().max(0.0)
+            let way: f32 = if piece.count % 2 == 1 { 1.0 } else { -1.0 }
+            piece.velocity = if is_crawling { v(way * pull * 1.6, 0.0, 0.0) } else { math.Vec3.ZERO }
+        }
+        _ => ()
+    }
+}
+
+
+/// A ball bounces off the row of dominoes, which falls.
+priv fn Piece.roll(mut piece: Piece, stage: night_toys.stage.Stage, dominoes: [night_toys.stage.Bump]) {
+    let is_spinning = piece.trinket == .Top && piece.since < TOP_SECONDS
+    if is_spinning {
+        let angle = piece.since * 2.6
+        piece.velocity = v(angle.cos(), 0.0, angle.sin()).scale(1.8 * (1.0 - piece.since / TOP_SECONDS))
+    }
+    if piece.velocity.length() < 0.02 { return }
+    let radius = piece.trinket.radius()
+    let next = piece.at.add(piece.velocity.scale(night_toys.stage.DT))
+    let kept = stage.beside_bumps(stage.inside(next, radius), radius)
+    let is_ball = piece.trinket.is_ball()
+    if is_ball { for domino in dominoes { kept = domino.beside(kept, radius) } }
+    let is_stopped = kept.sub(next).length() > 0.001
+    if is_stopped && piece.trinket == .Ladybird { piece.yaw += std.f32.PI * 0.5 }
+    if is_stopped {
+        // It bounces off along the way out.
+        let out = kept.sub(next).normalize_or_zero()
+        let into = piece.velocity.dot(out)
+        if into < 0.0 { piece.velocity = piece.velocity.sub(out.scale(into * 1.7)) }
+    }
+    let is_rolling = is_ball && piece.velocity.length() > 0.4
+    if is_rolling { piece.yaw = piece.velocity.x.atan2(piece.velocity.z) }
+    piece.rolled += piece.velocity.length() * night_toys.stage.DT / radius
+    piece.at = v(kept.x, piece.at.y, kept.z)
+    if is_ball { piece.velocity = piece.velocity.scale(1.0 - night_toys.stage.DT * 1.1) }
+}
+
+/// What a press does to the nearest of them. True when there was one.
+pub fn press(mut pieces: Vec<Piece>, mut stage: night_toys.stage.Stage, player: u64) -> bool {
+    let hero = stage.heroes[player]
+    let best: Option<u64> = .None
+    let least: f32 = 1.0
+    for n in 0..pieces.len() {
+        if !pieces[n].trinket.answers() || !pieces[n].can_start() { continue }
+        let gap = night_toys.stage.flat(pieces[n].at, hero.at) - pieces[n].trinket.radius()
+        if gap < least {
+            least = gap
+            best = .Some(n)
+        }
+    }
+    let .Some(n) = best else { return false }
+    if pieces[n].trinket == .Frog { pieces[n].flee(stage, hero.at) }
+    if pieces[n].trinket.is_ball() {
+        let way = v(pieces[n].at.x - hero.at.x, 0.0, pieces[n].at.z - hero.at.z).normalize_or_zero()
+        pieces[n].velocity = way.scale(KICK)
+    }
+    pieces[n].start(mut stage)
+    true
+}

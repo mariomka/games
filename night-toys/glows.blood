@@ -1,0 +1,175 @@
+/// Fireflies that somebody wakes and that follow them from then on. Where they shine, flowers open, lamps light up and
+/// hiding places let go of what they hide. A level without any of them is not touched by this.
+namespace night_toys.glows
+
+/// How near somebody has to come to wake one.
+const WAKE: f32 = 2.1
+/// How far from itself one of them opens things, and how much farther each other one of the same swarm helps.
+const REACH: f32 = 2.3
+const HELPS: f32 = 0.16
+/// A hop lets the whole swarm flare up.
+const FLARE: f32 = 3.2
+pub const FLARE_SECONDS: f32 = 0.7
+/// Two who stand this close have one swarm between them, which draws a heart over their heads.
+const TOGETHER: f32 = 2.6
+const HEART_SECONDS: f32 = 5.0
+/// How many flowers grow at most where water falls, and how far apart.
+const SPROUTS: u64 = 16
+const APART: f32 = 1.1
+
+@derive(Copy)
+pub struct Glow {
+    pub at: math.Vec3
+    /// Its toadstool.
+    pub home: math.Vec3
+    /// Whom it follows. It sleeps until somebody comes.
+    pub leader: Option<u64> = .None
+    /// Since it woke up.
+    pub since: f32 = 0.0
+}
+
+pub struct Glows {
+    pub all: Vec<Glow> = []
+    /// Since each hero last made them flare.
+    pub flared: [f32; 2] = [100.0, 100.0]
+    /// How close the two swarms are to being one, from 0 to 1.
+    pub heart: f32 = 0.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// One that sleeps on its toadstool.
+pub fn asleep(x: f32, z: f32) -> Glow { Glow { at: v(x, 0.98, z), home: v(x, 0.0, z) } }
+
+pub fn Glows.count(glows: Glows, hero: u64) -> u64 {
+    let count: u64 = 0
+    for glow in glows.all { if glow.leader == .Some(hero) { count += 1 } }
+    count
+}
+
+/// How far the swarm of a hero lights things up.
+pub fn Glows.reach(glows: Glows, hero: u64) -> f32 {
+    let flare = (1.0 - glows.flared[hero] / FLARE_SECONDS).max(0.0).sqrt() * FLARE
+    REACH + glows.count(hero).to_f32() * HELPS + (if glows.flared[hero] < FLARE_SECONDS { flare } else { 0.0 })
+}
+
+/// Whether their light falls on something `wide`.
+pub fn Glows.shines_on(glows: Glows, at: math.Vec3, wide: f32 = 0.0) -> bool {
+    for glow in glows.all {
+        let .Some(hero) = glow.leader else { continue }
+        if night_toys.stage.flat(glow.at, at) < glows.reach(hero) + wide { return true }
+    }
+    false
+}
+
+/// Somebody needs light at a place: the nearest one that does not follow them yet comes, asleep or not.
+pub fn Glows.call(mut glows: Glows, mut stage: night_toys.stage.Stage, hero: u64) {
+    if glows.count(hero) > 0 { return }
+    let best: Option<u64> = .None
+    let least: f32 = 1000.0
+    for n in 0..glows.all.len() {
+        let gap = night_toys.stage.flat(glows.all[n].at, stage.heroes[hero].at) + (if glows.all[n].leader.is_some() { 100.0 } else { 0.0 })
+        if gap < least {
+            least = gap
+            best = .Some(n)
+        }
+    }
+    let .Some(n) = best else { return }
+    glows.all[n].leader = .Some(hero)
+    stage.say(.Glimmer, stage.heroes[hero].at, 0.8)
+}
+
+pub fn Glows.step(mut glows: Glows, mut stage: night_toys.stage.Stage) {
+    if glows.all.len() == 0 { return }
+    for h in 0..2u64 {
+        glows.flared[h] += night_toys.stage.DT
+        // Only a press that nothing else answered: it becomes a hop.
+        let flares = stage.heroes[h].is_free() && stage.heroes[h].pressed && !stage.heroes[h].is_answered && glows.count(h) > 0 && glows.flared[h] > FLARE_SECONDS
+        if flares { glows.flared[h] = 0.0 }
+    }
+    let a = stage.heroes[0]
+    let b = stage.heroes[1]
+    let is_shared = a.is_free() && b.is_free() && night_toys.stage.flat(a.at, b.at) < TOGETHER && stage.party.is_none()
+    glows.heart = (glows.heart + (if is_shared { 1.0 } else { -2.0 }) * night_toys.stage.DT).clamp(0.0, 1.0)
+    let awake: u64 = 0
+    for glow in glows.all { if glow.leader.is_some() { awake += 1 } }
+    let places: [u64; 2] = [0, 0]
+    let turn: u64 = 0
+    for n in 0..glows.all.len() {
+        let glow = glows.all[n]
+        if glow.leader is .Some(gone) { if !stage.heroes[gone].is_in { glow.leader = .Some(1 - gone) } }
+        if glow.leader.is_none() {
+            let near = stage.nearest_hero(glow.at)
+            let wakes = stage.party.is_some() || (near.1 < WAKE && stage.heroes[near.0].bubble.is_none())
+            if wakes {
+                glow.leader = .Some(near.0)
+                if stage.party.is_none() { stage.say(.Glimmer, glow.at) }
+                stage.burst(.Star, glow.at, 4)
+            }
+        }
+        if glow.leader is .Some(hero) {
+            glow.since += night_toys.stage.DT
+            let goal = if stage.party.is_some() { feast_place(stage, n, glows.all.len()) } else {
+                let own = swarm_place(stage, hero, places[hero], glows.flared[hero])
+                let shared = heart_place(a.at.lerp(b.at, 0.5), stage.seconds, turn, std.num.max(awake, 1))
+                own.lerp(shared, night_toys.stage.eased(glows.heart))
+            }
+            places[hero] += 1
+            turn += 1
+            glow.at = glow.at.lerp(goal, 1.0 - (-night_toys.stage.DT * 4.5).exp())
+        }
+        glows.all[n] = glow
+    }
+}
+
+/// Round the head of whoever they follow, and out in a ring when they flare up.
+priv fn swarm_place(stage: night_toys.stage.Stage, hero: u64, place: u64, flared: f32) -> math.Vec3 {
+    let angle = stage.seconds * 1.1 + place.to_f32() * 2.39996 + hero.to_f32() * 1.5
+    let flare = (1.0 - flared / FLARE_SECONDS).max(0.0)
+    let out = 1.15 + (place % 3).to_f32() * 0.22 + flare * 1.6
+    let bob = (stage.seconds * 2.3 + place.to_f32() * 1.9).sin() * 0.18
+    let at = stage.heroes[hero].at
+    v(at.x + angle.sin() * out, 1.75 + (place % 2).to_f32() * 0.35 + bob, at.z + angle.cos() * out * 0.75)
+}
+
+/// Along a heart that stands over the middle of two friends.
+priv fn heart_place(middle: math.Vec3, seconds: f32, place: u64, count: u64) -> math.Vec3 {
+    let angle = (seconds / HEART_SECONDS + place.to_f32() / count.to_f32()) * std.f32.TAU
+    let wide = angle.sin() * angle.sin() * angle.sin()
+    let tall = (13.0 * angle.cos() - 5.0 * (angle * 2.0).cos() - 2.0 * (angle * 3.0).cos() - (angle * 4.0).cos()) / 16.0
+    v(middle.x + wide * 1.15, 3.15 + tall * 0.95, middle.z)
+}
+
+priv fn feast_place(stage: night_toys.stage.Stage, place: u64, count: u64) -> math.Vec3 {
+    let angle = stage.seconds * 0.7 + place.to_f32() / count.to_f32() * std.f32.TAU
+    stage.feast.add(v(angle.sin() * 5.2, 3.0 + (angle * 3.0).sin() * 0.5, angle.cos() * 2.4))
+}
+
+/// Flowers and lamps that their light falls on wake up, for good.
+pub fn Glows.touch(glows: Glows, mut pieces: Vec<night_toys.trinkets.Piece>, mut stage: night_toys.stage.Stage) {
+    if glows.all.len() == 0 { return }
+    for n in 0..pieces.len() {
+        let is_asleep = pieces[n].trinket is .Moonflower | .SunLamp && pieces[n].count == 0
+        if is_asleep && glows.shines_on(pieces[n].at) { pieces[n].start(mut stage) }
+    }
+}
+
+/// Everything near `at` that waits for light wakes up at once.
+pub fn dawn(mut pieces: Vec<night_toys.trinkets.Piece>, mut stage: night_toys.stage.Stage, at: math.Vec3, reach: f32) {
+    for n in 0..pieces.len() {
+        let is_asleep = pieces[n].trinket is .Moonflower | .SunLamp && pieces[n].count == 0
+        if is_asleep && night_toys.stage.flat(pieces[n].at, at) < reach { pieces[n].start(mut stage) }
+    }
+}
+
+/// Water makes a flower grow, if there is room for one.
+pub fn sprout(mut pieces: Vec<night_toys.trinkets.Piece>, mut stage: night_toys.stage.Stage, at: math.Vec3) {
+    let count: u64 = 0
+    for piece in pieces {
+        if piece.is_sprout { count += 1 }
+        if night_toys.stage.flat(piece.at, at) < APART { return }
+    }
+    if count >= SPROUTS { return }
+    let turn = stage.chance() * 3.0
+    pieces.push(night_toys.trinkets.Piece { trinket: .Flower, at: v(at.x, 0.0, at.z), yaw: turn, is_sprout: true, since: 0.0 })
+}

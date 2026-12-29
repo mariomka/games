@@ -1,0 +1,127 @@
+namespace night_toys.looks.pictures
+
+test "whoever chooses is in the picture, whole, before every level, however narrow the window" {
+    for aspect in [2.2f32, 1.78, 1.6, 1.34] {
+        let eye = RIG.eye(shot(aspect))
+        let half = (RIG.fov_y * 0.5).tan()
+        for level in 0..night_toys.levels.COUNT {
+            for hero in 0..2u64 {
+                for height in [0.0f32, 2.0] {
+                    let gap = before(level, hero).add(v(0.0, height, 0.0)).sub(eye)
+                    let deep = -(gap.y * RIG.pitch.sin() + gap.z * RIG.pitch.cos())
+                    let up = gap.y * RIG.pitch.cos() - gap.z * RIG.pitch.sin()
+                    assert gap.x.abs() + 0.6 < deep * half * aspect && up.abs() < deep * half
+                }
+            }
+        }
+    }
+}
+
+/// How high the highest thing of a kind is on the page.
+priv fn highest(helped: [Option<f32>; 6], model: night_toys.looks.models.Model) -> f32 {
+    let brush = night_toys.looks.brush.blank()
+    page(mut brush, 5, helped, .None)
+    let mesh = std.arena.Ordinal.index(model).to_u32()
+    let most: f32 = -100.0
+    for draw in brush.scene.draws {
+        if draw.mesh != mesh { continue }
+        for n in draw.first..draw.first + draw.count { most = most.max(std.simd.f32x4.to_array(brush.scene.instances[n.to_u64()].placement)[1]) }
+    }
+    most
+}
+
+test "a toy thinks of what it lost until its level has a star, and then it has it" {
+    for (level, model) in [(0u64, night_toys.looks.models.Model.Wheel), (1, .BoatSail), (2, .SnailShell)] {
+        let helped: [Option<f32>; 6] = [.None; 6]
+        // Its cloud hangs over everybody.
+        assert highest(helped, model) > 2.7
+        helped[level] = .Some(100.0)
+        assert highest(helped, model) > 0.0 && highest(helped, model) < 2.6
+    }
+}
+
+test "the other half of a book gets its colours one after another" {
+    let before: u64 = 0
+    for since in [0.0f32, 0.1, 0.3, 0.5, 100.0] {
+        let brush = night_toys.looks.brush.blank()
+        first_page(mut brush, .Some(since), false)
+        let seen = brush.scene.instances.len()
+        assert if since == 0.0 { before == 0 } else { seen >= before }
+        before = seen
+    }
+    let bare = night_toys.looks.brush.blank()
+    first_page(mut bare, .None, false)
+    assert before == bare.scene.instances.len() + 5
+}
+
+/// How many things of a kind the page shows, `since` seconds after the last star.
+priv fn count(model: night_toys.looks.models.Model, since: f32, is_stirred: bool) -> u64 {
+    let brush = night_toys.looks.brush.blank()
+    // Nobody blinks at this moment.
+    brush.seconds = 40.0
+    page(mut brush, 0, [.Some(since); 6], .Some(Peace { since, is_stirred }))
+    let mesh = std.arena.Ordinal.index(model).to_u32()
+    let all: u64 = 0
+    for draw in brush.scene.draws { if draw.mesh == mesh { all += draw.count.to_u64() } }
+    all
+}
+
+test "after the last star the wall fills with stars one by one, the moon smiles and everybody falls asleep" {
+    let before = count(.Star, 1.0, false)
+    assert count(.Star, STARS + STARS_GAP * 2.5, false) == before + 3
+    assert count(.Star, 100.0, false) == before + WALL_STARS.len()
+    // Two are of the moon. The car, the boat, the butterfly and the dragon shut two each, and the snail as well.
+    assert count(.Lid, 1.0, false) == 0 && count(.Lid, SMILE + 1.0, false) == 2
+    assert count(.Lid, 100.0, false) == 12
+    assert count(.Lid, 100.0, true) == 2 && count(.Star, 100.0, true) == before + WALL_STARS.len()
+}
+
+test "the pictures hop one after another, and none of them later" {
+    for level in 0..night_toys.levels.COUNT {
+        let middle = HOPS + level.to_f32() * HOPS_GAP + HOP_SECONDS * 0.5
+        assert hop_of(.Some(Peace { since: middle }), level) > 0.5
+        assert hop_of(.Some(Peace { since: 100.0 }), level) == 0.0 && hop_of(.None, level) == 0.0
+    }
+}
+
+/// Where the camera sees a point, with a height of 1 for one unit of the world at the middle of the page, and how far it is.
+priv fn seen(at: math.Vec3) -> math.Vec3 {
+    let view = shot(1.78)
+    let clip = RIG.view_projection(view, 1.78).mul_vec4(math.Vec4 { x: at.x, y: at.y, z: at.z, w: 1.0 })
+    v(clip.x / clip.w * 1.78, clip.y / clip.w, clip.w).mul(v(view.distance * 0.2553, view.distance * 0.2553, 1.0))
+}
+
+/// How many corners of a body lie over a star, or also behind it.
+priv fn over(body: night_toys.looks.bodies.Body, star: math.Vec3, radius: f32, or_behind: bool) -> u64 {
+    let count: u64 = 0
+    for piece in body.triangles {
+        let tip = seen(piece.a)
+        let is_there = math.Vec2.new(tip.x - star.x, tip.y - star.y).length() < radius
+        if is_there && (or_behind || tip.z < star.z) { count += 1 }
+    }
+    count
+}
+
+test "no book hides a star, and no star hides a hero, whatever is chosen" {
+    let studio = night_toys.looks.bodies.Studio.new()
+    for chosen in 0..night_toys.levels.COUNT {
+        studio.brush.clear()
+        for level in night_toys.levels.ROW..night_toys.levels.COUNT {
+            enter(mut studio.brush, level, level == chosen, if level == chosen { 0.28 } else { 0.0 })
+            picture(mut studio.brush, level, .Some(100.0), false)
+        }
+        let books = studio.body()
+        studio.brush.clear()
+        studio.brush.origin = math.Vec3.ZERO
+        studio.brush.scale = 1.0
+        for hero in 0..2u64 { night_toys.looks.figures.hero(mut studio.brush, hero, night_toys.stage.Hero { is_in: true }, before(chosen, hero)) }
+        let heroes = studio.body()
+        for level in 0..night_toys.levels.COUNT {
+            enter(mut studio.brush, level, level == chosen, if level == chosen { 0.28 } else { 0.0 })
+            let star = seen(studio.brush.origin.add(star_at(level, chosen).scale(studio.brush.scale)))
+            let radius = 0.62 * studio.brush.scale * 0.8
+            assert over(books, star, radius, false) == 0
+            assert over(heroes, star, radius, level == chosen) == 0
+        }
+    }
+}
