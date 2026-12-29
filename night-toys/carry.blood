@@ -122,6 +122,8 @@ pub struct Wish {
     pub from: math.Vec3 = math.Vec3.ZERO
     /// Where the toy lives, once it has left to meet somebody.
     pub home: Option<math.Vec3> = .None
+    /// Where the thing slides to, for a tub that would stand in somebody's way.
+    pub spot: Option<math.Vec3> = .None
 }
 
 /// Somebody who runs about with a thing and lets go of it when caught.
@@ -584,6 +586,7 @@ priv fn Carry.fulfil(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64)
     for n in 0..2u64 { if mode.holding[n] == .Some(wish.item) { mode.let_go(mut stage, n) } }
     let at = stage.toys[wish.toy].at
     let gift = mode.plan.items[wish.item].gift
+    if wish.show == .Splash { mode.plan.wishes[w].spot = .Some(mode.free_spot(stage, w)) }
     if gift.stands() { stage.bumps.push(night_toys.stage.Bump { at: mode.plan.items[wish.item].at, radius: 1.5 }) }
     mode.plan.items[wish.item].hold = .Given
     mode.plan.wishes[w].is_done = true
@@ -596,6 +599,74 @@ priv fn Carry.fulfil(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64)
     stage.toys[wish.toy].feel(.Happy)
     stage.toys[wish.toy].is_mended = true
     stage.toys[wish.toy].is_solid = false
+}
+
+/// How wide a tub is, and how much of the floor around it stays free.
+const TUB: f32 = 1.5
+const TUB_ROOM: f32 = 0.35
+
+/// The nearest place for the tub of wish `w` where it stands in nobody's way.
+priv fn Carry.free_spot(mode: Carry, stage: night_toys.stage.Stage, w: u64) -> math.Vec3 {
+    let item = mode.plan.wishes[w].item
+    let start = ground(mode.plan.items[item].at)
+    // Everybody at home, and wherever they come past when they show off.
+    let taken: Vec<night_toys.stage.Bump> = stage.bumps.clone()
+    for n in 0..mode.plan.wishes.len() {
+        let other = mode.plan.wishes[n]
+        let toy = stage.toys[other.toy]
+        if n == w || !toy.is_shown { continue }
+        let home = other.home ?? (if other.is_done { other.from } else { toy.at })
+        for part in 0..25u64 {
+            let place = other.show.at(other.show.seconds() * part.to_f32() / 24.0, 1.0, true)
+            if place.away.y < 1.6 { taken.push(night_toys.stage.Bump { at: ground(home.add(place.away)), radius: toy.kind.girth() }) }
+        }
+    }
+    // The flags and the fence, which one can walk through.
+    for piece in mode.plan.scenery {
+        let is_wide = piece.look is .Goal | .Fence
+        if is_wide { for side in [-2.0f32, 0.0, 2.0] { taken.push(night_toys.stage.Bump { at: piece.at.add(v(side, 0.0, 0.0)), radius: 0.3 }) } }
+    }
+    for n in 0..mode.plan.items.len() { if n != item && mode.plan.items[n].hold == .Lying { taken.push(night_toys.stage.Bump { at: mode.plan.items[n].at, radius: 0.6 }) } }
+    // Rather on top of a flower than far away.
+    for heeds_pieces in [true, false] {
+        if heeds_pieces { for piece in mode.plan.pieces { taken.push(night_toys.stage.Bump { at: piece.at, radius: piece.trinket.radius() - TUB_ROOM }) } } else { taken.truncate(taken.len() - mode.plan.pieces.len()) }
+        for ring in 0..15u64 {
+            for n in 0..24u64 {
+                let angle = n.to_f32() / 24.0 * std.f32.TAU
+                let spot = start.add(v(angle.sin(), 0.0, angle.cos()).scale(ring.to_f32() * 0.5))
+                if mode.is_free_spot(stage, spot, taken) { return spot }
+            }
+        }
+    }
+    start
+}
+
+priv fn Carry.is_free_spot(mode: Carry, stage: night_toys.stage.Stage, spot: math.Vec3, taken: [night_toys.stage.Bump]) -> bool {
+    if stage.inside(spot, TUB) != spot { return false }
+    for side in [-TUB, TUB] {
+        let rim = spot.add(v(0.0, 0.0, side))
+        if mode.beside_track(rim) != rim { return false }
+    }
+    for bump in taken {
+        // What stands in front of something hides it, so there has to be more room that way.
+        let gap = v(spot.x - bump.at.x, 0.0, (spot.z - bump.at.z) * 0.7)
+        if gap.length() < bump.radius + TUB + TUB_ROOM { return false }
+    }
+    true
+}
+
+/// Slides the tub there, with whoever stands beside it.
+priv fn Carry.slide(mut mode: Carry, mut stage: night_toys.stage.Stage, wish: Wish) {
+    let .Some(spot) = wish.spot else { return }
+    let at = mode.plan.items[wish.item].at
+    let gap = spot.sub(at)
+    let distance = gap.length()
+    let is_there = distance == 0.0
+    if is_there { return }
+    let step = (distance * 5.0 + 0.6).min(9.0) * night_toys.stage.DT
+    let next = if step >= distance { spot } else { at.add(gap.scale(step / distance)) }
+    for n in 0..stage.bumps.len() { if stage.bumps[n].at == at { stage.bumps[n].at = next } }
+    mode.plan.items[wish.item].at = next
 }
 
 /// Big things go where the sticks of those who hold them agree. One alone pulls it along heave by heave. Two run with
@@ -1012,6 +1083,7 @@ priv fn Carry.enjoy(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64) 
         }
         .Splash => {
             // Into the water in one leap, and there it squirts and paddles.
+            mode.slide(mut stage, wish)
             let tub = mode.plan.items[wish.item].at
             let t = night_toys.stage.eased((now - 0.5) / 0.6)
             let bob = if now > 1.1 { (now * 9.0).sin().abs() * 0.20 } else { 0.0 }
