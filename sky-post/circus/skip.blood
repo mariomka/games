@@ -1,0 +1,268 @@
+/// The skipping rope. In the first half the two carriers turn it for the animals: both stand on a tub, and
+/// each time both hop together the rope goes round once. In the second half the animals turn it for them. Pure.
+namespace sky_post.circus.skip
+
+/// So long after a hop of both the rope comes by under whoever skips.
+pub const TURN: f32 = 0.50
+/// Hops further apart than this do not turn it.
+const TOGETHER: f32 = 0.26
+/// How long the rope sways after a turn or a hop of only one.
+const SWAYS: f32 = 0.7
+/// Feet lower than this are in the way of the rope.
+pub const LOW: f32 = 0.38
+const TAU: f32 = std.f32.PI * 2.0
+
+/// What the rope between the two did in one step.
+@derive(Copy, Eq)
+pub enum Swing {
+    Nothing
+    /// It sets off over the top.
+    Started
+    /// It comes by at the bottom.
+    Passed
+    /// Only one of them hopped, and it slaps the ground.
+    Flopped
+}
+
+@derive(Copy)
+pub struct Whirl {
+    /// How long ago each hopped on the tub.
+    since: [f32; 2] = [9.0, 9.0]
+    /// Seconds into a turn, while there is one.
+    pub turning: Option<f32> = .None
+    /// Both hopped again before the turn was over.
+    goes_on: bool = false
+    sway: f32 = 0.0
+    sway_wide: f32 = 0.0
+}
+
+/// Runs once per step. `hops` tells who left a tub just now.
+pub fn Whirl.step(mut whirl: Whirl, hops: [bool; 2], dt: f32) -> Swing {
+    whirl.sway = (whirl.sway - dt).max(0.0)
+    let news: Swing = .Nothing
+    for i in 0..2u64 {
+        let was_alone = whirl.since[i] < TOGETHER && whirl.since[i] + dt >= TOGETHER
+        whirl.since[i] = if hops[i] { 0.0 } else { whirl.since[i] + dt }
+        if was_alone && !hops[i] && whirl.turning.is_none() {
+            whirl.sway = SWAYS
+            whirl.sway_wide = 0.75
+            news = .Flopped
+        }
+    }
+    let are_together = whirl.since[0] < TOGETHER && whirl.since[1] < TOGETHER
+    if are_together {
+        whirl.since = [9.0, 9.0]
+        if whirl.turning.is_none() {
+            whirl.turning = .Some(0.0)
+            return .Started
+        }
+        whirl.goes_on = true
+    }
+    let .Some(before) = whirl.turning else { return news }
+    let now = before + dt
+    if now < TURN {
+        whirl.turning = .Some(now)
+        return news
+    }
+    whirl.turning = if whirl.goes_on { .Some(0.0) } else { .None }
+    whirl.goes_on = false
+    whirl.sway = SWAYS
+    whirl.sway_wide = 0.45
+    .Passed
+}
+
+/// How far round the rope is, in radians from hanging down.
+pub fn Whirl.angle(whirl: Whirl) -> f32 {
+    if whirl.turning is .Some(at) { return at / TURN * TAU }
+    let gone = SWAYS - whirl.sway
+    if whirl.sway > 0.0 { whirl.sway_wide * (whirl.sway / SWAYS) * (gone * 9.0).sin() } else { 0.0 }
+}
+
+/// How the middle of a rope between `a` and `b` lies away from the straight line, when it has turned that far.
+/// At the bottom it sweeps the ground.
+pub fn belly(a: math.Vec3, b: math.Vec3, angle: f32, ground: f32) -> math.Vec3 {
+    let low = a.lerp(b, 0.5).y - ground - 0.10
+    let reach = 1.62 + (low - 1.62) * (angle.cos() * 0.5 + 0.5)
+    math.Vec3.new(0.0, -angle.cos() * reach, angle.sin() * 1.75)
+}
+
+/// The same rope as points from end to end.
+pub fn strung(a: math.Vec3, b: math.Vec3, angle: f32, ground: f32) -> Vec<math.Vec3> {
+    let deep = belly(a, b, angle, ground)
+    [a.lerp(b, n.to_f32() / 24.0).add(deep.scale(4.0 * (n.to_f32() / 24.0) * (1.0 - n.to_f32() / 24.0))) for n in 0..25u64]
+}
+
+// The animals that skip.
+
+@derive(Copy, Eq)
+pub enum Kind { Goat, Hare, Elephant }
+
+/// How somebody hops on the spot: a rest, a crouch that gives it away, and the time in the air.
+@derive(Copy)
+pub struct Hop {
+    pub rest: f32
+    pub crouch: f32
+    pub air: f32
+    pub height: f32
+    /// Clean turns before they are through.
+    pub needs: u64
+}
+
+pub fn Kind.hop(kind: Kind) -> Hop {
+    match kind {
+        .Goat => Hop { rest: 0.40, crouch: 0.36, air: 0.60, height: 0.95, needs: 3 }
+        .Hare => Hop { rest: 0.12, crouch: 0.18, air: 0.52, height: 1.10, needs: 4 }
+        // Takes ages to make up its mind.
+        .Elephant => Hop { rest: 0.45, crouch: 1.00, air: 0.58, height: 0.62, needs: 3 }
+    }
+}
+
+pub fn Hop.period(hop: Hop) -> f32 { hop.rest + hop.crouch + hop.air }
+
+/// Where in the next hop a rope that sets off now would find them: how long after they left the ground.
+pub fn Hop.found_at(hop: Hop, clock: f32) -> f32 { (clock + TURN).rem_euclid(hop.period()) - hop.rest - hop.crouch }
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Queues
+    ComesIn
+    Skips
+    /// The rope was at their feet. They sit down, dizzy and a little offended.
+    Sits(f32)
+    /// Back to the end of the queue.
+    GoesBack
+    /// Off to the curtain, very pleased.
+    GoesOut
+    Helps
+}
+
+@derive(Copy)
+pub struct Beast {
+    pub kind: Kind
+    pub stage: Stage = .Queues
+    pub at: math.Vec3
+    pub yaw: f32 = 0.0
+    /// Seconds into its hop, and then into the next one.
+    pub clock: f32 = 0.0
+    pub skips: u64 = 0
+    pub trips: u64 = 0
+    /// The place in the queue.
+    pub place: u64
+    pub stride: f32 = 0.0
+}
+
+/// Somebody who tripped a few times is let through after fewer.
+pub fn Beast.needs(beast: Beast) -> u64 {
+    let let_off = beast.trips / 2
+    let needs = beast.kind.hop().needs
+    if let_off + 1 >= needs { 1 } else { needs - let_off }
+}
+
+/// Height of the feet above the sawdust.
+pub fn Beast.lift(beast: Beast) -> f32 {
+    if beast.stage != .Skips { return 0.0 }
+    let hop = beast.kind.hop()
+    let t = (beast.clock - hop.rest - hop.crouch) / hop.air
+    if t <= 0.0 || t >= 1.0 { 0.0 } else { 4.0 * t * (1.0 - t) * hop.height }
+}
+
+/// How deep it crouches now, from 0 to 1.
+pub fn Beast.crouch(beast: Beast) -> f32 {
+    if beast.stage != .Skips { return 0.0 }
+    let hop = beast.kind.hop()
+    let t = (beast.clock - hop.rest) / hop.crouch
+    if t <= 0.0 || t >= 1.0 { 0.0 } else { (t * 3.0).min(1.0) }
+}
+
+/// Walks towards a point on the ground. Returns whether it is there.
+pub fn Beast.walk(mut beast: Beast, goal: math.Vec3, dt: f32) -> bool {
+    let way = goal.sub(beast.at)
+    let far = way.length()
+    let speed: f32 = match beast.kind { .Goat => 3.4, .Hare => 4.4, .Elephant => 2.6 }
+    let step = speed * dt
+    beast.stride += step
+    if far > 0.05 { beast.yaw = turned(beast.yaw, way.x.atan2(way.z), 9.0 * dt) }
+    beast.at = if far <= step { goal } else { beast.at.add(way.scale(step / far)) }
+    far <= step
+}
+
+/// Turns to face an angle by a share of what is left.
+pub fn turned(yaw: f32, goal: f32, share: f32) -> f32 {
+    let left = goal - yaw
+    let wrapped = left - (left / TAU).round() * TAU
+    yaw + wrapped * share.min(1.0)
+}
+
+// The rope that the animals turn.
+
+/// One round takes this long at first, and each one is this much quicker, down to the quickest.
+const SLOWEST: f32 = 1.34
+const QUICKER: f32 = 0.93
+const QUICKEST: f32 = 0.90
+/// They swing it to and fro this long before they start, so that everybody sees it coming.
+const WARNS: f32 = 1.5
+const WANTED: u64 = 6
+
+@derive(Copy)
+pub struct Ring {
+    /// Seconds of swinging to and fro, or the angle once it goes round.
+    pub warning: f32 = 0.0
+    pub angle: f32 = 0.0
+    pub is_going: bool = false
+    pub skips: u64 = 0
+    pub trips: u64 = 0
+    pub is_done: bool = false
+}
+
+pub fn Ring.period(ring: Ring) -> f32 {
+    let period = SLOWEST
+    for _ in 0..ring.skips { period = (period * QUICKER).max(QUICKEST) }
+    period
+}
+
+pub fn Ring.needs(ring: Ring) -> u64 { if ring.trips >= 10 { 1 } else { WANTED - ring.trips / 2 } }
+
+/// How far round it is, in radians from hanging down.
+pub fn Ring.turned(ring: Ring) -> f32 {
+    if ring.is_going { return ring.angle }
+    (ring.warning / WARNS) * 0.85 * (ring.warning * 7.0).sin()
+}
+
+/// Seconds until it comes by at the bottom, or nothing while it does not go round.
+pub fn Ring.to_go(ring: Ring) -> Option<f32> { if ring.is_going { .Some((TAU - ring.angle) / TAU * ring.period()) } else { .None } }
+
+/// Runs once per step. Returns whether it came by at the bottom just now.
+pub fn Ring.step(mut ring: Ring, are_in: bool, dt: f32) -> bool {
+    if ring.is_done || !are_in {
+        ring.is_going = false
+        ring.warning = (ring.warning - dt * 3.0).max(0.0)
+        ring.angle = 0.0
+        return false
+    }
+    if !ring.is_going {
+        ring.warning += dt
+        if ring.warning < WARNS { return false }
+        ring.is_going = true
+        ring.angle = 0.0
+        return false
+    }
+    ring.angle += dt / ring.period() * TAU
+    if ring.angle < TAU { return false }
+    ring.angle -= TAU
+    true
+}
+
+/// Everybody was in the air.
+pub fn Ring.clears(mut ring: Ring) {
+    ring.skips += 1
+    ring.is_done = ring.skips >= ring.needs()
+}
+
+/// Somebody was not, and that costs two of the good ones.
+pub fn Ring.trips(mut ring: Ring) {
+    ring.trips += 1
+    ring.skips = if ring.skips > 2 { ring.skips - 2 } else { 0 }
+    ring.is_going = false
+    ring.warning = 0.0
+    ring.angle = 0.0
+}

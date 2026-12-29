@@ -2,23 +2,249 @@
 /// `just sweep-starts circus`, whose hands do in their own way what the bot knows.
 namespace sky_post.circus.hands
 
-const BEATS: [sky_post.bot.Beat; 1] = [
-    sky_post.bot.Beat { acts: [.Run(sky_post.circus.END.x + 0.6, -0.6), .Run(sky_post.circus.END.x - 0.6, 0.6)], until: .Delivered },
-]
+const DT: f32 = sky_post.world.DT
+const STAND: f32 = 0.87
+const GRAVITY: f32 = 28.0
+const NOTHING: engine.input.Intent = engine.input.Intent {}
+const HOLDS: engine.input.Intent = engine.input.Intent { brace_held: true }
+const PULLS: engine.input.Intent = engine.input.Intent { brace_held: true, jump_held: true }
+/// Where one waits for the bar, and where one stands to hold the other.
+const AT_EDGE: f32 = 18.3
+const AT_POST: f32 = 35.0
+/// A jump from the edge.
+const JUMP: math.Vec3 = math.Vec3 { x: 2.0, y: 11.0, z: 0.0 }
 
 /// What the bot presses for both.
-pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] { bot.follow(world, BEATS) }
+pub fn play(mut bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] {
+    bot.waited += DT
+    let first = bot.seat ?? 0
+    [know(world, 0, first, 0), know(world, 1, first, 1)]
+}
 
-/// What the companion in `seat` presses where only this will do, on the ground or in the air.
+/// Around the elephants who turn the rope, and not into them.
+priv fn go(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.Intent {
+    let at = world.crew.bodies[i].center
+    for n in 0..2u64 {
+        let elephant = sky_post.circus.look.turner(n).x
+        let is_between = (at.x < elephant) != (x < elephant) || (at.x - elephant).abs() < 1.2 && at.z.abs() < 1.0
+        let is_near = (at.x - elephant).abs() < 2.2
+        if !is_between || !is_near { continue }
+        let side: f32 = if at.z < 0.0 { -1.7 } else { 1.7 }
+        let is_beside = at.z.abs() > 1.15
+        return sky_post.bot.performed(world, i, .Run(if is_beside { x } else { at.x }, side))
+    }
+    sky_post.bot.performed(world, i, .Run(x, z))
+}
+
+/// Before the first landing. Below its edge nobody is across yet.
+priv fn is_over_gap(body: engine.physics.Body) -> bool { body.center.x < sky_post.circus.FAR + 0.2 || body.center.y < sky_post.circus.HIGH && body.center.x < sky_post.circus.RING }
+
+/// What somebody who knows the circus presses in seat `i`. `first` goes over the first gap first, and
+/// `tub` is the one they take.
+pub fn know(world: sky_post.world.World, i: u64, first: u64, tub: u64) -> engine.input.Intent {
+    let state = world.circus
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    if state.dazed[i] > 0.0 { return NOTHING }
+    if state.open[0] == 0.0 { return turn_rope(world, i, tub) }
+    let is_flying = state.shot[i] || state.bars[1].rider == .Some(i) || state.cannon.is_in[i]
+    if is_flying { return fly_far(world, i) }
+    if me.center.x < sky_post.circus.CURTAINS[0] + 0.6 { return go(world, i, 16.6, if i == 0 { -0.6 } else { 0.6 }) }
+    if is_over_gap(me) || is_over_gap(you) { return over_gap(world, i, first) }
+    if state.open[1] == 0.0 { return skip(world, i) }
+    if me.center.x < sky_post.circus.BRINK + 2.0 { return get_in(world, i) }
+    go(world, i, sky_post.circus.END.x + (if i == 0 { 0.6 } else { -0.6 }), if i == 0 { -0.6 } else { 0.6 })
+}
+
+priv fn turn_rope(world: sky_post.world.World, i: u64, tub: u64) -> engine.input.Intent {
+    let state = world.circus
+    let me = world.crew.bodies[i]
+    let x = sky_post.circus.TUBS[tub]
+    let is_there = (me.center.x - x).abs() < 0.45 && me.center.z.abs() < 0.45 && me.center.y > sky_post.circus.TUB_TOP
+    if !is_there { return go(world, i, x, 0.0) }
+    let .Some(n) = state.performer() else { return NOTHING }
+    let beast = state.beasts[n]
+    if beast.stage != .Skips || !state.are_set || state.whirl.turning.is_some() { return NOTHING }
+    let hop = beast.kind.hop()
+    let found = hop.found_at(beast.clock)
+    engine.input.Intent { jump_held: found > hop.air * 0.32 && found < hop.air * 0.32 + 0.09 }
+}
+
+/// Whether somebody who moves this fast from here, and steers to the right, meets the bar.
+fn would_reach(world: sky_post.world.World, i: u64, from: math.Vec3, after: u64) -> bool {
+    let bar = world.circus.bars[0]
+    let place = world.crew.bodies[i].center
+    let speed = from
+    for n in 0..80u64 {
+        speed = math.Vec3.new((speed.x + 40.0 * DT).min(6.0), speed.y - GRAVITY * DT, 0.0)
+        place = place.add(speed.scale(DT))
+        bar.step(0.0, DT)
+        if n > after && bar.is_reached(place) { return true }
+    }
+    false
+}
+
+/// Where whoever leaves `from` like this comes down to where their feet are at `floor`.
+pub fn lands(from: math.Vec3, velocity: math.Vec3, floor: f32) -> f32 {
+    let height = from.y - STAND - floor
+    let under = velocity.y * velocity.y + 2.0 * GRAVITY * height
+    if under < 0.0 { return -1000.0 }
+    from.x + velocity.x * (velocity.y + under.sqrt()) / GRAVITY
+}
+
+priv fn pumped(rate: f32, angle: f32) -> engine.input.Intent {
+    let way: f32 = if rate.abs() < 0.12 { if angle > 0.0 { -1.0 } else { 1.0 } } else { rate.signum() }
+    engine.input.Intent { run: math.Vec2.new(way, 0.0) }
+}
+
+priv fn over_gap(world: sky_post.world.World, i: u64, first: u64) -> engine.input.Intent {
+    let state = world.circus
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let is_across = me.grounded && me.center.x > sky_post.circus.FAR
+    let are_they_across = you.grounded && you.center.x > sky_post.circus.FAR
+    let drum = sky_post.circus.DRUM
+    if is_across {
+        if (me.center.x - AT_POST).abs() > 0.4 && !world.crew.carriers[i].bracing { return go(world, i, AT_POST, 0.0) }
+        return if world.crew.carriers[1 - i].hanging { PULLS } else { HOLDS }
+    }
+    if state.bars[0].rider == .Some(i) {
+        let bar = state.bars[0]
+        let out = pumped(bar.rate, bar.angle)
+        let is_drum_up = state.sunk < 0.2
+        let falls_at = lands(bar.seat(), bar.throw(), if is_drum_up { sky_post.circus.DRUM_TOP } else { sky_post.circus.HIGH })
+        let is_good = bar.rate > 0.0 && (if is_drum_up { (falls_at - drum + 0.35).abs() < 0.30 } else { falls_at > sky_post.circus.FAR - 3.4 && bar.angle > 0.35 })
+        if is_good && !world.crew.carriers[i].holds_jump() { return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: true } }
+        return out
+    }
+    let is_back_near = me.center.x < sky_post.circus.EDGE + 3.0
+    if world.crew.carriers[i].hanging { return engine.input.Intent { run: math.Vec2.new(if is_back_near && !are_they_across { -1.0 } else { 1.0 }, 0.0), jump_held: true } }
+    if !me.grounded && me.center.x > sky_post.circus.EDGE - 0.4 {
+        let has_missed = is_back_near && !are_they_across && !would_reach(world, i, me.velocity, 0)
+        if has_missed { return engine.input.Intent { run: math.Vec2.new(-1.0, 0.0), jump_held: me.velocity.y > 0.0 } }
+        // Nobody has trodden on it yet, so this is the way down to it and not the jump from it.
+        let is_for_drum = !are_they_across && state.sunk == 0.0 && me.center.x < drum + 0.4
+        if is_for_drum && me.center.x > drum - 1.4 { return sky_post.bot.performed(world, i, .Drop(drum, 0.0)) }
+        return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: me.velocity.y > 0.0 }
+    }
+    if me.grounded && me.center.x > sky_post.circus.EDGE + 1.0 { return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: true } }
+    let has_turn = if are_they_across { world.crew.carriers[1 - i].bracing } else { i == first }
+    if !has_turn {
+        let have_left = you.center.x > sky_post.circus.EDGE && !are_they_across
+        let is_far_back = me.center.x < 17.6
+        if have_left && is_far_back { return if world.crew.carriers[1 - i].hanging { PULLS } else { HOLDS } }
+        return if me.grounded { go(world, i, 16.4, 0.9) } else { NOTHING }
+    }
+    if !me.grounded { return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: me.velocity.y > 0.0 } }
+    let is_ready = (me.center.x - AT_EDGE).abs() < 0.35 && me.center.z.abs() < 0.4
+    if !is_ready { return go(world, i, AT_EDGE, 0.0) }
+    if would_reach(world, i, JUMP, 14) { engine.input.Intent { run: math.Vec2.new(1.0, 0.0), jump_held: true } } else { NOTHING }
+}
+
+priv fn skip(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let x = sky_post.circus.RING + (if i == 0 { -0.65 } else { 0.65 })
+    let is_there = (me.center.x - x).abs() < 0.4 && me.center.z.abs() < 0.5
+    // Through under the rope from the front, not over the one who turns it.
+    let is_beside = me.center.x > sky_post.circus.RING - 1.3 && me.center.x < sky_post.circus.RING + 1.3
+    if !is_there { return if is_beside { go(world, i, x, 0.0) } else { go(world, i, x, 2.2) } }
+    let .Some(left) = world.circus.ring.to_go() else { return NOTHING }
+    engine.input.Intent { jump_held: if me.grounded { left < 0.40 && left > 0.20 } else { me.velocity.y > 0.0 } }
+}
+
+/// How near a shot now would bring the hands of the first one to the bar.
+pub fn misses_by(world: sky_post.world.World) -> f32 {
+    let cannon = world.circus.cannon
+    let hands = cannon.seat(cannon.last_in).add(math.Vec3.new(0.0, sky_post.circus.rig.ARMS, 0.0))
+    let speed = cannon.way().scale(sky_post.circus.rig.SPEED)
+    let best: f32 = 100.0
+    let bar = world.circus.bars[1].bar()
+    for _ in 0..200u64 {
+        speed.y -= GRAVITY * DT
+        hands = hands.add(speed.scale(DT))
+        best = best.min(math.Vec2.new(hands.x - bar.x, hands.y - bar.y).length())
+    }
+    best
+}
+
+priv fn get_in(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let muzzle = world.circus.cannon.muzzle()
+    if !me.grounded { return engine.input.Intent { run: math.Vec2.new(((muzzle.x - me.center.x) * 2.0).clamp(-1.0, 1.0), ((muzzle.z - me.center.z) * 2.0).clamp(-1.0, 1.0)), jump_held: me.velocity.y > 0.0 } }
+    let x = muzzle.x + 0.7
+    let is_there = (me.center.x - x).abs() < 0.4 && me.center.z.abs() < 0.8
+    // Around the cannon, not over it.
+    if me.center.x < 53.6 { return go(world, i, 54.0, if me.center.x > 50.4 || me.center.z.abs() > 1.4 { if i == 0 { -1.9 } else { 1.9 } } else { me.center.z.signum() * 1.9 }) }
+    if is_there { engine.input.Intent { jump_held: true } } else { go(world, i, x, if i == 0 { -0.3 } else { 0.3 }) }
+}
+
+priv fn fly_far(world: sky_post.world.World, i: u64) -> engine.input.Intent {
+    let state = world.circus
+    if state.cannon.is_in[i] {
+        let is_new = !world.crew.carriers[i].holds_jump()
+        return engine.input.Intent { jump_held: state.cannon.is_loaded() && state.cannon.clock > 0.5 && is_new && misses_by(world) < 0.45 }
+    }
+    let bar = state.bars[1]
+    if bar.rider != .Some(i) { return HOLDS }
+    let falls_at = lands(bar.seat(), bar.throw(), sky_post.circus.LAST_TOP)
+    let other_at = lands(world.crew.bodies[1 - i].center, bar.throw_below(), sky_post.circus.LAST_TOP)
+    let is_with_other = state.hold is .Held(_, _)
+    let is_alone = state.hold is .Lost
+    let nearest = if is_with_other { falls_at.min(other_at) } else { falls_at }
+    let is_good = (is_with_other || is_alone) && bar.angle > 0.45 && bar.rate > 0.0 && nearest > sky_post.circus.LAST + 0.8
+    let lean = pumped(bar.rate, bar.angle)
+    engine.input.Intent { brace_held: true, jump_held: is_good && !world.crew.carriers[i].holds_jump(), ..lean }
+}
+
+/// What the companion in `seat` presses where only this will do, on the ground or in the air. It turns the
+/// rope and presses with the person, never before them, and holds whoever flies.
 pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
-    let _ = (world.seconds, seat, human)
+    let state = world.circus
+    let me = world.crew.bodies[seat]
+    let you = world.crew.bodies[1 - seat]
+    if state.dazed[seat] > 0.0 { return .Some(NOTHING) }
+    if state.open[0] == 0.0 {
+        let wants_rope = you.center.x > 2.0
+        if !wants_rope { return .None }
+        let theirs = sky_post.circus.tub_under(you.center)
+        let tub = if theirs is .Some(n) { 1 - n } else if you.center.x < 7.7 { 1 } else { 0 }
+        if state.are_set { return .Some(engine.input.Intent { jump_held: human.jump_held }) }
+        let x = sky_post.circus.TUBS[tub]
+        // It stays put while the person only hops.
+        let is_there = (me.center.x - x).abs() < 0.5 && me.center.z.abs() < 0.5
+        return .Some(if is_there && me.center.y > sky_post.circus.TUB_TOP || !me.grounded && is_there { NOTHING } else { go(world, seat, x, 0.0) })
+    }
+    if state.cannon.is_in[seat] {
+        let is_theirs = state.cannon.is_loaded()
+        return .Some(engine.input.Intent { jump_held: is_theirs && human.jump_held })
+    }
+    if state.shot[seat] || state.bars[1].rider.is_some() { return .Some(fly_far(world, seat)) }
+    let is_at_gap = me.center.x > sky_post.circus.CURTAINS[0] && me.center.x < sky_post.circus.FAR + 0.2
+    if is_at_gap {
+        let are_they_across = you.center.x > sky_post.circus.FAR && you.grounded
+        let is_on_its_way = me.center.x > sky_post.circus.EDGE || !me.grounded
+        if are_they_across || is_on_its_way { return .Some(over_gap(world, seat, 1 - seat)) }
+        // They are on the bar, or fall. It keeps back from the edge with its hands on the rope.
+        let have_left = you.center.x > sky_post.circus.EDGE
+        if have_left {
+            if me.center.x > 17.6 { return .Some(go(world, seat, 16.8, 0.8)) }
+            return .Some(if world.crew.carriers[1 - seat].hanging { PULLS } else { HOLDS })
+        }
+        return .None
+    }
+    let is_ring_next = state.open[1] == 0.0 && me.center.x > sky_post.circus.FAR
+    if is_ring_next && sky_post.circus.is_in_ring(you.center) { return .Some(skip(world, seat)) }
+    let is_cannon_next = state.open[1] > 0.0 && me.center.x < sky_post.circus.BRINK + 0.6 && you.center.x > 49.2 && you.center.x < sky_post.circus.BRINK + 0.6
+    if is_cannon_next { return .Some(get_in(world, seat)) }
     .None
 }
 
 /// What the companion wants here. Nothing means that it follows the person.
 pub fn wish(mut companion: sky_post.companion.Companion, world: sky_post.world.World, human: engine.input.Intent) -> Option<sky_post.companion.Wish> {
-    let _ = (companion.seat, world.seconds, human)
-    .None
+    let _ = (companion.seat, human)
+    let you = world.crew.bodies[1 - companion.seat]
+    // Not onto the edge after somebody who stands at it.
+    if you.center.x > 17.2 && you.center.x < sky_post.circus.EDGE + 0.3 { .Some(.At(16.6, 0.8)) } else { .None }
 }
 
 /// Whether the companion cannot get on without the person, who went ahead.

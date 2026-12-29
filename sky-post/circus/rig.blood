@@ -1,0 +1,194 @@
+/// What hangs under the top of the tent and what shoots people up there: the trapeze and the cannon. Pure.
+namespace sky_post.circus.rig
+
+const GRAVITY: f32 = 28.0
+/// From the hook to the bar, and from the bar to the middle of whoever hangs from it.
+pub const ROPES: f32 = 5.0
+pub const ARMS: f32 = 1.05
+pub const REACH: f32 = 0.85
+/// How far an empty trapeze swings, and how far one with somebody on it can, in radians.
+const IDLE: f32 = 0.56
+const WIDEST: f32 = 1.00
+/// Nobody gets further than this without pumping.
+const CAUGHT_WIDE: f32 = 0.84
+/// What a push at the right moment adds, in radians per second each second.
+const PUMP: f32 = 2.3
+/// How quickly an empty one that nobody pushes comes to rest, per second.
+const STILLS: f32 = 3.5
+/// Letting go with a kick.
+pub const KICK: f32 = 3.0
+/// Nobody grabs the bar again right after letting go.
+const LETS_BE: f32 = 0.7
+/// From the hands on the bar down to the middle of whoever is held on the rope below.
+pub const HELD: f32 = 2.5
+
+@derive(Copy)
+pub struct Trapeze {
+    pub hook: math.Vec3
+    /// From straight down, towards the right.
+    pub angle: f32 = -0.5
+    pub rate: f32 = 0.0
+    pub rider: Option<u64> = .None
+    rest: f32 = 0.0
+    /// Whether somebody pushes it while it is empty.
+    swings: bool = true
+    /// How much further than usual somebody reaches for it, after some bad tries.
+    pub eased: f32 = 0.0
+}
+
+pub fn Trapeze.out(trapeze: Trapeze, far: f32) -> math.Vec3 { trapeze.hook.add(math.Vec3.new(trapeze.angle.sin() * far, -trapeze.angle.cos() * far, 0.0)) }
+
+pub fn Trapeze.bar(trapeze: Trapeze) -> math.Vec3 { trapeze.out(ROPES) }
+
+/// Where the middle of whoever hangs from the bar belongs.
+pub fn Trapeze.seat(trapeze: Trapeze) -> math.Vec3 { trapeze.out(ROPES + ARMS) }
+
+priv fn Trapeze.along(trapeze: Trapeze) -> math.Vec3 { math.Vec3.new(trapeze.angle.cos(), trapeze.angle.sin(), 0.0) }
+
+pub fn Trapeze.velocity(trapeze: Trapeze) -> math.Vec3 { trapeze.along().scale(trapeze.rate * (ROPES + ARMS)) }
+
+/// How whoever lets go now flies off.
+pub fn Trapeze.throw(trapeze: Trapeze) -> math.Vec3 { trapeze.velocity().add(math.Vec3.new(0.0, KICK, 0.0)) }
+
+/// The same for whoever is held on the rope below: further out, so faster.
+pub fn Trapeze.throw_below(trapeze: Trapeze) -> math.Vec3 { trapeze.velocity().scale((ROPES + ARMS + HELD) / (ROPES + ARMS)).add(math.Vec3.new(0.0, KICK, 0.0)) }
+
+/// Swings on for one step. `push` is where whoever hangs from it leans, from -1 to 1.
+pub fn Trapeze.step(mut trapeze: Trapeze, push: f32, dt: f32) {
+    trapeze.rest = (trapeze.rest - dt).max(0.0)
+    let long = ROPES + ARMS
+    trapeze.rate -= GRAVITY / long * trapeze.angle.sin() * dt
+    let widest = if trapeze.rider.is_some() { WIDEST } else { IDLE }
+    let energy = 0.5 * trapeze.rate * trapeze.rate + GRAVITY / long * (1.0 - trapeze.angle.cos())
+    let full = GRAVITY / long * (1.0 - widest.cos())
+    if trapeze.rider.is_some() {
+        let helps = push * trapeze.rate > 0.0 || trapeze.rate.abs() < 0.15 && trapeze.angle.abs() < 0.2
+        if helps && energy < full { trapeze.rate += push * PUMP * dt }
+        if !helps && push != 0.0 { trapeze.rate += push * PUMP * 0.6 * dt }
+        trapeze.hold_back(widest)
+    } else if trapeze.swings || energy > full {
+        trapeze.rate += trapeze.rate * ((full - energy) * 0.9).clamp(-1.6, 1.6) * dt
+    } else { trapeze.rate *= 1.0 - STILLS * dt }
+    trapeze.angle += trapeze.rate * dt
+}
+
+/// Takes off whatever would swing it further than this.
+priv fn Trapeze.hold_back(mut trapeze: Trapeze, widest: f32) {
+    let most = (2.0 * GRAVITY / (ROPES + ARMS) * (trapeze.angle.cos() - widest.cos())).max(0.0).sqrt()
+    let is_falling_back = trapeze.rate * trapeze.angle < 0.0
+    if !is_falling_back || most > 0.0 { trapeze.rate = trapeze.rate.clamp(-most, most) }
+}
+
+/// Whether these hands reach the bar now.
+pub fn Trapeze.is_reached(trapeze: Trapeze, center: math.Vec3) -> bool {
+    if trapeze.rider.is_some() || trapeze.rest > 0.0 { return false }
+    let hands = center.add(math.Vec3.new(0.0, ARMS, 0.0))
+    let gap = hands.sub(trapeze.bar())
+    math.Vec2.new(gap.x, gap.y).length() < REACH + trapeze.eased && gap.z.abs() < 1.3
+}
+
+/// Somebody grabs it in flight and takes their speed along.
+pub fn Trapeze.grab(mut trapeze: Trapeze, who: u64, velocity: math.Vec3) {
+    let brings = velocity.dot(trapeze.along()) / (ROPES + ARMS)
+    trapeze.rate = trapeze.rate * 0.35 + brings * 0.75
+    trapeze.hold_back(CAUGHT_WIDE)
+    trapeze.rider = .Some(who)
+}
+
+pub fn Trapeze.let_go(mut trapeze: Trapeze) {
+    trapeze.rider = .None
+    trapeze.rest = LETS_BE
+}
+
+// The cannon.
+
+/// How high the barrel points, at the lowest and at the highest, in radians.
+pub const LOWEST: f32 = 0.50
+pub const HIGHEST: f32 = 1.22
+/// How long the barrel takes from the lowest to the highest and back.
+pub const NODS: f32 = 2.8
+pub const SPEED: f32 = 19.2
+const BARREL: f32 = 1.9
+/// Two who press this much apart still fire it.
+const TOGETHER: f32 = 0.28
+/// Leaning back this long gets somebody out again.
+const LEANS: f32 = 0.35
+
+@derive(Copy)
+pub struct Cannon {
+    pub breech: math.Vec3
+    pub is_in: [bool; 2] = [false, false]
+    /// Whoever got in last sits further out, and reaches the bar first.
+    pub last_in: u64 = 0
+    pub clock: f32 = 0.0
+    pub pitch: f32 = LOWEST
+    since: [f32; 2] = [9.0, 9.0]
+    leaning: [f32; 2] = [0.0, 0.0]
+    /// Somebody who has just climbed out does not fall back in.
+    rest: [f32; 2] = [0.0, 0.0]
+    /// Seconds since the shot, for the kick of the barrel.
+    pub fired: f32 = 9.0
+}
+
+@derive(Copy, Eq)
+pub enum Shot { Nothing, Fizzled, Fired, Left(u64) }
+
+pub fn Cannon.way(cannon: Cannon) -> math.Vec3 { math.Vec3.new(cannon.pitch.cos(), cannon.pitch.sin(), 0.0) }
+
+pub fn Cannon.muzzle(cannon: Cannon) -> math.Vec3 { cannon.breech.add(cannon.way().scale(BARREL)) }
+
+/// Where the middle of each belongs while they sit in it.
+pub fn Cannon.seat(cannon: Cannon, i: u64) -> math.Vec3 {
+    let ahead: f32 = if cannon.last_in == i { 0.62 } else { 0.12 }
+    cannon.muzzle().add(cannon.way().scale(ahead)).add(math.Vec3.new(0.0, 0.0, if i == 0 { -0.44 } else { 0.44 }))
+}
+
+pub fn Cannon.takes(cannon: Cannon, i: u64, center: math.Vec3) -> bool {
+    !cannon.is_in[i] && cannon.rest[i] <= 0.0 && cannon.fired > 1.2 && center.distance(cannon.muzzle()) < 1.35
+}
+
+pub fn Cannon.enter(mut cannon: Cannon, i: u64) {
+    cannon.is_in[i] = true
+    cannon.last_in = i
+    cannon.clock = 0.0
+    cannon.since = [9.0, 9.0]
+    cannon.leaning = [0.0, 0.0]
+}
+
+pub fn Cannon.is_loaded(cannon: Cannon) -> bool { cannon.is_in[0] && cannon.is_in[1] }
+
+/// `presses` tells who has just pressed the button that jumps.
+pub fn Cannon.step(mut cannon: Cannon, presses: [bool; 2], leans: [bool; 2], dt: f32) -> Shot {
+    cannon.fired += dt
+    for i in 0..2u64 { cannon.rest[i] = (cannon.rest[i] - dt).max(0.0) }
+    if !cannon.is_loaded() {
+        cannon.pitch += (LOWEST - cannon.pitch) * (1.0 - (-3.0 * dt).exp())
+    } else {
+        cannon.clock += dt
+        cannon.pitch = pitch_at(cannon.clock)
+    }
+    let news: Shot = .Nothing
+    for i in 0..2u64 {
+        if !cannon.is_in[i] { continue }
+        cannon.leaning[i] = if leans[i] { cannon.leaning[i] + dt } else { 0.0 }
+        if cannon.leaning[i] > LEANS {
+            cannon.is_in[i] = false
+            cannon.rest[i] = 0.8
+            return .Left(i)
+        }
+        let was_alone = cannon.since[i] < TOGETHER && cannon.since[i] + dt >= TOGETHER
+        cannon.since[i] = if presses[i] { 0.0 } else { cannon.since[i] + dt }
+        if was_alone && !presses[i] { news = .Fizzled }
+    }
+    let fires = cannon.is_loaded() && cannon.since[0] < TOGETHER && cannon.since[1] < TOGETHER
+    if !fires { return news }
+    cannon.is_in = [false, false]
+    cannon.fired = 0.0
+    cannon.since = [9.0, 9.0]
+    .Fired
+}
+
+pub fn pitch_at(clock: f32) -> f32 { LOWEST + (HIGHEST - LOWEST) * (0.5 - 0.5 * (clock / NODS * std.f32.PI * 2.0).cos()) }
+
+/// Nobody is in it any more.
+pub fn Cannon.empty(mut cannon: Cannon) { cannon.is_in = [false, false] }
