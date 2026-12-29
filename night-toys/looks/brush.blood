@@ -15,6 +15,8 @@ const SIGN_SIZE: f32 = 0.60
 const SIGN_MARGIN: f32 = 1.15
 /// Where a sign may slide to along the edge, the nearest first, in halves of the height of the picture.
 const SLIDES: [f32; 17] = [0.0, 0.15, -0.15, 0.30, -0.30, 0.45, -0.45, 0.60, -0.60, 0.75, -0.75, 0.90, -0.90, 1.10, -1.10, 1.30, -1.30]
+/// How far a cloud of thought reaches from its middle.
+const CLOUD: f32 = 1.05
 /// A sign that covers somebody wherever it goes shrinks to this part of its size at most.
 const LEAST_ROOM: f32 = 0.5
 /// A place has to be this much freer than the sign needs before it moves there, so that it never goes to and fro.
@@ -105,13 +107,13 @@ pub struct Brush {
     pub daylight: f32 = 0.0
     /// How far the heroes are from any warm lamp, from 0 to 1. They keep their colours all the same.
     pub without_lamps: f32 = 0.0
-    /// Where the thoughts of this frame are, so that none covers another.
-    thoughts: Vec<math.Vec3> = []
     /// What no sign may cover in this frame. Every sign adds itself.
     pub bodies: Vec<Disc> = []
-    /// The sign of the last frame and, being made, of this one.
+    /// The sign and the clouds of the last frame and, being made, of this one.
     sign: Option<Spot> = .None
     next_sign: Option<Spot> = .None
+    clouds: Vec<Spot> = []
+    next_clouds: Vec<Spot> = []
     /// Seconds since the last frame, or nothing after a cut.
     since: Option<f32> = .None
     last: f32 = 0.0
@@ -168,6 +170,7 @@ pub fn Brush.look(mut brush: Brush) {
     brush.last = brush.seconds
     brush.sign = brush.next_sign
     brush.next_sign = .None
+    brush.clouds = std.mem.replace(mut brush.next_clouds, [])
     brush.gaze = Gaze { eye: brush.rig.eye(brush.shot), ahead: turn.mul_vec3(math.Vec3.NEG_Z), up: turn.mul_vec3(math.Vec3.Y), tall, wide: tall * brush.aspect }
 }
 
@@ -189,7 +192,6 @@ priv fn Brush.mesh_for(brush: Brush, model: u64, at: math.Vec3, size: f32) -> Op
 
 pub fn Brush.clear(mut brush: Brush) {
     brush.scene.clear()
-    brush.thoughts.clear()
     brush.bodies.clear()
     brush.lamps.clear()
     brush.lamp_power = 1.0
@@ -377,14 +379,7 @@ pub fn Brush.edge(mut brush: Brush, who: u64, body: Disc) -> (math.Vec2, f32, f3
     for slide in SLIDES { places.push(along_edge(start, half, slide)) }
     let before: Option<Spot> = if brush.sign is .Some(sign) { if sign.who == who { .Some(sign) } else { .None } } else { .None }
     let goal = free_spot(places, radius, brush.bodies, if before is .Some(spot) { .Some(spot.goal) } else { .None })
-    let spot = Spot { who, goal, shift: v(SLIDES[goal], 0.0, 0.0), size: room(places[goal], radius, brush.bodies).max(LEAST_ROOM) }
-    if brush.since is .Some(since) {
-        let part = 1.0 - (-GLIDE * since).exp()
-        // A new one grows where it belongs.
-        let from = before ?? Spot { size: 0.0, ..spot }
-        spot.shift = from.shift.lerp(spot.shift, part)
-        spot.size = from.size.lerp(spot.size, part)
-    }
+    let spot = brush.glide(before, Spot { who, goal, shift: v(SLIDES[goal], 0.0, 0.0), size: room(places[goal], radius, brush.bodies).max(LEAST_ROOM) })
     brush.next_sign = .Some(spot)
     let at = along_edge(start, half, spot.shift.x)
     let way = body.at.sub(at)
@@ -414,42 +409,39 @@ pub fn Brush.signpost(mut brush: Brush, who: u64, body: Disc, pulse: f32) -> (ma
     (middle.add(to_eye.scale(0.7)).add(turn.mul_vec3(v(0.0, -0.66 * size, 0.0))), size)
 }
 
-/// How big a cloud may be there, from 0.4 to 1, so that it never hides whoever walks behind it.
-priv fn Brush.room_for_heroes(brush: Brush, middle: math.Vec3) -> f32 {
-    let gaze = middle.sub(brush.rig.eye(brush.shot))
-    let away = gaze.scale(1.0 / gaze.length())
-    let room: f32 = 1.0
-    for feet in brush.feet {
-        let gap = feet.add(v(0.0, 0.9, 0.0)).sub(middle)
-        let behind = gap.dot(away)
-        if behind < 0.0 { continue }
-        let beside = gap.sub(away.scale(behind)).length()
-        room = room.min(0.4 + 0.6 * night_toys.stage.eased((beside - 0.8) / 1.2))
-    }
-    room
+/// Puts a sign where it goes, or on its way there from where it was in the last picture. A new one grows.
+priv fn Brush.glide(brush: Brush, before: Option<Spot>, spot: Spot) -> Spot {
+    let .Some(since) = brush.since else { return spot }
+    let part = 1.0 - (-GLIDE * since).exp()
+    let from = before ?? Spot { size: 0.0, ..spot }
+    Spot { shift: from.shift.lerp(spot.shift, part), size: from.size.lerp(spot.size, part), ..spot }
 }
 
-/// The white cloud of a thought over a head, and where its picture goes. It stays in view even if the head is not.
-/// `pulse` from 0 to 1 makes it swell.
-pub fn Brush.thought(mut brush: Brush, head: math.Vec3, pulse: f32) -> Place {
+/// The white cloud of what toy `who` thinks, and where its picture goes. `head` is the top of the toy and `wide` half of
+/// how wide it is. It hangs over the head, or beside it when somebody would be behind it, and stays in view even if the
+/// head is not. `pulse` from 0 to 1 makes it swell.
+pub fn Brush.thought(mut brush: Brush, who: u64, head: math.Vec3, wide: f32, pulse: f32) -> Place {
     let turn = brush.towards_viewer()
-    let bob = (brush.seconds * 2.2 + head.x).sin() * 0.07
-    let above = head.add(v(0.45, 1.65 + bob, 0.0))
-    let middle = brush.in_view(above, 1.5)
-    // At the upper edge it moves aside, off the face below it.
-    if above.y - middle.y > 0.4 { middle.x += 1.5 }
-    // Smaller at the edge, where it only tells which way to go.
-    let size = (if middle.sub(above).length() > 0.6 { 0.70 } else { 0.92 }) * (1.0 + pulse * 0.16)
-    for other in brush.thoughts {
-        let is_covered = middle.sub(other).length() < 2.3
-        if is_covered { middle = other.add(turn.mul_vec3(v(0.0, if brush.shot.target.z > other.z { -2.4 } else { 2.4 }, 0.0))) }
+    let aside = wide + 1.35
+    let places: Vec<math.Vec2> = []
+    let shifts: Vec<math.Vec3> = []
+    for shift in [v(0.45, 1.65, 0.0), v(-0.7, 1.75, 0.0), v(aside, 0.9, 0.0), v(-aside, 0.9, 0.0), v(aside, -0.2, 0.0), v(-aside, -0.2, 0.0)] {
+        // Where the picture ends it stays inside, and its place counts from there.
+        let middle = brush.in_view(head.add(shift), 1.3)
+        shifts.push(middle.sub(head))
+        places.push(brush.disc(middle, 0.0).at)
     }
-    brush.thoughts.push(middle)
-    brush.bodies.push(brush.disc(middle, 1.0))
-    size *= brush.room_for_heroes(middle)
+    let before: Option<Spot> = .None
+    for cloud in brush.clouds { if cloud.who == who { before = .Some(cloud) } }
+    let radius = brush.disc(head, CLOUD).radius
+    let goal = free_spot(places, radius, brush.bodies, if before is .Some(spot) { .Some(spot.goal) } else { .None })
+    let spot = brush.glide(before, Spot { who, goal, shift: shifts[goal], size: room(places[goal], radius, brush.bodies).max(LEAST_ROOM) })
+    brush.next_clouds.push(spot)
+    let middle = brush.in_view(head.add(spot.shift), 1.3).add(v(0.0, (brush.seconds * 2.2 + head.x).sin() * 0.07, 0.0))
+    brush.bodies.push(brush.disc(middle, CLOUD * spot.size))
     // A cloud in front of what one looks at would fill the picture.
     let gap = brush.rig.eye(brush.shot).sub(middle).length()
-    size *= (gap / (brush.shot.distance * NEAR_CLOUD)).min(1.0)
+    let size = 0.92 * spot.size * (1.0 + pulse * 0.16) * (gap / (brush.shot.distance * NEAR_CLOUD)).min(1.0)
     let was_on_pages = brush.is_on_pages
     brush.is_on_pages = false
     brush.light(0.12)
@@ -458,7 +450,8 @@ pub fn Brush.thought(mut brush: Brush, head: math.Vec3, pulse: f32) -> Place {
     for lump in [(0.0f32, 0.0f32, 1.0f32), (-0.62, -0.18, 0.66), (0.64, -0.16, 0.66), (-0.36, 0.44, 0.62), (0.40, 0.42, 0.62)] {
         brush.ball(0xfffcf4, v(lump.0, lump.1, -0.12), v(lump.2, lump.2 * 0.92, 0.10))
     }
-    let low = brush.place.point(v(-0.25, -0.75, 0.0))
+    // Its little ones lead to the head.
+    let low = middle.add(head.sub(middle).normalize_or_zero().scale(0.8 * size))
     for step in [(0.34f32, 0.12f32), (0.66, 0.20)] {
         brush.stand(head.lerp(low, step.0), turn)
         brush.ball(0xfffcf4, math.Vec3.ZERO, math.Vec3.splat(step.1))
