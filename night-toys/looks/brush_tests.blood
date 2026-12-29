@@ -1,17 +1,87 @@
 namespace night_toys.looks.brush
 
+priv fn facing(shot: engine.camera.Shot) -> Brush {
+    let brush = Brush { rig: engine.camera.Rig { pitch: 0.55, fov_y: 0.54 }, shot, aspect: 1.78, ..blank() }
+    brush.look()
+    brush
+}
+
 test "the sign for somebody out of the picture stays in it and points there" {
-    let shot = engine.camera.Shot { target: v(6.0, 0.8, -3.0), distance: 21.0 }
-    let brush = Brush { scene: engine.render.Scene.new(), meshes: [], rig: engine.camera.Rig { pitch: 0.55, fov_y: 0.54 }, shot, aspect: 1.78 }
+    let brush = facing(engine.camera.Shot { target: v(6.0, 0.8, -3.0), distance: 21.0 })
     // Which way is what `turn` makes of up, to the right and up.
     for case in [(-26.0f32, -4.0f32, -1.0f32, 0.0f32), (30.0, -4.0, 1.0, 0.0), (6.0, 22.0, 0.0, -1.0), (-26.0, 12.0, -0.7, -0.7)] {
-        let at = v(case.0, 1.0, case.1)
-        assert !brush.shows(at)
-        let edge = brush.edge(at)
-        assert brush.shows(edge.0)
+        let body = brush.disc(v(case.0, 1.0, case.1), 1.0)
+        assert !brush.shows_some(0, body)
+        let edge = brush.edge(0, body)
+        assert edge.0.x.abs() < 1.7 && edge.0.y.abs() < 0.95
         assert -edge.1.sin() * case.2 + edge.1.cos() * case.3 > 0.7
     }
-    assert brush.shows(v(6.0, 1.0, -3.0))
+    assert brush.shows_some(0, brush.disc(v(6.0, 1.0, -3.0), 1.0))
+}
+
+test "a sign slides along the edge to where it covers nobody, and glides there" {
+    let brush = facing(engine.camera.Shot { target: math.Vec3.ZERO, distance: 21.0 })
+    let away = brush.disc(v(30.0, 1.0, 0.0), 1.0)
+    let first = brush.edge(0, away).0
+    let somebody = Disc { at: first, radius: 0.2 }
+    let last = first
+    for _ in 0..120u64 {
+        brush.seconds += 1.0 / 60.0
+        brush.look()
+        brush.bodies = [somebody]
+        let now = brush.edge(0, away).0
+        assert now.sub(last).length() < 0.06
+        last = now
+    }
+    assert last.sub(somebody.at).length() > 0.36
+    assert last.x == first.x
+}
+
+test "a thought hangs over its head, or beside it when somebody is there" {
+    let brush = facing(engine.camera.Shot { target: math.Vec3.ZERO, distance: 21.0 })
+    let head = v(0.0, 1.6, 0.0)
+    assert brush.thought(0, head, 0.6, 0.0).at.y > 2.8
+    let behind = brush.disc(v(0.3, 3.2, -0.5), 0.9)
+    brush.seconds += 10.0
+    brush.look()
+    brush.bodies = [behind]
+    let place = brush.thought(0, head, 0.6, 0.0)
+    assert brush.disc(place.at, 0.0).at.sub(behind.at).length() > behind.radius + brush.disc(head, 0.9).radius
+    // The next one covers neither the body nor the first thought.
+    let other = brush.thought(1, v(0.5, 1.6, 0.0), 0.6, 0.0)
+    assert brush.disc(other.at, 0.0).at.sub(brush.disc(place.at, 0.0).at).length() > brush.disc(head, 1.6).radius
+}
+
+test "no lamp is too strong for whoever stands beside it, and the others stay as they are" {
+    let brush = facing(engine.camera.Shot { target: math.Vec3.ZERO, distance: 21.0 })
+    brush.lamps = [(math.Vec3.ZERO, 1.3), (v(4.0, 0.0, 0.0), 0.3)]
+    let lamps = brush.nearest_lamps()
+    assert std.simd.f32x4.to_array(lamps[0])[3] == 0.5
+    assert std.simd.f32x4.to_array(lamps[1])[3] == 0.3
+}
+
+test "a free spot is the first one without anybody, and one stays there while it can" {
+    let places = [math.Vec2.new(0.0, 0.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(2.0, 0.0)]
+    assert free_spot(places, 0.3, [], .None) == 0
+    let bodies = [Disc { at: places[0], radius: 0.2 }]
+    assert free_spot(places, 0.3, bodies, .None) == 1
+    // The first one is only just free again.
+    bodies[0].at.x = -0.52
+    assert free_spot(places, 0.3, bodies, .Some(1)) == 1
+    bodies[0].at.x = -0.70
+    assert free_spot(places, 0.3, bodies, .Some(1)) == 0
+    // Without any, the one that covers least.
+    let crowd = [Disc { at: places[0], radius: 0.5 }, Disc { at: places[1], radius: 0.5 }, Disc { at: places[2], radius: 0.1 }]
+    assert free_spot(places, 0.5, crowd, .None) == 2
+}
+
+test "going round the edge comes back to where it began" {
+    let half = math.Vec2.new(1.6, 0.8)
+    for start in [math.Vec2.new(0.3, 0.8), math.Vec2.new(1.6, 0.1), math.Vec2.new(-0.4, -0.8), math.Vec2.new(-1.6, 0.2)] {
+        assert along_edge(start, half, 0.0).sub(start).length() < 0.001
+        assert along_edge(start, half, 9.6).sub(start).length() < 0.001
+        assert along_edge(along_edge(start, half, 1.5), half, -1.5).sub(start).length() < 0.001
+    }
 }
 
 /// One that nothing shows, for looking at what was drawn. Each model has its place in the list as its number.

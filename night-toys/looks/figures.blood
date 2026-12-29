@@ -26,6 +26,15 @@ struct Pose {
     right: f32 = 0.0
     open: f32 = 0.30
     step: f32 = 0.0
+    /// How far both legs point ahead, for whoever sits.
+    seat: f32 = 0.0
+    /// The hand that does something by itself, -1 or 1: how far it is up, where it goes from there, and how much of that.
+    hand: f32 = 1.0
+    reach: f32 = 0.0
+    aside: f32 = 0.0
+    busy: f32 = 0.0
+    /// How wide a mouth is open that yawns.
+    yawn: f32 = 0.0
 }
 
 /// How big the toys are beside the heroes.
@@ -45,8 +54,8 @@ priv fn size_of(kind: night_toys.stage.Kind) -> f32 {
 }
 
 /// The sign that says where somebody waits who is out of the picture: who it is, and which way.
-pub fn waiting(mut brush: night_toys.looks.brush.Brush, toy: night_toys.stage.Toy, pulse: f32) {
-    let place = brush.signpost(head_top(toy), pulse)
+pub fn waiting(mut brush: night_toys.looks.brush.Brush, who: u64, toy: night_toys.stage.Toy, pulse: f32) {
+    let place = brush.signpost(who, body_of(brush, toy), pulse)
     let tall = head_top(toy).y - toy.at.y
     let wide = toy.kind.girth() * 2.1
     let size = place.1 * 1.40 / tall.max(wide)
@@ -88,6 +97,15 @@ pub fn head_top(toy: night_toys.stage.Toy) -> math.Vec3 {
     toy.at.add(v(0.0, tall * size_of(toy.kind), 0.0))
 }
 
+/// What a toy takes up in the picture.
+pub fn body_of(brush: night_toys.looks.brush.Brush, toy: night_toys.stage.Toy) -> night_toys.looks.brush.Disc {
+    let half = (head_top(toy).y - toy.at.y) * 0.5
+    brush.disc(toy.at.add(v(0.0, half, 0.0)), half.max(toy.kind.girth()))
+}
+
+/// The same for a hero whose feet are at `feet`, with the hands up.
+pub fn body_of_hero(brush: night_toys.looks.brush.Brush, feet: math.Vec3) -> night_toys.looks.brush.Disc { brush.disc(feet.add(v(0.0, 1.05, 0.0)), 0.95) }
+
 /// Where a hero holds a small thing, over the head.
 pub fn hands_of(player: u64, at: math.Vec3) -> math.Vec3 { at.add(v(0.0, if player == 0 { 2.0 } else { 2.2 }, 0.0)) }
 
@@ -121,11 +139,46 @@ pub fn hero(mut brush: night_toys.looks.brush.Brush, player: u64, hero: night_to
         pose.open = -0.05
         pose.lean = 0.20
     }
+    if hero.still > night_toys.stage.SITS { sit(mut pose, hero) }
     if hero.bubble.is_some() { pose.tilt = (brush.seconds * 5.0).sin() * 0.25 }
     brush.is_star = true
-    if is_bear { bear(mut brush, pose, at, hero.yaw, open.min(brush.blink(0.0))) } else { robot(mut brush, pose, at, hero.yaw, hero.stride, open.min(brush.blink(1.7))) }
+    let is_sleepy = (hero.yawn() ?? 0.0) > 0.4
+    let lids: f32 = if is_sleepy { 0.0 } else { open }
+    if is_bear { bear(mut brush, pose, at, hero.yaw, lids.min(brush.blink(0.0))) } else { robot(mut brush, pose, at, hero.yaw, hero.stride, lids.min(brush.blink(1.7))) }
     brush.is_star = false
     if hero.bubble.is_some() { brush.bubble(at.add(v(0.0, 0.95, 0.0)), 1.25) }
+}
+
+/// Sits on the floor and swings the feet, yawns, rubs an eye or waves.
+priv fn sit(mut pose: Pose, hero: night_toys.stage.Hero) {
+    let since = hero.still - night_toys.stage.SITS
+    let down = night_toys.stage.eased(since / 0.7)
+    pose.seat = 1.40 * down
+    pose.lift = -0.20 * down
+    pose.step = (since * 2.6).sin() * 0.20 * down
+    pose.lean = -0.06 * down
+    pose.left = 0.35 * down
+    pose.right = 0.35 * down
+    // The hand on the side that one sees.
+    pose.hand = if hero.yaw > 0.0 { -1.0 } else { 1.0 }
+    if hero.is_waving() {
+        pose.busy = 1.0
+        pose.reach = 2.9
+        pose.aside = 0.95 + (hero.still * 9.0).sin() * 0.35
+    }
+    let .Some(t) = hero.yawn() else { return }
+    let wide = night_toys.stage.eased(t / 0.7) * night_toys.stage.eased((2.4 - t) / 0.5)
+    let rubs = night_toys.stage.eased((t - 2.5) / 0.4) * night_toys.stage.eased((night_toys.stage.YAWN_SECONDS - t) / 0.4)
+    pose.yawn = wide
+    pose.nod -= wide * 0.34
+    pose.left = pose.left.lerp(2.5, wide)
+    pose.right = pose.right.lerp(2.5, wide)
+    pose.open = pose.open.lerp(0.75, wide)
+    pose.busy = rubs
+    pose.reach = 2.20 + (t * 14.0).sin() * 0.10
+    pose.aside = -0.10 + (t * 14.0).cos() * 0.08
+    pose.nod += rubs * 0.16
+    pose.tilt += rubs * 0.16
 }
 
 /// Puts limbs, body and head together. The hips are `hip` high.
@@ -140,6 +193,9 @@ struct Build {
     neck: f32
 }
 
+/// Arms are too short to get past such big heads, so the one that waves or rubs an eye is longer.
+const STRETCH: f32 = 0.5
+
 /// Draws it and returns where the head is.
 fn Build.draw(build: Build, mut brush: night_toys.looks.brush.Brush, pose: Pose, at: math.Vec3, yaw: f32, size: f32) -> night_toys.looks.brush.Place {
     brush.stand(at)
@@ -149,9 +205,11 @@ fn Build.draw(build: Build, mut brush: night_toys.looks.brush.Brush, pose: Pose,
     brush.place = place
     brush.part(build.body, v(0.0, build.hip.y * low, 0.0), math.Quat.IDENTITY, v(wide, low, wide))
     for side in [-1.0f32, 1.0] {
-        let raise = if side < 0.0 { pose.left } else { pose.right }
-        brush.part(build.arm, v(side * build.shoulder.x * wide, build.shoulder.y * low, 0.02), about_z(side * pose.open).mul(about_x(-raise)))
-        if build.leg is .Some(leg) { brush.part(leg, v(side * build.hip.x, build.hip.y * low, 0.0), about_x(pose.step * side)) }
+        let busy = if side == pose.hand { pose.busy } else { 0.0 }
+        let raise = (if side < 0.0 { pose.left } else { pose.right }).lerp(pose.reach, busy)
+        let open = pose.open.lerp(-pose.aside, busy)
+        brush.part(build.arm, v(side * build.shoulder.x * wide, build.shoulder.y * low, 0.02), about_z(side * open).mul(about_x(-raise)), v(1.0, 1.0 + busy * STRETCH, 1.0))
+        if build.leg is .Some(leg) { brush.part(leg, v(side * build.hip.x, build.hip.y * low, 0.0), about_x(pose.step * side - pose.seat)) }
     }
     let head = place.on(v(0.0, build.neck * low, 0.0), about_x(pose.nod).mul(about_z(pose.tilt)))
     brush.place = head
@@ -172,12 +230,19 @@ priv fn bear(mut brush: night_toys.looks.brush.Brush, pose: Pose, at: math.Vec3,
     let build = Build { body: .BearBody, head: .BearHead, arm: .BearArm, leg: .Some(.BearLeg), hip: math.Vec2.new(0.175, 0.30), shoulder: math.Vec2.new(0.285, 0.77), neck: 0.80 }
     build.draw(mut brush, pose, at, yaw, hero_size(brush))
     brush.eyes(v(0.0, 0.425, 0.372), 0.168, 0.078, open)
+    mouth(mut brush, v(0.0, 0.215, 0.475), pose.yawn)
+}
+
+/// The mouth of whoever yawns.
+priv fn mouth(mut brush: night_toys.looks.brush.Brush, at: math.Vec3, wide: f32) {
+    if wide > 0.05 { brush.part(.Ball, at, math.Quat.IDENTITY, v(0.055 + 0.02 * wide, 0.085 * wide, 0.03), night_toys.looks.shapes.rgb(0x6b2433)) }
 }
 
 priv fn robot(mut brush: night_toys.looks.brush.Brush, pose: Pose, at: math.Vec3, yaw: f32, stride: f32, open: f32) {
     let build = Build { body: .RobotBody, head: .RobotHead, arm: .RobotArm, leg: .Some(.RobotLeg), hip: math.Vec2.new(0.155, 0.31), shoulder: math.Vec2.new(0.335, 0.80), neck: 0.92 }
     build.draw(mut brush, pose, at, yaw, hero_size(brush))
     brush.eyes(v(0.0, 0.415, 0.368), 0.135, 0.072, open)
+    mouth(mut brush, v(0.0, 0.265, 0.372), pose.yawn)
     brush.stand(at)
     brush.place = pose.place(brush.place.at, yaw, hero_size(brush))
     // The key turns with every step, and slowly without any. It sticks out to a side, where one sees it.
