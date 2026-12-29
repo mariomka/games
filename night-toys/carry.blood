@@ -34,6 +34,8 @@ const BIG_ROOM: f32 = 1.4
 /// How fast somebody alone heaves, in radians a second.
 const HEAVES: f32 = 5.2
 const WATER: math.Vec3 = math.Vec3 { x: 0.72, y: 0.88, z: 1.0 }
+/// What falls out of the can, bluer than what has soap in it.
+const POURED: math.Vec3 = math.Vec3 { x: 0.28, y: 0.56, z: 0.95 }
 /// A balloon carries part of whoever holds it.
 const BUOYANCY: f32 = 13.0
 /// The thief: how near one has to be to scare it, how long it can run and how long it gets its breath back.
@@ -49,15 +51,23 @@ const FIREFLY_SECONDS: f32 = 2.8
 
 /// Everything somebody can miss, find or carry.
 @derive(Copy, Eq)
-pub enum Gift { Wheel, Button, Crown, Yarn, Tub, Nose, Egg, Wing, Key, Block, Teacup, Cheese, Balloon, Bath(night_toys.bath.Thing) }
+pub enum Gift {
+    Wheel, Button, Crown, Yarn, Tub, Nose, Egg, Wing, Key, Block, Teacup, Cheese, Balloon,
+    // The garden.
+    Shell, Scoop, Apple, Can, Sail, Leaf, Glasses, Battery,
+    Bath(night_toys.bath.Thing),
+}
 
 /// Whether it stays where it was given, for everybody to walk around.
-pub fn Gift.stands(gift: Gift) -> bool { gift == .Tub || gift == .Bath(.Bucket) }
+pub fn Gift.stands(gift: Gift) -> bool { gift is .Tub | .Can | .Bath(.Bucket) }
 
-pub fn Gift.is_big(gift: Gift) -> bool { gift is .Tub | .Key || gift == .Bath(.Toothbrush) || gift == .Bath(.Bucket) }
+pub fn Gift.is_big(gift: Gift) -> bool { gift is .Tub | .Key | .Can | .Battery | .Bath(.Toothbrush) | .Bath(.Bucket) }
+
+/// Whether it belongs to the garden, whose things `looks/garden_props.blood` draws.
+pub fn Gift.is_garden(gift: Gift) -> bool { gift is .Shell | .Scoop | .Apple | .Can | .Sail | .Leaf | .Glasses | .Battery }
 
 /// Whether it rolls when somebody walks into it.
-priv fn Gift.is_round(gift: Gift) -> bool { gift is .Yarn | .Wheel || gift == .Bath(.Soap) || gift == .Bath(.Ball) }
+priv fn Gift.is_round(gift: Gift) -> bool { gift is .Yarn | .Wheel | .Apple | .Bath(.Soap) | .Bath(.Ball) }
 
 @derive(Copy, Eq)
 pub enum Hold {
@@ -136,6 +146,8 @@ pub struct Plan {
     /// What stands there besides.
     pub scenery: Vec<night_toys.scenery.Scenery>
     pub railway: Option<night_toys.railway.Railway> = .None
+    /// Lights that sleep until somebody comes, and follow them.
+    pub glows: night_toys.glows.Glows = night_toys.glows.Glows {}
     pub place: night_toys.place.Place = night_toys.place.of(.Bedroom)
     pub air: night_toys.airs.Name = .Tiptoe
     /// Water to play with. `carry_bath.blood` looks after it.
@@ -181,6 +193,8 @@ impl night_toys.mode.Mode for Carry {
         mode.since += night_toys.stage.DT
         mode.waited += night_toys.stage.DT
         for n in 0..2u64 { mode.hands_of(mut stage, n) }
+        mode.plan.glows.step(mut stage)
+        mode.plan.glows.touch(mut mode.plan.pieces, mut stage)
         mode.run_train(mut stage)
         mode.move_big(mut stage)
         mode.move_small(mut stage)
@@ -208,6 +222,7 @@ impl night_toys.mode.Mode for Carry {
         for w in 0..mode.plan.wishes.len() { mode.plan.wishes[w].seconds += night_toys.stage.DT }
         mode.run_train(mut stage)
         mode.bathe(mut stage, seconds)
+        mode.plan.glows.step(mut stage)
         for n in 0..2u64 { mode.keep_clear(mut stage, n) }
         mode.touch(mut stage)
     }
@@ -216,7 +231,7 @@ impl night_toys.mode.Mode for Carry {
         night_toys.looks.room.place(mut brush, stage.place, stage.half)
         if !mode.draw_bath(stage, mut brush) {
             night_toys.looks.corners.beyond(mut brush, stage.place.floor, stage.half)
-            night_toys.looks.corners.garland(mut brush, stage.half, mode.stars(), mode.plan.wishes.len())
+            night_toys.looks.corners.garland(mut brush, stage.place.floor, stage.half, mode.stars(), mode.plan.wishes.len())
         }
         for piece in mode.plan.scenery {
             let since = if piece.after is .Some(w) { if mode.plan.wishes[w].is_done { mode.plan.wishes[w].seconds } else { -1.0 } } else { 100.0 }
@@ -227,6 +242,7 @@ impl night_toys.mode.Mode for Carry {
         for piece in mode.plan.pieces { if mode.has_come(piece.after) { night_toys.looks.props.piece(mut brush, piece) } }
         mode.draw_thread(mut brush, stage)
         for n in 0..mode.plan.items.len() { mode.draw_item(mut brush, stage, n) }
+        mode.draw_light(mut brush, stage)
         if stage.party.is_some() { return }
         // Of those out of the picture one sign tells: whoever misses what somebody carries, or else the first.
         let away: Option<(u64, f32)> = .None
@@ -543,10 +559,11 @@ priv fn Carry.move_big(mut mode: Carry, mut stage: night_toys.stage.Stage) {
     }
 }
 
-/// Water and bubbles fly out of a tub, and sparks off a key.
-priv fn Carry.slop(mode: Carry, mut stage: night_toys.stage.Stage, item: Item) {
+/// Water and bubbles fly out of a tub, and sparks off a key. Where the water of a can falls, a flower grows.
+priv fn Carry.slop(mut mode: Carry, mut stage: night_toys.stage.Stage, item: Item) {
     let top = item.at.add(v((stage.chance() - 0.5) * 1.8, 1.1, 0.0))
-    if !mode.is_brimming(item.gift) {
+    let has_water = item.gift == .Can || mode.is_brimming(item.gift)
+    if !has_water {
         if item.gift is .Bath(_) {
             stage.burst(.Bubble, top, 2)
             return
@@ -556,8 +573,14 @@ priv fn Carry.slop(mode: Carry, mut stage: night_toys.stage.Stage, item: Item) {
         return
     }
     stage.say(.Splash, item.at, 0.25, 1.4)
-    stage.spatter(top, WATER, 5, 0.8)
-    stage.burst(.Bubble, top, 3)
+    if item.gift != .Can {
+        stage.spatter(top, WATER, 5, 0.8)
+        stage.burst(.Bubble, top, 3)
+        return
+    }
+    stage.spatter(top, POURED, 2, 0.6)
+    let drips = item.at.add(v((stage.chance() - 0.5) * 2.6, 0.0, 1.3))
+    night_toys.glows.sprout(mut mode.plan.pieces, mut stage, drips)
 }
 
 /// What flies lands, and what is round rolls away from the feet.
@@ -653,14 +676,19 @@ priv fn Carry.knock(mut mode: Carry, mut stage: night_toys.stage.Stage, at: math
 priv fn Carry.knock_on(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) {
     if mode.only_plays(mut stage, n) { return }
     let opens = mode.plan.covers[n].knock(mut stage)
-    if !opens { return }
     let cover = mode.plan.covers[n]
+    if !opens {
+        // Whoever knocks at something dark gets a light.
+        if cover.look.wants_light() { mode.plan.glows.call(mut stage, stage.nearest_hero(cover.at).0) }
+        return
+    }
     mode.since = mode.since.min(HINT_SECONDS - 6.0)
-    if mode.plan.items[cover.item].gift.is_big() {
+    let stays = mode.plan.items[cover.item].gift.is_big() && !cover.look.is_solid()
+    if stays {
         mode.plan.items[cover.item].hold = .Lying
         return
     }
-    mode.plan.items[cover.item].at = cover.at
+    mode.plan.items[cover.item].at = cover.at.add(cover.look.offset())
     mode.plan.items[cover.item].lands = cover.lands
     mode.plan.items[cover.item].hold = .Flying(0.0)
 }
@@ -668,11 +696,14 @@ priv fn Carry.knock_on(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u6
 priv fn Carry.open_covers(mut mode: Carry, mut stage: night_toys.stage.Stage) {
     for n in 0..mode.plan.covers.len() {
         mode.plan.covers[n].step()
+        let is_lit = mode.plan.glows.shines_on(mode.plan.covers[n].at, mode.plan.covers[n].look.radius())
+        if mode.plan.covers[n].warms(is_lit) { mode.knock_on(mut stage, n) }
         for h in 0..2u64 { if mode.plan.covers[n].is_bumped(stage.heroes[h]) { mode.knock_on(mut stage, n) } }
         // In the end it opens by itself.
         let is_late = mode.is_coming(mode.plan.covers[n].item) && mode.plan.covers[n].opened.is_none() && mode.plan.covers[n].since > 1.0
         if is_late {
             let since = mode.since
+            mode.plan.covers[n].warm()
             mode.knock_on(mut stage, n)
             mode.since = since
         }
@@ -926,6 +957,11 @@ priv fn Carry.enjoy(mut mode: Carry, mut stage: night_toys.stage.Stage, w: u64) 
         }
         .Bath(act) => mode.show_off(mut stage, act, w, before, now)
         .Music => if night_toys.stage.ticks(before, now, 0.3) { stage.burst(.Note, at.add(v(0.0, 2.4, 0.0)), 1) }
+        _ => {
+            wish.show.garden_act(mut stage, wish.toy, wish.from, before, now)
+            // The light spreads over the whole garden.
+            if wish.show == .Beam && now > 1.2 { night_toys.glows.dawn(mut mode.plan.pieces, mut stage, stage.feast, (now - 1.2) * 11.0) }
+        }
     }
     if now < length { return }
     // It stays where it is, whole and ready to play.
@@ -1028,6 +1064,7 @@ priv fn Carry.play(mut mode: Carry, mut stage: night_toys.stage.Stage, n: u64) -
 priv fn Wish.trick_seconds(wish: Wish) -> f32 {
     match wish.show {
         .Nibble => wish.show.seconds() - night_toys.shows.EATEN
+        .Unfold => wish.show.seconds() - night_toys.shows.HATCHED
         _ => if wish.show.play() == .Toss { night_toys.shows.TOSS_SECONDS } else { wish.show.seconds() }
     }
 }
@@ -1041,8 +1078,8 @@ priv fn Carry.play_along(mut mode: Carry, mut stage: night_toys.stage.Stage) {
         let wish = mode.plan.wishes[trick.wish]
         let has_riders = trick.riders[0] || trick.riders[1]
         let play = wish.show.play()
-        // The mouse has nothing left to eat: it starts with the circles.
-        let ahead = if wish.show == .Nibble { night_toys.shows.EATEN } else { 0.0 }
+        // The mouse has nothing left to eat and the moth has its wings: they start with the circles.
+        let ahead = if wish.show == .Nibble { night_toys.shows.EATEN } else if wish.show == .Unfold { night_toys.shows.HATCHED } else { 0.0 }
         let place = if play == .Toss { night_toys.shows.toss(trick.seconds) } else { wish.show.at(trick.seconds + ahead, 1.0, has_riders) }
         pose(mut stage.toys[wish.toy], wish.from, place)
         stage.toys[wish.toy].at = mode.on_floor(stage, wish.toy)
@@ -1067,7 +1104,7 @@ priv fn Carry.play_along(mut mode: Carry, mut stage: night_toys.stage.Stage) {
                 hero.yaw = toy.yaw + toy.spin
                 let behind: f32 = if is_shared { side * 0.42 } else { 0.0 }
                 // One behind the other, or side by side under the balloon.
-                let along = if wish.show == .Float { std.f32.PI * 0.5 } else { toy.yaw + toy.spin }
+                let along = if wish.show is .Float | .Unfold { std.f32.PI * 0.5 } else { toy.yaw + toy.spin }
                 let seat = toy.at.add(v(along.sin() * behind * 1.3, wish.show.saddle(), along.cos() * behind * 1.3))
                 v(seat.x, seat.y.max(0.0), seat.z)
             } else {
@@ -1112,15 +1149,18 @@ priv fn Carry.help(mut mode: Carry, mut stage: night_toys.stage.Stage) {
     }
 }
 
-/// What lies about comes to the nearest hero, around whatever stands there.
+/// What lies about comes to the nearest hero, around whatever stands there. Where nobody sees it, it comes straight
+/// through, so that nothing holds it back.
 priv fn Carry.bring(mut mode: Carry, stage: night_toys.stage.Stage, item: u64, help: f32) {
     let thing = mode.plan.items[item]
     let near = stage.nearest_hero(thing.at)
-    let way = night_toys.hands.way(stage, thing.at, stage.heroes[near.0].at, 1.6, 0.5)
-    let speed = help * (if stage.sees(thing.at) { COMES_SEEN } else { COMES_UNSEEN })
+    let is_seen = stage.sees(thing.at)
+    let goal = stage.heroes[near.0].at
+    let way = if is_seen { night_toys.hands.way(stage, thing.at, goal, 1.6, 0.5) } else { math.Vec2.new(goal.x - thing.at.x, goal.z - thing.at.z).normalize_or_zero() }
+    let speed = help * (if is_seen { COMES_SEEN } else { COMES_UNSEEN })
     let next = thing.at.add(v(way.x, 0.0, way.y).scale(speed * night_toys.stage.DT))
     let room = if thing.gift.is_big() { HANDLE + night_toys.stage.HERO_RADIUS } else { 0.6 }
-    mode.plan.items[item].at = mode.beside_track(ground(stage.inside(stage.beside_bumps(next, 0.5), room)))
+    mode.plan.items[item].at = mode.beside_track(ground(stage.inside(if is_seen { stage.beside_bumps(next, 0.5) } else { next }, room)))
 }
 
 /// Whoever misses a thing goes to the hero who has it, or who stands beside it. From then on one can walk through the
@@ -1286,6 +1326,15 @@ priv fn Carry.draw_item(mode: Carry, mut brush: night_toys.looks.brush.Brush, st
             night_toys.looks.props.gift(mut brush, item.gift, at, 0.0, if item.gift.is_big() { 1.0 } else { 1.12 }, tilt)
             mode.draw_brim(mut brush, item, at, 0.0, tilt)
         }
+    }
+}
+
+/// Those who shine, and the beam of the big torch once it is on.
+priv fn Carry.draw_light(mode: Carry, mut brush: night_toys.looks.brush.Brush, stage: night_toys.stage.Stage) {
+    night_toys.looks.garden_room.glows(mut brush, mode.plan.glows)
+    for wish in mode.plan.wishes {
+        let is_on = wish.show == .Beam && wish.is_done
+        if is_on { night_toys.looks.garden_room.beam(mut brush, night_toys.looks.figures.head_top(stage.toys[wish.toy]), stage.feast, night_toys.stage.eased((wish.seconds - 0.9) / 0.6)) }
     }
 }
 
