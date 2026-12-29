@@ -1,10 +1,14 @@
 // The last record is the story. Blood exchanges the other slots as one delimited string.
 const valid = text => typeof text === "string" && text.length < 8192 && !text.includes("|");
 
-export function saveSlots(key, count) {
+// `earlier` are the numbers of slots this record had in older versions of the game. Slots were only ever
+// added at the end, so an older record opens with the new ones empty.
+export function saveSlots(key, count, earlier = []) {
     let read, written;
     function slots(text) {
         const row = JSON.parse(text);
+        const isEarlier = Array.isArray(row) && earlier.includes(row.length - 1);
+        if (isEarlier) row.splice(-1, 0, ...Array(count + 1 - row.length).fill(""));
         const hasSlots = Array.isArray(row) && row.length === count + 1;
         if (!hasSlots) return;
         // Keep the positions intact so one damaged record cannot erase the others.
