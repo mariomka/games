@@ -1,34 +1,55 @@
-/// The levels somebody has finished, as a few lines of text in their Library folder.
+/// The levels somebody has finished and how loud the game is, as a few lines of text in their Library folder.
 namespace night_toys.saved
 
 const HEADER: str = "juguetes-de-noche 1"
 const FOLDER: str = "Library/Application Support/Juguetes de noche"
 const FILE: str = "partida"
 
-pub fn text(done: [bool; 6]) -> str {
+/// How the file calls each volume.
+const VOLUMES: [(str, night_toys.sounds.Volume); 3] = [("all", .All), ("soft", .Soft), ("silent", .Silent)]
+
+@derive(Copy, Eq)
+pub struct Kept {
+    pub done: [bool; 6] = [false; 6]
+    /// Nothing until somebody has chosen one.
+    pub volume: Option<night_toys.sounds.Volume> = .None
+}
+
+pub fn text(kept: Kept) -> str {
     let lines = "$HEADER\n"
-    for n in 0..done.len() { if done[n] { lines = "${lines}done ${night_toys.levels.NAMES[n]}\n" } }
+    for n in 0..kept.done.len() { if kept.done[n] { lines = "${lines}done ${night_toys.levels.NAMES[n]}\n" } }
+    for (name, volume) in VOLUMES { if kept.volume == .Some(volume) { lines = "${lines}sound $name\n" } }
     lines
 }
 
-/// Anything it cannot read counts as not finished.
-pub fn parsed(text: str) -> [bool; 6] {
-    let done = [false; 6]
+/// Anything it cannot read counts as not finished and not chosen.
+pub fn parsed(text: str) -> Kept {
+    let kept = Kept {}
     let lines = text.split("\n")
     let is_known = lines.len() > 0 && lines[0] == HEADER
-    if !is_known { return done }
-    for line in lines { for n in 0..done.len() { if line == "done ${night_toys.levels.NAMES[n]}" { done[n] = true } } }
-    done
+    if !is_known { return kept }
+    for line in lines {
+        for n in 0..kept.done.len() { if line == "done ${night_toys.levels.NAMES[n]}" { kept.done[n] = true } }
+        for (name, volume) in VOLUMES { if line == "sound $name" { kept.volume = .Some(volume) } }
+    }
+    kept
+}
+
+/// What this window knows and what is stored already, since another one may have saved too. `chosen` is the volume, if
+/// somebody has just chosen it here. Otherwise the stored one is the last choice.
+pub fn joined(stored: Kept, done: [bool; 6], chosen: Option<night_toys.sounds.Volume>) -> Kept {
+    let all = stored
+    for n in 0..done.len() { all.done[n] = all.done[n] || done[n] }
+    if chosen.is_some() { all.volume = chosen }
+    all
 }
 
 /// The first start finds nothing.
-pub fn load(home: str) -> [bool; 6] needs { std.sys.Fs } { found(home) catch { std.sys.IoError { .. } => [false; 6] } }
+pub fn load(home: str) -> Kept needs { std.sys.Fs } { found(home) catch { std.sys.IoError { .. } => Kept {} } }
 
-/// Adds to what is there, since another window may have saved too. It writes a new file and then swaps it in, so a
-/// crash cannot leave half of one.
-pub fn add(home: str, done: [bool; 6]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all = found(home)?
-    for n in 0..all.len() { all[n] = all[n] || done[n] }
+/// Adds to what is there, as `joined` does. It writes a new file and then swaps it in, so a crash cannot leave half of one.
+pub fn add(home: str, done: [bool; 6], chosen: Option<night_toys.sounds.Volume>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = joined(found(home)?, done, chosen)
     std.sys.Fs.make_dir_all("$home/$FOLDER")?
     written("$home/$FOLDER/$FILE.new", text(all))?
     std.sys.Fs.rename("$home/$FOLDER/$FILE.new", "$home/$FOLDER/$FILE.txt")?
@@ -41,10 +62,10 @@ priv fn written(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 /// A missing or malformed file counts as empty. Any other error could hide a good one.
-priv fn found(home: str) -> [bool; 6] needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn found(home: str) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.sys.Fs.read_text("$home/$FOLDER/$FILE.txt") catch {
-        std.sys.IoError { kind: .NotFound, .. } => return [false; 6]
-        std.Malformed {} => return [false; 6]
+        std.sys.IoError { kind: .NotFound, .. } => return Kept {}
+        std.Malformed {} => return Kept {}
         _ => ?
     }
     parsed(text)

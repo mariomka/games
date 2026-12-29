@@ -33,5 +33,5 @@ function write(html) {
 
 bundle({
     folder: import.meta.dirname, wasm: "build/toys.wasm", out, clay: true, write,
-    files: ["index.html", "share.jpg", "main.mjs", "game.mjs", "maker.mjs", "workshop.mjs", "sound.mjs"],
+    files: ["index.html", "share.jpg", "main.mjs", "game.mjs", "maker.mjs", "workshop.mjs", "sound.mjs", "thumbs.mjs"],
 });

@@ -8,14 +8,17 @@ pub extern service Browser {
     fn reached(reach: [f32]) = "toys_reached"
     /// The tune to get ready, counted from 0, or -1.
     fn want(tune: i32) = "toys_want"
+    /// There is something to remember. The page answers with `toys_keep`.
+    fn news() = "toys_news"
     fn save(text: [u8]) = "toys_save"
     fn error(message: [u8]) = "toys_error"
 }
 
 struct Game {
     desk: night_toys.desk.Desk
-    /// The levels that the browser was told to remember.
-    kept: [bool; 6]
+    /// The levels and the volume that the browser was told to remember.
+    done: [bool; 6]
+    volume: night_toys.sounds.Volume
     /// The recording that arrives in pieces.
     coming: Vec<f32> = []
     /// The size of the picture. The pointer and the stick of a phone count in other pixels.
@@ -67,14 +70,14 @@ pub fn song(tune: u32) {
 /// can fill the screen, which is all the pause of the page has to offer besides going on.
 @export("toys_start")
 pub fn start(saved: [u8], demo: u32, level: i32, can_fill: u32) -> u64 {
-    let done = night_toys.saved.parsed(std.text.from_utf8_lossy(saved))
+    let kept = night_toys.saved.parsed(std.text.from_utf8_lossy(saved))
     let options = night_toys.desk.Options {
         demo: demo.to_u64(), level: if level < 0 { .None } else { .Some(level.to_u64()) },
         way_out: if can_fill != 0 { .Some(.FullScreen) } else { .None }, has_pointer: true,
     }
     let ids = [n.to_u32() + 1 for n in 0..night_toys.looks.models.count()]
-    let desk = night_toys.desk.Desk.new(move options, night_toys.looks.brush.with_meshes(move ids), night_toys.sounds.silent(), done)
-    std.hot.box_new(Game { desk, kept: done })
+    let desk = night_toys.desk.Desk.new(move options, night_toys.looks.brush.with_meshes(move ids), night_toys.sounds.silent(), kept)
+    std.hot.box_new(Game { desk, done: kept.done, volume: kept.volume ?? .All })
 }
 
 /// A piece of recording `n`, from sample `at` on, out of `total`: of what `toys_sounds` made when `tune` is -1, or else of what
@@ -113,13 +116,38 @@ pub fn pixels(handle: u64, width: u32, height: u32) -> u32 {
     }
 }
 
-/// Another tab of the browser has finished levels too.
+/// Another tab of the browser has finished levels too, or chosen a volume.
 @export("toys_merge")
 pub fn merge(handle: u64, saved: [u8]) -> u32 {
     std.hot.with_box_mut<Game, u32>(handle) { game =>
-        let other = night_toys.saved.parsed(std.text.from_utf8_lossy(saved))
-        for n in 0..other.len() { game.desk.done[n] = game.desk.done[n] || other[n] }
+        game.join(night_toys.saved.parsed(std.text.from_utf8_lossy(saved)))
         0
+    }
+}
+
+/// A volume chosen here just now is newer than the stored one.
+priv fn Game.join(mut game: Game, stored: night_toys.saved.Kept) -> night_toys.saved.Kept {
+    let is_chosen = game.desk.volume != game.volume
+    let all = night_toys.saved.joined(stored, game.desk.done, if is_chosen { .Some(game.desk.volume) } else { .None })
+    game.desk.done = all.done
+    if !is_chosen && all.volume is .Some(volume) {
+        game.desk.turn(volume)
+        game.volume = volume
+    }
+    all
+}
+
+/// The answer to `toys_news`, with what is stored at this moment: whatever another tab has saved stays.
+@export("toys_keep")
+pub fn keep(handle: u64, stored: [u8]) -> u32 {
+    provide { Browser } {
+        std.hot.with_box_mut<Game, u32>(handle) { game =>
+            let all = game.join(night_toys.saved.parsed(std.text.from_utf8_lossy(stored)))
+            game.done = game.desk.done
+            game.volume = game.desk.volume
+            Browser.save(night_toys.saved.text(all))
+            0
+        }
     }
 }
 
@@ -138,11 +166,8 @@ priv fn Game.frame(mut game: Game, seconds: f64) -> u32 needs { engine.Host, Bro
         let _ = engine.Host.draw(drawn, game.desk.brush.scene)?
     }
     let is_demo = game.desk.options.demo > 0
-    let is_new = game.desk.done != game.kept && !is_demo
-    if is_new {
-        game.kept = game.desk.done
-        Browser.save(night_toys.saved.text(game.kept))
-    }
+    let is_new = game.desk.done != game.done || game.desk.volume != game.volume
+    if is_new && !is_demo { Browser.news() }
     Browser.want(game.wanted())
     if !game.desk.is_in_level() { 0 } else if game.desk.is_paused() { 2 } else { 1 }
 }

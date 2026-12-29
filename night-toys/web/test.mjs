@@ -67,8 +67,9 @@ for (const song of songs) assert.deepEqual(song.map(layer => layer.length), Arra
 const decoder = new TextDecoder();
 const WIDTH = 1600, HEIGHT = 900;
 // Plays in a page made of stubs. `workers` says what becomes of them.
-function play({saved = "", demo = 0, level = -1, canFill = 1, workers = "fine", hasSound = true} = {}) {
-    let wasm, game, tunes;
+function play({store = {text: ""}, saved = store.text, demo = 0, level = -1, canFill = 1, workers = "fine", hasSound = true} = {}) {
+    let wasm, game, tunes, hasNews = false;
+    store.text = saved;
     const seen = {saves: [], frames: 0, instances: 0, peak: 0, wants: new Set(), fullscreen: 0, made: 0, viewport: [], pointer: undefined};
     const held = {keys: 0n, tap: undefined, pad: 0};
     globalThis.Worker = class {
@@ -88,7 +89,8 @@ function play({saved = "", demo = 0, level = -1, canFill = 1, workers = "fine", 
     const env = Object.fromEntries(WebAssembly.Module.imports(module).map(({name}) => [name, () => assert.fail("called " + name)]));
     Object.assign(env, {
         toys_want(tune) { if (tune >= 0) seen.wants.add(tune); tunes?.want(tune); },
-        toys_save: (at, length) => { seen.saves.push(decoder.decode(new Uint8Array(memory(), at, length))); },
+        toys_news: () => { hasNews = true; },
+        toys_save: (at, length) => { seen.saves.push(store.text = decoder.decode(new Uint8Array(memory(), at, length))); },
         toys_error: (at, length) => assert.fail(decoder.decode(new Uint8Array(memory(), at, length))),
         engine_host_poll(at) {
             const data = new DataView(memory(), at, Snapshot.bytes);
@@ -130,7 +132,12 @@ function play({saved = "", demo = 0, level = -1, canFill = 1, workers = "fine", 
     let state;
     const step = () => {
         tunes.tend(1 / 60);
-        return state = wasm.toys_tick(game, 1 / 60);
+        state = wasm.toys_tick(game, 1 / 60);
+        if (hasNews) {
+            hasNews = false;
+            lend(store.text, (at, length) => wasm.toys_keep(game, at, length));
+        }
+        return state;
     };
     return {
         seen, wasm, get game() { return game; }, get state() { return state; }, get isComing() { return tunes.isComing; },
@@ -188,7 +195,7 @@ const ESCAPE = 53, SPACE = 49, PAUSE = 32;
     await toys.run(0.5);
     toys.tap(0.5, 0.05);
     assert.equal(toys.state, 2, "a tap beside the signs closed the pause");
-    toys.sign(0, 3);
+    toys.sign(0, 4);
     assert.equal(toys.state, 1, "go on");
     // Out of sight it waits, and only once.
     toys.wasm.toys_suspend(toys.game);
@@ -199,7 +206,7 @@ const ESCAPE = 53, SPACE = 49, PAUSE = 32;
     assert.equal(toys.state, 1);
     toys.press(ESCAPE);
     await toys.run(0.5);
-    toys.sign(2, 3);
+    toys.sign(2, 4);
     assert.equal(toys.state, 0, "back to the pictures");
     toys.close();
 }
@@ -212,8 +219,8 @@ for (const canFill of [1, 0]) {
     toys.press(ESCAPE);
     await toys.run(0.5);
     assert.ok(toys.isPaused());
-    if (canFill) toys.sign(1, 2);
-    else toys.sign(0, 1);
+    if (canFill) toys.sign(1, 3);
+    else toys.sign(0, 2);
     assert.ok(!toys.isPaused());
     assert.equal(toys.seen.fullscreen, canFill);
     toys.close();
@@ -251,6 +258,63 @@ for (const canFill of [1, 0]) {
     await toys.run(1);
     assert.equal(toys.seen.frames, frames + 60, "the picture froze");
     toys.close();
+}
+{
+    // The choice of sound: a save from before there was one, two tabs at once, and a reload.
+    const HEADER = "juguetes-de-noche 1\n", store = {text: HEADER + "done garden\n"};
+    const said = () => store.text.match(/^sound (.*)$/m)?.[1];
+    const [one, two] = [play({store}), play({store})];
+    // What anybody hears of the tune of the page in a second.
+    async function heard(toys) {
+        await toys.run(1.5);
+        toys.seen.peak = 0;
+        await toys.run(1);
+        return toys.seen.peak;
+    }
+    const loud = await heard(one);
+    assert.ok(loud > 0.005, "the page is silent before anybody chose");
+    async function turn(toys, times) {
+        toys.press(ESCAPE);
+        await toys.run(0.5);
+        for (let n = 0; n < times; n++) toys.sign(2, 3);
+        assert.ok(toys.isPaused(), "the speaker closed the pause");
+        toys.press(ESCAPE);
+    }
+    await turn(one, 1);
+    assert.equal(said(), "soft");
+    const soft = await heard(one);
+    assert.ok(soft > 0 && soft < loud * 0.6, soft + " is not softer than " + loud);
+    await turn(one, 1);
+    assert.equal(said(), "silent");
+    assert.equal(await heard(one), 0);
+    // The other tab has not heard of it yet, and saves a star.
+    two.tap(0.23, 0.36);
+    await two.run(1.5);
+    two.wasm.toys_finish(two.game);
+    await two.run(0.2);
+    assert.equal(said(), "silent", "a star of another tab brought the sound back");
+    assert.deepEqual(store.text.match(/^done .*$/gm), ["done bedroom", "done garden"]);
+    one.merge(store.text);
+    await one.run(0.2);
+    assert.equal(said(), "silent");
+    // The last choice wins in both, also while the pause is open.
+    one.press(ESCAPE);
+    await one.run(0.5);
+    two.close();
+    const three = play({store});
+    assert.equal(await heard(three), 0, "a reload forgot it");
+    await turn(three, 1);
+    assert.equal(said(), "all");
+    one.merge(store.text);
+    one.sign(2, 3);
+    assert.equal(said(), "soft", "the open pause did not hear of the other tab");
+    one.press(ESCAPE);
+    // A browser that remembers nothing.
+    one.merge("");
+    await one.run(0.2);
+    assert.ok(await heard(one) < loud * 0.6, "an empty store brought the sound back");
+    one.close();
+    three.close();
 }
 const tunesHeard = new Set();
 for (let level = 0; level < 6; level++) {
@@ -294,7 +358,7 @@ for (const workers of ["none", "broken", "silent"]) {
         assert.equal(toys.state, 1);
         toys.press(ESCAPE);
         await toys.run(0.5);
-        toys.sign(2, 3);
+        toys.sign(2, 4);
         await toys.run(0.8);
     }
     toys.tap(0.5, 0.36);
