@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { escapeHTML } from "./share.mjs";
 
 export function buildGame(recipe, directory, base) {
     const content = join(directory, "content");
@@ -19,12 +20,13 @@ export function buildGame(recipe, directory, base) {
 
     // One release prefix for all imports, fonts, textures, shaders and Wasm.
     const release = "v-" + hash.digest("hex").slice(0, 16);
-    const html = readFileSync(index, "utf8")
-        .replace('property="og:url" content="./"', 'property="og:url" content="' + base.href + '"')
-        .replace('content="share.jpg"', 'content="' + new URL(release + "/share.jpg", base) + '"')
-        .replaceAll("url(fonts/", "url(" + release + "/fonts/")
-        .replace(/((?:src|href)=")(art\/|main\.mjs)/g, "$1" + release + "/$2");
     const root = new URL(release + "/", base);
+    const image = new URL("share.jpg", root);
+    const html = readFileSync(index, "utf8")
+        .replace('property="og:url" content="./"', () => 'property="og:url" content="' + escapeHTML(base.href) + '"')
+        .replaceAll('content="share.jpg"', () => 'content="' + escapeHTML(image.href) + '"')
+        .replaceAll("url(fonts/", "url(" + release + "/fonts/")
+        .replace(/((?:src|href)=")(art\/|icons\/|manifest\.webmanifest|main\.mjs)/g, "$1" + release + "/$2");
     for (const [, path] of html.matchAll(/(?:src="|href="|url\()([^")]+)/g)) {
         const url = new URL(path, base);
         if (!url.href.startsWith(root.href)) throw Error("Unversioned resource " + path);

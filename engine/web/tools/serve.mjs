@@ -27,6 +27,7 @@ const types = {
     ".js": "text/javascript", ".json": "application/json", ".wasm": "application/wasm",
     ".wgsl": "text/plain", ".txt": "text/plain", ".woff2": "font/woff2",
     ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg",
+    ".webmanifest": "application/manifest+json",
 };
 
 createServer(async (req, res) => {

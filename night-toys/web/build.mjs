@@ -1,12 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { bundle } from "../../engine/web/tools/bundle.mjs";
+import { escapeHTML } from "../../engine/web/tools/share.mjs";
 import { texts } from "./texts.mjs";
-
-const out = process.env.WEB_ROOT ?? "build/toys-web";
-mkdirSync(join(out, "art"), {recursive: true});
-execFileSync("cwebp", ["-quiet", "-lossless", "-resize", "192", "192", "night-toys/art/icon.png", "-o", join(out, "art/icon.webp")]);
 
 // Whoever reads the page without running it, such as a search engine, gets the first language.
 const [original] = texts;
@@ -26,12 +21,12 @@ function write(html) {
         .replace("{{{stars}}}", stars)
         .replace(/{{(\w+)}}/g, (_, name) => {
             if (!original[name]) throw Error("No text for " + name);
-            return original[name].replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+            return escapeHTML(original[name]);
         })
         .replace('<script type="module"', () => "<script>" + speak + '</script>\n<script type="module"');
 }
 
 bundle({
-    folder: import.meta.dirname, wasm: "build/toys.wasm", out, clay: true, write,
+    folder: import.meta.dirname, wasm: "build/toys.wasm", out: process.env.WEB_ROOT ?? "build/toys-web", page: original, clay: true, write,
     files: ["index.html", "share.jpg", "main.mjs", "game.mjs", "maker.mjs", "workshop.mjs", "sound.mjs", "thumbs.mjs"],
 });
