@@ -1,0 +1,74 @@
+/// The game in a window of the Mac, with what only scripts need: pictures and frame times.
+namespace night_toys.window
+
+const SCRIPT_FRAME: f64 = 1.0 / 60.0
+const SIZE: engine.WindowSize = engine.WindowSize { width: 1600, height: 900 }
+
+pub struct Script {
+    /// Where to save pictures, and at which seconds since the level began. Then it quits.
+    pub shots: str = ""
+    pub times: Vec<f32> = []
+    /// Quits after so many frames and prints how long they took.
+    pub frames: u64 = 0
+    /// The Library folder with the finished levels is in here. Scripts have none.
+    pub home: str = ""
+}
+
+pub fn run(move options: night_toys.desk.Options, script: Script) needs { engine.Host, engine.MacHost, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
+    let has_shots = script.shots.len() > 0
+    if has_shots {
+        engine.Host.stay_behind()
+        options.mute = true
+    }
+    engine.Host.open("Juguetes de noche", SIZE)?
+    if has_shots || script.frames > 0 { engine.Host.fix_size(SIZE) }
+    let keeps = script.home.len() > 0
+    let kept = if keeps { night_toys.saved.load(script.home) } else { [false; 6] }
+    let desk = night_toys.desk.Desk.new(move options, night_toys.looks.brush.load()?, night_toys.sounds.load(), kept)
+    let band = night_toys.instruments.Band.new()
+    let rests = engine.joy_con.Rests {}
+    let wake = engine.wake.Wake {}
+    let report = engine.report.Report.new()
+    let taken: u64 = 0
+    let last = std.perf.now_ns()
+    while !desk.is_closing {
+        if desk.is_fresh {
+            // Whoever starts again goes on with the same tune, which must not stop in the middle of a note.
+            if desk.missing_tune() is .Some(name) {
+                for n in 0..night_toys.airs.LAYERS {
+                    desk.sounds.learn_layer(name, n, night_toys.airs.layer(band, name, n))
+                    desk.sounds.flush()
+                }
+            }
+            last = std.perf.now_ns()
+        }
+        let began = std.perf.now_ns()
+        let seconds = (began - last).to_f64() / 1_000_000_000.0
+        last = began
+        let snapshot = engine.Host.poll()
+        rests.join(mut snapshot, seconds)
+        engine.Host.stay_awake(wake.update(snapshot, seconds))
+        engine.Host.show_pointer(false)
+        if has_shots { desk.skip_until = script.times[taken] }
+        let name = desk.name()
+        let .Some(frame) = desk.step(snapshot, if has_shots { SCRIPT_FRAME } else { seconds }) else { continue }
+        let is_due = has_shots && (desk.is_fresh || desk.shown >= script.times[taken])
+        if is_due {
+            engine.Host.save_next("${script.shots}/$name-${script.times[taken].to_u64()}.png")
+            taken += 1
+            if taken == script.times.len() { desk.is_closing = true }
+        }
+        let game_ns = std.perf.now_ns() - began
+        let timing = engine.Host.draw(frame, desk.brush.scene)?
+        report.add(seconds, game_ns, std.perf.now_ns() - began, timing)
+        let has_enough = script.frames > 0 && report.frames() >= script.frames
+        if has_enough { desk.is_closing = true }
+        if keeps && desk.done != kept {
+            kept = desk.done
+            // A full disk must not stop the game.
+            night_toys.saved.add(script.home, kept) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("night-toys: cannot save $path") }
+        }
+    }
+    if desk.took is .Some(seconds) { std.sys.Stdio.eprintln("night-toys: ${desk.name()} took ${seconds.to_u64()} s with the celebration") }
+    if script.frames > 0 { std.sys.Stdio.eprintln(report.summary()) }
+}

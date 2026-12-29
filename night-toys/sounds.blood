@@ -11,8 +11,7 @@ const REST: u64 = 4
 pub struct Sounds {
     mixer: engine.mixer.Mixer
     clips: Vec<u64>
-    band: night_toys.instruments.Band
-    /// The tune of the page, always ready, and that of the last level.
+    /// The tune of the page, and that of the last level.
     songs: [Song; 2]
     party: u64
     is_party: bool = false
@@ -28,7 +27,8 @@ pub struct Sounds {
 /// A tune, how much of it is heard now, and how much is wanted.
 @derive(Copy)
 struct Song {
-    name: night_toys.airs.Name
+    /// Nothing until all of it is ready to play.
+    name: Option<night_toys.airs.Name> = .None
     layers: [u64; 4]
     volume: f32 = 0.0
     band: f32 = 0.0
@@ -41,38 +41,63 @@ const JOIN_SECONDS: f32 = 2.5
 /// The volumes move on after so many samples.
 const STRIDE: u64 = 512
 
-pub fn load() -> Sounds {
+/// All that is heard, but not yet recorded: `hear` puts each recording in.
+pub fn silent() -> Sounds {
     let mixer = engine.mixer.Mixer.new()
-    let clips: Vec<u64> = []
-    for n in 0..kinds() { clips.push(mixer.add(night_toys.clips.make(std.arena.Ordinal.of(n)))) }
+    let clips = [mixer.add([0.0f32].to_vec()) for _ in 0..kinds()]
+    let songs = [Song { layers: [0; 4] }; 2]
+    for s in 0..songs.len() { for n in 0..night_toys.airs.LAYERS { songs[s].layers[n] = mixer.add([0.0f32].to_vec()) } }
+    let party = mixer.add([0.0f32].to_vec())
+    Sounds { mixer, clips, songs, party, last: Vec.filled<u64>(kinds(), 0) }
+}
+
+pub fn load() -> Sounds {
+    let sounds = silent()
     let band = night_toys.instruments.Band.new()
-    let page = Song { name: .Tiptoe, layers: [0; 4] }
-    let level = Song { name: .Tiptoe, layers: [0; 4] }
-    for n in 0..night_toys.airs.LAYERS {
-        page.layers[n] = mixer.add(night_toys.airs.layer(band, .Tiptoe, n))
-        level.layers[n] = mixer.add([0.0f32].to_vec())
-    }
-    let party = mixer.add(night_toys.airs.party(band))
-    Sounds { mixer, clips, band, songs: [page, level], party, last: Vec.filled<u64>(kinds(), 0) }
+    for n in 0..recordings() { sounds.hear(n, record(band, n)) }
+    sounds
+}
+
+/// How many recordings there are besides the tunes of the levels: the sounds, the tune of the page and that of the party.
+pub fn recordings() -> u64 { kinds() + night_toys.airs.LAYERS + 1 }
+
+/// One of them. It needs nothing else, so that a browser can make them all beside the game.
+pub fn record(band: night_toys.instruments.Band, n: u64) -> Vec<f32> {
+    if n < kinds() { return night_toys.clips.make(std.arena.Ordinal.of(n)) }
+    let layer = n - kinds()
+    if layer < night_toys.airs.LAYERS { night_toys.airs.layer(band, .Tiptoe, layer) } else { night_toys.airs.party(band) }
+}
+
+/// Takes them from the first to the last.
+pub fn Sounds.hear(mut sounds: Sounds, n: u64, move samples: Vec<f32>) {
+    let layer = n.to_i64() - kinds().to_i64()
+    let is_party = layer == night_toys.airs.LAYERS.to_i64()
+    let clip = if layer < 0 { sounds.clips[n] } else if is_party { sounds.party } else { sounds.songs[0].layers[layer.to_u64()] }
+    sounds.mixer.replace(clip, move samples)
+    if is_party { sounds.songs[0].name = .Some(.Tiptoe) }
 }
 
 pub fn kinds() -> u64 { std.arena.Ordinal.index<night_toys.stage.Sound>(.End) }
 
 /// Whether a tune is ready to play.
-pub fn Sounds.knows(sounds: Sounds, name: night_toys.airs.Name) -> bool { name == sounds.songs[0].name || name == sounds.songs[1].name }
+pub fn Sounds.knows(sounds: Sounds, name: night_toys.airs.Name) -> bool { sounds.songs[0].name == .Some(name) || sounds.songs[1].name == .Some(name) }
 
 /// Gets the tune of a level ready, in the place of the last one.
 pub fn Sounds.learn(mut sounds: Sounds, name: night_toys.airs.Name) {
-    for n in 0..night_toys.airs.LAYERS { sounds.learn_layer(name, n) }
+    let band = night_toys.instruments.Band.new()
+    for n in 0..night_toys.airs.LAYERS { sounds.learn_layer(name, n, night_toys.airs.layer(band, name, n)) }
 }
 
 /// One layer of it, from the first to the last. All of them take longer than the sound that waits to be heard lasts, so
 /// whoever has a window flushes after each.
-pub fn Sounds.learn_layer(mut sounds: Sounds, name: night_toys.airs.Name, n: u64) {
-    let layers = sounds.songs[1].layers
-    if n == 0 { sounds.songs[1] = Song { name, layers } }
-    sounds.mixer.replace(layers[n], night_toys.airs.layer(sounds.band, name, n))
+pub fn Sounds.learn_layer(mut sounds: Sounds, name: night_toys.airs.Name, n: u64, move samples: Vec<f32>) {
+    sounds.songs[1].name = .None
+    sounds.mixer.replace(sounds.songs[1].layers[n], move samples)
+    if n + 1 == night_toys.airs.LAYERS { sounds.songs[1].name = .Some(name) }
 }
+
+/// Whether the tune of the last level has faded away, so that another can take its place without a click.
+pub fn Sounds.has_room(sounds: Sounds) -> bool { sounds.songs[1].volume == 0.0 }
 
 /// `middle` is where the camera looks.
 pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], middle: f32, tune: Tune) {
@@ -91,7 +116,7 @@ pub fn Sounds.update(mut sounds: Sounds, moments: [night_toys.stage.Moment], mid
     for song in mut sounds.songs { song.wanted = .None }
     if tune is .Air(name, many) {
         if !sounds.knows(name) { sounds.learn(name) }
-        let which: u64 = if name == sounds.songs[0].name { 0 } else { 1 }
+        let which: u64 = if sounds.songs[0].name == .Some(name) { 0 } else { 1 }
         sounds.songs[which].wanted = .Some(many)
     }
     let is_party = tune is .Party
