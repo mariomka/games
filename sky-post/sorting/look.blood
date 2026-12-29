@@ -27,6 +27,10 @@ const TROLLEYS: [f32; 7] = [-3.6, 1.4, 11.9, 17.6, 39.5, 45.0, 96.4]
 const RUNS: math.Vec3 = math.Vec3 { x: 0.36, y: 1.0, z: 0.52 }
 const STOPS: math.Vec3 = math.Vec3 { x: 1.0, y: 0.26, z: 0.20 }
 const COUNTS: math.Vec3 = math.Vec3 { x: 1.0, y: 0.80, z: 0.34 }
+const WANES: math.Vec3 = math.Vec3 { x: 1.0, y: 0.62, z: 0.10 }
+/// The clock round the sign of a drum has so many lamps, and a belt has one this often along its edge.
+const CLOCK: u64 = 16
+const FUSE: f32 = 0.95
 const ASLEEP: math.Vec3 = math.Vec3 { x: 0.36, y: 0.36, z: 0.30 }
 
 priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
@@ -191,7 +195,7 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     group = kit.lamps(mut scene, x, group)
     group = kit.post(mut scene, time, x, group)
     group = kit.machines(mut scene, plant, time, x, group)
-    group = kit.belts(mut scene, plant, x, group)
+    group = kit.belts(mut scene, plant, time, x, group)
     scene.add(kit.wall, kit.worn(v(sky_post.sorting.plant.DOOR_X, 0.0, 0.0), group))
     scene.add(kit.door, thing(v(sky_post.sorting.plant.DOOR_X, plant.door, 0.0), group + 1))
     kit.inked(mut scene, session)
@@ -246,6 +250,33 @@ priv fn Kit.post(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32, fi
     first
 }
 
+/// The colour of what a drum still gives: green, then amber, then red that blinks.
+priv fn waning(left: f32, time: f32) -> (math.Vec3, bool) {
+    if left > sky_post.sorting.machines.LATE { (RUNS, true) } else if left > sky_post.sorting.machines.LAST_CALL { (WANES, true) } else { (STOPS, (time * 4.0).fract() > 0.35) }
+}
+
+/// A hand of light round the sign over a drum: the lamps go out one by one, clockwise.
+priv fn Kit.clock(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, left: f32, most: f32, time: f32) {
+    let (color, is_on) = waning(left, time)
+    for k in 0..CLOCK {
+        let around = std.f32.HALF_PI - (k.to_f32() + 0.5) / CLOCK.to_f32() * std.f32.TAU
+        // The first lamps go out first.
+        let is_lit = left > 0.0 && is_on && (CLOCK - k).to_f32() - 1.0 < left / most * CLOCK.to_f32()
+        kit.light(mut scene, at.add(v(around.cos() * 0.74, around.sin() * 0.74, 0.0)), if is_lit { color } else { ASLEEP }, if is_lit { 0.8 } else { 0.0 }, 1.25)
+    }
+}
+
+/// Lamps along the front edge of a belt that go out from its near end on, so whoever is on it sees the time
+/// that is left run after them.
+priv fn Kit.fuse(kit: Kit, mut scene: engine.render.Scene, belt: sky_post.sorting.plant.Belt, left: f32, most: f32, time: f32) {
+    let count = ((belt.to - belt.from) / FUSE).floor().to_u64()
+    let (color, is_on) = waning(left, time)
+    for k in 0..count {
+        let is_lit = left > 0.0 && is_on && (count - k).to_f32() - 1.0 < left / most * count.to_f32()
+        kit.light(mut scene, v(belt.from + (k.to_f32() + 0.5) * FUSE, -0.20, belt.wide + 0.05), if is_lit { color } else { ASLEEP }, if is_lit { 0.8 } else { 0.0 }, 1.0)
+    }
+}
+
 priv fn Kit.light(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, color: math.Vec3, strength: f32, size: f32) {
     scene.add_unshaded(kit.bulb, engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.splat(size), color, engine.render.NO_OUTLINE).glowing(strength))
 }
@@ -262,16 +293,15 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.s
         let turn = math.Quat.from_rotation_y(plant.spins[n] + if plant.drum == n { plant.wound * 0.5 } else { 0.0 })
         scene.add(kit.drums[n], engine.render.Instance.at(at, turn, WHITE, WHITE, group + 1).made_of(engine.render.GLOSS, 0.0, 0.0))
         scene.add(kit.signs[n], thing(at.add(v(0.0, 3.55, 0.16)), group + 2))
+        kit.clock(mut scene, at.add(v(0.0, 3.55, 0.20)), plant.charges[n], drum.most, time)
         let rail = at.add(v(0.0, 2.72, 0.24))
         scene.add(kit.lamp_rail, thing(rail, group + 3))
         let is_running = plant.charges[n] > 0.0
-        let full = drum.most.min(drum.each * sky_post.sorting.machines.MOST)
-        let lit = if is_running { (plant.charges[n] / full * 5.0).ceil() } else if plant.drum == n { (plant.wound.abs() * 2.0 + 0.1).floor() } else { 0.0 }
-        // The last lamp blinks before everything stops.
-        let is_blinking = is_running && plant.charges[n] < 1.4 && (time * 5.0).fract() < 0.4
+        // These count the turns that are on it, and the clock above counts the time.
+        let lit = if plant.drum == n { (plant.wound.abs() * 2.0 + 0.1).floor() } else { 0.0 }
         for k in 0..5u64 {
-            let is_lit = k.to_f32() < lit && !is_blinking
-            let color = if !is_lit { ASLEEP } else if is_running { RUNS } else { COUNTS }
+            let is_lit = k.to_f32() < lit
+            let color = if is_lit { COUNTS } else { ASLEEP }
             kit.light(mut scene, rail.add(sky_post.sorting.models.lamp_place(k.to_f32())), color, if is_lit { 0.6 } else { 0.0 }, 1.0)
         }
         let is_asked = !is_running && n != sky_post.sorting.plant.LAST
@@ -285,20 +315,21 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.s
         let press = plant.presses[n]
         scene.add(kit.gallows[n], thing(v(stamp.x, 0.0, 0.0), group))
         let is_calm = plant.runs_on(stamp.drum)
+        let is_ending = if stamp.drum is .Some(d) { plant.charges[d] > 0.0 && plant.charges[d] < sky_post.sorting.machines.LATE } else { false }
         let is_due = press.stage == .Resting && press.left < sky_post.sorting.machines.TREMBLES
         let shake = if is_due { (time * 70.0).sin() * 0.022 } else { 0.0 }
         scene.add(kit.stamps[n], thing(v(stamp.x + shake, press.height, 0.0), group + 1))
         // Green while there is time to go under it.
         let is_safe = is_calm && (press.stage == .Resting && !is_due || press.stage == .Rising)
         let belt = sky_post.sorting.plant.stamp_wide(n) - 0.25
-        kit.light(mut scene, v(stamp.x, 0.0, 0.0).add(sky_post.sorting.models.signal(belt)), if is_safe { RUNS } else { STOPS }, 0.55, 1.5)
+        kit.light(mut scene, v(stamp.x, 0.0, 0.0).add(sky_post.sorting.models.signal(belt)), if !is_safe { STOPS } else if is_ending { WANES } else { RUNS }, 0.55, 1.5)
         group += 2
     }
     group
 }
 
 /// What moves on the belts: arrows that show where they go, wheels, and letters that get their postmark.
-priv fn Kit.belts(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.sorting.machines.Plant, x: f32, first: u64) -> u64 {
+priv fn Kit.belts(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.sorting.machines.Plant, time: f32, x: f32, first: u64) -> u64 {
     let group = first
     for b in 0..sky_post.sorting.plant.BELTS.len() {
         let belt = sky_post.sorting.plant.BELTS[b]
@@ -306,6 +337,7 @@ priv fn Kit.belts(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.sort
         let long = belt.to - belt.from
         let speed = plant.belts[b]
         let is_back = speed < 0.0
+        if belt.drum is .Some(d) { kit.fuse(mut scene, belt, plant.charges[d], sky_post.sorting.plant.DRUMS[d].most, time) }
         let turn = if is_back { math.Quat.from_rotation_y(std.f32.PI) } else { math.Quat.IDENTITY }
         for n in 0..(long / ARROWS).floor().to_u64() {
             let along = (((n.to_f32() * ARROWS + plant.runs[b]) / long).fract() + 1.0).fract() * long

@@ -1,0 +1,93 @@
+/// How much time the drums of the sorting office leave to people who play it for the first time.
+/// `just pace-sorting` prints, for each drum, the seconds between its pull and the moment both are where it
+/// takes them, next to the seconds it gave them, and how many tries they need with the real clock.
+namespace sky_post.sorting.pace_sweep
+
+const DT: f32 = sky_post.world.DT
+/// Nobody tries for longer than this before they put the game away.
+const LIMIT: f32 = 240.0
+const PARTIES: [str; 5] = ["two", "pia winds", "pia braces", "olmo winds", "olmo braces"]
+const COUNT: u64 = 30
+
+/// A place where drums have to last: its checkpoint, the drums and where both are across.
+@derive(Copy)
+pub struct Trial { stop: u64, drums: (u64, u64), far: f32, high: f32 }
+
+pub const TRIALS: [Trial; 3] = [
+    Trial { stop: 1, drums: (1, 1), far: 32.6, high: 0.0 },
+    Trial { stop: 2, drums: (2, 3), far: 62.0, high: 0.0 },
+    Trial { stop: 4, drums: (4, 4), far: 93.0, high: 5.0 },
+]
+
+pub struct Played { is_done: bool, seconds: f32, tries: u64, spare: f32, needs: f32 }
+
+/// One game from a checkpoint until both are across. Without a clock no drum ever runs out, which shows how long
+/// they need; `spare` is what the shorter of the two drums would have had left.
+pub fn play(trial: Trial, party: u64, seed: u64, has_clock: bool) -> Played {
+    let world = sky_post.world.World.on(.Sorting)
+    world.checkpoint = trial.stop
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[trial.stop].places[i]) }
+    let hero: Option<u64> = if party == 0 { .None } else { .Some((party - 1) / 2) }
+    let role: sky_post.sorting.newcomer.Role = if party == 0 { .Shared } else if party % 2 == 1 { .Winder } else { .Holder }
+    let people: [sky_post.sorting.newcomer.Newcomer; 2] = [sky_post.sorting.newcomer.Newcomer { seat: 0, seed, role }, sky_post.sorting.newcomer.Newcomer { seat: 1, seed: seed + 500, role }]
+    let mate = sky_post.companion.Companion { seat: if hero == .Some(0) { 1 } else { 0 } }
+    let ends: [f32; 5] = [0.0; 5]
+    let first: f32 = 0.0
+    let tries: u64 = 1
+    let was_out = false
+    while world.seconds < LIMIT {
+        let intents: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+        for i in 0..2u64 { intents[i] = people[i].play(world, sky_post.sorting.hands.act(world, i, role)) }
+        if hero is .Some(h) { intents[1 - h] = mate.play(mut world, intents[h]) }
+        let starts = world.sorting.plant.starts
+        world.step(intents)
+        let _ = world.take_moments()
+        for n in 0..starts.len() {
+            if world.sorting.plant.starts[n] == starts[n] { continue }
+            if n == trial.drums.0 && first == 0.0 { first = world.seconds }
+            ends[n] = ends[n].max(world.seconds) + world.sorting.plant.charges[n]
+            if !has_clock { world.sorting.plant.charges[n] = LIMIT }
+        }
+        let is_far = world.crew.bodies.all(|body| body.center.x > trial.far && body.center.y > trial.high)
+        if is_far { return Played { is_done: true, seconds: world.seconds, tries, spare: ends[trial.drums.0].min(ends[trial.drums.1]) - world.seconds, needs: world.seconds - first } }
+        // A try is lost once somebody was on the way and the drum has run out.
+        let is_out = world.sorting.plant.starts[trial.drums.0] > 0 && world.sorting.plant.charges[trial.drums.0] == 0.0
+        if is_out && !was_out { tries += 1; for i in 0..2u64 { people[i].tries += 1 } }
+        was_out = is_out
+    }
+    Played { is_done: false, seconds: world.seconds, tries, spare: -99.0, needs: 99.0 }
+}
+
+priv fn tenths(value: f32) -> f32 { (value * 10.0).round() / 10.0 }
+
+/// The arguments are a trial and a party, both from 0. Run several at once.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    for t in 0..TRIALS.len() {
+        for party in 0..PARTIES.len() {
+            if args.len() == 2 && (args[0] != "$t" || args[1] != "$party") { continue }
+            let trial = TRIALS[t]
+            let spares: Vec<f32> = []
+            let needs: Vec<f32> = []
+            let tries: Vec<f32> = []
+            let done: u64 = 0
+            let first: u64 = 0
+            let third: u64 = 0
+            for seed in 1..(COUNT + 1) {
+                let free = play(trial, party, seed, false)
+                spares.push(free.spare)
+                needs.push(free.needs)
+                let real = play(trial, party, seed, true)
+                tries.push(real.seconds)
+                if real.is_done { done += 1 }
+                if real.is_done && real.tries == 1 { first += 1 }
+                if real.is_done && real.tries <= 3 { third += 1 }
+            }
+            spares.sort()
+            needs.sort()
+            tries.sort()
+            let m = COUNT / 2
+            std.sys.Stdio.eprintln("drums ${trial.drums.0} ${trial.drums.1}, ${PARTIES[party]}: need ${tenths(needs[m])} s, spare ${tenths(spares[m])} (worst tenth ${tenths(spares[COUNT / 10])}); first try $first, by the third $third, ever $done of $COUNT, in ${tenths(tries[m])} s")
+        }
+    }
+}
