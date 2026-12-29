@@ -24,6 +24,8 @@ pub const PARTY_SECONDS: f32 = 17.0
 const LATEST: f32 = 10.0
 /// How fast a toy on its way there makes room for somebody.
 const SIDESTEP: f32 = 6.0
+/// How far ahead of something big that goes home the others step aside.
+const MAKES_WAY: f32 = 2.0
 /// It tries so many directions, this far from one another.
 const TURNS: u64 = 13
 const TURN: f32 = 0.21
@@ -764,6 +766,28 @@ priv fn Stage.is_clear(stage: Stage, toy: Toy, way: math.Vec2, distance: f32, ar
     true
 }
 
+/// The next step out of the way of something big that goes back to its place, for everybody else: to the side of where
+/// it comes past, and not along in front of it.
+priv fn Stage.way_clear(stage: Stage, toy: Toy) -> math.Vec3 {
+    if toy.kind.stays_put() { return math.Vec3.ZERO }
+    for other in stage.toys {
+        let .Some(goal) = other.goal else { continue }
+        let is_coming = other.kind.stays_put() && other.is_shown
+        if !is_coming { continue }
+        let path = v(goal.x - other.at.x, 0.0, goal.z - other.at.z)
+        let way = path.normalize_or_zero()
+        let gap = v(toy.at.x - other.at.x, 0.0, toy.at.z - other.at.z)
+        let ahead = gap.dot(way)
+        let aside = gap.x * way.z - gap.z * way.x
+        let wide = other.kind.girth() + toy.kind.girth() + 0.2
+        let is_in_the_way = ahead > -wide && ahead < path.length().min(MAKES_WAY) + wide && aside.abs() < wide
+        if !is_in_the_way { continue }
+        let side = if aside < 0.0 { -SIDESTEP } else { SIDESTEP }
+        return v(way.z, 0.0, -way.x).scale(side * DT)
+    }
+    math.Vec3.ZERO
+}
+
 /// Everybody walks to their place at the feast around the heroes, one another and whatever stands about.
 priv fn Stage.gather(mut stage: Stage) {
     let seconds = stage.party ?? 0.0
@@ -771,6 +795,11 @@ priv fn Stage.gather(mut stage: Stage) {
         let toy = stage.toys[t]
         let before = toy
         toy.live()
+        let is_big = toy.kind.stays_put()
+        // Whoever is in the way of a big one that goes home steps aside, and comes back afterwards.
+        let aside = stage.way_clear(before)
+        let makes_way = aside != math.Vec3.ZERO
+        if makes_way { toy.goal = .Some(before.goal ?? before.at) }
         let .Some(goal) = toy.goal else {
             stage.toys[t] = toy
             continue
@@ -785,12 +814,12 @@ priv fn Stage.gather(mut stage: Stage) {
         let ahead = around.clone()
         for n in 0..stage.toys.len() {
             let other = stage.toys[n]
-            if n == t || !other.is_shown { continue }
+            if n == t || !other.is_shown || is_big { continue }
             around.push(other.bump())
-            if other.goal.is_none() || n < t { ahead.push(other.bump()) }
+            if other.goal.is_none() || n < t || other.kind.stays_put() { ahead.push(other.bump()) }
         }
-        let way = stage.way_past(mut toy, goal, ahead)
-        let next = before.at.add(v(way.x, 0.0, way.y).scale(toy.speed * DT))
+        let way = if makes_way { math.Vec2.new(aside.x, aside.z) } else { stage.way_past(mut toy, goal, ahead).scale(toy.speed * DT) }
+        let next = before.at.add(v(way.x, 0.0, way.y))
         let free = next
         for bump in around { free = bump.beside(free, room) }
         let pushed = free.sub(next)
@@ -798,7 +827,7 @@ priv fn Stage.gather(mut stage: Stage) {
         if pushed.length() > most { free = next.add(pushed.scale(most / pushed.length())) }
         toy.at = v(free.x, toy.at.y, free.z)
         toy.yaw = turned(before.yaw, way.x.atan2(way.y), 10.0 * DT)
-        let is_beside = is_taken && pushed.length() > 0.0 && flat(toy.at, goal) < room + 1.2
+        let is_beside = !makes_way && is_taken && pushed.length() > 0.0 && flat(toy.at, goal) < room + 1.2
         if is_beside || seconds > LATEST { toy.goal = .None }
         stage.toys[t] = toy
     }
@@ -837,10 +866,10 @@ priv fn Stage.dance(mut stage: Stage, before: f32) {
     let guests: Vec<u64> = []
     for n in 0..stage.toys.len() { if !stage.toys[n].kind.stays_put() && stage.toys[n].is_shown { guests.push(n) } }
     if before == 0.0 {
+        for t in 0..stage.toys.len() { stage.toys[t].speed = if stage.toys[t].kind.stays_put() { 3.0 } else { 4.6 } }
         for g in 0..guests.len() {
             let place = stage.place_at_feast(g, guests.len())
             stage.toys[guests[g]].goal = .Some(place)
-            stage.toys[guests[g]].speed = 4.6
         }
     }
     for g in guests {
