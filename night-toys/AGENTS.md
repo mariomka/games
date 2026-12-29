@@ -2,7 +2,7 @@
 
 Follow the [workspace rules](../AGENTS.md). Run commands from the repository root. File names below are relative to this folder.
 
-Two games for a five-year-old in a bedroom at night, where the toys wake up. Copy from `sky-post`, never depend on it. Native Mac for now. Anything new in `engine/shader.blood` still has to be written in `engine/web/scene.wgsl` before a browser build.
+Two games for a five-year-old and a parent, at night, when the toys wake up: Carry and Paint, with room for three levels each. Copy from `sky-post`, never depend on it. Native Mac for now. Anything new in `engine/shader.blood` still has to be written in `engine/web/scene.wgsl` before a browser build.
 
 ## Commands
 
@@ -21,7 +21,8 @@ Two games for a five-year-old in a bedroom at night, where the toys wake up. Cop
 
 - One stick and one button. One or two players, and the second comes and goes at any moment. Nothing needs two.
 - Nobody loses, falls, gets stuck or runs out of time. There is nothing to read.
-- Every press answers. Whatever comes next calls for attention after a while.
+- Every press answers, but none ends a scene by accident: bedtime goes on when the button is held for a second, and the morning with a press after its joke.
+- Whatever comes next calls for attention after a while.
 - The camera looks straight ahead and down, turned five degrees at most, and shows both players.
 - Everything is smooth clay in clear colours, without outlines. Only the colouring book has black lines.
 
@@ -31,6 +32,7 @@ Two games for a five-year-old in a bedroom at night, where the toys wake up. Cop
 |---|---|
 | Carry | `carry.blood` (rules), `bedroom.blood` (the level), `scenery.blood`, `railway.blood`, `covers.blood`, `trinkets.blood`, `shows.blood`, `looks/props.blood`, `looks/corners.blood`, `looks/carry_models.blood`, `carry_tests.blood`, `railway_tests.blood` |
 | Paint | `paint.blood` (rules), `first_page.blood` (the level), `drawings.blood`, `creatures.blood`, `looks/book.blood`, `looks/beings.blood`, `looks/paint_models.blood`, `paint_tests.blood` |
+| Places | `place.blood` (data), `looks/room.blood`, `looks/grounds.blood`. Shared |
 | Shared | Everything else here, and `engine/` |
 
 `looks/models.blood` lists every model. Its enum has a stretch for each mode, and each mode may add its own names there. The shape goes in `carry_models.blood` or `paint_models.blood`.
@@ -45,11 +47,23 @@ A level asks for shared things like this:
 - **Light.** `brush.light(at, strength)` puts a warm lamp there; the eight nearest shine. Set `brush.glow` before drawing what shines by itself, 0.1 to 0.3, and put it back to 0. The mood of a whole level is `light` in its place.
 - **Help.** It grows while nothing comes true (`Carry.help_given`), and whoever plays well never sees it. Check both with `just night-toys-pace` after changing where things are.
 - **Night.** `looks/room.blood` draws the place dark and makes lamps stronger. Whatever a level draws after `room.place` gets `brush.lift`, a little light of its own, so that it stands out. Set it to 0 for scenery that should stay in the dark, and put it back.
-- **Whoever plays, behind things.** They hide behind what is in front of them, like everything else. Set `brush.clears_heroes = true` while drawing something tall enough to cover them whole, and back to `false` after: it opens a soft window over them. Clouds of thought shrink by themselves.
+- **Whoever plays, behind things.** They hide behind what is in front of them, like everything else. Set `brush.clears_heroes = true` while drawing something tall enough to cover them whole, and back to `false` after: it opens a soft window over them. Clouds of thought shrink by themselves. For a toy out of the picture use `figures.waiting`, a sign at the edge with an arrow, and only one at a time.
 - **Place.** `place` in the plan is a `night_toys.place.Place`: floor, wall, furniture, lamp, window, light, and the tale: where the heroes and their guests stand at bedtime and in the morning, what the camera shows and what is left behind. Start from `night_toys.place.of(.Bathroom)` or `.Garden` and change its fields. A new kind of floor or wall is a name in `place.blood`, its drawing in `looks/room.blood` and its model in `looks/grounds.blood`.
 - **Camera.** `stage.rig` in `Mode.stage`. A steeper `pitch` fills the picture with the floor, a flatter one shows the wall.
 - **Signs.** `stage.burst`, `confetti`, `dust` and `spatter`.
 - **Engine.** Ask. `sky-post` must look the same afterwards.
+
+## Who plays
+
+`devices.blood` decides. The first device somebody touches is the first player's. A button on another controller, or on the keyboard beside a controller, brings in the second one.
+
+| | Stick | Button | Leave |
+|---|---|---|---|
+| Left half of the keyboard | WASD | Space or E | Q |
+| Right half | arrows | Return or right Shift | Backspace |
+| Controller | stick | any but the menu | short press of the menu |
+
+One child alone has the whole keyboard. Two on it become two players when both halves steer at once, or both press, for 0.3 seconds. A controller that is unplugged takes its hero away, and a press brings them back. Escape or the menu button, held for 0.8 seconds while the picture closes, goes back to the page, and from the page it closes the game. There is no pause, because nothing runs out while nobody plays.
 
 ## The page and what it remembers
 
