@@ -28,7 +28,7 @@ On Android with a cable, `adb reverse tcp:18995 tcp:18995` makes `http://localho
 
 ## How one plays
 
-The keyboard and controllers work [as on the Mac](../README.md), including both Joy-Con as two controllers where the browser tells them apart. A phone or a tablet has a stick, a big star and a pause, for one player. A finger anywhere on the picture counts as the star. A tap on a picture of the page opens its level, and a tap on a sign of the pause picks it. A mouse does the same.
+The keyboard and controllers work [as on the Mac](../README.md), including both Joy-Con as two controllers where the browser tells them apart. A phone or a tablet has a stick, a big star and a pause, for one player. The stick comes to the thumb in the lower half of its side. A thumb that drags on the side of the star brings the stick there, and the two change places from then on. The browser remembers it under `juguetes-de-noche.hand`. A finger anywhere else on the picture counts as the star, and so does a tap. A tap on a picture of the page opens its level, and a tap on a sign of the pause picks it. A mouse does the same.
 
 Nothing closes a page from inside, so the pause of the page has no door. It offers to fill the screen instead, where the browser can. An iPhone cannot. Back opens the pause in a level and leaves from the page. A level that goes out of sight waits in its pause.
 

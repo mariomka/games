@@ -6,6 +6,7 @@ import { input } from "./input.mjs";
 import { order } from "./maker.mjs";
 import { recordings } from "./sound.mjs";
 import { saveSlots } from "./storage.mjs";
+import { thumbs } from "./thumbs.mjs";
 import { icons } from "./touch-icons.mjs";
 
 const SAVE = "juguetes-de-noche.v1";
@@ -123,7 +124,8 @@ export async function openGame(canvas, options) {
     window.addEventListener("pageshow", visibility, listen);
     visibility();
 
-    // A finger anywhere on the picture of a level is the button.
+    const stick = touch ? thumbs(keys, events.signal) : null;
+    // A finger anywhere else on the picture of a level is the button.
     if (touch) {
         const {fingers} = keys.panel;
         canvas.addEventListener("pointerdown", event => {
@@ -163,6 +165,7 @@ export async function openGame(canvas, options) {
         if (touch) {
             const isPaused = wasm.toys_paused(game) === 1;
             keys.panel.show(isPaused ? NOTHING : state === LEVEL ? PLAY : PAUSE);
+            stick.tend();
             // Back leaves the site only from the page with the pictures. In a level it opens the pause.
             keys.page(0, state !== PAGE);
         }
