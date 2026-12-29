@@ -64,7 +64,7 @@ test-pages:
 pages: test-pages
     node tools/pages.mjs
 
-# Serve the local game on loopback.
+# Serve the local build of the sky post on loopback. Options: --port N, --address A, --root DIR, --name NAME
 [group('Workspace')]
-serve-web:
-    node engine/web/tools/serve.mjs
+serve-web *args:
+    node engine/web/tools/serve.mjs {{ args }}
