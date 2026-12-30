@@ -7,9 +7,7 @@ const MAILBOX: math.Vec3 = math.Vec3 { x: 2.4, y: 0.0, z: -2.4 }
 const LAMP: math.Vec3 = math.Vec3 { x: -2.6, y: 0.0, z: -2.8 }
 /// The middle of the first bay of the hall, and how many there are.
 const FIRST_BAY: f32 = -20.0
-const BAYS: u64 = 36
-/// From here on the bays go further down.
-const UPSTAIRS: f32 = 48.0
+const BAYS: u64 = 7
 /// Lamps hang this far back, this high and this far apart.
 const LAMP_Z: f32 = -3.0
 const LAMP_Y: f32 = 4.35
@@ -45,16 +43,12 @@ const LIGHT: engine.look.Look = engine.look.Look {
 
 pub fn look(world: sky_post.world.World, x: f32) -> engine.look.Look {
     let _ = world.seconds
-    LIGHT.towards(SHAFTS, smooth(28.0, 37.0, x)).towards(NOON, smooth(51.0, 62.0, x)).towards(LIGHT, smooth(110.0, 121.0, x)).towards(NIGHT_SHIFT, smooth(173.0, 184.0, x)).towards(EVENING, smooth(220.0, 231.0, x)).towards(SUNSET, smooth(247.0, 268.0, x))
+    LIGHT.towards(SHAFTS, smooth(28.0, 37.0, x)).towards(NOON, smooth(51.0, 62.0, x)).towards(AFTERNOON, smooth(110.0, 121.0, x)).towards(NIGHT_SHIFT, smooth(173.0, 184.0, x)).towards(EVENING, smooth(220.0, 231.0, x)).towards(SUNSET, smooth(247.0, 268.0, x))
 }
 
 priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0)
     t * t * (3.0 - 2.0 * t)
-}
-
-priv fn has_hall(x: f32) -> bool {
-    x < 32.0 || x >= 112.0 && x < 176.0
 }
 
 priv fn upstairs(x: f32) -> f32 { sky_post.sorting.plant.height(x) }
@@ -64,7 +58,7 @@ priv fn lamp_at(n: f32) -> math.Vec3 {
     v(x, LAMP_Y + upstairs(x), LAMP_Z)
 }
 
-priv fn has_lamp(x: f32) -> bool { has_hall(x) || x == 34.0 || x == 46.5 }
+priv fn has_lamp(x: f32) -> bool { x >= -24.0 && x < 32.0 || x == 34.0 || x == 46.5 }
 
 /// Up to eight lamps near `x`: position, then strength.
 pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] {
@@ -73,6 +67,12 @@ pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] {
     for n in 0..5u64 {
         let lamp = lamp_at(middle + n.to_f32() - 2.0)
         if has_lamp(lamp.x) { out[n] = engine.mesh.lanes(lamp.sub(v(0.0, 0.3, 0.0)), 0.55) }
+    }
+    if x > GALLERY_FROM - 15.0 && x < WELL + 15.0 {
+        for n in 0..(GALLERY_BAYS + 1) {
+            let at = pilaster(n).add(sky_post.sorting.models.SCONCE)
+            if (at.x - x).abs() < 15.0 { out[n % 5] = engine.mesh.lanes(at.add(v(0.0, 0.0, 0.66)), 0.60) }
+        }
     }
     if x > 164.0 && x < 233.0 {
         for n in [1u64, 3, 4, 5] {
@@ -123,7 +123,7 @@ struct Piece { mesh: u32, at: math.Vec3 }
 pub struct Kit {
     grounds: Vec<Piece>
     props: Vec<Piece>
-    bays: Vec<u32>
+    bays: [u32; 2]
     pipe: u32
     lamp: u32
     lamp_beam: u32
@@ -132,6 +132,7 @@ pub struct Kit {
     drums: Vec<u32>
     signs: Vec<u32>
     lamp_rail: u32
+    gallery: Gallery
     air: Pneumatics
     flight: Flight
     clockwork: Clockwork
@@ -174,9 +175,19 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     let gallows: Vec<u32> = []
     let stamps: Vec<u32> = []
     for n in 0..sky_post.sorting.plant.STAMPS.len() {
-        let color = sky_post.sorting.models.accent(sky_post.sorting.plant.STAMPS[n].drum)
+        let stamp = sky_post.sorting.plant.STAMPS[n]
+        let color = sky_post.sorting.models.accent(stamp.drum)
         let wide = sky_post.sorting.plant.stamp_wide(n) - 0.25
-        let is_outside = sky_post.sorting.plant.STAMPS[n].over == .Rails
+        let previous = for k in 0..n {
+            let other = sky_post.sorting.plant.STAMPS[k]
+            if stamp.over == other.over && sky_post.sorting.models.accent(other.drum) == color && sky_post.sorting.plant.stamp_wide(k) == sky_post.sorting.plant.stamp_wide(n) { break k }
+        } else { n }
+        if previous < n {
+            gallows.push(gallows[previous])
+            stamps.push(stamps[previous])
+            continue
+        }
+        let is_outside = stamp.over == .Rails
         let frame = if is_outside { sky_post.sorting.models.bridge_press(wide, color) } else { sky_post.sorting.models.gallows(wide, color) }
         gallows.push(engine.Host.upload(frame)?)
         stamps.push(engine.Host.upload(sky_post.sorting.models.stamp(sky_post.sorting.plant.stamp_wide(n), color))?)
@@ -213,12 +224,13 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     for n in 0..TROLLEYS.len() { props.push(Piece { mesh: trolleys[n % 3], at: v(TROLLEYS[n], upstairs(TROLLEYS[n]), -3.5) }) }
     Kit {
         grounds, props, chevrons, gallows, stamps, drums, signs,
-        bays: [engine.Host.upload(sky_post.sorting.models.bay(0, false))?, engine.Host.upload(sky_post.sorting.models.bay(1, false))?, engine.Host.upload(sky_post.sorting.models.bay(0, true))?, engine.Host.upload(sky_post.sorting.models.bay(1, true))?],
+        bays: [engine.Host.upload(sky_post.sorting.models.bay(0))?, engine.Host.upload(sky_post.sorting.models.bay(1))?],
         pipe: engine.Host.upload(sky_post.sorting.models.pipe())?,
         lamp: engine.Host.upload(sky_post.sorting.models.lamp())?,
         lamp_beam: engine.Host.upload(sky_post.sorting.models.lamp_beam(LAMP_Z - sky_post.sorting.models.BACK))?,
         bulb: engine.Host.upload(sky_post.sorting.models.bulb())?,
         drum_stand: engine.Host.upload(sky_post.sorting.models.drum_stand())?,
+        gallery: gallery()?,
         air: pneumatics()?,
         flight: flight()?,
         clockwork: clockwork()?,
@@ -263,28 +275,32 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     }
     for n in 0..BAYS {
         let at = v(FIRST_BAY + n.to_f32() * sky_post.sorting.models.BAY, 0.0, sky_post.sorting.models.BACK)
-        if (at.x - x).abs() > REACH || !has_hall(at.x) { continue }
-        let lift = upstairs(at.x)
-        scene.add(kit.bays[n % 2 + if lift > 0.0 { 2 } else { 0 }], kit.worn(at.add(v(0.0, lift, 0.0)), group))
+        if (at.x - x).abs() > REACH { continue }
+        scene.add(kit.bays[n % 2], kit.worn(at, group))
         group += 1
         for pipe in sky_post.sorting.models.PIPES {
-            scene.add(kit.pipe, thing(v(at.x, pipe.0 + lift, pipe.1), group))
+            scene.add(kit.pipe, thing(v(at.x, pipe.0, pipe.1), group))
             group += 1
         }
     }
-    group = kit.lamps(mut scene, x, group)
-    group = kit.post(mut scene, time, x, group)
+    if x < 46.5 + REACH { group = kit.lamps(mut scene, x, group) }
+    if x < 32.0 + REACH { kit.post(mut scene, time, x) }
+    kit.flock(mut scene, time, x)
     if x > TRACK_FROM - REACH && x < TRACK_TO + REACH { group = kit.railway(mut scene, session.world, time, x, group) }
+    if x > GALLERY_FROM - REACH && x < WELL + REACH { group = kit.stamp_hall(mut scene, plant, x, group) }
     if x > WELL - REACH && x < sky_post.sorting.plant.TUBE_OUT + REACH { group = kit.pneumatic_hall(mut scene, plant, x, time, group) }
     group = kit.tower(mut scene, plant, x, group)
     if x > 226.0 { group = kit.flyover(mut scene, x, time, group) }
     group = kit.machines(mut scene, session.world, time, x, group)
     group = kit.platforms(mut scene, plant, x, group)
     group = kit.belts(mut scene, plant, time, x, group)
-    scene.add(kit.wall, kit.worn(v(sky_post.sorting.plant.DOOR_X, 0.0, 0.0), group))
-    scene.add(kit.door, thing(v(sky_post.sorting.plant.DOOR_X, plant.door, 0.0), group + 1))
+    if (sky_post.sorting.plant.DOOR_X - x).abs() < REACH {
+        scene.add(kit.wall, kit.worn(v(sky_post.sorting.plant.DOOR_X, 0.0, 0.0), group))
+        scene.add(kit.door, thing(v(sky_post.sorting.plant.DOOR_X, plant.door, 0.0), group + 1))
+        group += 2
+    }
     kit.inked(mut scene, session)
-    group + 2
+    group
 }
 
 priv fn Kit.lamps(kit: Kit, mut scene: engine.render.Scene, x: f32, first: u64) -> u64 {
@@ -301,8 +317,8 @@ priv fn Kit.lamps(kit: Kit, mut scene: engine.render.Scene, x: f32, first: u64) 
     group
 }
 
-/// The letters in the glass tubes and the flocks outside.
-priv fn Kit.post(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32, first: u64) -> u64 {
+/// The letters in the glass tubes at arrivals.
+priv fn Kit.post(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32) {
     let up = math.Quat.from_rotation_x(1.1)
     for p in 0..sky_post.sorting.models.PIPES.len() {
         let pipe = sky_post.sorting.models.PIPES[p]
@@ -312,15 +328,17 @@ priv fn Kit.post(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32, fi
         let begin = ((x - 30.0) / step).floor() * step
         for n in 0..32u64 {
             let at = begin + n.to_f32() * step + shift
-            let is_at_seam = (at - UPSTAIRS + 2.0).abs() < 1.0
-            if is_at_seam || !has_hall(at) { continue }
+            if at < -24.0 || at >= 32.0 { continue }
             let seed = ((at - time * pace) / step).round().abs().to_u64()
             let luck = engine.shape.chance(seed * 3 + p)
             if luck < 0.18 { continue }
             let tilt = math.Quat.from_rotation_z((time * (3.0 + luck * 4.0) + luck * 9.0).sin() * 0.35)
-            scene.add(kit.letter, engine.render.Instance.at(v(at + luck * 0.5, pipe.0 + upstairs(at) + (luck - 0.5) * 0.12, pipe.1), tilt.mul(up), math.Vec3.splat(0.72), WHITE, engine.render.NO_OUTLINE))
+            scene.add(kit.letter, engine.render.Instance.at(v(at + luck * 0.5, pipe.0 + (luck - 0.5) * 0.12, pipe.1), tilt.mul(up), math.Vec3.splat(0.72), WHITE, engine.render.NO_OUTLINE))
         }
     }
+}
+
+priv fn Kit.flock(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32) {
     for n in 0..FLOCK {
         let luck = engine.shape.chance(n * 13 + 1)
         let depth = 13.0 + engine.shape.chance(n * 29) * 26.0
@@ -336,7 +354,6 @@ priv fn Kit.post(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32, fi
         let turn = math.Quat.from_rotation_z(0.10 + 0.08 * (time + luck * 9.0).sin()).mul(math.Quat.from_rotation_x(0.45))
         scene.add(kit.flyers[if beat == 3 { 1 } else { beat }], engine.render.Instance.at(place, turn, math.Vec3.splat(0.9 + luck * 0.5), WHITE, engine.render.NO_OUTLINE))
     }
-    first
 }
 
 /// The colour of what a drum still gives: green, then amber, then red that blinks.
@@ -379,7 +396,7 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
         if (at.x - x).abs() > REACH { continue }
         let on_rails = drum.job is .Rail
         let is_sprung = drum.job is .Fling(_, _)
-        let is_free = at.x >= WELL
+        let is_free = at.x >= GALLERY_FROM
         let is_behind = n > 1 && world.crew.bodies.any(|body| body.center.z < 0.0 && (body.center.x - at.x).abs() < 1.65)
         let stand = thing(at, group)
         let axle = if on_rails { kit.short_stand } else if n == sky_post.sorting.plant.SPRING { kit.clockwork.key } else if is_free { kit.spindle } else { kit.drum_stand }
@@ -428,7 +445,8 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
         }
         let is_asked = !is_running && n != sky_post.sorting.plant.TUBE
         let pulse = if is_asked { 0.85 + 0.15 * (time * 3.0).sin() } else { 0.7 }
-        scene.add(kit.rings, engine.render.Instance.at(at.add(v(0.0, 0.018, 0.0)), math.Quat.IDENTITY, WHITE, math.Vec3.splat(pulse), engine.render.NO_OUTLINE))
+        let ground = if drum.job is .Pair(_) { 0.058f32 } else { 0.018f32 }
+        scene.add(kit.rings, engine.render.Instance.at(at.add(v(0.0, ground, 0.0)), math.Quat.IDENTITY, WHITE, math.Vec3.splat(pulse), engine.render.NO_OUTLINE))
         group += 4
     }
     for n in 0..sky_post.sorting.plant.STAMPS.len() {
@@ -440,10 +458,10 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
         let is_ending = if stamp.drum is .Some(d) { plant.charges[d] > 0.0 && plant.charges[d] < sky_post.sorting.machines.LATE } else { false }
         let is_due = press.stage == .Resting && press.left < sky_post.sorting.machines.TREMBLES
         let block = sky_post.sorting.plant.stamp_box(n, press.height)
-        let shake = if is_due && stamp.over == .Belt { (time * 70.0).sin() * 0.022 } else { 0.0 }
+        let shake = if is_due && stamp.base == 0.0 { (time * 70.0).sin() * 0.022 } else { 0.0 }
         let face = v(block.center().x + shake, block.min.y, block.center().z)
         let hit = thing(face, group + 1)
-        scene.add(kit.stamps[n], if stamp.over == .Rails { hit.clearing_players(sky_post.sorting.plant.HALF) } else { hit })
+        scene.add(kit.stamps[n], if stamp.base > 0.0 { hit.clearing_players(sky_post.sorting.plant.HALF) } else { hit })
         // Green while there is time to go under it.
         let is_safe = is_calm && (press.stage == .Resting && !is_due || press.stage == .Rising)
         let belt = sky_post.sorting.plant.stamp_wide(n) - 0.25
@@ -454,11 +472,13 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, world: sky_post.w
 }
 
 priv fn sign_of(n: u64) -> sky_post.sorting.models.Sign {
-    if n == sky_post.sorting.plant.SPRING { return .Spring }
-    if sky_post.sorting.plant.DRUMS[n].job is .Fling(_, _) { return .Fling }
-    if sky_post.sorting.plant.DRUMS[n].job is .Rail { return .Rail }
-    if sky_post.sorting.plant.DRUMS[n].job is .Lift(_) { return .Lift }
-    if n == sky_post.sorting.plant.DOOR { .Door } else if n == 1 || n == 6 || n == 8 { .Belt } else if n == 7 || n == 9 { .Stamp } else { .Tube }
+    match sky_post.sorting.plant.DRUMS[n].job {
+        .Fling(_, _) => .Fling
+        .Pair(_) => .Pair
+        .Rail => .Rail
+        .Lift(_) => .Lift
+        .Timer => if n == sky_post.sorting.plant.SPRING { .Spring } else if n == sky_post.sorting.plant.DOOR { .Door } else if n == sky_post.sorting.plant.TUBE { .Tube } else if n == 7 { .Stamp } else { .Belt }
+    }
 }
 
 /// What moves on the belts: arrows that show where they go, wheels, and letters that get their postmark.
