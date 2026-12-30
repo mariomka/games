@@ -2,7 +2,10 @@
 namespace sky_post.sounds
 
 @derive(Copy)
-struct VolcanoCues { warned: bool = false }
+struct VolcanoCues {
+    warned: bool = false
+    quiet: f32 = 2.2
+}
 
 pub fn VolcanoCues.new(mut mixer: engine.mixer.Mixer) -> VolcanoCues {
     let _ = mixer
@@ -10,6 +13,7 @@ pub fn VolcanoCues.new(mut mixer: engine.mixer.Mixer) -> VolcanoCues {
 }
 
 fn Sounds.volcano(mut sounds: Sounds, session: sky_post.session.Session, news: sky_post.volcano.News) {
+    sounds.cues.volcano.quiet = sounds.cues.volcano.quiet.max(1.0)
     match news {
         .Bubbles(place) => sounds.near_by(session, sounds.cues.season.gulp, 0.40, place, 1.65)
         .Burst(place, strong) => sounds.near_by(session, sounds.cues.season.stroke, if strong { 0.91 } else { 0.68 }, place, if strong { 0.85 } else { 1.07 })
@@ -29,4 +33,43 @@ fn Sounds.volcano_around(mut sounds: Sounds, session: sky_post.session.Session, 
     let near = playing && world.route.map == .Volcano && world.volcano.rising && world.crew.bodies.any(|body| body.center.y < world.volcano.lava + 1.65)
     if near && !sounds.cues.volcano.warned { sounds.effect(sounds.cues.deep.buffers, 0.43, 0.0, 0.85) }
     sounds.cues.volcano.warned = near
+}
+
+/// Keep the gaps between warnings quiet. The pans follow the picture on
+/// return trips, even when the score still remembers the furthest letter.
+fn Sounds.volcano_ambience(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    // A previous map may have left both loops running.
+    let mute = engine.mixer.Play { bus: .Ambience, gain: 0.0 }
+    for ear in 0..2u64 {
+        sounds.mixer.loop_sound(sounds.air.wind[ear], mute)
+        sounds.mixer.loop_sound(sounds.air.water[ear], mute)
+    }
+    let world = session.world
+    if session.stage != .Playing || session.menu.is_open() || world.delivered { return }
+    let busy = world.volcano.heat > 0.0 || world.volcano.riding.any(|jet| jet.is_some())
+    if busy || sounds.cues.volcano.warned { return }
+    sounds.cues.volcano.quiet -= dt
+    if sounds.cues.volcano.quiet > 0.0 { return }
+    let n = (world.seconds * 13.0).to_u64()
+    let luck = engine.shape.chance(n)
+    sounds.cues.volcano.quiet = 5.4 + 3.8 * luck
+    let x = session.shot.target.x
+    let side = engine.shape.chance(n + 23) * 1.24 - 0.62
+    let tap = engine.mixer.Play { bus: .Ambience, gain: 0.071, pan: side, rate: 0.86 + 0.21 * luck }
+    match world.route.area_at(x) {
+        0 => {
+            // A bubble pops in one of the pools, followed by its smaller neighbour.
+            sounds.mixer.play(sounds.air.drop, tap)
+            sounds.mixer.play(sounds.air.drop, engine.mixer.Play { gain: 0.047, rate: 1.37, delay: 0.12, ..tap })
+        }
+        1 => sounds.mixer.play(sounds.cues.season.shift, engine.mixer.Play { rate: 0.63 + 0.15 * luck, ..tap })
+        2 => {
+            // A drop on glass, answered once by the opposite wall.
+            sounds.mixer.play(sounds.air.drop, engine.mixer.Play { rate: 0.68, ..tap })
+            sounds.mixer.play(sounds.air.drop, engine.mixer.Play { gain: 0.036, pan: -side, rate: 0.68, delay: 0.24, ..tap })
+        }
+        3 => sounds.mixer.play(sounds.cues.season.gulp, engine.mixer.Play { rate: 0.54 + 0.14 * luck, ..tap })
+        4 => sounds.mixer.play(sounds.cues.crumble, engine.mixer.Play { rate: 0.67, length: 0.5, release: 0.25, ..tap })
+        _ => sounds.mixer.play(sounds.air.wind[n % 2], engine.mixer.Play { gain: 0.079, length: 1.25, release: 0.95, ..tap })
+    }
 }
