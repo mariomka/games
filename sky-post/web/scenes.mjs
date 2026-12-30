@@ -11,7 +11,7 @@ const has = name => process.argv.includes(name);
 const after = name => has(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined;
 const phone = has("--phone"), traced = has("--trace"), rounds = Number(after("--rounds") ?? 1);
 const address = "http://localhost:" + (process.env.WEB_PORT ?? "18996") + "/";
-const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon", "circus", "sorting", "mine", "volcano"];
 const first = Math.max(0, maps.indexOf(after("--only")));
 const pages = !has("--only") || after("--only") === "pages";
 const count = !has("--only") ? maps.length : after("--only") === "pages" ? 0 : 1;

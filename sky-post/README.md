@@ -1,6 +1,6 @@
 # Correo del cielo (Sky Post)
 
-Pía and Olmo are rookie postal carriers tied together by an elastic rope. Six letters have spent a hundred years in the post. Help the pair cross eight worlds to finish the round, alone or with a friend on the same screen.
+Pía and Olmo are rookie postal carriers tied together by an elastic rope. Six letters have spent a hundred years in the post. Help the pair cross twelve worlds to finish the round, alone or with a friend on the same screen.
 
 [Play in your browser](https://mariomka.github.io/games/sky-post/) · [Set up the Mac game](../README.md#play-on-a-mac) · [Build for the web](web/README.md)
 
@@ -73,8 +73,12 @@ Choose **Maps** on the title screen to preview a route. On Mac, `just play --map
 | The giant forest | `forest` | Slingshots and tightropes among the trees |
 | The sea floor | `sea` | A bubble, heavy boots and a sunken post office |
 | The moon | `moon` | Low gravity and lanterns that open flowers |
+| The circus | `circus` | Trapezes, a skipping rope and a cannon for two |
+| The great sorting office | `sorting` | Rope wound round drums that run lifts, belts and a great clock |
+| The crystal mines | `mine` | A lamp that slides along the rope and crystal that holds only while it is lit |
+| The volcano | `volcano` | Springs that throw you up, pumice boats and a balloon to fill |
 
-The first four maps have letters. The next four have delivery notes. Check **Stamp album** for the stamps you’ve found.
+The first four maps and the last four have letters. The four between them have delivery notes. Check **Stamp album** for the stamps you’ve found.
 
 ## Saves
 

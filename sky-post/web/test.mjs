@@ -1,6 +1,6 @@
 // Exercise the compiled program, including the ABI, in V8 without a display or audio device.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { buildChapter } from "./chapter.mjs";
 import { panoramaId, phoneLayer } from "./pictures.mjs";
@@ -30,24 +30,23 @@ for (const name of ["gathered", "snowy", "icy", "woven", "barren", "northern_lig
 
 const module = new WebAssembly.Module(readFileSync("build/game.wasm"));
 const decoder = new TextDecoder();
-// The story reaches these. The page of maps also has the third season while it is not open.
-const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
-const painted = readdirSync("sky-post/art");
-const listed = [...maps, "circus", "sorting", "mine", "volcano"];
-const {load, save} = saveSlots("correo-del-cielo.v1", listed.length, [maps.length]);
+const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon", "circus", "sorting", "mine", "volcano"];
+// How many there were before the third season.
+const EARLIER = 8;
+const {load, save} = saveSlots("correo-del-cielo.v1", maps.length, [EARLIER]);
 const memory = new Map();
 Object.defineProperty(globalThis, "localStorage", {value: {getItem: key => memory.get(key) ?? null,
     setItem: (key, value) => memory.set(key, value)}});
 const letter = "correo-del-cielo 1\nplace 4790\nletters 63\n";
 const tale = "correo-del-cielo 1\nmap islands\nbegun 1\nseen 1\n";
 assert.deepEqual(load(), ["", ""]);
-const shelves = listed.map((_, n) => letter.replace("4790", String(n + 1))).join("|");
+const shelves = maps.map((_, n) => letter.replace("4790", String(n + 1))).join("|");
 save(shelves, tale);
 assert.deepEqual(load(), [shelves, tale]);
 assert.deepEqual(JSON.parse(memory.get("correo-del-cielo.v1")), [...shelves.split("|"), tale]);
 // A record of the first two seasons keeps every game, and the third season starts empty.
-memory.set("correo-del-cielo.v1", JSON.stringify([...shelves.split("|").slice(0, maps.length), tale]));
-assert.deepEqual(load(), [[...shelves.split("|").slice(0, maps.length), "", "", "", ""].join("|"), tale]);
+memory.set("correo-del-cielo.v1", JSON.stringify([...shelves.split("|").slice(0, EARLIER), tale]));
+assert.deepEqual(load(), [[...shelves.split("|").slice(0, EARLIER), "", "", "", ""].join("|"), tale]);
 save(shelves, tale);
 const separate = saveSlots("second", 2);
 assert.deepEqual(separate.load(), ["", ""]);
@@ -249,7 +248,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             // It asks in every frame, and delivering twice does no harm.
             wanted = map < 0 || map === adopted ? undefined : map;
             const last = wants.at(-1);
-            if (map >= 0 && (last?.[0] !== listed[map] || last[1] !== isNow)) wants.push([listed[map], isNow]);
+            if (map >= 0 && (last?.[0] !== maps[map] || last[1] !== isNow)) wants.push([maps[map], isNow]);
         },
         sky_show() {
             const {geometry, plan} = landscape(shown = adopted);
@@ -423,7 +422,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
                 game.sky_finish(handle);
                 step();
                 step();
-                const next = n === 3 || n === 7 ? "islands" : maps[n + 1];
+                const next = n % 4 === 3 ? "islands" : maps[n + 1];
                 assert.deepEqual(wants, [[next, 0]], "the next landscape has to be asked for at the delivery");
                 assert.ok(expected.length && expected.every(name => name.startsWith("story-") || name.startsWith("mark-")), expected);
                 for (let i = 0; i < 100; i++) step();
@@ -433,7 +432,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
                 assert.ok(!wants.some(([, isNow]) => isNow), "a scene waited for its landscape");
             }
             game.sky_close(handle);
-            console.log("Eight closing scenes, every landscape ahead of its map");
+            console.log("Twelve closing scenes, every landscape ahead of its map");
             continue;
         }
         press(1); // S
@@ -464,11 +463,11 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             const sizes = new Map();
             let warm;
             // The peak settles in the third tour. From then on nothing may grow.
-            const [settled, last] = [listed.length * 3, listed.length * 6];
+            const [settled, last] = [maps.length * 3, maps.length * 6];
             for (let i = 0; i <= last; i++) {
                 if (i) press(2); // D advances one preview.
                 step();
-                const name = listed[i % listed.length];
+                const name = maps[i % maps.length];
                 assert.equal(art.map, name);
                 assert.equal(art.panorama, name === "storm" ? "harbour-storm" : null);
                 const counts = [meshes, batches, art.large.length, art.small.length];
@@ -476,10 +475,10 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
                 for (const small of art.small) assert.deepEqual(phoneLayer(small), [256, 256], small);
                 if (art.panorama) assert.deepEqual(phoneLayer(art.panorama), [1536, 0]);
                 const stamps = art.small.filter(file => file.startsWith("stamp-"));
-                assert.equal(stamps.length, maps.includes(name) || painted.some(file => file.startsWith("stamp-" + name + "-")) ? 10 : 0);
+                assert.equal(stamps.length, 10);
                 const prefix = name === "islands" ? /^stamp-\d/ : new RegExp("^stamp-" + name + "-");
                 for (const file of stamps) assert.match(file, prefix);
-                if (i < listed.length) sizes.set(name, counts);
+                if (i < maps.length) sizes.set(name, counts);
                 else assert.deepEqual(counts, sizes.get(name));
                 if (i === settled) warm = game.memory.buffer.byteLength;
             }
@@ -491,7 +490,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             assert.equal(game.sky_present(handle, 0), 1);
             assert.equal(page, before, "rebuilding the GPU changed the page");
             game.sky_close(handle);
-            console.log("Six tours, every listed map, stable Wasm bytes", warm);
+            console.log("Six tours, every map, stable Wasm bytes", warm);
             continue;
         }
         press(1);
@@ -500,10 +499,10 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         // A second tab reached the last checkpoint while this one was on the title.
         const winter = "correo-del-cielo 1\nplace 324\nletters 1\n";
         const roofs = "correo-del-cielo 1\nplace 4794\nletters 7\nrun-letters ";
-        other = new TextEncoder().encode([letter, winter, "", roofs, ...listed.slice(4).map(() => ""), tale].join("|"));
+        other = new TextEncoder().encode([letter, winter, "", roofs, ...maps.slice(4).map(() => ""), tale].join("|"));
         press(0); // A turns music down.
-        assert.equal(saved.split("|").length, listed.length);
-        for (const file of saved.split("|").slice(0, maps.length)) assert.match(file, /\nmusic 9\n/);
+        assert.equal(saved.split("|").length, maps.length);
+        for (const file of saved.split("|")) assert.match(file, /\nmusic 9\n/);
         assert.match(saved, /\nplace 4790\n/);
         assert.match(saved.split("|")[1], /\nrun-letters 1\n/);
         assert.match(saved.split("|")[3], /\nrun-letters 7\n/);

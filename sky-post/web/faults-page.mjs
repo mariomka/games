@@ -40,7 +40,7 @@ const server = createServer(async (request, response) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const address = "http://localhost:" + server.address().port + "/";
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-const MAPS = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+const MAPS = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon", "circus", "sorting", "mine", "volcano"];
 
 // Runs before the page. `trouble` turns the faults on.
 function sabotage() {
