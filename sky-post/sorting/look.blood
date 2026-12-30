@@ -45,7 +45,7 @@ const LIGHT: engine.look.Look = engine.look.Look {
 
 pub fn look(world: sky_post.world.World, x: f32) -> engine.look.Look {
     let _ = world.seconds
-    LIGHT.towards(SHAFTS, smooth(28.0, 37.0, x)).towards(NOON, smooth(51.0, 62.0, x)).towards(LIGHT, smooth(110.0, 121.0, x)).towards(EVENING, smooth(219.0, 230.0, x))
+    LIGHT.towards(SHAFTS, smooth(28.0, 37.0, x)).towards(NOON, smooth(51.0, 62.0, x)).towards(LIGHT, smooth(110.0, 121.0, x)).towards(EVENING, smooth(219.0, 230.0, x)).towards(SUNSET, smooth(247.0, 268.0, x))
 }
 
 priv fn smooth(from: f32, to: f32, x: f32) -> f32 {
@@ -80,7 +80,13 @@ pub fn lights(world: sky_post.world.World, x: f32) -> [simd<f32, 4>; 8] {
             out[4] = engine.mesh.lanes(sky_post.sorting.plant.VOYAGE[0], 0.58)
         }
     }
-    out[5] = engine.mesh.lanes(sky_post.sorting.END.add(LAMP).add(v(0.0, 2.4, 0.6)), 0.5)
+    out[5] = engine.mesh.lanes(sky_post.sorting.END.add(LAMP).add(sky_post.sorting.models.LANTERN), 0.60)
+    if x > sky_post.sorting.plant.TERRACE.from - 10.0 {
+        for k in 0..4u64 {
+            let at = v(sky_post.sorting.plant.TERRACE.from + 7.2 + k.to_f32() * 6.38, sky_post.sorting.plant.TERRACE.top + 3.40, -5.6)
+            out[k] = engine.mesh.lanes(at, 0.26)
+        }
+    }
     for n in 0..sky_post.sorting.plant.LIFTS.len() {
         let lift = sky_post.sorting.plant.LIFTS[n]
         let .Some(high) = lift.punch else { continue }
@@ -117,6 +123,7 @@ pub struct Kit {
     drums: Vec<u32>
     signs: Vec<u32>
     lamp_rail: u32
+    flight: Flight
     clockwork: Clockwork
     spindle: u32
     turntable: u32
@@ -144,8 +151,7 @@ pub struct Kit {
 /// Only paintings that `web/pictures.mjs` gives every map may be loaded here for the world.
 pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { engine.HostError } {
     let grounds: Vec<Piece> = []
-    for n in 0..(sky_post.sorting.plant.FLOORS.len() + 1) {
-        let floor = if n < sky_post.sorting.plant.FLOORS.len() { sky_post.sorting.plant.FLOORS[n] } else { sky_post.sorting.plant.TERRACE }
+    for floor in sky_post.sorting.plant.FLOORS {
         let half = math.Vec2.new((floor.to - floor.from) * 0.5, sky_post.sorting.plant.WIDE)
         let mesh = if floor.is_tower { sky_post.sorting.models.ledge(half, 9.5) } else { sky_post.sorting.models.floor(half, sky_post.sorting.plant.THICK) }
         grounds.push(Piece { mesh: engine.Host.upload(mesh)?, at: v((floor.from + floor.to) * 0.5, floor.top, 0.0) })
@@ -188,7 +194,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     let trolleys = [engine.Host.upload(sky_post.sorting.models.trolley(1))?, engine.Host.upload(sky_post.sorting.models.trolley(2))?, engine.Host.upload(sky_post.sorting.models.trolley(4))?]
     let props: Vec<Piece> = [
         Piece { mesh: engine.Host.upload(sky_post.cast.still(.Mailbox))?, at: end.add(MAILBOX) },
-        Piece { mesh: engine.Host.upload(sky_post.cast.still(.LampPost))?, at: end.add(LAMP) },
+        Piece { mesh: engine.Host.upload(sky_post.sorting.models.reading_lamp())?, at: end.add(LAMP) },
         Piece { mesh: engine.Host.upload(sky_post.sorting.models.big_tube())?, at: v(sky_post.sorting.plant.TUBE_X, sky_post.sorting.plant.BREEZE, 0.0) },
     ]
     let bench = engine.Host.upload(sky_post.cast.still(.Bench))?
@@ -204,6 +210,7 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         lamp_beam: engine.Host.upload(sky_post.sorting.models.lamp_beam(LAMP_Z - sky_post.sorting.models.BACK))?,
         bulb: engine.Host.upload(sky_post.sorting.models.bulb())?,
         drum_stand: engine.Host.upload(sky_post.sorting.models.drum_stand())?,
+        flight: flight()?,
         clockwork: clockwork()?,
         spindle: engine.Host.upload(sky_post.sorting.models.spindle())?,
         turntable: engine.Host.upload(sky_post.sorting.models.turntable())?,
@@ -259,6 +266,7 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     group = kit.post(mut scene, time, x, group)
     if x > TRACK_FROM - REACH && x < TRACK_TO + REACH { group = kit.railway(mut scene, session.world, time, x, group) }
     group = kit.tower(mut scene, plant, x, group)
+    if x > 247.0 - REACH { group = kit.flyover(mut scene, x, time, group) }
     group = kit.machines(mut scene, session.world, time, x, group)
     group = kit.platforms(mut scene, plant, x, group)
     group = kit.belts(mut scene, plant, time, x, group)
@@ -308,7 +316,10 @@ priv fn Kit.post(kit: Kit, mut scene: engine.render.Scene, time: f32, x: f32, fi
         let wide = 120.0
         let run = n.to_f32() * 17.3 + time * (1.6 + luck * 1.8)
         let at = x - wide * 0.5 + (((run - x) / wide).fract() + 1.0).fract() * wide
-        let high = -7.0 + engine.shape.chance(n * 7 + 5) * 15.0 + (time * 0.7 + luck * 20.0).sin() * 0.5 + upstairs(x) * 0.6
+        let flight = engine.shape.chance(n * 7 + 5)
+        let base = -7.0 + flight * 15.0 + upstairs(x) * 0.6
+        let lane = if at > 238.0 { over_roofs(at, flight, base) } else { base }
+        let high = lane + (time * 0.7 + luck * 20.0).sin() * 0.5
         let beat = ((time * (2.4 + luck) + luck * 7.0) * 4.0).to_u64() % 4
         let place = v(at, high, -depth)
         let turn = math.Quat.from_rotation_z(0.10 + 0.08 * (time + luck * 9.0).sin()).mul(math.Quat.from_rotation_x(0.45))
