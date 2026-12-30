@@ -1,0 +1,240 @@
+/// In the pneumatic hall the launches, lamps and bent glass are deliberately different from a timed drum.
+namespace sky_post.sorting.look
+
+const NIGHT_SHIFT: engine.look.Look = engine.look.Look {
+    light: math.Vec3 { x: -0.46, y: 0.81, z: 0.57 },
+    sun: math.Vec3 { x: 0.84, y: 1.03, z: 1.08 }, shade: math.Vec3 { x: 0.41, y: 0.52, z: 0.68 }, bounce: math.Vec3 { x: 0.46, y: 0.44, z: 0.55 },
+    rim: math.Vec3 { x: 0.55, y: 0.98, z: 0.89 }, sky_top: math.Vec3 { x: 0.10, y: 0.22, z: 0.32 }, sky_horizon: math.Vec3 { x: 0.23, y: 0.57, z: 0.60 },
+    sky_low: math.Vec3 { x: 0.08, y: 0.18, z: 0.26 }, fog_start: 23.0, fog_rate: 0.023, mist_from: 4.0, mist_to: -9.0,
+    ink: math.Vec3 { x: 0.35, y: 0.47, z: 0.62 }, glow_strength: 0.18, bloom: 0.44, saturation: 1.07, clear: 1.0,
+}
+
+const BELL_Y: f32 = sky_post.sorting.plant.BREEZE + 4.0
+const WELL: f32 = 178.0
+const BAYS_OF_GLASS: u64 = 6
+const TUBE_RADIUS: f32 = 0.44
+/// Leave the full reach of the suction free inside the glass and the brass lip.
+const SUCTION_SIZE: f32 = sky_post.sorting.plant.TUBE_REACH + 0.12
+const ELBOW: f32 = 1.42
+
+@derive(engine.wire.Wire)
+struct Pneumatics {
+    wall: [u32; 2]
+    spiral: u32
+    compressor: u32
+    receiver: u32
+    lamp: u32
+    needle: u32
+    shoe: u32
+    coil: Glazing
+    pipes: Vec<Glazing>
+    bands: Vec<Clamp>
+    dispatch: u32
+    mat: u32
+    bell: u32
+    lit: u32
+    suction: Glazing
+    arch: u32
+    mount: u32
+}
+
+fn panel(n: u64) -> math.Vec3 {
+    let x = WELL + 4.0 + n.to_f32() * 8.0
+    let level = sky_post.sorting.plant.LINE + (sky_post.sorting.plant.BREEZE - sky_post.sorting.plant.LINE) * smooth(199.0, 213.0, x)
+    v(x, level + 1.72, sky_post.sorting.models.HALL_BACK)
+}
+
+/// The pulses and the glass itself use the same height and tangent.
+priv fn pipe_at(row: u64, along: f32) -> math.Vec3 {
+    let x = WELL + along
+    let rise = (sky_post.sorting.plant.BREEZE - sky_post.sorting.plant.LINE) * smooth(199.0, 213.0, x)
+    let wave = (along * std.f32.TAU / 16.0).sin()
+    let h = if row == 0 { 4.94 - wave * 1.46 } else { -1.98 + wave * 1.06 }
+    v(x, sky_post.sorting.plant.LINE + rise + h, sky_post.sorting.models.PIPE_Z)
+}
+
+priv fn pipe_dir(row: u64, along: f32) -> math.Vec3 {
+    pipe_at(row, along + 0.06).sub(pipe_at(row, along - 0.06)).normalize_or_zero()
+}
+
+priv fn loop_at(angle: f32) -> math.Vec3 {
+    v(angle.cos(), angle.sin(), 0.0).scale(sky_post.sorting.models.ARC)
+}
+
+/// The turn is wide enough for a carrier to rise to TUBE_TOP before heading over to TUBE_OUT.
+priv fn elbow() -> Glazing needs { engine.Host } fails { engine.HostError } {
+    let x = sky_post.sorting.plant.TUBE_X
+    let high = sky_post.sorting.plant.TUBE_TOP
+    let end = sky_post.sorting.plant.TUBE_OUT
+    let bend = ELBOW
+    let points: Vec<math.Vec3> = [v(x, BELL_Y + 0.46, 0.0), v(x, BELL_Y + 0.85, 0.0), v(x, high - bend - 0.24, 0.0)]
+    for k in 0..15u64 {
+        let a = std.f32.HALF_PI * k.to_f32() / 14.0
+        points.push(v(x + (1.0 - a.cos()) * bend, high - (1.0 - a.sin()) * bend, 0.0))
+    }
+    for along in [x + bend + 0.24, end - 0.085, end, end + 0.25] { points.push(v(along, high, 0.0)) }
+    glazing(points, SUCTION_SIZE, true)?
+}
+
+fn pneumatics() -> Pneumatics needs { engine.Host } fails { engine.HostError } {
+    let pipes: Vec<Glazing> = []
+    let bands: Vec<Clamp> = []
+    for row in 0..2u64 {
+        for n in 0..3u64 {
+            let path: Vec<math.Vec3> = []
+            for k in 0..35u64 { path.push(pipe_at(row, n.to_f32() * 16.0 + (k.to_f32() - 1.0) * 0.50)) }
+            pipes.push(glazing(path, TUBE_RADIUS)?)
+        }
+        for k in 0..13u64 {
+            let along = k.to_f32() * 4.0
+            bands.push(Clamp { at: pipe_at(row, along), along: pipe_dir(row, along) })
+        }
+    }
+    let turn: Vec<math.Vec3> = []
+    for k in 0..67u64 { turn.push(loop_at(std.f32.TAU * (k.to_f32() - 1.0) / 64.0)) }
+    Pneumatics {
+        wall: [engine.Host.upload(sky_post.sorting.models.cabinet(0))?, engine.Host.upload(sky_post.sorting.models.cabinet(1))?],
+        compressor: engine.Host.upload(sky_post.sorting.models.compressor())?,
+        receiver: engine.Host.upload(sky_post.sorting.models.receiver())?,
+        spiral: engine.Host.upload(sky_post.sorting.models.spiral())?,
+        needle: engine.Host.upload(sky_post.sorting.models.needle())?,
+        lamp: engine.Host.upload(sky_post.sorting.models.lens())?,
+        shoe: engine.Host.upload(sky_post.sorting.models.shoe())?,
+        coil: glazing(turn, TUBE_RADIUS)?,
+        pipes, bands,
+        dispatch: engine.Host.upload(sky_post.sorting.models.dispatch())?,
+        mat: engine.Host.upload(sky_post.sorting.models.mat())?,
+        bell: engine.Host.upload(sky_post.sorting.models.suction(false))?,
+        lit: engine.Host.upload(sky_post.sorting.models.suction(true))?,
+        suction: elbow()?,
+        arch: engine.Host.upload(sky_post.sorting.models.arch(SUCTION_SIZE))?,
+        mount: engine.Host.upload(sky_post.sorting.models.elbow_mount(BELL_Y, SUCTION_SIZE))?,
+    }
+}
+
+/// A brass collar, fixed to the panelling with a shoe behind the glass.
+priv fn Kit.hanger(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, along: math.Vec3, group: u64) {
+    let radius = TUBE_RADIUS / 1.12
+    let size = v(radius, 0.72, radius)
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, along)
+    scene.add(kit.flight.ferrule, engine.render.Instance.at(at, turn, size, WHITE, group).made_of(engine.render.GLOSS, 0.0, 0.0))
+    let foot = at.sub(v(0.0, 0.0, TUBE_RADIUS))
+    let depth = foot.z - sky_post.sorting.models.HALL_BACK
+    scene.add(kit.air.shoe, engine.render.Instance.at(foot, math.Quat.IDENTITY, v(1.0, 1.0, depth), WHITE, group + 1))
+}
+
+priv fn Kit.express(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, angle: f32, tint: math.Vec3) {
+    let letter = engine.render.Instance.at(at, math.Quat.from_rotation_z(angle), WHITE, tint, engine.render.NO_OUTLINE)
+    scene.add_unshaded(kit.air.dispatch, letter.glowing(0.21))
+}
+
+priv fn Kit.carousel(kit: Kit, mut scene: engine.render.Scene, center: math.Vec3, time: f32, first: u64) -> u64 {
+    let circle = Glazing { at: center.add(kit.air.coil.at), ..kit.air.coil }
+    circle.draw(mut scene)
+    for k in 0..8u64 {
+        let a = std.f32.TAU * k.to_f32() / 8.0
+        kit.hanger(mut scene, center.add(loop_at(a)), v(-a.sin(), a.cos(), 0.0), first + k * 2)
+    }
+    for k in 0..4u64 {
+        let a = -time * 2.45 + k.to_f32() * 0.31
+        kit.express(mut scene, center.add(loop_at(a)), a - std.f32.HALF_PI, if k == 0 { COUNTS } else { WHITE })
+    }
+    first + 16
+}
+
+priv fn Kit.pipeline(kit: Kit, mut scene: engine.render.Scene, x: f32, time: f32, first: u64) -> u64 {
+    let group = first
+    for end in [0.0f32, 48.0] {
+        let at = pipe_at(1, end).add(v(0.0, 1.98, 0.0))
+        if (at.x - x).abs() > REACH { continue }
+        scene.add(kit.air.receiver, thing(at, group))
+        group += 1
+    }
+    for pane in kit.air.pipes { if (pane.at.x - x).abs() < REACH { pane.draw(mut scene) } }
+    for clamp in kit.air.bands {
+        if (clamp.at.x - x).abs() > REACH { continue }
+        kit.hanger(mut scene, clamp.at, clamp.along, group)
+        group += 2
+    }
+    // A group of envelopes followed by a gap, passing in opposite directions above and below.
+    for row in 0..2u64 {
+        let pace = if row == 0 { 10.1f32 } else { 8.3f32 }
+        let shift = ((time * pace / 12.0).fract()) * 12.0
+        for n in 0..5u64 {
+            for j in 0..4u64 {
+                let t = n.to_f32() * 12.0 + shift - j.to_f32() * 0.90
+                if t < 0.3 || t > 47.7 { continue }
+                let along = if row == 0 { t } else { 48.0 - t }
+                let at = pipe_at(row, along)
+                if (at.x - x).abs() > 25.0 { continue }
+                let way = pipe_dir(row, along)
+                kit.express(mut scene, at, way.y.atan2(way.x), if j == 0 { COUNTS } else { WHITE })
+            }
+        }
+    }
+    group
+}
+
+priv fn Kit.suction(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.sorting.machines.Plant, time: f32, first: u64) -> u64 {
+    let air = kit.air
+    let x = sky_post.sorting.plant.TUBE_X
+    let high = sky_post.sorting.plant.TUBE_TOP
+    let mouth = v(x, BELL_Y, 0.0)
+    let active = plant.charges[sky_post.sorting.plant.TUBE] > 0.0
+    let width = SUCTION_SIZE / sky_post.sorting.models.BELL_THROAT
+    let size = v(width, 1.0, width)
+    let lip = engine.render.Instance.at(mouth, math.Quat.IDENTITY, size, WHITE, first).clearing_players(sky_post.sorting.plant.HALF)
+    scene.add(air.mount, thing(mouth, first + 1))
+    scene.add_unshaded(air.bell, lip.made_of(engine.render.GLOSS, 0.0, 0.0))
+    let pulse = if active { 0.96 + 0.32 * (time * 7.0).sin() } else { 0.0 }
+    let light = engine.render.Instance.at(mouth, math.Quat.IDENTITY, size, if active { WHITE } else { ASLEEP }, first + 2)
+    scene.add_unshaded(air.lit, light.glowing(pulse).clearing_players(sky_post.sorting.plant.HALF))
+    air.suction.draw(mut scene)
+    let collar = engine.render.Instance.at(v(x, high - 1.52, 0.0), math.Quat.IDENTITY, math.Vec3.splat(SUCTION_SIZE / 1.12), WHITE, first + 3)
+    scene.add_unshaded(kit.flight.ferrule, collar.made_of(engine.render.GLOSS, 0.0, 0.0).clearing_players(sky_post.sorting.plant.HALF))
+    let hood = thing(v(x + ELBOW, high, 0.0), first + 4).made_of(engine.render.GLOSS, 0.0, 0.0)
+    scene.add_unshaded(air.arch, hood.clearing_players(sky_post.sorting.plant.HALF))
+    first + 5
+}
+
+fn Kit.pneumatic_hall(kit: Kit, mut scene: engine.render.Scene, plant: sky_post.sorting.machines.Plant, x: f32, time: f32, first: u64) -> u64 {
+    let group = first
+    let air = kit.air
+    for n in 0..BAYS_OF_GLASS {
+        let at = panel(n)
+        if (at.x - x).abs() > REACH { continue }
+        let wall = v(at.x, sky_post.sorting.plant.LINE, at.z)
+        scene.add(air.wall[n % 2], thing(wall, group).painted(kit.stone).made_of(engine.render.WORN, 0.0, 0.0))
+        let is_coil = n == 1 || n == 3
+        scene.add(if is_coil || n == 5 { air.spiral } else { air.compressor }, thing(at, group + 1))
+        if n == 0 || n == 2 {
+            let drum = if n == 0 { 10u64 } else { 11u64 }
+            let wound = (plant.winds[drum].abs() / sky_post.sorting.machines.THROWN_FAR).min(1.0)
+            let hand = math.Quat.from_rotation_z(1.99 - 3.98 * wound)
+            scene.add(air.needle, engine.render.Instance.at(at.add(v(0.0, 0.0, 0.73)), hand, WHITE, WHITE, group + 2))
+        } else {
+            let color = if n % 2 == 0 { v(0.49, 0.92, 0.86) } else { COUNTS }
+            let lamp = engine.render.Instance.at(at, math.Quat.IDENTITY, WHITE, color, group + 2)
+            scene.add_unshaded(air.lamp, lamp.glowing(0.51 + 0.135 * (time * 2.45 + n.to_f32()).sin()))
+        }
+        group += 3
+        if is_coil {
+            let center = v(at.x, at.y, sky_post.sorting.models.COIL_Z)
+            group = kit.carousel(mut scene, center, time + n.to_f32(), group)
+            let low = wall.sub(v(0.0, 9.40, 0.0))
+            let dial = engine.render.Instance.at(low, math.Quat.IDENTITY, math.Vec3.splat(0.80), v(0.72, 0.80, 0.98), group)
+            scene.add(air.spiral, dial)
+            scene.add_unshaded(air.lamp, dial.glowing(0.18))
+            group += 1
+        }
+    }
+    for drum in sky_post.sorting.plant.DRUMS {
+        let .Fling(to, high) = drum.job else { continue }
+        if to >= sky_post.sorting.plant.TUBE_X || (to - x).abs() > REACH { continue }
+        scene.add(air.mat, thing(v(to, high, 0.0), group))
+        group += 1
+    }
+    group = kit.pipeline(mut scene, x, time, group)
+    if (sky_post.sorting.plant.TUBE_X - x).abs() < REACH { group = kit.suction(mut scene, plant, time, group) }
+    group
+}

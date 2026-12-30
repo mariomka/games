@@ -1,0 +1,69 @@
+/// Somebody who plays the sorting office for the first time, at the pace of a person: reads the hint, sees late
+/// what has changed, winds the wrong way first and forgets to plant the feet. `just pace-sorting` measures with
+/// them how many seconds a drum leaves to spare. The bot knows what to do, they only find out later.
+namespace sky_post.sorting.newcomer
+
+const DT: f32 = sky_post.world.DT
+/// Reading a hint, and seeing that something has changed.
+const READS: f32 = 2.4
+const NOTICES: f32 = 0.45
+/// So long they walk round the wrong way, and pull without having planted their feet.
+const WRONG: f32 = 0.9
+const MISSES: f32 = 0.7
+
+/// Which half of the work they take: with two the bot shares it out, alone they choose.
+@derive(Copy, Eq)
+pub enum Role { Shared, Winder, Holder }
+
+/// What they are up to. Any change of it takes them a moment.
+@derive(Copy, Eq)
+enum Task { Stand, Walk, Hold, Pull }
+
+@derive(Copy)
+pub struct Newcomer {
+    pub seat: u64
+    pub seed: u64
+    pub role: Role = .Shared
+    /// How many times this has gone wrong already: they learn.
+    pub tries: u64 = 0
+    task: Task = .Stand
+    drum: u64 = 99
+    waits: f32 = 0.0
+    slips: f32 = 0.0
+    ticks: u64 = 0
+}
+
+priv fn Newcomer.luck(mut one: Newcomer) -> f32 {
+    one.ticks += 1
+    engine.shape.chance(one.seed * 7919 + one.seat * 137 + one.ticks * 31)
+}
+
+pub fn Newcomer.play(mut one: Newcomer, world: sky_post.world.World, able: engine.input.Intent) -> engine.input.Intent {
+    let me = world.crew.bodies[one.seat]
+    // In the air and on a belt there is no time to think, only to react.
+    let task: Task = if able.brace_held && able.jump_held { .Pull } else if able.brace_held { .Hold } else if able.run == math.Vec2.ZERO { .Stand } else { .Walk }
+    let drum = world.sorting.plant.drum_near(me.center)
+    let is_new_place = drum != one.drum && me.grounded && sky_post.sorting.plant.belt_under(me.center).is_none()
+    if is_new_place {
+        one.drum = drum
+        if one.tries == 0 {
+            one.waits = READS * (0.7 + one.luck() * 0.6)
+            one.slips = WRONG
+        } else { one.waits = NOTICES }
+    } else if task != one.task {
+        one.waits = one.waits.max(NOTICES * (0.6 + one.luck() * 0.8))
+        let misses = task == .Pull && one.luck() < (if one.tries == 0 { 0.6 } else { 0.25 })
+        if misses { one.slips = MISSES }
+    }
+    one.task = task
+    one.waits -= DT
+    let is_thinking = one.waits > 0.0
+    if is_thinking { return engine.input.Intent { brace_held: task == .Hold && world.crew.carriers[one.seat].bracing } }
+    one.slips -= DT
+    if one.slips > 0.0 && me.grounded {
+        if task == .Pull { return engine.input.Intent { jump_held: true } }
+        let is_at_drum = (me.center.x - world.sorting.plant.axle(drum).x).abs() < 1.6
+        if task == .Walk && is_at_drum { return engine.input.Intent { run: able.run.scale(-1.0) } }
+    }
+    engine.input.Intent { run: able.run.scale(0.92), ..able }
+}
