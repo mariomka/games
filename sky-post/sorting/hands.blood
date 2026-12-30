@@ -72,7 +72,9 @@ priv fn go(world: sky_post.world.World, i: u64, x: f32, z: f32) -> engine.input.
         // Rope still on it has to come off, unless they stay at this drum.
         let is_on = turns_on(world, n) > 0.15 && (x - axle.x).abs() > 1.9
         let is_before = (x - axle.x) * arm.x < 0.0
-        let is_caught = is_on && arm.length() < (if is_short { 3.8 } else { 1.3 })
+        // Less than a turn slips off by itself once they pull on it.
+        let holds_on = is_short && turns_on(world, n) >= sky_post.sorting.machines.FEWEST
+        let is_caught = is_on && arm.length() < (if holds_on { 3.8 } else { 1.3 })
         let is_blocked = is_caught || arm.length() < 1.5 && is_before && (arm.y.abs() < 1.0 || is_on)
         if !is_blocked { continue }
         let out = arm.scale(1.0 / arm.length().max(0.1))
@@ -189,6 +191,9 @@ priv fn rescue(world: sky_post.world.World, i: u64) -> Option<engine.input.Inten
         let way = v2(pivot.x - me.center.x, pivot.z - me.center.z)
         return .Some(engine.input.Intent { run: way.normalize_or_zero(), jump_held: true })
     }
+    // Down the shaft again on purpose, to wind the clock: whoever is still up there follows.
+    let goes_down = world.sorting.plant.charges[sky_post.sorting.plant.SPRING] <= 0.0 && me.center.y > sky_post.sorting.plant.LOFT && me.center.x > 240.0 && me.center.x < 252.0
+    if goes_down { return .None }
     let is_below = !you.grounded && you.center.y < me.center.y - 0.9 && !world.sorting.plant.is_busy(1 - i)
     if me.grounded && is_below { return .Some(engine.input.Intent { brace_held: true, jump_held: world.crew.carriers[1 - i].hanging }) }
     .None
@@ -343,15 +348,22 @@ priv fn fling(world: sky_post.world.World, i: u64, n: u64, edge: f32, far: f32, 
     wind(world, i, n, role, 0.0, 1.6)
 }
 
+/// Nobody can wind or plant their feet on the head of the other one.
+priv fn climb_down(world: sky_post.world.World, i: u64) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[i].center
+    let you = world.crew.bodies[1 - i].center
+    let plant = world.sorting.plant
+    let is_on_head = me.y > you.y + 1.2 && me.y < you.y + 2.4 && v2(me.x - you.x, me.z - you.z).length() < 0.8 && !plant.is_busy(i) && (me.x - plant.axle(plant.drum_near(me)).x).abs() < 3.0
+    if is_on_head { .Some(engine.input.Intent { run: v2(-0.4, if me.z < 0.0 { -1.0 } else { 1.0 }) }) } else { .None }
+}
+
 /// What somebody who knows the place does in seat `i`.
 fn act(world: sky_post.world.World, i: u64, role: sky_post.sorting.newcomer.Role) -> engine.input.Intent {
     if rescue(world, i) is .Some(intent) { return intent }
     let me = world.crew.bodies[i].center
     let you = world.crew.bodies[1 - i].center
     let plant = world.sorting.plant
-    // Nobody can wind or plant their feet on the head of the other one.
-    let is_on_head = me.y > you.y + 1.2 && me.y < you.y + 2.4 && v2(me.x - you.x, me.z - you.z).length() < 0.8 && !plant.is_busy(i) && (me.x - plant.axle(plant.drum_near(me)).x).abs() < 3.0
-    if is_on_head { return engine.input.Intent { run: v2(-0.4, if me.z < 0.0 { -1.0 } else { 1.0 }) } }
+    if climb_down(world, i) is .Some(intent) { return intent }
     match place_of(me.x.min(you.x)) {
         .Door => {
             let is_beyond = me.x > 10.0
@@ -505,6 +517,7 @@ pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent)
     if rescue(world, seat) is .Some(intent) { return .Some(intent) }
     let plant = world.sorting.plant
     if plant.is_busy(seat) { return .Some(STILL) }
+    if climb_down(world, seat) is .Some(intent) { return .Some(intent) }
     let place = place_of(me.x.min(you.x))
     let has_spring = plant.charges[sky_post.sorting.plant.SPRING] > 0.4
     match place {
