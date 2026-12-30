@@ -5,6 +5,7 @@ namespace sky_post.sounds
 struct VolcanoCues {
     warned: bool = false
     quiet: f32 = 2.2
+    hush: f32 = 0.0
 }
 
 pub fn VolcanoCues.new(mut mixer: engine.mixer.Mixer) -> VolcanoCues {
@@ -13,7 +14,9 @@ pub fn VolcanoCues.new(mut mixer: engine.mixer.Mixer) -> VolcanoCues {
 }
 
 fn Sounds.volcano(mut sounds: Sounds, session: sky_post.session.Session, news: sky_post.volcano.News) {
-    sounds.cues.volcano.quiet = sounds.cues.volcano.quiet.max(1.0)
+    if news is .Bubbles(_) { sounds.cues.volcano.hush = sky_post.volcano.WARNING.to_f32() * sky_post.world.DT }
+    let rest = sounds.cues.volcano.hush.max(1.0)
+    sounds.cues.volcano.quiet = sounds.cues.volcano.quiet.max(rest)
     match news {
         .Bubbles(place) => sounds.near_by(session, sounds.cues.season.gulp, 0.40, place, 1.65)
         .Burst(place, strong) => sounds.near_by(session, sounds.cues.season.stroke, if strong { 0.91 } else { 0.68 }, place, if strong { 0.85 } else { 1.07 })
@@ -35,6 +38,30 @@ fn Sounds.volcano_around(mut sounds: Sounds, session: sky_post.session.Session, 
     sounds.cues.volcano.warned = near
 }
 
+/// A pool, the edge of a hot rock, or the silk waiting in its cradle.
+/// A boat makes its own wake and takes it with it as it moves.
+priv fn volcano_source(world: sky_post.world.World, area: u64, x: f32) -> f32 {
+    if area == 5 { return sky_post.volcano.CRADLE.x }
+    let best = std.f32.INFINITY
+    if area == 0 {
+        for bath in sky_post.volcano.look.BATHS {
+            if (bath.x - x).abs() < (best - x).abs() { best = bath.x }
+        }
+        return best
+    }
+    for i in 0..sky_post.volcano.ROCKS.len() {
+        let rock = sky_post.volcano.ROCKS[i]
+        let boat = rock.travel > 0.0
+        if area == 3 && !boat { continue }
+        if sky_post.volcano.lid(world, i) <= world.volcano.lava { continue }
+        let travel = if boat { sky_post.volcano.sailed(world, i) } else { 0.0 }
+        for edge in [rock.from + travel, rock.to + travel] {
+            if (edge - x).abs() < (best - x).abs() { best = edge }
+        }
+    }
+    best
+}
+
 /// Keep the gaps between warnings quiet. The pans follow the picture on
 /// return trips, even when the score still remembers the furthest letter.
 fn Sounds.volcano_ambience(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
@@ -44,19 +71,30 @@ fn Sounds.volcano_ambience(mut sounds: Sounds, session: sky_post.session.Session
         sounds.mixer.loop_sound(sounds.air.wind[ear], mute)
         sounds.mixer.loop_sound(sounds.air.water[ear], mute)
     }
+    // The mixer fades out even a cave echo already queued for the other ear.
+    if sounds.cues.volcano.hush > 0.0 {
+        sounds.levels.ambience = 0.0
+        sounds.cues.volcano.hush -= dt
+    }
     let world = session.world
     if session.stage != .Playing || session.menu.is_open() || world.delivered { return }
     let busy = world.volcano.heat > 0.0 || world.volcano.riding.any(|jet| jet.is_some())
     if busy || sounds.cues.volcano.warned { return }
     sounds.cues.volcano.quiet -= dt
-    if sounds.cues.volcano.quiet > 0.0 { return }
+    if sounds.cues.volcano.quiet > 0.0 || sounds.cues.volcano.hush > 0.0 { return }
     let n = (world.seconds * 13.0).to_u64()
     let luck = engine.shape.chance(n)
-    sounds.cues.volcano.quiet = 5.4 + 3.8 * luck
     let x = session.shot.target.x
-    let side = engine.shape.chance(n + 23) * 1.24 - 0.62
-    let tap = engine.mixer.Play { bus: .Ambience, gain: 0.071, pan: side, rate: 0.86 + 0.21 * luck }
-    match world.route.area_at(x) {
+    let area = world.route.area_at(x)
+    let source = volcano_source(world, area, x)
+    let side = (source - x) / 10.0
+    if side.abs() > 0.86 {
+        sounds.cues.volcano.quiet = 0.38
+        return
+    }
+    sounds.cues.volcano.quiet = 5.4 + 3.8 * luck
+    let tap = engine.mixer.Play { bus: .Ambience, gain: 0.071, pan: side, rate: 0.86 + 0.21 * luck, length: 0.36, release: 0.12 }
+    match area {
         0 => {
             // A bubble pops in one of the pools, followed by its smaller neighbour.
             sounds.mixer.play(sounds.air.drop, tap)
@@ -68,8 +106,8 @@ fn Sounds.volcano_ambience(mut sounds: Sounds, session: sky_post.session.Session
             sounds.mixer.play(sounds.air.drop, engine.mixer.Play { rate: 0.68, ..tap })
             sounds.mixer.play(sounds.air.drop, engine.mixer.Play { gain: 0.036, pan: -side, rate: 0.68, delay: 0.24, ..tap })
         }
-        3 => sounds.mixer.play(sounds.cues.season.gulp, engine.mixer.Play { rate: 0.54 + 0.14 * luck, ..tap })
+        3 => sounds.mixer.play(sounds.cues.scrape, engine.mixer.Play { rate: 0.72 + 0.14 * luck, ..tap })
         4 => sounds.mixer.play(sounds.cues.crumble, engine.mixer.Play { rate: 0.67, length: 0.5, release: 0.25, ..tap })
-        _ => sounds.mixer.play(sounds.air.wind[n % 2], engine.mixer.Play { gain: 0.079, length: 1.25, release: 0.95, ..tap })
+        _ => sounds.mixer.play(sounds.cues.cloth, tap)
     }
 }
