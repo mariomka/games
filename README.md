@@ -5,6 +5,7 @@ Small games written in [Blood](https://github.com/anomalyco/blood) on a shared 3
 | Game | Players | Play in the browser |
 | --- | --- | --- |
 | [Correo del cielo](sky-post/) | 1–2, local | [Play](https://mariomka.github.io/games/sky-post/) |
+| [Juguetes de noche](night-toys/) | 1–2, local, ages 5 and up | [Play](https://mariomka.github.io/games/night-toys/) |
 
 [Browse the games](https://mariomka.github.io/games/) on a phone or computer with WebGPU.
 
@@ -13,11 +14,12 @@ Small games written in [Blood](https://github.com/anomalyco/blood) on a shared 3
 On Apple Silicon with macOS 15 or later, install [just](https://just.systems) and the Xcode Command Line Tools. From the repository root run
 
 ```sh
-just setup   # install the pinned Blood compiler once
-just play    # start Correo del cielo
+just setup        # install the pinned Blood compiler once
+just play         # start Correo del cielo
+just night-toys   # start Juguetes de noche
 ```
 
-See the [controls and maps](sky-post/README.md) or the [browser build instructions](sky-post/web/README.md).
+For Correo del cielo see the [controls and maps](sky-post/README.md) or the [browser build instructions](sky-post/web/README.md). Juguetes de noche has its own [controls](night-toys/README.md) and [browser build instructions](night-toys/web/README.md).
 
 ## Shared folders
 

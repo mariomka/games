@@ -5,7 +5,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 | Folder and package | In Blood | What players see | Runs on | Its rules, recipes and checks |
 |---|---|---|---|---|
 | `sky-post` | `sky_post` | **Correo del cielo** | Mac and browser | [sky-post/AGENTS.md](sky-post/AGENTS.md) |
-| `night-toys` | `night_toys` | **Juguetes de noche** | Mac and browser. Not published: keep it out of the README, and `isPublished` false in `tools/games.mjs` | [night-toys/AGENTS.md](night-toys/AGENTS.md) |
+| `night-toys` | `night_toys` | **Juguetes de noche** | Mac and browser | [night-toys/AGENTS.md](night-toys/AGENTS.md) |
 
 Code uses the first two names and players only see the third. The English name of `sky-post` may appear once beside its title in its English README.
 
