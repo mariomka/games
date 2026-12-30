@@ -4,6 +4,9 @@ namespace sky_post.circus.acts
 
 const DT: f32 = sky_post.world.DT
 const AISLE: f32 = -2.7
+/// Between the tubs and the other two animals, so the elephant can pass in either direction.
+const NEAR_AISLE: f32 = -1.6
+const FAR_AISLE: f32 = -2.95
 /// How long somebody who tripped sits there.
 const SITS: f32 = 1.2
 /// From the middle of the ring to each of two.
@@ -56,9 +59,23 @@ pub enum Step { Nothing, Cleared, Tripped, Through }
 
 priv fn ropes(act: Act) -> sky_post.circus.Ropes { sky_post.circus.ROPES[act.n] }
 
-pub fn spot(n: u64, beast: u64) -> math.Vec3 { math.Vec3.new(sky_post.circus.ROPES[n].queue - 1.7 * beast.to_f32(), sky_post.circus.ROPES[n].floor, AISLE) }
+pub fn spot(n: u64, beast: u64) -> math.Vec3 {
+    let here = sky_post.circus.ROPES[n]
+    if n == 0 { return math.Vec3.new(here.queue - 1.7 * beast.to_f32(), here.floor, AISLE) }
+    // Leave room to turn back towards the ring without brushing the crate under the stamp.
+    let (along, aisle): (f32, f32) = match beast {
+        0 => (3.2, FAR_AISLE)
+        1 => (0.50, FAR_AISLE)
+        _ => (-0.9, NEAR_AISLE)
+    }
+    math.Vec3.new(here.queue + along, here.floor, aisle)
+}
 
-pub fn helper(n: u64, beast: u64) -> math.Vec3 { math.Vec3.new(sky_post.circus.ROPES[n].help - 1.25 * beast.to_f32(), sky_post.circus.ROPES[n].floor, AISLE - 0.5) }
+pub fn helper(n: u64, beast: u64) -> math.Vec3 {
+    let here = sky_post.circus.ROPES[n]
+    let back = if beast == 2 { 3.2 } else { 1.25 * beast.to_f32() }
+    math.Vec3.new(here.help - back, here.floor, AISLE)
+}
 
 pub fn fresh(n: u64) -> Act {
     let kinds: [sky_post.circus.skip.Kind; 3] = [.Goat, .Hare, .Elephant]
@@ -117,27 +134,37 @@ priv fn Act.place(act: Act, beast: u64) -> math.Vec3 {
 }
 
 /// Moves the animals on. Returns whether the elephant came down just now.
-pub fn Act.step(mut act: Act) -> bool {
+pub fn Act.step(mut act: Act, ahead: f32 = 0.0) -> bool {
     let has_stamped = false
     let here = ropes(act)
     let who = act.now().who
+    let elephant = act.beasts[2]
+    let is_turning_back = elephant.stage == .GoesBack && elephant.at.x > here.middle() - BESIDE
     for b in 0..3u64 {
         if !act.has(b) { continue }
         let beast = act.beasts[b]
-        let door = math.Vec3.new(here.middle(), here.floor, AISLE)
+        let queue = spot(act.n, b)
         match beast.stage {
             .Queues => {
-                beast.yaw = sky_post.circus.skip.turned(beast.yaw, 1.2, 6.0 * DT)
-                if who[b] && act.are_set { beast.stage = .ComesIn }
+                // Greet the carriers as they arrive, then turn towards the ring with them.
+                let watches = b == 2 && act.turn == 0
+                let yaw: f32 = if watches { ((ahead - queue.x + 2.0) * 0.9).clamp(-0.65, 1.2) } else { 1.2 }
+                beast.yaw = sky_post.circus.skip.turned(beast.yaw, yaw, 6.0 * DT)
+                if who[b] && act.are_set && !is_turning_back { beast.stage = .ComesIn }
             }
-            .GoesBack => {
-                let has_to_leave_ring = beast.at.z > AISLE + 0.3
-                let is_there = beast.walk(if has_to_leave_ring { door } else { spot(act.n, b) }, DT)
-                if is_there && !has_to_leave_ring { beast.stage = .Queues }
+            .GoesBack | .GoesOut => {
+                let returns = beast.stage == .GoesBack
+                let aisle = if returns { queue.z } else if act.n == 0 { AISLE } else { NEAR_AISLE }
+                let is_out = beast.at.z <= aisle
+                let door = math.Vec3.new(beast.at.x, here.floor, aisle)
+                let goal = if returns { queue } else { helper(act.n, b) }
+                let is_there = beast.walk(if is_out { goal } else { door }, DT)
+                if is_there && is_out { beast.stage = if returns { .Queues } else { .Helps } }
             }
             .ComesIn => {
                 let place = act.place(b)
-                let is_beside = (beast.at.x - door.x).abs() < 0.1 || beast.at.z > AISLE + 0.1
+                let door = math.Vec3.new(place.x, here.floor, queue.z)
+                let is_beside = (beast.at.x - place.x).abs() < 0.1
                 let is_there = beast.walk(if is_beside { place } else { door }, DT)
                 if is_there && is_beside {
                     beast.stage = .Skips
@@ -156,10 +183,6 @@ pub fn Act.step(mut act: Act) -> bool {
             .Sits(left) => {
                 beast.stage = if left > DT { .Sits(left - DT) } else { .Skips }
                 beast.clock = 0.0
-            }
-            .GoesOut => {
-                let is_out = beast.at.z < AISLE + 0.1 || beast.at.x > here.middle() + 1.4
-                if beast.walk(if is_out { helper(act.n, b) } else { door }, DT) && is_out { beast.stage = .Helps }
             }
             .Helps => beast.yaw = sky_post.circus.skip.turned(beast.yaw, 0.5, 6.0 * DT)
         }

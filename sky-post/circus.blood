@@ -101,7 +101,10 @@ pub struct State {
 }
 
 /// Where the animals of the last ring wait, and where they skip.
-pub fn wing(n: u64) -> math.Vec3 { v(ROUNDS[FINALE].at + (n.to_f32() - 1.0) * 2.2, LAST_TOP, -3.1) }
+pub fn wing(n: u64) -> math.Vec3 {
+    let z: f32 = if n == 2 { -2.7 } else { -3.1 }
+    v(ROUNDS[FINALE].at + (n.to_f32() - 1.0) * 2.2, LAST_TOP, z)
+}
 
 pub fn stage_spot(n: u64) -> math.Vec3 { v(ROUNDS[FINALE].at + (if n == 0 { -2.5 } else if n == 1 { 2.5 } else { 0.0 }), LAST_TOP, 0.0) }
 
@@ -280,7 +283,8 @@ priv fn State.helped(state: State) -> f32 { if state.lost >= SPARED { 1.0 } else
 
 /// Beside the two, and between them.
 priv fn line_up(mut world: sky_post.world.World, mut state: State, n: u64) {
-    let has_stamped = state.acts[n].step()
+    let ahead = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+    let has_stamped = state.acts[n].step(ahead)
     if has_stamped { say(mut world, .Passed(v(ROPES[n].middle(), ROPES[n].floor, 0.0))) }
     if !state.acts[n].are_through() || state.open[ROPES[n].curtain] > 0.0 { return }
     state.open[ROPES[n].curtain] = 0.001
@@ -288,17 +292,41 @@ priv fn line_up(mut world: sky_post.world.World, mut state: State, n: u64) {
     say(mut world, .Opened(v(CURTAINS[ROPES[n].curtain].0, ROPES[n].floor + 2.0, 0.0)))
 }
 
+/// Join the two round ends with straight sides so nobody catches between the belly and the trunk.
+priv fn elephant_contact(flat: math.Vec2, facing: math.Vec2) -> (math.Vec2, f32) {
+    let belly: f32 = 1.15
+    let tip: f32 = 0.75
+    let reach: f32 = 1.15
+    let taper = (belly - tip) / reach
+    let side = (facing.x * flat.y - facing.y * flat.x).abs()
+    let along = (flat.dot(facing) - side * taper / (1.0 - taper * taper).sqrt()).clamp(0.0, reach)
+    (flat.sub(facing.scale(along)), belly - along * taper)
+}
+
 /// Nobody walks through an animal.
 priv fn make_way(mut world: sky_post.world.World, beast: sky_post.circus.skip.Beast) {
-    let room: f32 = match beast.kind { .Goat => 0.80, .Hare => 0.70, .Elephant => 1.15 }
+    let is_elephant = beast.kind == .Elephant
+    let facing = if is_elephant { math.Vec2.new(beast.yaw.sin(), beast.yaw.cos()) } else { math.Vec2.ZERO }
     for i in 0..2u64 {
         let away = world.crew.bodies[i].center.sub(beast.at)
         let flat = math.Vec2.new(away.x, away.z)
-        let far = flat.length()
-        let is_in_the_way = far < room && away.y < 2.4 && away.y > -0.5 && far > 0.001
+        let (offset, room) = match beast.kind {
+            .Goat => (flat, 0.80f32)
+            .Hare => (flat, 0.70f32)
+            .Elephant => elephant_contact(flat, facing)
+        }
+        let far = offset.length()
+        let overlap = room - far
+        let is_in_the_way = overlap > 0.0 && away.y < 2.4 && away.y > -0.5
         if !is_in_the_way { continue }
-        let step = (room - far).min(5.0 * DT)
-        world.crew.bodies[i].center = world.crew.bodies[i].center.add(v(flat.x / far * step, 0.0, flat.y / far * step))
+        let normal = if far > 0.001 { offset.scale(1.0 / far) } else { facing }
+        let outward = v(normal.x, 0.0, normal.y)
+        if is_elephant {
+            // A carrier can run faster than the animal nudges. Let them slide along its side.
+            let speed = world.crew.bodies[i].velocity
+            world.crew.bodies[i].velocity = speed.sub(outward.scale(speed.dot(outward).min(0.0)))
+        }
+        world.crew.bodies[i].center = world.crew.bodies[i].center.add(outward.scale(overlap.min(5.0 * DT)))
     }
 }
 
