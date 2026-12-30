@@ -2,8 +2,7 @@
 /// that makes a footbridge carries the wheels further down the mine.
 namespace sky_post.mine
 
-/// Turn this on when the map is finished: it gets a saved game and loses its sign of a trial.
-pub const IS_WHOLE: bool = false
+pub const IS_WHOLE: bool = true
 
 const DT: f32 = sky_post.world.DT
 const HALF: f32 = 0.85
@@ -17,6 +16,7 @@ pub enum News {
     Sent(math.Vec3)
     Caught(math.Vec3)
     Woke(math.Vec3)
+    Chimed(math.Vec3)
     Cracking(math.Vec3)
     Departed(math.Vec3)
     Signal(math.Vec3)
@@ -38,6 +38,10 @@ pub struct State {
     /// First pair of crystal track sections for each run, in tiles.
     rails: [u64; 2] = [0; 2]
     wagons: u64 = 0
+    lifts: u64 = 0
+    pub cages: [[Cage; 2]; 2] = [[Cage {}; 2]; 2]
+    pub echoes: [f32; 6] = [0.0; 6]
+    pub retries: u64 = 0
     pub rides: [Ride; 2] = [Ride {}; 2]
     /// How far the light has spread from each lip of the first bridge.
     reach: [f32; 2] = [0.0; 2]
@@ -63,6 +67,7 @@ pub fn start(mut world: sky_post.world.World) {
         world.mine.rides[r] = ride
         for i in 0..2u64 { world.solids.push(ride.wagon(i)) }
     }
+    start_lifts(mut world)
     shine(mut world)
 }
 
@@ -73,6 +78,14 @@ pub fn on_pad(body: engine.physics.Body, bank: u64) -> bool {
     let edge = if bank == 0 { BRIDGE.0 } else { BRIDGE.1 }
     let inside = (body.center.x - edge) * if bank == 0 { -1.0f32 } else { 1.0 }
     body.grounded && inside >= -0.02 && inside < PAD && body.center.z.abs() < 2.65 && (body.center.y - HALF).abs() < 0.15
+}
+
+/// At the rim of the quarry the two suns face each other diagonally.
+pub fn at_beacon(body: engine.physics.Body, bank: u64) -> bool {
+    let edge = if bank == 0 { LAST_SPAN.0 } else { LAST_SPAN.1 }
+    let inside = (body.center.x - edge) * if bank == 0 { -1.0f32 } else { 1.0 }
+    let over = (body.center.z - lane(bank)).abs() < 1.72 && (body.center.y - END.y - HALF).abs() < 0.15
+    body.grounded && inside >= -0.02 && inside < PAD && over
 }
 
 /// A prism on each bank of a gallery splits the beam only when the rope spans both veins.
@@ -133,9 +146,12 @@ priv fn pass(mut world: sky_post.world.World, mut intents: [engine.input.Intent;
     // There is spare line on a lit crossing. Pay it out as they walk, never into a fall.
     let low = bodies[0].center.y.min(bodies[1].center.y)
     let bank = on_pad(bodies[world.mine.holder], 0) || on_pad(bodies[world.mine.holder], 1)
-    let may_extend = !sending && low > 0.15 && !(pulls && !planted && (intents[0].brace_held || intents[1].brace_held))
-    if may_extend && (bank || divided(bodies)) {
-        let most: f32 = if bank { 17.8 } else { 10.8 }
+    let beacon = at_beacon(bodies[world.mine.holder], 0) || at_beacon(bodies[world.mine.holder], 1)
+    let way = BANKS[world.checkpoint]
+    let floor = way.top.min(BANKS[std.num.min(world.checkpoint + 1, BANKS.len() - 1)].top)
+    let may_extend = !sending && low > floor + 0.15 && !(pulls && !planted && (intents[0].brace_held || intents[1].brace_held))
+    if may_extend && (bank || beacon || divided(bodies)) {
+        let most: f32 = if beacon { 20.25 } else if bank { 17.8 } else { 11.6 }
         world.crew.rope.length = world.crew.rope.length.max((span + 0.1).min(most))
     }
 }
@@ -146,13 +162,26 @@ fn Tile.powered(tile: Tile, world: sky_post.world.World) -> bool {
     let at = tile.box.center()
     let near = (holder.x - at.x).abs() <= POOL
     let above = side(holder.z) == side(at.z)
-    let shines = !world.mine.in_flight() && holder.y > 0.0
+    let shines = !world.mine.in_flight() && holder.y > at.y - 0.4
     match tile.kind {
         .Seam => shines && (holder.x - at.x).abs() < 2.8
         .Bridge => world.mine.reach[0] > at.x - BRIDGE.0 || world.mine.reach[1] > BRIDGE.1 - at.x
         .Sun => shines && near && above && divided(bodies)
         .Reflection => shines && near && !above && divided(bodies)
-        .Moon => !shines || !near || !above
+        // The unlit half is a reflection too. Without two ends it must go dark, or a
+        // dangling carrier can swing onto the far side of the same lane as the anchor.
+        .Moon => divided(bodies) && (!shines || !near || !above)
+        .Echo(n) => world.mine.echo_at(n, at.x) > 0.0
+        .Beam(i) => {
+            let from = 1 - i
+            let lit = at_beacon(bodies[world.mine.holder], from)
+            lit || world.mine.in_flight() && at_beacon(bodies[1 - world.mine.holder], from)
+        }
+        .Towpath(_) => {
+            let ride = world.mine.rides[1]
+            let alongside = (at.x - ride.x).abs() <= POOL
+            alongside && divided(bodies) && ride.stage != .Dropping && shines && near
+        }
         .Rail(r, p, _) => {
             let ride = world.mine.rides[r]
             let points_here = RUNS[r].sections[p].sun == side(holder.z)
@@ -214,6 +243,8 @@ priv fn shine(mut world: sky_post.world.World) {
 pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
     if world.mine.falls != world.falls {
         world.mine.falls = world.falls
+        world.mine.retries += 1
+        world.mine.echoes = [0.0; 6]
         world.mine.sliding = 0.0
         world.mine.locked = true
         for r in 0..RUNS.len() {
@@ -222,7 +253,9 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
         }
     }
     pass(mut world, mut intents)
+    listen(mut world)
     shine(mut world)
+    for r in 0..SHAFTS.len() { lift(mut world, r) }
     for r in 0..RUNS.len() { drive(mut world, intents, r) }
 }
 
@@ -231,11 +264,10 @@ pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
     if world.mine.last_bank != world.checkpoint {
         world.mine.last_bank = world.checkpoint
         world.mine.waited = 0.0
+        world.mine.retries = 0
     }
     world.mine.waited += DT
 }
-
-pub fn path_height(x: f32) -> f32 { let _ = x; 0.0 }
 
 /// Keep the next few steps of both tracks in view, including the side that needs the light.
 pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bool) -> Vec<math.Vec3> {
@@ -247,21 +279,41 @@ pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bo
         return if near { [v(ahead.max(BRIDGE.0 + 5.0), 0.0, 0.0)] } else { [] }
     }
     if world.checkpoint == BANKS.len() - 1 { return [END] }
-    if world.checkpoint >= station(0) {
-        return [v(ahead, -WAGON_HEIGHT, -LANE - RAIL_WIDTH), v(ahead, -WAGON_HEIGHT, LANE + RAIL_WIDTH)]
+    // At the high jump the nearest rider can rise in front of the one still climbing.
+    // Follow the lip of the shaft until both are out, keeping the landing in sight.
+    if BANKS[world.checkpoint].way is .Lift(r) && SHAFTS[r].gap > 0.0 {
+        let edge = ahead.min(SHAFTS[r].edge())
+        let high = BANKS[world.checkpoint + 1].top
+        return [v(edge, high, -LANE), v(edge, high, LANE)]
     }
-    [v(ahead, 0.0, -LANE), v(ahead, 0.0, LANE)]
+    if BANKS[world.checkpoint].way is .Train(_) {
+        return [v(ahead, TRACK_TOP - WAGON_HEIGHT, -LANE - RAIL_WIDTH), v(ahead, TRACK_TOP - WAGON_HEIGHT, LANE + RAIL_WIDTH)]
+    }
+    let y = path_height(ahead)
+    [v(ahead, y, -LANE), v(ahead, y, LANE)]
 }
 
 pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.View> {
     let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+    let bank = BANKS[world.checkpoint]
+    if bank.way == .Beacon && first > LAST_SPAN.0 - if is_held { 5.2 } else { PAD } {
+        return .Some(sky_post.film.View { low: v(LAST_SPAN.0 - PAD, END.y - 0.5, -LANE), high: v(LAST_SPAN.1 + PAD, END.y + 2.45, LANE), yaw: 0.054 })
+    }
     let entering = first > BRIDGE.0 - if is_held { 5.0 } else { PAD }
     if world.checkpoint != 0 || !entering { return .None }
     // Both inlays stay in shot while the lamp changes hands.
     .Some(sky_post.film.View { low: v(BRIDGE.0 - PAD, -0.5, -2.0), high: v(BRIDGE.1 + PAD, 2.45, 2.0), yaw: 0.054 })
 }
 
-pub fn stretches() -> Vec<sky_post.film.Stretch> { [sky_post.film.Stretch { from: -20.0, to: END.x + 20.0, pitch: 0.52 }] }
+/// A little extra height keeps the decks clear of the rider and the jumping runner.
+pub fn stretches() -> Vec<sky_post.film.Stretch> {
+    [
+        sky_post.film.Stretch { from: -20.0, to: END.x + 20.0, pitch: 0.52 },
+        sky_post.film.Stretch { from: 254.0, to: 274.0, pitch: 0.60 },
+        sky_post.film.Stretch { from: 307.0, to: 328.0, pitch: 0.72 },
+        sky_post.film.Stretch { from: 433.0, to: 466.0, pitch: 0.60 },
+    ]
+}
 
 pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
     // Before the next crossing a split bank has two halves. Stand abreast of the partner
@@ -270,7 +322,7 @@ pub fn beside(world: sky_post.world.World, i: u64) -> Option<math.Vec3> {
     let other = world.crew.bodies[1 - i]
     let x = other.center.x
     if !other.grounded || !bank.split || x < bank.from || x > bank.to { return .None }
-    .Some(v(x.clamp(bank.from + 0.45, bank.to - 0.45), 0.87, lane(1 - side(other.center.z))))
+    .Some(v(x.clamp(bank.from + 0.45, bank.to - 0.45), bank.top + 0.87, lane(1 - side(other.center.z))))
 }
 
 pub fn is_aloft(world: sky_post.world.World, i: u64) -> bool {
@@ -290,12 +342,16 @@ pub fn rope_glow(world: sky_post.world.World) -> f32 {
 }
 
 pub fn floor(feet: math.Vec3) -> sky_post.floors.Floor {
-    if feet.x > RUNS[0].from && feet.x < RUNS[1].to { return .Metal }
+    for run in RUNS {
+        if feet.x > run.from && feet.x < run.to { return if !run.pair && feet.z > 0.0 { .Ice } else { .Metal } }
+    }
+    for shaft in SHAFTS { if feet.x > BANKS[shaft.stop].to && feet.x < shaft.edge() { return .Metal } }
+    for span in [SEAM, BRIDGE, LAST_SPAN] { if feet.x > span.0 && feet.x < span.1 { return .Ice } }
     for gallery in GALLERIES { if feet.x > gallery.from && feet.x < gallery.to { return .Ice } }
     .Stone
 }
 
 pub fn air(area: u64) -> sky_post.music.Area {
     let _ = area
-    .Moon
+    .Mine
 }
