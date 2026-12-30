@@ -1,6 +1,6 @@
 # Juguetes de noche in the browser
 
-The same game as on the Mac, with the renderer, input, sound and page of [`engine/web`](../../engine/web/README.md). It is not on the public site. `isPublished` in [`tools/games.mjs`](../../tools/games.mjs) is the switch.
+The same game as on the Mac, with the renderer, input, sound and page of [`engine/web`](../../engine/web/README.md). It is on the public site at [mariomka.github.io/games/night-toys](https://mariomka.github.io/games/night-toys/).
 
 ## Play it
 

@@ -1,0 +1,86 @@
+/// Two independent crystal pistons. Light winds the first pair and shade winds the second.
+/// Giving away the lamp reverses which end can climb. The ratchet buys one step off at the top.
+namespace sky_post.mine
+
+@derive(Copy)
+pub struct Shaft {
+    pub stop: u64
+    pub by_night: bool
+    pub gap: f32
+}
+
+pub const SHAFTS: [Shaft; 2] = [
+    Shaft { stop: 8, by_night: false, gap: 0.0 },
+    Shaft { stop: 10, by_night: true, gap: 2.35 },
+]
+pub const LIFT_WIDTH: f32 = 1.72
+pub const PISTON: f32 = 26.0
+pub const RATCHET: f32 = 1.95
+const CLIMB: f32 = 1.55
+const DESCENT: f32 = 1.38
+
+@derive(Copy)
+pub struct Cage {
+    pub rise: f32 = 0.0
+    pub held: f32 = 0.0
+    pub speed: f32 = 0.0
+}
+
+pub fn Shaft.edge(shaft: Shaft) -> f32 { BANKS[shaft.stop + 1].from - shaft.gap }
+
+pub fn Shaft.travel(shaft: Shaft) -> f32 { BANKS[shaft.stop + 1].top - BANKS[shaft.stop].top }
+
+pub fn Shaft.mid(shaft: Shaft) -> f32 { (BANKS[shaft.stop].to + shaft.edge()) * 0.5 }
+
+pub fn Shaft.box(shaft: Shaft, cage: Cage, i: u64) -> math.Aabb {
+    let bank = BANKS[shaft.stop]
+    slab(bank.to, shaft.edge(), bank.top + cage.rise, PISTON, lane(i), LIFT_WIDTH)
+}
+
+pub fn Shaft.rider(shaft: Shaft, body: engine.physics.Body, cage: Cage) -> bool {
+    let at = body.center
+    let floor = BANKS[shaft.stop].top + cage.rise
+    let inside = at.x > BANKS[shaft.stop].to + 0.05 && at.x < shaft.edge() && (at.z.abs() - LANE).abs() < LIFT_WIDTH
+    inside && body.grounded && (at.y - HALF - floor).abs() < 0.12
+}
+
+pub fn Shaft.lit(shaft: Shaft, world: sky_post.world.World, i: u64) -> bool {
+    let lamp = world.crew.bodies[world.mine.holder].center
+    let on_side = side(lamp.z) == i
+    !world.mine.in_flight() && divided(world.crew.bodies) && on_side != shaft.by_night
+}
+
+fn start_lifts(mut world: sky_post.world.World) {
+    world.mine.lifts = world.solids.len()
+    for shaft in SHAFTS {
+        for i in 0..2u64 { world.solids.push(shaft.box(Cage {}, i)) }
+    }
+}
+
+fn lift(mut world: sky_post.world.World, r: u64) {
+    let shaft = SHAFTS[r]
+    let bank = BANKS[shaft.stop]
+    let cages = world.mine.cages[r]
+    let rest = cages[0].rise == 0.0 && cages[1].rise == 0.0
+    if rest && world.checkpoint != shaft.stop { return }
+    for i in 0..2u64 {
+        let cage = cages[i]
+        let aboard = world.crew.bodies.any(|b| side(b.center.z) == i && shaft.rider(b, cage))
+        let power = aboard && shaft.lit(world, i)
+        let high = shaft.travel()
+        let latch = cage.rise == high && cage.held > 0.0
+        let moving = if power { CLIMB } else if latch { 0.0 } else { -DESCENT }
+        let speed = cage.speed + (moving - cage.speed).clamp(-12.0 * DT, 12.0 * DT)
+        let rise = (cage.rise + speed * DT).clamp(0.0, high)
+        let top = rise == high
+        if top && cage.rise != high { world.tell(.Mine(.Docked(v(shaft.mid(), bank.top + rise, lane(i))))) }
+        if rise > 0.0 && cage.rise == 0.0 { world.tell(.Mine(.Departed(v(shaft.mid(), bank.top, lane(i))))) }
+        cages[i] = Cage {
+            rise,
+            held: if power && top { RATCHET } else { (cage.held - DT).max(0.0) },
+            speed: if top || rise == 0.0 { 0.0 } else { speed },
+        }
+    }
+    world.mine.cages[r] = cages
+    world.carry(world.mine.lifts + r * 2, [shaft.box(cages[0], 0), shaft.box(cages[1], 1)])
+}
