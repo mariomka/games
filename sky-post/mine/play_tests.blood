@@ -1,9 +1,36 @@
-/// The test stretch of the crystal mines from end to end.
+/// From the entrance of the quarry all the way up to the beacon.
 namespace sky_post.mine.play
 
 const FRAME: f64 = 1.0 / 60.0
 const STILL: engine.input.Snapshot = engine.input.Snapshot { width: 1280, height: 720 }
 const LIMIT: f32 = 400.0
+
+/// Check the approach, the ascent and the jump. The near rider can pass in front
+/// of the far one after leaving the deck. Keep the phone's springs running too.
+priv fn in_sight(session: sky_post.session.Session, mut lens: sky_post.lens.Lens) {
+    let phone = engine.input.Snapshot { width: 844, height: 390 }
+    let close = lens.closer(session, phone)
+    let world = session.world
+    let bank = sky_post.mine.BANKS[world.checkpoint]
+    if !(bank.way is .Lift(_)) { return }
+    let a = world.crew.bodies[0].center
+    let b = world.crew.bodies[1].center
+    if a.x.min(b.x) < bank.to - 1.0 { return }
+    let far = if a.z < b.z { a } else { b }
+    let near = if a.z < b.z { b } else { a }
+    let wide = session.rig.view_projection(session.shot, 1280.0 / 720.0)
+    let small = session.rig.view_projection(close, 844.0 / 390.0)
+    for view in [wide, small] {
+        let back = view.mul_vec4(far.extend(1.0))
+        let front = view.mul_vec4(near.extend(1.0))
+        let foot = view.mul_vec4(far.sub(math.Vec3.Y.scale(0.55)).extend(1.0))
+        let hat = view.mul_vec4(near.add(math.Vec3.Y).extend(1.0))
+        let side = view.mul_vec4(near.add(math.Vec3.X).extend(1.0))
+        let apart = (back.x / back.w - front.x / front.w).abs() > (side.x / side.w - front.x / front.w).abs()
+        assert apart || foot.y / foot.w > hat.y / hat.w
+        for point in [back, front] { assert point.x.abs() < point.w && point.y.abs() < point.w }
+    }
+}
 
 /// With the bot, or one scripted person next to the companion.
 priv fn played(hero: Option<u64>) -> sky_post.session.Session {
@@ -12,9 +39,11 @@ priv fn played(hero: Option<u64>) -> sky_post.session.Session {
     session.begin()
     session.play_as(hero)
     if hero is .Some(seat) { session.show_solo(seat) }
+    let lens = sky_post.lens.Lens {}
     let turns = session.film.cuts
     while !session.world.delivered && session.world.seconds < LIMIT {
         session.advance(STILL, FRAME)
+        in_sight(session, mut lens)
         assert session.rig.yaw.abs() <= std.f32.PI / 36.0
     }
     assert session.film.cuts == turns
@@ -40,4 +69,34 @@ test "its checkpoints are safe to stand on" {
         for _ in 0..60u64 { session.advance(STILL, FRAME) }
         assert session.world.falls == 0 && session.world.crew.bodies.all(|body| body.grounded)
     }
+}
+
+priv fn add(mut snapshot: engine.input.Snapshot, code: u64) {
+    snapshot.keys[code / 64] |= 1u64 << (code % 64)
+}
+
+priv fn keys(mut snapshot: engine.input.Snapshot, press: engine.input.Intent, hand: engine.input.Keys) {
+    if press.run.x.abs() > 0.26 { add(mut snapshot, if press.run.x > 0.0 { hand.right } else { hand.left }) }
+    if press.run.y.abs() > 0.26 { add(mut snapshot, if press.run.y > 0.0 { hand.down } else { hand.up }) }
+    if press.brace_held { add(mut snapshot, hand.brace) }
+    if press.jump_held || press.reel_held { add(mut snapshot, hand.jump) }
+}
+
+test "both keyboard halves can deliver with one key each for jumping and reeling" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Mine)
+    session.begin()
+    let guide = sky_post.bot.Bot {}
+    let lens = sky_post.lens.Lens {}
+    for _ in 0..18000u64 {
+        let inputs = guide.play(session.world)
+        let snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+        keys(mut snapshot, inputs[0], engine.input.LEFT_HAND)
+        keys(mut snapshot, inputs[1], engine.input.RIGHT_HAND)
+        session.advance(snapshot, FRAME)
+        let _ = session.take_moments()
+        in_sight(session, mut lens)
+        if session.world.delivered { break }
+    }
+    assert session.bot.is_none() && session.world.delivered && session.world.falls == 0
 }

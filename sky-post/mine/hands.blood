@@ -11,7 +11,9 @@ priv fn go(body: engine.physics.Body, x: f32, z: f32) -> engine.input.Intent {
 }
 
 priv fn hold(world: sky_post.world.World, sends: bool) -> engine.input.Intent {
-    let pulls = sends && !world.mine.locked && !world.mine.in_flight() && world.mine.since_pass > 0.25
+    // Pulling as the other steps onto a ring reels them off it again.
+    let planted = world.crew.carriers.all(|carrier| carrier.bracing)
+    let pulls = sends && planted && !world.mine.locked && !world.mine.in_flight() && world.mine.since_pass > 0.25
     engine.input.Intent { brace_held: true, reel_held: pulls }
 }
 
@@ -59,6 +61,46 @@ priv fn approach(me: engine.physics.Body, you: engine.physics.Body, x: f32, z: f
     go(me, x, z)
 }
 
+/// The approach to a leap must be long enough to get up to speed, even at a slow walk.
+fn next_gap(world: sky_post.world.World, side: u64, x: f32) -> Option<sky_post.mine.Gap> {
+    let way = sky_post.mine.BANKS[world.checkpoint].way
+    let gaps = match way {
+        .Walk(n) => sky_post.mine.GALLERIES[n].gaps
+        .Train(1) => sky_post.mine.FOOT_GAPS
+        .Beacon => sky_post.mine.LAST_GAPS
+        .Lift(1) => {
+            let at = sky_post.mine.SHAFTS[1].edge()
+            return .Some(sky_post.mine.Gap { from: at, to: at + sky_post.mine.SHAFTS[1].gap, lane: side })
+        }
+        _ => return .None
+    }
+    for gap in gaps { if gap.lane == side && x < gap.to - 0.25 { return .Some(gap) } }
+    .None
+}
+
+priv fn stride(world: sky_post.world.World, i: u64, z: f32) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let x = me.center.x
+    let side = sky_post.mine.side(z)
+    let jump = if me.grounded {
+        next_gap(world, side, x) is .Some(gap) && x >= gap.from - 0.65
+    } else { me.velocity.y > 0.0 && world.crew.carriers[i].holds_jump() }
+    engine.input.Intent { jump_held: jump, only_jumps: true, ..go(me, x + 3.0, z) }
+}
+
+priv fn resonate(world: sky_post.world.World, i: u64, n: u64, z: f32, helps: bool) -> Option<engine.input.Intent> {
+    let me = world.crew.bodies[i]
+    let echo = sky_post.mine.ECHOES[n]
+    let x = me.center.x
+    let due = world.mine.echoes[n] <= 0.0 && x < echo.x + 2.0
+    let relay = sky_post.mine.relay(n) && world.mine.echoes[n + 1] <= 0.0
+    if !due && !relay { return .None }
+    let ring = if due { echo } else { sky_post.mine.ECHOES[n + 1] }
+    if x < ring.x - 1.65 || x > ring.x + 1.65 { return .None }
+    if (x - ring.x).abs() > 0.42 { return .Some(go(me, ring.x, z)) }
+    .Some(hold(world, !helps && ring.ready(world.crew.bodies)))
+}
+
 priv fn walking(world: sky_post.world.World, i: u64, n: u64, helps: bool, human: engine.input.Intent) -> engine.input.Intent {
     let gallery = sky_post.mine.GALLERIES[n]
     let bodies = world.crew.bodies
@@ -71,10 +113,7 @@ priv fn walking(world: sky_post.world.World, i: u64, n: u64, helps: bool, human:
     let spot = if helps { bound.min(you.center.x + 1.6) } else { bound }
     let across = x > gallery.to + 0.75
     if across { return go(me, gallery.to + 1.6, z) }
-    if !me.grounded && me.center.y > 0.0 {
-        let holds = me.velocity.y > 0.0 && world.crew.carriers[i].holds_jump()
-        return engine.input.Intent { jump_held: holds, only_jumps: true, ..go(me, x + 3.0, z) }
-    }
+    if !me.grounded { return stride(world, i, z) }
     if world.mine.in_flight() { return PLANT }
     let inside = x > gallery.from - 0.75
     let aligned = (me.center.z - z).abs() < 0.45
@@ -82,22 +121,81 @@ priv fn walking(world: sky_post.world.World, i: u64, n: u64, helps: bool, human:
     if !sky_post.mine.divided(bodies) { return go(me, spot, z) }
     let lamp = sky_post.mine.side(bodies[world.mine.holder].center.z)
     let both_here = you.center.x > bound - 1.25 && you.grounded
-    if lamp != gallery.sun {
+    if gallery.echo is .Some(first) {
+        if resonate(world, i, first, z, helps) is .Some(input) { return input }
+    } else if lamp != gallery.sun {
         return hold(world, !helps && both_here)
     }
     if helps && human.brace_held { return PLANT }
     let ahead = x - you.center.x
-    let waits = if helps { ahead > 1.15 && human.run.x < 0.4 } else { false }
+    let waits = helps && ahead > 1.15 && human.run.x < 0.4
     if ahead > 2.6 || waits || !inside && you.center.x < bound - 0.8 { return STILL }
-    let forward = go(me, x + 3.0, z)
-    for gap in gallery.gaps {
-        if gap.lane != side || x > gap.to - 0.25 { continue }
+    if helps && next_gap(world, side, x) is .Some(gap) {
         // Wait on the approach until the light can actually reach the landing.
-        if helps && x > gap.from - 1.65 && x < gap.from - 0.65 && you.center.x < gap.from - 0.95 { return STILL }
-        if x < gap.from - 0.65 { continue }
-        return engine.input.Intent { jump_held: true, only_jumps: true, ..forward }
+        if x > gap.from - 1.65 && x < gap.from - 0.65 && you.center.x < gap.from - 0.95 { return STILL }
     }
-    forward
+    stride(world, i, z)
+}
+
+/// One lamp, two lifts. The first one up holds the rope until the person asks for the other.
+priv fn climb(world: sky_post.world.World, i: u64, r: u64, helps: bool) -> engine.input.Intent {
+    let me = world.crew.bodies[i]
+    let you = world.crew.bodies[1 - i]
+    let shaft = sky_post.mine.SHAFTS[r]
+    let bank = sky_post.mine.BANKS[shaft.stop]
+    let exit = sky_post.mine.BANKS[shaft.stop + 1]
+    let side = lane_of(world, i, helps)
+    let z = sky_post.mine.lane(side)
+    let x = me.center.x
+    let spot = bank.to - EDGE
+    if x < spot - 0.3 || x < bank.to && (me.center.z - z).abs() > 0.5 {
+        return approach(me, you, if helps { spot.min(you.center.x + 1.5) } else { spot }, z, helps)
+    }
+    if !me.grounded { return stride(world, i, z) }
+    if world.mine.in_flight() { return PLANT }
+    let cage = world.mine.cages[r][side]
+    let other = world.mine.cages[r][1 - side]
+    // A heel can still be on the edge after the piston has gone back down.
+    let over = x > exit.from - 0.39 && me.center.y > exit.top + 0.81
+    let other_over = you.center.x > exit.from - 0.39 && you.center.y > exit.top + 0.81
+    let near = shaft.edge() - EDGE
+    if !over && x < near - 0.4 { return go(me, near, z) }
+    let risen = cage.rise == shaft.travel()
+    let power = shaft.lit(world, side)
+    let done = other_over || other.rise == shaft.travel()
+    let take = !power && done && !over && !risen
+    let give = power && (over || risen) && !done && shaft.rider(you, other)
+    if over && x < exit.from + 1.2 { return go(me, exit.from + 1.65, z) }
+    if over || !risen || power && !done { return hold(world, !helps && you.grounded && (give || take)) }
+    stride(world, i, z)
+}
+
+/// At the last span the lamp on each bank lights the *opposite* path. They make the
+/// diagonal with the rope, then the one left behind has a leap of their own.
+priv fn beacon(world: sky_post.world.World, i: u64, helps: bool) -> engine.input.Intent {
+    let bodies = world.crew.bodies
+    let me = bodies[i]
+    let you = bodies[1 - i]
+    let side = lane_of(world, i, helps)
+    let z = sky_post.mine.lane(side)
+    let x = me.center.x
+    let near = sky_post.mine.LAST_SPAN.0 - EDGE
+    let far = sky_post.mine.LAST_SPAN.1 + EDGE
+    if !me.grounded { return stride(world, i, z) }
+    if world.mine.in_flight() { return PLANT }
+    if x < near - 0.36 || x < near + 0.95 && (me.center.z - z).abs() > 0.42 {
+        return approach(me, you, if helps { near.min(you.center.x + 1.6) } else { near }, z, helps)
+    }
+    if !sky_post.mine.divided(bodies) { return go(me, near, z) }
+    let holder = bodies[world.mine.holder]
+    if x > sky_post.mine.LAST_SPAN.1 {
+        if x < far - 0.35 { return go(me, far, z) }
+        return hold(world, !helps && world.mine.holder != i && sky_post.mine.at_beacon(you, 0) && you.velocity.length() < 0.5)
+    }
+    if sky_post.mine.at_beacon(holder, 1 - side) { return stride(world, i, z) }
+    let ready = sky_post.mine.at_beacon(holder, 0) && sky_post.mine.at_beacon(you, 1) && you.velocity.length() < 0.5
+    let wrong = sky_post.mine.side(holder.center.z) == 1 && holder.center.x < sky_post.mine.LAST_SPAN.0
+    hold(world, !helps && (ready || wrong) && you.grounded)
 }
 
 priv fn wagons(world: sky_post.world.World, i: u64, r: u64, helps: bool) -> engine.input.Intent {
@@ -109,6 +207,7 @@ priv fn wagons(world: sky_post.world.World, i: u64, r: u64, helps: bool) -> engi
     let z = sky_post.mine.lane(lane_of(world, i, helps))
     if ride.stage == .Docked { return go(me, run.to + 2.4, z) }
     if ride.stage == .Dropping { return STILL }
+    let on_foot = !run.pair && z > 0.0
     if ride.stage == .Waiting {
         let spot = run.from - EDGE
         let aligned = (me.center.z - z).abs() < 0.5
@@ -116,12 +215,19 @@ priv fn wagons(world: sky_post.world.World, i: u64, r: u64, helps: bool) -> engi
             return approach(me, you, if helps { spot.min(you.center.x + 1.6) } else { spot }, z, helps)
         }
         if helps && you.center.x < spot - 0.2 { return STILL }
+        if on_foot && !sky_post.mine.divided(world.crew.bodies) { return STILL }
         if (x - ride.x).abs() > 0.4 || !ride.aboard(me) { return go(me, ride.x, z) }
     }
-    if !ride.aboard(me) { return go(me, ride.x, z) }
     let next = run.ahead(ride)
     let wrong = next is .Some(section) && sky_post.mine.side(world.crew.bodies[world.mine.holder].center.z) != section.sun
-    hold(world, !helps && wrong && ride.together(world.crew.bodies))
+    if on_foot && ride.stage == .Rolling {
+        if !me.grounded { return stride(world, i, z) }
+        if world.mine.in_flight() || wrong { return hold(world, !helps && you.grounded) }
+        if x < ride.x + 0.6 { return stride(world, i, z) }
+        return STILL
+    }
+    if !ride.aboard(me) { return go(me, ride.x, z) }
+    hold(world, !helps && wrong && you.grounded)
 }
 
 priv fn press_for(world: sky_post.world.World, i: u64, helps: bool, human: engine.input.Intent) -> engine.input.Intent {
@@ -129,16 +235,44 @@ priv fn press_for(world: sky_post.world.World, i: u64, helps: bool, human: engin
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
     let at = world.checkpoint
-    if me.center.y < 0.0 {
+    let bank = sky_post.mine.BANKS[at]
+    let next = sky_post.mine.BANKS[std.num.min(at + 1, sky_post.mine.BANKS.len() - 1)]
+    let floor = bank.top.min(next.top)
+    if bank.way is .Train(r) {
+        let run = sky_post.mine.RUNS[r]
+        let ride = world.mine.rides[r]
+        // After a rescue both can be on the last sleeper, one step below the deck.
+        // Climb that step on the same side. Turning round here leads back into the pit.
+        let on_iron = me.grounded && me.center.y < floor && me.center.x > run.from && me.center.x < run.to
+        let jumping = !me.grounded && me.velocity.y > 0.0 && world.crew.carriers[i].holds_jump()
+        if on_iron || jumping && ride.stage == .Docked {
+            let z = sky_post.mine.lane(sky_post.mine.side(me.center.z))
+            return engine.input.Intent { jump_held: true, only_jumps: true, ..go(me, run.to + 2.4, z) }
+        }
+    }
+    if me.center.y < floor {
         let climbs = world.crew.carriers[i].hanging && human.brace_held
         return engine.input.Intent { run: math.Vec2.new(1.0, 0.0), reel_held: climbs }
     }
-    if !you.grounded && you.center.y < 0.0 {
+    if !you.grounded && you.center.y < floor {
         return if helps && (human.reels() || human.brace_held) { PLANT } else { STILL }
     }
-    if at == 0 { return bridge(world, i, helps) }
-    if at <= sky_post.mine.GALLERIES.len() { return walking(world, i, at - 1, helps, human) }
-    for r in 0..sky_post.mine.RUNS.len() { if at == sky_post.mine.station(r) { return wagons(world, i, r, helps) } }
+    if bank.way is .Train(r) && world.mine.rides[r].stage == .Docked { return wagons(world, i, r, helps) }
+    // Two can wind up on the same stationary deck after turning back for a partner.
+    // Walk round them on the bank, never straight over the gap between the platforms.
+    let same_side = me.center.z * you.center.z > 0.0 && you.center.z.abs() > 2.2
+    let can_return = !bank.split && me.center.x > bank.to - 0.6 && bank.way != .Bridge
+    if can_return && same_side && (helps || i != sky_post.mine.side(you.center.z)) {
+        return go(me, bank.to - EDGE, me.center.z)
+    }
+    match bank.way {
+        .Bridge => return bridge(world, i, helps)
+        .Walk(n) => return walking(world, i, n, helps, human)
+        .Train(r) => return wagons(world, i, r, helps)
+        .Lift(r) => return climb(world, i, r, helps)
+        .Beacon => return beacon(world, i, helps)
+        .Home => ()
+    }
     let end = sky_post.mine.END
     go(me, if helps { end.x.min(you.center.x + 1.3) } else { end.x }, if i == 0 { -0.8 } else { 0.8 })
 }
