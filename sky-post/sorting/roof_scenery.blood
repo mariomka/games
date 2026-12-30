@@ -1,0 +1,212 @@
+/// The glass line above the evening city, sampled from exactly the curve the carriers follow.
+namespace sky_post.sorting.look
+
+const SUNSET: engine.look.Look = engine.look.Look {
+    light: math.Vec3 { x: -0.75, y: 0.48, z: 0.50 }, sun_seen: math.Vec3 { x: -0.31, y: 0.054, z: -0.95 },
+    sun: math.Vec3 { x: 1.17, y: 0.83, z: 0.63 }, shade: math.Vec3 { x: 0.42, y: 0.36, z: 0.67 }, bounce: math.Vec3 { x: 0.58, y: 0.40, z: 0.53 },
+    rim: math.Vec3 { x: 0.98, y: 0.68, z: 0.44 }, sky_top: math.Vec3 { x: 0.27, y: 0.24, z: 0.60 }, sky_horizon: math.Vec3 { x: 0.93, y: 0.48, z: 0.39 },
+    sky_low: math.Vec3 { x: 0.66, y: 0.42, z: 0.64 }, glow: math.Vec3 { x: 1.0, y: 0.57, z: 0.28 }, cloud: math.Vec3 { x: 0.96, y: 0.71, z: 0.68 },
+    cloud_shade: math.Vec3 { x: 0.48, y: 0.35, z: 0.62 }, fog_start: 16.0, fog_rate: 0.020, mist_from: 7.0, mist_to: -8.0,
+    ink: math.Vec3 { x: 0.53, y: 0.36, z: 0.62 }, glow_strength: 0.39, bloom: 0.31, saturation: 1.05, clear: 1.0,
+}
+
+@derive(Copy, engine.wire.Wire)
+struct Glazing { glass: u32, shine: u32, at: math.Vec3 }
+
+fn glazing(points: [math.Vec3], radius: f32, opens: bool = false) -> Glazing needs { engine.Host } fails { engine.HostError } {
+    let at = points[points.len() / 2]
+    let (glass, shine) = sky_post.sorting.models.glass(points, at, radius, opens)
+    Glazing { glass: engine.Host.upload(glass)?, shine: engine.Host.upload(shine)?, at }
+}
+
+fn Glazing.draw(pane: Glazing, mut scene: engine.render.Scene) {
+    let clear = thing(pane.at, engine.render.NO_OUTLINE).made_of(engine.render.GLOW, 0.0, 0.0)
+    scene.add_unshaded(pane.glass, clear.glowing(0.17).fading(0.50))
+    scene.add_unshaded(pane.shine, clear.glowing(0.37).clearing_players(sky_post.sorting.plant.HALF))
+}
+
+@derive(Copy, engine.wire.Wire)
+struct House { walls: u32, lights: u32 }
+
+fn house(meshes: (engine.mesh.Mesh, engine.mesh.Mesh)) -> House needs { engine.Host } fails { engine.HostError } {
+    House { walls: engine.Host.upload(meshes.0)?, lights: engine.Host.upload(meshes.1)? }
+}
+
+@derive(Copy, engine.wire.Wire)
+struct Clamp { at: math.Vec3, along: math.Vec3 }
+
+@derive(engine.wire.Wire)
+struct Flight {
+    spans: Vec<Glazing>
+    rings: Vec<Clamp>
+    ferrule: u32
+    outlet: u32
+    mast: u32
+    saddle: u32
+    roofs: Vec<House>
+    streets: Vec<House>
+    far: Vec<House>
+    terrace: House
+    string: House
+    parcels: u32
+    pots: [u32; 3]
+}
+
+priv fn point(distance: f32) -> math.Vec3 {
+    sky_post.sorting.plant.voyage(distance.max(0.0)) ?? sky_post.sorting.plant.VOYAGE[sky_post.sorting.plant.VOYAGE.len() - 1]
+}
+
+fn flight() -> Flight needs { engine.Host } fails { engine.HostError } {
+    let length = sky_post.sorting.plant.voyage_long()
+    let spans: Vec<Glazing> = []
+    let rings: Vec<Clamp> = []
+    // Three couplings between chimneys. The glass starts just inside the throat of the funnel.
+    let start = sky_post.sorting.models.THROAT - 0.13
+    let count: u64 = 7
+    let steps: u64 = 24
+    let step = (length - start) / (count * steps).to_f32()
+    for n in 0..count {
+        let path: Vec<math.Vec3> = []
+        for j in 0..(steps + 3) { path.push(point(start + ((n * steps + j).to_f32() - 1.0) * step)) }
+        spans.push(glazing(path, 1.12)?)
+        for k in 1..4u64 {
+            let at = k * (steps / 3) + 1
+            let along = path[at + 1].sub(path[at - 1]).normalize_or_zero()
+            rings.push(Clamp { at: path[at], along })
+        }
+    }
+    let roofs: Vec<House> = []
+    for k in 0..3u64 { roofs.push(house(sky_post.sorting.models.chimney_house(k))?) }
+    let streets: Vec<House> = []
+    for kind in [0u64, 4, 6, 7, 9, 3] {
+        let (walls, lights) = sky_post.roofs.house(kind)
+        streets.push(house((walls.mesh, lights.mesh))?)
+    }
+    Flight {
+        spans, rings, roofs, streets,
+        terrace: house(sky_post.sorting.models.terrace())?,
+        string: house(sky_post.sorting.models.festoon())?,
+        parcels: engine.Host.upload(sky_post.sorting.models.parcels())?,
+        pots: [engine.Host.upload(sky_post.sorting.models.flowers(0))?, engine.Host.upload(sky_post.sorting.models.flowers(1))?, engine.Host.upload(sky_post.sorting.models.flowers(2))?],
+        far: [house(sky_post.sorting.models.skyline(0))?, house(sky_post.sorting.models.skyline(1))?],
+        ferrule: engine.Host.upload(sky_post.sorting.models.ferrule())?,
+        outlet: engine.Host.upload(sky_post.sorting.models.outlet())?,
+        mast: engine.Host.upload(sky_post.sorting.models.mast())?,
+        saddle: engine.Host.upload(sky_post.sorting.models.saddle())?,
+    }
+}
+
+/// BUILT indexes the four building textures from wood through roof tile.
+priv fn Kit.built(kit: Kit, at: math.Vec3, group: u64) -> engine.render.Instance {
+    thing(at, group).painted(kit.wood).made_of(engine.render.BUILT, 0.0, 0.0)
+}
+
+/// The chimney and the upright share a point, at the top of the masonry.
+priv fn Kit.chimney(kit: Kit, mut scene: engine.render.Scene, foot: math.Vec3, n: u64, group: u64) {
+    let roof = kit.flight.roofs[n % kit.flight.roofs.len()]
+    scene.add(roof.walls, kit.built(foot, group))
+    scene.add_unshaded(roof.lights, thing(foot, group + 1).glowing(0.96))
+}
+
+fn Kit.flyover(kit: Kit, mut scene: engine.render.Scene, x: f32, time: f32, first: u64) -> u64 {
+    let group = first
+    let flight = kit.flight
+    let mouth = sky_post.sorting.plant.VOYAGE[0]
+    if (mouth.x - x).abs() < REACH {
+        kit.chimney(mut scene, mouth.add(v(0.0, -19.50, -3.50)), 0, group)
+        group += 2
+    }
+    for pane in flight.spans { if (pane.at.x - x).abs() < REACH { pane.draw(mut scene) } }
+    for n in 0..flight.rings.len() {
+        let collar = flight.rings[n]
+        if (collar.at.x - x).abs() > REACH { continue }
+        let turn = math.Quat.from_rotation_arc(math.Vec3.Y, collar.along)
+        let is_last = n + 1 == flight.rings.len()
+        let ring = engine.render.Instance.at(collar.at, turn, WHITE, WHITE, group).made_of(engine.render.GLOSS, 0.0, 0.0)
+        scene.add_unshaded(if is_last { flight.outlet } else { flight.ferrule }, ring.clearing_players(sky_post.sorting.plant.HALF))
+        group += 1
+        if n % 3 != 2 || is_last { continue }
+        let up = math.Vec3.Z.cross(collar.along).normalize_or_zero()
+        let top = collar.at.sub(up.scale(1.21))
+        let high = 5.3 + engine.shape.chance(n * 7) * 2.8
+        let foot = top.sub(v(0.0, high, 0.0))
+        scene.add(flight.saddle, engine.render.Instance.at(top, math.Quat.from_rotation_arc(math.Vec3.Y, up), WHITE, WHITE, group))
+        scene.add(flight.mast, engine.render.Instance.at(foot, math.Quat.IDENTITY, v(1.0, high, 1.0), WHITE, group + 1))
+        kit.chimney(mut scene, foot, n / 3 + 1, group + 2)
+        group += 4
+    }
+    kit.banks(mut scene, time, x, 3.8, 247.0, 433.0)
+    kit.city(mut scene, x)
+    if (sky_post.sorting.models.TERRACE_X - x).abs() < REACH { group = kit.terrace(mut scene, group) }
+    group
+}
+
+priv fn Kit.city(kit: Kit, mut scene: engine.render.Scene, x: f32) {
+    for row in 0..2u64 {
+        for k in 0..17u64 {
+            let along = 250.0 + k.to_f32() * 10.1 + row.to_f32() * 4.9
+            if (along - x).abs() > REACH { continue }
+            let n = k + row * 239
+            let luck = engine.shape.chance(n * 13 + 19)
+            let place = kit.flight.streets[(n + row * 4 + k / 4) % kit.flight.streets.len()]
+            let height = upstairs(along) - 9.1 - row.to_f32() * 2.4 + (luck - 0.50) * 6.4
+            let at = v(along, height, -14.1 - row.to_f32() * 11.0 - luck * 2.3)
+            let tint = v(0.72, 0.63, 0.86).lerp(WHITE, luck * 0.5)
+            let block = engine.render.Instance.at(at, math.Quat.IDENTITY, WHITE, tint, engine.render.NO_OUTLINE).made_of(engine.render.FAR, 0.0, 0.0)
+            scene.add_unshaded(place.walls, block.painted(kit.stone))
+            scene.add_unshaded(place.lights, block.glowing(1.17))
+        }
+    }
+    for at in [v(268.0, 15.0, -34.5), v(305.2, 8.6, -34.8), v(335.7, 12.7, -35.6), v(364.3, 5.2, -33.8)] {
+        if (at.x - x).abs() > 57.0 { continue }
+        let tower = engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.splat(1.47), WHITE, engine.render.NO_OUTLINE)
+        scene.add_unshaded(kit.line.offices[0], tower.made_of(engine.render.FAR, 0.0, 0.0))
+    }
+    for k in 0..7u64 {
+        let along = 235.0 + k.to_f32() * 37.45
+        if (along - x).abs() > 80.0 { continue }
+        let high = 1.4 + engine.shape.chance(k * 13) * 4.6
+        let street = kit.flight.far[k % 2]
+        let block = thing(v(along, high, -46.0), engine.render.NO_OUTLINE).made_of(engine.render.FAR, 0.0, 0.0)
+        scene.add_unshaded(street.walls, block)
+        scene.add_unshaded(street.lights, block.glowing(0.95))
+    }
+}
+
+priv fn Kit.terrace(kit: Kit, mut scene: engine.render.Scene, first: u64) -> u64 {
+    let flight = kit.flight
+    let at = v(sky_post.sorting.models.TERRACE_X, sky_post.sorting.plant.TERRACE.top, 0.0)
+    scene.add(flight.terrace.walls, kit.built(at, first))
+    scene.add_unshaded(flight.terrace.lights, thing(at, first + 1).glowing(1.0))
+    scene.add(flight.string.walls, thing(at, first + 2))
+    scene.add_unshaded(flight.string.lights, thing(at, first + 3).glowing(1.40))
+    scene.add(flight.parcels, thing(at, first + 4))
+    let spots = [-13.84f32, -12.56, -9.60, -8.34, -6.94, -4.64, -1.32, 0.16, 2.64, 5.72, 10.36, 11.61, 13.75]
+    for k in 0..spots.len() {
+        let pot = at.add(v(spots[k], 0.332, sky_post.sorting.models.GARDEN + 0.13))
+        let luck = engine.shape.chance(k * 13 + 19)
+        let scale = 0.74 + 0.34 * luck
+        let face = math.Quat.from_rotation_y(luck - 0.50)
+        scene.add(flight.pots[(k + k / 3) % 3], engine.render.Instance.at(pot, face, v(scale, 0.72 + luck * 0.49, scale), WHITE, first + 5 + k))
+    }
+    kit.light(mut scene, sky_post.sorting.END.add(LAMP).add(sky_post.sorting.models.LANTERN), COUNTS, 1.56, 2.30)
+    first + 5 + spots.len()
+}
+
+/// Give the flocks a continuous line past the two steps at the mouth and at the terrace.
+fn over_roofs(x: f32, flight: f32, base: f32) -> f32 {
+    let way = sky_post.sorting.plant.VOYAGE
+    let entry = way[0]
+    let level = sky_post.sorting.plant.LOFT
+    level += (entry.y - level) * smooth(entry.x - 12.0, entry.x, x)
+    for k in 1..way.len() {
+        let a = way[k - 1]
+        let b = way[k]
+        if x < a.x { break }
+        level += (b.y - a.y) * smooth(a.x, b.x, x)
+    }
+    let exit = way[way.len() - 1]
+    level += (sky_post.sorting.plant.TERRACE.top - exit.y) * smooth(exit.x, exit.x + 14.0, x)
+    let target = level - 5.5 + flight * 7.4
+    base + (target - base) * smooth(238.0, entry.x - 8.0, x)
+}

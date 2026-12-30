@@ -463,7 +463,9 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             press(49); // Maps
             const sizes = new Map();
             let warm;
-            for (let i = 0; i <= listed.length * 3; i++) {
+            // The peak settles in the third tour. From then on nothing may grow.
+            const [settled, last] = [listed.length * 3, listed.length * 6];
+            for (let i = 0; i <= last; i++) {
                 if (i) press(2); // D advances one preview.
                 step();
                 const name = listed[i % listed.length];
@@ -479,9 +481,9 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
                 for (const file of stamps) assert.match(file, prefix);
                 if (i < listed.length) sizes.set(name, counts);
                 else assert.deepEqual(counts, sizes.get(name));
-                if (i === listed.length * 2) warm = game.memory.buffer.byteLength;
+                if (i === settled) warm = game.memory.buffer.byteLength;
             }
-            assert.equal(game.memory.buffer.byteLength, warm, "a third tour grew Wasm memory");
+            assert.equal(game.memory.buffer.byteLength, warm, "more tours grew Wasm memory");
             const before = page;
             assert.equal(game.sky_present(handle, 1), 1);
             assert.equal(step(), 0, "a menu goes on without a landscape");
@@ -489,7 +491,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             assert.equal(game.sky_present(handle, 0), 1);
             assert.equal(page, before, "rebuilding the GPU changed the page");
             game.sky_close(handle);
-            console.log("Three tours, every listed map, stable Wasm bytes", warm);
+            console.log("Six tours, every listed map, stable Wasm bytes", warm);
             continue;
         }
         press(1);
