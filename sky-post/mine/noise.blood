@@ -1,7 +1,11 @@
-/// The clasp, the crystal and the wheels. Only the joints sound during a ride.
+/// The clasp, the crystal and the wheels.
 namespace sky_post.sounds
 
-struct MineCues { joint: u64 = 0 }
+struct MineCues {
+    joint: u64 = 0
+    until_detail: f32 = 1.6
+    hush: f32 = 0.0
+}
 
 pub fn MineCues.new(mut mixer: engine.mixer.Mixer) -> MineCues {
     let _ = mixer
@@ -9,6 +13,7 @@ pub fn MineCues.new(mut mixer: engine.mixer.Mixer) -> MineCues {
 }
 
 fn Sounds.mine(mut sounds: Sounds, session: sky_post.session.Session, news: sky_post.mine.News) {
+    if news is .Chimed(_) | .Woke(_) | .Cracking(_) | .Signal(_) | .Departed(_) { sounds.cues.mine.hush = 0.38 }
     match news {
         .Sent(place) => sounds.effect(sounds.cues.lunar.hook, 0.48, pan(session, place), 1.16)
         .Caught(place) => sounds.effect(sounds.cues.lunar.lamp, 0.60, pan(session, place), 1.18)
@@ -20,6 +25,103 @@ fn Sounds.mine(mut sounds: Sounds, session: sky_post.session.Session, news: sky_
         .Broken(place) => sounds.effect(sounds.cues.crumble, 0.55, pan(session, place), 1.28)
         .Docked(place) => sounds.effect(sounds.cues.deep.buffers, 0.48, pan(session, place), 1.04)
     }
+}
+
+/// Let each fall cross the stereo field and leave a gap at the two dry shelves.
+priv fn mine_water(x: f32) -> Water {
+    let weight: f32 = 0.0
+    let side: f32 = 0.0
+    for n in 0..sky_post.mine.look.SHELVES {
+        let .Some(lip) = sky_post.mine.look.fall_x(n) else { continue }
+        let dx = (lip - x) / 12.0
+        let near = (1.0 - dx.abs()).max(0.0)
+        weight += near
+        side += near * dx
+    }
+    Water { gain: weight * 0.076, position: side / weight.max(0.001) * 0.65 }
+}
+
+priv fn nearest_in_view(sources: [f32], x: f32) -> f32 {
+    let dx: f32 = 18.0
+    for source in sources { if (source - x).abs() < dx.abs() { dx = source - x } }
+    dx
+}
+
+/// One short sound from something in view. A parked cart or a stationary deck is silent.
+priv fn Sounds.mine_detail(mut sounds: Sounds, session: sky_post.session.Session, area: u64) {
+    let x = session.shot.target.x
+    let luck = engine.shape.chance((session.world.seconds * 13.0).to_u64())
+    let touch = engine.mixer.Play { bus: .Ambience, gain: 0.060, rate: 0.82 + luck * 0.21 }
+    match area {
+        0 | 1 => {
+            let quarry = area == 0
+            let dx = if quarry { nearest_in_view(sky_post.mine.look.GANTRIES, x) } else { nearest_in_view(sky_post.mine.look.OVERHANGS, x) }
+            if dx.abs() >= 18.0 { return }
+            let gain: f32 = if quarry { 0.058 } else { 0.11 }
+            let clip = if quarry { sounds.air.sail } else { sounds.air.drop }
+            sounds.mixer.play(clip, engine.mixer.Play { gain: gain * (1.0 - dx.abs() / 30.0), pan: dx / 24.0, ..touch })
+            sounds.cues.mine.until_detail = if quarry { 5.2 + luck * 3.8 } else { 2.8 + luck * 2.6 }
+        }
+        3 => {
+            for r in 0..sky_post.mine.SHAFTS.len() {
+                let shaft = sky_post.mine.SHAFTS[r]
+                let moving = session.world.mine.cages[r].any(|cage| cage.speed.abs() > 0.6)
+                if !moving || (shaft.mid() - x).abs() > 10.0 { continue }
+                // One beam taking the weight, then four teeth of the wheel.
+                sounds.mixer.play(sounds.cues.deep.lift, engine.mixer.Play { pan: (shaft.mid() - x) / 14.0, ..touch })
+                sounds.cues.mine.until_detail = 2.5
+                return
+            }
+        }
+        4 => {
+            for r in 0..sky_post.mine.RUNS.len() {
+                let ride = session.world.mine.rides[r]
+                if ride.stage != .Rolling || (ride.x - x).abs() > 10.0 { continue }
+                let crystal = sky_post.mine.RUNS[r].sections.any(|span| ride.x >= span.from && ride.x <= span.to)
+                let clip = if crystal { sounds.cues.axle } else { sounds.cues.timber }
+                sounds.mixer.play(clip, engine.mixer.Play { pan: pan(session, ride.wagon(0).center()), ..touch })
+                sounds.cues.mine.until_detail = 2.9 + luck * 1.5
+                return
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Use the view even on the way back. Air comes in slow breaths with silence in between.
+/// Pull it down during the pass and under the floor and signal cues, leaving the tune alone.
+fn Sounds.mine_ambience(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    let x = session.shot.target.x
+    let area = session.world.route.area_at(x)
+    let t = session.world.seconds
+    let breathing = (t * 1.1 + (t * 0.52).sin() + 0.7).sin().max(0.0)
+    let playing = session.stage == .Playing && !session.menu.is_open() && !session.world.delivered
+    let free = playing && !session.world.mine.in_flight()
+    let room: f32 = if free { (1.0 - sounds.cues.mine.hush * 5.0).max(0.0) } else { 0.0 }
+    let cave = sky_post.mine.look.into_cave(x)
+    let evening = sky_post.mine.look.into_evening(x)
+    let outside = 1.0 - cave + evening
+    let level: f32 = match area {
+        0 | 1 => 0.066f32.lerp(0.039, cave)
+        2 => 0.017
+        3 => 0.028
+        _ => 0.034f32.lerp(0.081, evening)
+    }
+    let water = mine_water(x)
+    for ear in 0..2u64 {
+        let side: f32 = if ear == 0 { -1.0 } else { 1.0 }
+        sounds.mixer.loop_sound(sounds.air.wind[ear], engine.mixer.Play {
+            bus: .Ambience, gain: level * breathing * room,
+            pan: side * 0.45f32.lerp(0.82, outside), rate: 0.46f32.lerp(0.91, outside),
+        })
+        sounds.mixer.loop_sound(sounds.air.water[ear], engine.mixer.Play {
+            bus: .Ambience, gain: water.gain * breathing * room, pan: water.position + side * 0.29, rate: 0.66,
+        })
+    }
+    if !playing { return }
+    sounds.cues.mine.hush = (sounds.cues.mine.hush - dt).max(0.0)
+    sounds.cues.mine.until_detail = (sounds.cues.mine.until_detail - dt).max(0.0)
+    if room == 1.0 && sounds.cues.mine.until_detail == 0.0 { sounds.mine_detail(session, area) }
 }
 
 fn Sounds.mine_around(mut sounds: Sounds, session: sky_post.session.Session, playing: bool, dt: f32) {

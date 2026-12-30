@@ -1,0 +1,160 @@
+namespace sky_post.sounds
+
+const MINE_AIR: engine.mixer.Levels = engine.mixer.Levels { effects: 0.0, music: 0.0 }
+
+priv fn mine_energy(samples: [f32]) -> f32 {
+    let power: f32 = 0.0
+    for s in samples { power += s * s }
+    power
+}
+
+test "all six views of the mine breathe, fall silent and keep birds out even under a different tune" {
+    let session = started(.Mine)
+    let sounds = load()
+    let out = Vec.filled<f32>(2 * 735, 0.0)
+    // Go back down without changing the furthest area visited or collecting a letter.
+    session.area = 5
+    for x in [589.0f32, 400.0, 264.0, 209.6, 80.8, 17.0] {
+        sounds.air.quiet = 0.0
+        sounds.cues.mine.until_detail = 0.0
+        session.shot.target.x = x
+        let peak_level: f32 = 0.0
+        let quiet: u64 = 0
+        for frame in 0..360u64 {
+            session.world.seconds = frame.to_f32() * FRAME
+            if frame == 180 { sounds.tune = .Some(.Morning) }
+            sounds.update(session, [], FRAME)
+            for bird in sounds.air.birds { assert !sounds.mixer.is_playing(bird) }
+            if frame == 0 {
+                assert sounds.mixer.is_playing(sounds.air.sail) == (x == 17.0)
+                assert sounds.mixer.is_playing(sounds.air.drop) == (x == 80.8)
+            }
+            sounds.mixer.render(MINE_AIR, mut out)
+            let level = peak(out)
+            peak_level = peak_level.max(level)
+            if level < 0.0001 { quiet += 1 }
+        }
+        assert peak_level > 0.003 && peak_level < 0.065 && quiet >= 30
+        sounds.tune = .None
+    }
+}
+
+test "the breeze drops in pitch under rock and opens gradually on the way to the lighthouse" {
+    let session = started(.Mine)
+    let fresh = load()
+    let out = Vec.filled<f32>(2 * 44100, 0.0)
+    let places = [17.0f32, 80.8, 458.0, 504.0, 581.8]
+    let changes = [0u64; 5]
+    for i in 0..places.len() {
+        let sounds = fresh.clone()
+        session.shot.target.x = places[i]
+        sounds.ambience(session, FRAME)
+        sounds.mixer.render(MINE_AIR, mut out)
+        // Count zero crossings in one ear of the same take.
+        for n in 1..44100u64 { if out[2 * n] * out[2 * n - 2] < 0.0 { changes[i] += 1 } }
+    }
+    assert changes[0] > changes[1] * 3 / 2
+    assert changes[2] < changes[3] && changes[3] < changes[4]
+}
+
+test "Echo Lake follows the six falls with silence at both dry shelves" {
+    let session = started(.Mine)
+    let sounds = load()
+    let out = Vec.filled<f32>(2 * 22050, 0.0)
+    for x in [144.64f32, 157.64, 170.64, 183.64, 209.64, 235.64] {
+        assert mine_water(x).gain > 0.07
+    }
+    for x in [125.0f32, 196.64, 222.64, 255.0] { assert mine_water(x).gain == 0.0 }
+    for side in [-1.0f32, 1.0] {
+        session.shot.target.x = 209.64 + side * 6.0
+        sounds.ambience(session, FRAME)
+        sounds.mixer.render(MINE_AIR, mut out)
+        let energy = [0.0f32; 2]
+        for i in 8820..out.len() { energy[i % 2] += out[i] * out[i] }
+        if side < 0.0 { assert energy[1] > energy[0] * 1.2 }
+        else { assert energy[0] > energy[1] * 1.2 }
+    }
+}
+
+test "only a moving lift or wagon in view answers and each sound ends before the next" {
+    let session = started(.Mine)
+    let sounds = load()
+    let out = Vec.filled<f32>(2 * 66150, 0.0)
+    session.shot.target.x = sky_post.mine.SHAFTS[0].mid()
+    session.world.mine.cages[1][0].speed = 1.5
+    sounds.cues.mine.until_detail = 0.0
+    sounds.ambience(session, FRAME)
+    assert !sounds.mixer.is_playing(sounds.cues.deep.lift)
+    session.world.mine.cages[0][1].speed = 1.5
+    sounds.ambience(session, FRAME)
+    assert sounds.mixer.is_playing(sounds.cues.deep.lift)
+    sounds.mixer.render(MINE_AIR, mut out)
+    assert !sounds.mixer.is_playing(sounds.cues.deep.lift)
+    for i in 0..sky_post.mine.RUNS.len() {
+        let run = sky_post.mine.RUNS[i]
+        for crystal in [false, true] {
+            let at = if crystal { run.sections[0].from + 1.0 } else { run.from + 2.0 }
+            let clip = if crystal { sounds.cues.axle } else { sounds.cues.timber }
+            session.shot.target.x = at
+            session.world.mine.rides[i].x = at
+            sounds.cues.mine.until_detail = 0.0
+            for stage in [sky_post.mine.Stage.Waiting, .Docked, .Dropping, .Rolling] {
+                session.world.mine.rides[i].stage = stage
+                sounds.ambience(session, FRAME)
+                assert sounds.mixer.is_playing(clip) == (stage == .Rolling)
+            }
+            sounds.mixer.render(MINE_AIR, mut out)
+            sounds.ambience(session, FRAME)
+            assert !sounds.mixer.is_playing(clip)
+        }
+    }
+}
+
+test "pause freezes the next drip and delivery leaves the answer to the music" {
+    let session = started(.Mine)
+    let sounds = load()
+    session.shot.target.x = 113.94
+    session.menu.open(.Pause)
+    for _ in 0..60u64 { sounds.update(session, [], 0.1) }
+    assert !sounds.mixer.is_playing(sounds.air.drop) && sounds.cues.mine.until_detail == 1.6
+    session.menu.place = .Closed
+    for _ in 0..18u64 { sounds.update(session, [], 0.1) }
+    assert sounds.mixer.is_playing(sounds.air.drop)
+    session.world.delivered = true
+    sounds.cues.mine.until_detail = 0.0
+    let out = Vec.filled<f32>(2 * 44100, 0.0)
+    sounds.update(session, [], FRAME)
+    sounds.mixer.render(MINE_AIR, mut out)
+    sounds.update(session, [], FRAME)
+    sounds.mixer.render(MINE_AIR, mut out)
+    assert peak(out) < 0.0001 && !sounds.mixer.is_playing(sounds.air.drop)
+}
+
+test "the echo, waking floor and crack carry over even the loudest water and evening air" {
+    let session = started(.Mine)
+    let air = load()
+    let cues = load()
+    let out = Vec.filled<f32>(2 * 8820, 0.0)
+    let effects = engine.mixer.Levels { ambience: 0.0, music: 0.0 }
+    session.world.seconds = 0.54
+    for x in [183.64f32, 495.2] {
+        session.shot.target.x = x
+        let at = session.shot.target
+        for news in [sky_post.mine.News.Chimed(at), .Woke(at), .Cracking(at)] {
+            for _ in 0..6u64 {
+                air.update(session, [], 0.1)
+                air.mixer.render(MINE_AIR, mut out)
+                cues.mixer.render(effects, mut out)
+            }
+            air.mixer.render(MINE_AIR, mut out)
+            let before = mine_energy(out)
+            air.update(session, [.Mine(news)], FRAME)
+            cues.update(session, [.Mine(news)], FRAME)
+            air.mixer.render(MINE_AIR, mut out)
+            let under = mine_energy(out)
+            cues.mixer.render(effects, mut out)
+            assert before > 0.01 && under < before * 0.35
+            assert mine_energy(out) > under * 25.0
+        }
+    }
+}
