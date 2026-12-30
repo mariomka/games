@@ -1,0 +1,79 @@
+namespace sky_post.circus.beasts
+
+/// Count the parts actually touching the floor, checking the drawn vertices against the crate.
+priv fn feet_beside(scene: engine.render.Scene, meshes: [engine.mesh.Mesh], crate: math.Aabb) -> u64 {
+    let feet: u64 = 0
+    for draw in scene.draws {
+        for i in 0..draw.count.to_u64() {
+            let instance = scene.instances[draw.first.to_u64() + i]
+            let part = sky_post.ghosts.Thing { mesh: draw.mesh, instance, seen: 1, first: 1, last: 1 }
+            let bottom: f32 = 100.0
+            for point in part.corners(meshes[draw.mesh.to_u64() - 1]) {
+                assert point.x > crate.max.x
+                bottom = bottom.min(point.y)
+            }
+            assert bottom >= crate.min.y - 0.001
+            let touches_ground = bottom < crate.min.y + 0.001
+            if touches_ground { feet += 1 }
+        }
+    }
+    feet
+}
+
+test "all four feet stay beside the stamp crate as the elephant turns to greet the carriers" {
+    let studio = std.sync.Mutex.new(sky_post.ghosts.Studio {})
+    let crate = sky_post.circus.crates()[1]
+    let act = sky_post.circus.acts.fresh(1)
+    let scene = engine.render.Scene.new()
+    try {
+        provide { sky_post.ghosts.Recorder(studio) } {
+            let kit = load()?
+            for lead in [crate.min.x, sky_post.circus.ROPES[1].tubs[0]] {
+                for _ in 0..120u64 { let _ = act.step(lead) }
+                let elephant = act.beasts[2]
+                assert elephant.stage == .Queues
+                assert (elephant.yaw < 0.0) == (lead < elephant.at.x)
+                scene.clear()
+                kit.beast(mut scene, elephant.kind, elephant.at, elephant.yaw, Bearing {}, math.Vec3.ONE, 0.0, 1)
+                let feet = studio.with { mut kept => feet_beside(scene, kept.meshes, crate) }
+                assert feet == 4
+            }
+        }
+    } catch { e => { let _ = std.sync.Mutex.into_inner(move studio); fail e } }
+    let _ = std.sync.Mutex.into_inner(move studio)
+}
+
+test "one carrier can still jump for the stamp while the other makes room for the trunk" {
+    let world = sky_post.world.World.on(.Circus)
+    let crate = sky_post.circus.crates()[1]
+    let elephant = world.circus.acts[1].beasts[2]
+    let front = math.Vec3.new(elephant.yaw.sin(), 0.0, elephant.yaw.cos())
+    let standing = math.Vec3.Y.scale(0.87)
+    let top = crate.center()
+    top.y = crate.max.y
+    world.crew.place(0, top.add(standing))
+    world.crew.place(1, elephant.at.add(standing).add(front.scale(1.3)))
+    for _ in 0..45u64 { world.step([engine.input.Intent {}; 2]) }
+    let foot = world.crew.bodies[0].center.y - sky_post.crew.TUNING.half_height()
+    assert (foot - crate.max.y).abs() < 0.01 && !world.stamps[5]
+    let gap = world.crew.bodies[1].center.sub(elephant.at).dot(front)
+    assert gap > 1.8 && gap < 2.0
+    for _ in 0..90u64 { world.step([engine.input.Intent { jump_held: true }, engine.input.Intent {}]) }
+    assert world.stamps[5]
+}
+
+test "running at the elephant from the side stops at the body and the trunk" {
+    let world = sky_post.world.World.on(.Circus)
+    world.circus.acts[1].finish()
+    world.circus.acts[1].beasts[2].yaw = std.f32.PI * 0.5
+    let at = world.circus.acts[1].beasts[2].at
+    world.crew.place(0, at.add(math.Vec3.new(0.0, 0.87, 2.0)))
+    world.crew.place(1, at.add(math.Vec3.new(1.15, 0.87, 2.0)))
+    let run = engine.input.Intent { run: math.Vec2.new(0.0, -1.0) }
+    for _ in 0..180u64 { world.step([run; 2]) }
+    let side = world.crew.bodies[0].center.z - at.z
+    let nearby = world.crew.bodies[1].center.sub(at)
+    let trunk = math.Vec2.new(nearby.x - 1.15, nearby.z).length()
+    assert side > 1.05 && side < 1.2
+    assert trunk > 0.65 && trunk < 0.8
+}
