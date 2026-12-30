@@ -1,6 +1,9 @@
 /// When the great sorting office sounds. Reuse the clips of `sounds.cues` and make only the few it really needs.
 namespace sky_post.sounds
 
+const LIFT_SOUND: f32 = 0.42
+const PAPER_SOUND: f32 = 0.24
+
 struct SortingCues {
     clack: u64
     gate: u64
@@ -9,6 +12,11 @@ struct SortingCues {
     fling: u64
     axle: u64
     knock: u64
+    hush: f32 = 0.0
+    until_tick: f32 = std.f32.INFINITY
+    until_paper: f32 = 1.6
+    high: [bool; 3] = [false; 3]
+    beat: u64 = 0
 }
 
 pub fn SortingCues.new(mut mixer: engine.mixer.Mixer) -> SortingCues {
@@ -70,12 +78,123 @@ fn Sounds.sorting_around(mut sounds: Sounds, session: sky_post.session.Session, 
     let joint: f32 = 1.6
     let crosses = (plant.car / joint).floor() != ((plant.car - plant.car_speed * dt) / joint).floor()
     if crosses { sounds.near_by(session, cues.knock, 0.30, math.Vec3.new(plant.car, sky_post.sorting.plant.LINE, 0.0), 0.62) }
+    sounds.cues.sorting.until_tick = std.f32.INFINITY
     for n in 0..plant.charges.len() {
         let left = plant.charges[n]
         if left <= 0.0 { continue }
         // Calm at first and then in a hurry, so that people hear how much is left.
         let pace: f32 = if left > sky_post.sorting.machines.LATE { 0.80 } else if left > sky_post.sorting.machines.LAST_CALL { 0.50 } else { 0.25 }
         let ticks = (left / pace).ceil() != ((left - dt) / pace).ceil()
-        if ticks { sounds.near_by(session, cues.knock, 0.20, drum_place(session.world.sorting.plant, n), if left < sky_post.sorting.machines.LAST_CALL { 1.35 } else { 1.0 }) }
+        let at = drum_place(plant, n)
+        if ticks { sounds.near_by(session, cues.knock, 0.20, at, if left < sky_post.sorting.machines.LAST_CALL { 1.35 } else { 1.0 }) }
+        // Half the usual cutoff leaves a little room for a lift descending past a drum.
+        if nearness(session, at) <= 0.025 { continue }
+        let gap = if ticks || left < sky_post.sorting.machines.LATE { 0.0f32 } else { left % pace }
+        sounds.cues.sorting.until_tick = sounds.cues.sorting.until_tick.min(gap)
     }
+}
+
+/// The lamp before a sideways punch, or a stamp trembling overhead and coming down.
+priv fn stamp_warning(plant: sky_post.sorting.machines.Plant, x: f32) -> bool {
+    // Let the air die away by the time the warning starts.
+    let ahead = PAPER_SOUND
+    for n in 0..plant.presses.len() {
+        let near = (x - sky_post.sorting.plant.STAMPS[n].x).abs() < 7.0
+        if near && plant.presses[n].falls_in() < sky_post.sorting.machines.TREMBLES + ahead { return true }
+    }
+    for n in 0..plant.punches.len() {
+        let lift = sky_post.sorting.plant.LIFTS[n]
+        let near = lift.punch.is_some() && (x - lift.x).abs() < 7.0
+        if near && sky_post.sorting.look.punch_warns(plant.punches[n], ahead) { return true }
+    }
+    false
+}
+
+/// Follow even the parts out of earshot so they cannot replay a stroke when the camera comes back.
+priv fn Sounds.office_machines(mut sounds: Sounds, session: sky_post.session.Session, quiet: bool) {
+    let plant = session.world.sorting.plant
+    let x = session.shot.target.x
+    let beat = (sky_post.sorting.look.pendulum_phase(plant) / std.f32.PI).to_u64()
+    let crosses = beat > sounds.cues.sorting.beat
+    sounds.cues.sorting.beat = beat
+    let face = sky_post.sorting.models.FACE
+    let near = (1.0 - (x - face.x).abs() / 12.0).max(0.0)
+    if crosses && !quiet && near > 0.0 && plant.charges[sky_post.sorting.plant.SPRING] > 0.0 {
+        let rate: f32 = if beat % 2 == 0 { 0.94 } else { 1.08 }
+        sounds.mixer.play(sounds.cues.deep.pawl, engine.mixer.Play {
+            bus: .Ambience, gain: 0.075 * near.sqrt(), pan: pan(session, face.add(sky_post.sorting.models.HINGE)), rate,
+        })
+    }
+    for n in 0..plant.lifts.len() {
+        let lift = sky_post.sorting.plant.LIFTS[n]
+        let height = plant.lifts[n]
+        // Dithering over the middle of a shaft cannot chatter.
+        let was_high = sounds.cues.sorting.high[n]
+        let high = height > lift.rise * (if was_high { 0.4f32 } else { 0.6f32 })
+        sounds.cues.sorting.high[n] = high
+        if quiet || high == was_high || height <= 0.0 || height >= lift.rise || (lift.x - x).abs() > 8.0 { continue }
+        if sounds.cues.sorting.until_tick < LIFT_SOUND || lift.punch.is_some() && sky_post.sorting.look.punch_warns(plant.punches[n], LIFT_SOUND) { continue }
+        // The beam and pulley take the load on the way up. Only wood on the way down.
+        let clip = if high { sounds.cues.deep.lift } else { sounds.cues.timber }
+        let at = math.Vec3.new(lift.x, lift.base + height, 0.0)
+        sounds.mixer.play(clip, engine.mixer.Play { bus: .Ambience, gain: 0.063, pan: pan(session, at), rate: 1.16, length: LIFT_SOUND, release: 0.06 })
+    }
+}
+
+/// Letters in the two glass pipes at arrivals, on the gallery belts and in the pneumatic hall.
+priv fn Sounds.office_mail(mut sounds: Sounds, session: sky_post.session.Session, area: u64) {
+    let x = session.shot.target.x
+    let luck = engine.shape.chance((session.world.seconds * 13.0).to_u64())
+    let (position, speed) = match area {
+        0 => (luck - 0.5, 0.96f32)
+        3 => {
+            let on_belt = for n in 0..sky_post.sorting.plant.BELTS.len() {
+                let belt = sky_post.sorting.plant.BELTS[n]
+                if x < belt.from || x > belt.to || session.world.sorting.plant.belts[n].abs() < 0.1 { continue }
+                break math.Vec3.new(x.lerp((belt.from + belt.to) * 0.5, 0.65), belt.base, 0.0)
+            } else { return }
+            (pan(session, on_belt), 0.76f32)
+        }
+        4 => {
+            let coil = for n in sky_post.sorting.look.COILS {
+                let center = sky_post.sorting.look.coil_center(n)
+                if (center.x - x).abs() < 8.0 { break center }
+            } else { return }
+            (pan(session, coil), 1.32f32)
+        }
+        _ => return
+    }
+    sounds.mixer.play(sounds.cues.paper, engine.mixer.Play {
+        bus: .Ambience, gain: 0.054, pan: position, rate: speed + luck * 0.16, length: PAPER_SOUND, release: 0.06,
+    })
+    sounds.cues.sorting.until_paper = 4.2 + luck * 3.2
+}
+
+/// Open out over the rail and the roofs. The low air of the halls comes and goes.
+fn Sounds.sorting_ambience(mut sounds: Sounds, session: sky_post.session.Session, dt: f32) {
+    let x = session.shot.target.x
+    let area = session.world.route.area_at(x)
+    let playing = session.stage == .Playing && !session.menu.is_open() && !session.world.delivered
+    let until_tick = sounds.cues.sorting.until_tick
+    if playing && (until_tick < 0.14 || stamp_warning(session.world.sorting.plant, x)) { sounds.cues.sorting.hush = 0.20 }
+    let room: f32 = if playing { (1.0 - sounds.cues.sorting.hush * 8.0).max(0.0) } else { 0.0 }
+    let t = session.world.seconds
+    let breath = (t * 1.16 + (t * 0.63).sin() + 0.8).sin().max(0.0)
+    let cloud = sky_post.sorting.look.onto_line(x) - sky_post.sorting.look.into_gallery(x)
+    let evening = sky_post.sorting.look.into_sunset(x)
+    let hall: f32 = match area { 0 => 0.055, 3 => 0.034, _ => 0.042 }
+    let level = hall.lerp(0.066, cloud).lerp(0.078, evening)
+    for ear in 0..2u64 {
+        let side: f32 = if ear == 0 { -1.0 } else { 1.0 }
+        sounds.mixer.loop_sound(sounds.air.wind[ear], engine.mixer.Play {
+            bus: .Ambience, gain: level * breath * room, pan: side * 0.53f32.lerp(0.84, cloud + evening),
+            rate: 0.51f32.lerp(1.0, cloud).lerp(0.80, evening),
+        })
+        sounds.mixer.loop_sound(sounds.air.water[ear], engine.mixer.Play { bus: .Ambience, gain: 0.0 })
+    }
+    if !playing { return }
+    sounds.office_machines(session, room < 1.0)
+    sounds.cues.sorting.hush = (sounds.cues.sorting.hush - dt).max(0.0)
+    sounds.cues.sorting.until_paper = (sounds.cues.sorting.until_paper - dt).max(0.0)
+    if room == 1.0 && until_tick > PAPER_SOUND && sounds.cues.sorting.until_paper == 0.0 { sounds.office_mail(session, area) }
 }
