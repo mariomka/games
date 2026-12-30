@@ -11,6 +11,10 @@ const PULL_WIDE: f32 = 3.1
 pub const FEWEST: f32 = 0.6
 /// No more fits on it.
 pub const MOST: f32 = 2.4
+/// Leave the last fraction of a turn for the step it takes to stop.
+pub const FULL: f32 = 2.2
+/// Enough for a useful run of a timed machine. More turns still buy more time.
+pub const WORTH: f32 = 1.4
 /// Less than a turn slips off over the top once it holds somebody back this long, with nobody this near.
 const SLIPS: f32 = 0.35
 const AT_IT: f32 = 1.35
@@ -122,6 +126,10 @@ pub struct Plant {
     pub winds: [f32; 16] = [0.0; 16]
     pub wound: f32 = 0.0
     pub drum: u64 = 0
+    /// Whose end put the first turn on the drum. Changing places cannot reverse the car.
+    pub winder: Option<u64> = .None
+    pub paused: f32 = 0.0
+    last_turns: f32 = 0.0
     /// Each of them while a drum takes them round.
     pub whirls: [Option<Whirl>; 2] = [.None, .None]
     /// How long each has pulled, or run away from the drum.
@@ -202,13 +210,86 @@ pub fn Plant.drum_near(plant: Plant, center: math.Vec3) -> u64 {
     best
 }
 
-/// Which way the drum turns once it runs, for whoever stands before it: 1 to the right, -1 to the left. It is
-/// the way that they walked past its front.
-pub fn heading(world: sky_post.world.World, n: u64) -> f32 {
-    let plant = world.sorting.plant
-    let axle = plant.axle(n)
-    let walker: u64 = if flat(world.crew.bodies[0].center.sub(axle)).length() < flat(world.crew.bodies[1].center.sub(axle)).length() { 0 } else { 1 }
-    -plant.winds[n].signum() * (if walker == 1 { 1.0 } else { -1.0 })
+/// The ends of the same rope wind in opposite senses. Positive goes left across the front.
+fn Plant.more(plant: Plant, n: u64, i: u64) -> f32 {
+    if i == 0 { -plant.winds[n].signum() } else { plant.winds[n].signum() }
+}
+
+/// At the platform call the car left. Aboard, send it right.
+priv fn destination(n: u64) -> f32 { if n == sky_post.sorting.plant.CALL { -1.0 } else { 1.0 } }
+
+/// Which way the winder walked past the front. Until the rope takes hold the sign shows the way to go.
+pub fn Plant.heading(plant: Plant, n: u64) -> f32 {
+    if plant.drum == n && plant.winder is .Some(i) { -plant.more(n, i) } else { destination(n) }
+}
+
+pub fn Plant.is_backwards(plant: Plant, n: u64) -> bool {
+    sky_post.sorting.plant.DRUMS[n].job is .Rail && plant.heading(n) != destination(n)
+}
+
+/// Which way this end should walk next. Take a backwards coil off before starting a fresh one.
+pub fn Plant.way(plant: Plant, n: u64, i: u64) -> f32 {
+    let is_starting = plant.drum != n || plant.winder.is_none()
+    if is_starting && sky_post.sorting.plant.DRUMS[n].job is .Rail { return -destination(n) }
+    if plant.winds[n].abs() < 0.05 { return 1.0 }
+    if plant.is_backwards(n) { -plant.more(n, i) } else { plant.more(n, i) }
+}
+
+/// The last lamp means a useful load for this job, not an extra half turn past the stop.
+pub fn Plant.load_for(plant: Plant, n: u64) -> f32 {
+    match sky_post.sorting.plant.DRUMS[n].job {
+        .Timer | .Pair(_) => WORTH
+        .Lift(l) => sky_post.sorting.plant.LIFTS[l].turns
+        .Fling(_, _) => THROWN_FAR
+        .Rail => {
+            let calls = n == sky_post.sorting.plant.CALL
+            let distance = if calls { plant.car - sky_post.sorting.plant.CAR_FROM } else { sky_post.sorting.plant.CAR_TO - plant.car }
+            (distance / sky_post.sorting.plant.CAR_EACH + 0.1).clamp(0.7, if calls { FULL } else { 2.0 })
+        }
+    }
+}
+
+pub fn Plant.is_loaded(plant: Plant, n: u64) -> bool { plant.winds[n].abs() >= plant.load_for(n) && !plant.is_backwards(n) }
+
+/// There is nothing to wind while the car is running, or at the end this drum serves.
+pub fn Plant.needs_winding(plant: Plant, n: u64) -> bool {
+    if sky_post.sorting.plant.DRUMS[n].job is .Rail {
+        return plant.car_left == 0.0 && !sky_post.sorting.plant.gate_down(plant.car, n)
+    }
+    plant.charges[n] == 0.0
+}
+
+/// Count a backwards coil in red, so the lights go out as the rope comes off.
+pub fn Plant.lamps(plant: Plant, n: u64) -> u64 {
+    let turns = plant.winds[n].abs()
+    if sky_post.sorting.plant.DRUMS[n].job is .Fling(_, _) {
+        return if turns >= THROWN_FAR { 3 } else { (turns * 2.0).floor().to_u64() }
+    }
+    (turns / plant.load_for(n) * 5.0).min(5.0).floor().to_u64()
+}
+
+/// A lift needs its rider to step off first. A linked drum waits for its mate.
+pub fn Plant.wants_tug(plant: Plant, n: u64) -> bool {
+    if plant.is_whirling() || !plant.needs_winding(n) || !plant.is_loaded(n) { return false }
+    match sky_post.sorting.plant.DRUMS[n].job {
+        .Pair(other) => plant.is_loaded(other)
+        .Lift(_) => false
+        .Rail | .Timer => true
+        .Fling(_, _) => n != sky_post.sorting.plant.LAUNCH || plant.charges[sky_post.sorting.plant.SPRING] > 0.0
+    }
+}
+
+/// With both feet free it is the one walking round faster, even on a wider circle.
+priv fn winding_end(world: sky_post.world.World, axle: math.Vec3) -> u64 {
+    let speed: [f32; 2] = [0.0, 0.0]
+    for i in 0..2u64 {
+        if world.crew.carriers[i].bracing { return 1 - i }
+        let body = world.crew.bodies[i]
+        let arm = flat(body.center.sub(axle))
+        let motion = body.velocity.sub(world.crew.deck_velocity[i])
+        speed[i] = arm.cross(motion).y.abs() / arm.dot(arm).max(0.1)
+    }
+    if speed[0] > speed[1] { 0 } else { 1 }
 }
 
 /// How far out of the wall the stamp of a shaft is, from its place in its round.
@@ -685,6 +766,7 @@ priv fn slip(mut world: sky_post.world.World, mut plant: Plant, first: u64) {
 /// How much rope is on the drums, and whether somebody has just pulled it off one.
 pub fn weigh(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
     let plant = world.sorting.plant
+    let previous = plant.wound
     let before = (plant.wound.abs() * 2.0).floor()
     let old = plant.drum
     plant.wound = 0.0
@@ -704,7 +786,17 @@ pub fn weigh(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
         }
         if turns > 0.2 && sky_post.sorting.plant.DRUMS[n].job is .Lift(l) { paid += plant.lifts[l] }
     }
-    if !plant.is_whirling() && paid > 0.0 { world.crew.rope.length = world.crew.rope.length.max(free + paid) }
+    // Let a rescue take the slack back in, even with turns still on a drum.
+    let is_rescue = world.crew.carriers.any(|carrier| carrier.hanging)
+    if !is_rescue && !plant.is_whirling() && paid > 0.0 { world.crew.rope.length = world.crew.rope.length.max(free + paid) }
+    let changed = old != plant.drum || previous * plant.wound < 0.0
+    if changed || plant.wound.abs() < 0.05 { plant.winder = .None }
+    if plant.winder.is_none() && plant.wound.abs() >= 0.2 { plant.winder = .Some(winding_end(world, plant.axle(plant.drum))) }
+    // At a pair the smaller coil still counts as progress.
+    let turns = if sky_post.sorting.plant.DRUMS[plant.drum].job is .Pair(other) { plant.wound.abs() + plant.winds[other].abs() } else { plant.wound.abs() }
+    let moved = changed || (turns - plant.last_turns).abs() > 0.05 || plant.is_whirling()
+    if moved { plant.last_turns = turns }
+    plant.paused = if moved { 0.0 } else { plant.paused + DT }
     let after = (plant.wound.abs() * 2.0).floor()
     if after > before && !plant.is_whirling() { world.tell(.Sorting(.Wound(after.to_u64()))) }
     if after < before && plant.is_whirling() && old == plant.drum { world.tell(.Sorting(.Unwound(after.to_u64()))) }
@@ -713,12 +805,12 @@ pub fn weigh(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
         let intent = intents[i]
         let body = world.crew.bodies[i]
         let out = flat(body.center.sub(plant.axle(n))).normalize_or_zero()
-        let hauls = world.crew.carriers[i].bracing && intent.reels()
+        let hauls = world.crew.carriers[i].bracing && intent.reels() && !is_rescue
         let runs_off = body.grounded && !intent.brace_held && math.Vec3.new(intent.run.x, 0.0, intent.run.y).dot(out) > 0.8 && world.crew.tension() > 0.15
-        let is_pulling = !plant.is_whirling() && plant.winds[n].abs() >= FEWEST && (hauls || runs_off)
-        // Somebody who plants their feet keeps the turns on the drum.
+        // Planted feet guard against a stray step, never against a deliberate tug.
         let is_held = world.crew.carriers[1 - i].bracing
-        plant.pulling[i] = if is_pulling && !is_held { plant.pulling[i] + DT * (if hauls { AWAY_SECONDS / PULL_SECONDS } else { 1.0 }) } else { 0.0 }
+        let is_pulling = !plant.is_whirling() && plant.winds[n].abs() >= FEWEST && (hauls || runs_off && !is_held)
+        plant.pulling[i] = if is_pulling { plant.pulling[i] + DT * (if hauls { AWAY_SECONDS / PULL_SECONDS } else { 1.0 }) } else { 0.0 }
         if plant.pulling[i] < AWAY_SECONDS || plant.is_whirling() || plant.is_busy(0) || plant.is_busy(1) { continue }
         plant.pulling = [0.0, 0.0]
         start(mut world, mut plant, n)
@@ -766,7 +858,7 @@ priv fn start(mut world: sky_post.world.World, mut plant: Plant, n: u64) {
             plant.charges[other] = left
         }
         .Rail => {
-            plant.car_left = heading(world, n) * turns * sky_post.sorting.plant.CAR_EACH
+            plant.car_left = plant.heading(n) * turns * sky_post.sorting.plant.CAR_EACH
             plant.car_waits = turns * WHIRL_SECONDS + CAR_WAITS
             plant.unwind(n, nearer(world, plant.axle(n)))
         }
@@ -786,7 +878,7 @@ pub fn resist(world: sky_post.world.World, mut intents: [engine.input.Intent; 2]
             if arm.length() > 4.0 { continue }
             let out = arm.normalize_or_zero()
             // The way round that winds more on.
-            let way = plant.winds[n].signum() * (if i == 1 { 1.0 } else { -1.0 })
+            let way = plant.more(n, i)
             let along = math.Vec2.new(-out.z, out.x).scale(way)
             let more = intents[i].run.dot(along)
             if more > 0.0 { intents[i].run = intents[i].run.sub(along.scale(more)) }

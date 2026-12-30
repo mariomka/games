@@ -1,0 +1,266 @@
+/// Keyboard replays from the sorting checkpoints, with the real rope and the solo companion.
+namespace sky_post.sorting.drum_tests
+
+const PIA: engine.input.Keys = engine.input.LEFT_HAND
+const OLMO: engine.input.Keys = engine.input.RIGHT_HAND
+const CALL: u64 = sky_post.sorting.plant.CALL
+
+priv fn press(mut session: sky_post.session.Session, frames: u64, keys: [u64]) {
+    let snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+    for key in keys { snapshot.keys[key / 64] |= 1u64 << (key % 64) }
+    for _ in 0..frames { session.advance(snapshot, 1.0 / 60.0) }
+}
+
+priv fn platform(hero: Option<u64>, drum: u64 = CALL) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Sorting)
+    session.begin()
+    session.play_as(hero)
+    session.visit(sky_post.sorting.plant.DRUMS[drum].x)
+    press(mut session, 90, [])
+    session
+}
+
+/// The holder is just to the left, near the front. The walker finishes on the right, two turns on.
+priv fn wound(hero: Option<u64>) -> sky_post.session.Session {
+    let session = platform(hero)
+    let holder = if hero == .Some(0) { PIA } else { OLMO }
+    if hero == .Some(0) {
+        press(mut session, 39, [PIA.right, PIA.down])
+    } else {
+        press(mut session, 17, [OLMO.right, OLMO.down])
+        press(mut session, if hero.is_none() { 22 } else { 24 }, [OLMO.right])
+    }
+    press(mut session, 10, [])
+    if hero.is_none() {
+        press(mut session, 48, [OLMO.brace, PIA.right])
+        for _ in 0..2u64 {
+            for key in [PIA.down, PIA.left, PIA.up, PIA.right] { press(mut session, 22, [OLMO.brace, key]) }
+        }
+        press(mut session, 14, [OLMO.brace, PIA.down])
+    }
+    press(mut session, 360, [holder.brace])
+    session
+}
+
+priv fn docked(session: sky_post.session.Session) -> bool {
+    let plant = session.world.sorting.plant
+    plant.car <= sky_post.sorting.plant.CAR_FROM + 0.1 && plant.car_left == 0.0 && plant.starts[CALL] == 1 && session.world.falls == 0
+}
+
+test "either carrier can wait with the companion on the right, then pull the car in" {
+    for hero in 0..2u64 {
+        let session = wound(.Some(hero))
+        let keys = if hero == 0 { PIA } else { OLMO }
+        let x = sky_post.sorting.plant.DRUMS[CALL].x
+        assert session.world.crew.bodies[hero].center.x < x && session.world.crew.bodies[1 - hero].center.x > x
+        assert session.world.sorting.plant.winds[CALL].abs() > 2.0
+        assert session.world.sorting.plant.starts[CALL] == 0
+        assert session.world.sorting.plant.lamps(CALL) == 5
+        assert sky_post.sorting.look.cue_at(session, CALL) == .Pull(hero)
+        assert session.tip == .Sorting(.Pull(hero))
+        press(mut session, 300, [])
+        assert session.world.sorting.plant.starts[CALL] == 0
+        press(mut session, 24, [keys.brace, keys.jump])
+        press(mut session, 420, [keys.brace])
+        assert docked(session)
+        assert session.world.sorting.plant.winds[CALL].abs() < sky_post.sorting.machines.FEWEST
+        assert sky_post.sorting.look.cue_at(session, CALL) == .Quiet
+    }
+}
+
+test "one deliberate tug starts the car even if the second player keeps holding" {
+    let session = wound(.None)
+    assert session.world.sorting.plant.winds[CALL].abs() > 2.0
+    assert session.world.crew.carriers[1].bracing
+    assert session.world.sorting.plant.lamps(CALL) == 5
+    assert sky_post.sorting.look.cue_at(session, CALL) == .Pull(1)
+    assert session.tip == .Sorting(.Pull(1))
+    press(mut session, 24, [OLMO.brace, PIA.brace, PIA.jump])
+    press(mut session, 420, [])
+    assert docked(session)
+}
+
+test "pulling a partner back over the edge leaves the car for the person to call" {
+    let session = wound(.Some(1))
+    press(mut session, 90, [OLMO.down])
+    press(mut session, 180, [])
+    assert session.world.sorting.plant.starts[CALL] == 0
+    assert session.world.sorting.plant.car == sky_post.sorting.plant.CAR_AT
+    press(mut session, 18, [OLMO.brace, OLMO.jump])
+    press(mut session, 390, [])
+    assert docked(session)
+}
+
+test "a half-raised lift leaves the companion free to reel a fallen rider back up" {
+    let session = platform(.Some(0), 3)
+    press(mut session, 62, [PIA.right])
+    press(mut session, 11, [PIA.right, PIA.down])
+    press(mut session, 30, [PIA.right])
+    press(mut session, 12, [])
+    press(mut session, 120, [PIA.brace])
+    assert session.world.sorting.plant.lifts[1] > 1.0
+    press(mut session, 43, [PIA.left, PIA.down])
+    press(mut session, 75, [PIA.down])
+    press(mut session, 40, [])
+    assert session.world.crew.carriers[0].hanging
+    press(mut session, 240, [])
+    assert session.world.crew.bodies[0].grounded && session.world.falls == 0
+    assert session.world.sorting.plant.starts[3] == 0
+}
+
+test "moving closer after winding cannot reverse the same coil" {
+    for hero in [Option<u64>.Some(1), .None] {
+        let session = wound(hero)
+        let before = session.world.sorting.plant.winds[CALL]
+        press(mut session, 20, [OLMO.right, OLMO.up])
+        press(mut session, 90, [])
+        assert before * session.world.sorting.plant.winds[CALL] > 0.0
+        press(mut session, 24, [OLMO.brace, OLMO.jump])
+        press(mut session, 420, [])
+        assert docked(session)
+    }
+}
+
+test "after winding backwards and stopping, bracing lets the companion undo it and wind for home" {
+    let session = platform(.Some(1))
+    press(mut session, 7, [OLMO.right, OLMO.down])
+    press(mut session, 26, [OLMO.right])
+    press(mut session, 70, [])
+    for _ in 0..3u64 {
+        for key in [OLMO.right, OLMO.up, OLMO.left, OLMO.down] { press(mut session, 22, [key]) }
+    }
+    press(mut session, 110, [])
+    assert session.world.sorting.plant.winds[CALL] < -2.0
+    assert session.world.sorting.plant.is_backwards(CALL)
+    assert session.world.sorting.plant.way(CALL, 0) == -session.world.sorting.plant.way(CALL, 1)
+    assert session.tip == .Sorting(.Reverse)
+    press(mut session, 720, [OLMO.brace])
+    assert session.world.sorting.plant.starts[CALL] == 0
+    assert session.tip == .Sorting(.Pull(1))
+    press(mut session, 24, [OLMO.brace, OLMO.jump])
+    press(mut session, 420, [])
+    assert docked(session)
+}
+
+test "the companion can pass a holder both in the narrow lane of the car and by its corner" {
+    let session = wound(.Some(1))
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 100, [])
+    press(mut session, 28, [OLMO.right, OLMO.up])
+    press(mut session, 31, [OLMO.right])
+    press(mut session, 133, [])
+    assert docked(session)
+    let aboard = sky_post.sorting.plant.ABOARD
+    for corner in [false, true] {
+        let ride = session.clone()
+        press(mut ride, if corner { 67 } else { 42 }, [OLMO.right])
+        if corner {
+            press(mut ride, 12, [])
+            press(mut ride, 6, [OLMO.down])
+        }
+        press(mut ride, if corner { 32 } else { 37 }, [])
+        assert sky_post.sorting.machines.is_aboard(ride.world.sorting.plant, ride.world.crew.bodies[1].center)
+        press(mut ride, 480, [OLMO.brace])
+        assert ride.world.sorting.plant.wants_tug(aboard)
+        assert ride.world.sorting.plant.starts[aboard] == 0
+        press(mut ride, 19, [OLMO.brace, OLMO.jump])
+        press(mut ride, 150, [])
+        assert ride.world.sorting.plant.starts[aboard] == 1
+        assert ride.world.sorting.plant.car > sky_post.sorting.plant.CAR_FROM + 1.0 && ride.world.falls == 0
+    }
+}
+
+test "two can follow the arrows back off a wrong coil without letting go or restarting" {
+    let session = platform(.None)
+    press(mut session, 17, [OLMO.right, OLMO.down])
+    press(mut session, 22, [OLMO.right])
+    press(mut session, 10, [])
+    press(mut session, 27, [OLMO.brace, PIA.right])
+    press(mut session, 21, [OLMO.brace, PIA.down])
+    for _ in 0..2u64 {
+        for key in [PIA.right, PIA.up, PIA.left, PIA.down] { press(mut session, 22, [OLMO.brace, key]) }
+    }
+    press(mut session, 22, [OLMO.brace, PIA.right])
+    press(mut session, 11, [OLMO.brace, PIA.up])
+    press(mut session, 198, [OLMO.brace])
+    assert session.tip == .Sorting(.Reverse)
+    assert !session.world.sorting.plant.is_loaded(CALL)
+    assert sky_post.sorting.look.cue_at(session, CALL) == .Wind(0)
+    assert session.world.sorting.plant.way(CALL, 0) > 0.0
+    press(mut session, 10, [OLMO.brace, PIA.down])
+    for _ in 0..5u64 {
+        for key in [PIA.left, PIA.up, PIA.right, PIA.down] { press(mut session, 22, [OLMO.brace, key]) }
+    }
+    press(mut session, 180, [OLMO.brace])
+    assert session.world.sorting.plant.wants_tug(CALL)
+    press(mut session, 20, [OLMO.brace, OLMO.jump])
+    press(mut session, 390, [])
+    assert docked(session)
+}
+
+test "at the double drum the first full coil waits, then one human tug runs both" {
+    let near = sky_post.sorting.plant.PAIR
+    let other = near + 1
+    for hero in 0..2u64 {
+        let session = platform(.Some(hero), near)
+        let keys = if hero == 0 { PIA } else { OLMO }
+        press(mut session, if hero == 0 { 30 } else { 35 }, [keys.right])
+        press(mut session, 230, [])
+        assert session.world.sorting.plant.lamps(other) == 5
+        assert !session.world.sorting.plant.is_loaded(near)
+        assert sky_post.sorting.look.cue_at(session, near) == .Wind(hero)
+        assert sky_post.sorting.look.cue_at(session, other) == .Quiet
+        let lap = if hero == 0 { [PIA.right, PIA.down, PIA.left, PIA.up] } else { [OLMO.right, OLMO.up, OLMO.left, OLMO.down] }
+        for _ in 0..2u64 { for key in lap { press(mut session, 22, [key]) } }
+        assert sky_post.sorting.look.cue_at(session, near) == .Pull(hero)
+        assert sky_post.sorting.look.cue_at(session, other) == .Quiet
+        assert !(session.tip is .Sorting(.Pull(_)))
+        press(mut session, 160, [])
+        assert session.tip is .Sorting(.Pull(_))
+        assert session.world.sorting.plant.starts[near] == 0 && session.world.sorting.plant.starts[other] == 0
+        press(mut session, 20, [keys.brace, keys.jump])
+        let plant = session.world.sorting.plant
+        assert plant.starts[near] == 1 && plant.starts[other] == 1
+        assert plant.charges[near] == plant.charges[other] && plant.charges[near] > 0.0
+        press(mut session, 170, [])
+        assert session.world.sorting.plant.charges[near] > 0.0 && session.world.sorting.plant.charges[other] > 0.0
+    }
+}
+
+test "the companion gets round the running belt drum without being put back" {
+    for hero in 0..2u64 {
+        let game = sky_post.start_sweep.Game.new(.Sorting, 5, 0, .Some(hero), 1)
+        while game.world.sorting.plant.starts[7] == 0 && game.world.seconds < 20.0 {
+            game.step()
+            for moment in game.world.take_moments() { assert !(moment is .Respawned(_)) }
+        }
+        assert game.world.sorting.plant.starts[6] == 1 && game.world.sorting.plant.starts[7] == 1
+    }
+}
+
+test "a short pull keeps the winding cue until the gate actually folds down" {
+    let plant = sky_post.sorting.machines.fresh()
+    let aboard = sky_post.sorting.plant.ABOARD
+    for gap in [0.45f32, 0.35] {
+        plant.car = sky_post.sorting.plant.CAR_FROM + gap
+        let left = sky_post.sorting.plant.car_boards(plant.car)[2]
+        assert plant.needs_winding(CALL) == (left.min.y >= sky_post.sorting.plant.LINE)
+        plant.car = sky_post.sorting.plant.CAR_TO - gap
+        let right = sky_post.sorting.plant.car_boards(plant.car)[3]
+        assert plant.needs_winding(aboard) == (right.min.y >= sky_post.sorting.plant.LINE)
+    }
+}
+
+test "the last lamp on every drum is reachable before its winding stop" {
+    let plant = sky_post.sorting.machines.fresh()
+    for n in 0..sky_post.sorting.plant.DRUMS.len() {
+        let lamps: u64 = if sky_post.sorting.plant.DRUMS[n].job is .Fling(_, _) { 3 } else { 5 }
+        let need = plant.load_for(n)
+        assert need < sky_post.sorting.machines.MOST
+        plant.winds[n] = need - 0.01
+        assert plant.lamps(n) == lamps - 1
+        plant.winds[n] = need
+        assert plant.lamps(n) == lamps
+    }
+}
