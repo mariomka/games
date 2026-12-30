@@ -33,11 +33,13 @@ struct Line {
 
 fn line() -> Line needs { engine.Host } fails { engine.HostError } {
     let boards = sky_post.sorting.plant.car_boards(sky_post.sorting.plant.CAR_FROM)
+    // The rails end just beyond the wheels at rest. The buffers meet the overhang at the station wall.
+    let track = sky_post.sorting.plant.CAR_TO - sky_post.sorting.plant.CAR_FROM + 2.0 * (sky_post.sorting.models.BOGIE + 0.28)
     Line {
         side: engine.Host.upload(sky_post.sorting.models.car_board(boards[0]))?,
         gate: engine.Host.upload(sky_post.sorting.models.car_board(boards[2]))?,
         brake: engine.Host.upload(sky_post.sorting.models.brake())?,
-        track: engine.Host.upload(sky_post.sorting.models.track(TRACK_TO - TRACK_FROM))?,
+        track: engine.Host.upload(sky_post.sorting.models.track(track))?,
         trestle: engine.Host.upload(sky_post.sorting.models.trestle(math.Vec2.new(1.34, sky_post.sorting.models.GAUGE)))?,
         buffer: engine.Host.upload(sky_post.sorting.models.buffers())?,
         shelf: engine.Host.upload(sky_post.sorting.models.shelf())?,
@@ -50,11 +52,14 @@ fn line() -> Line needs { engine.Host } fails { engine.HostError } {
 }
 
 /// A short stroke of rope already tells which way the pull will send the wagon. After the pull, read
-/// the distance still to go. At rest the first sign calls the wagon back and the second sends it on.
+/// the distance still to go. When a gate drops, point back along the track, away from the buffer.
 fn points_left(world: sky_post.world.World, n: u64) -> bool {
     let plant = world.sorting.plant
     if plant.car_left != 0.0 { return plant.car_left < 0.0 }
     if plant.winds[n].abs() > 0.08 { return sky_post.sorting.machines.heading(world, n) < 0.0 }
+    let boards = sky_post.sorting.plant.car_boards(plant.car)
+    if boards[2].min.y < sky_post.sorting.plant.LINE { return false }
+    if boards[3].min.y < sky_post.sorting.plant.LINE { return true }
     n == sky_post.sorting.plant.CALL
 }
 
@@ -64,25 +69,40 @@ fn Kit.railway(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.W
     let level = sky_post.sorting.plant.LINE
     let center = (TRACK_FROM + TRACK_TO) * 0.5
     let group = first
+    line.skyline(mut scene, time, x)
+    kit.banks(mut scene, time, x, 0.0, 48.0, TRACK_TO)
+    if x < TRACK_FROM - MACHINE_REACH || x > TRACK_TO + MACHINE_REACH { return group }
     scene.add(line.track, kit.worn(v(center, level, 0.0), group))
     group += 1
     let pier = level + sky_post.sorting.models.HUB - sky_post.sorting.models.TYRE - 0.98
-    for at in [TRACK_FROM + 1.7, 75.5, sky_post.sorting.plant.STAMPS[2].x, center, sky_post.sorting.plant.STAMPS[3].x, 108.0, TRACK_TO - 1.7] {
+    for at in [TRACK_FROM + 3.5, 75.5, sky_post.sorting.plant.STAMPS[2].x, center, sky_post.sorting.plant.STAMPS[3].x, 108.0, TRACK_TO - 3.5] {
+        if (at - x).abs() > MACHINE_REACH { continue }
         scene.add(line.trestle, thing(v(at, pier, 0.0), group))
         group += 1
     }
-    scene.add(line.buffer, thing(v(TRACK_FROM, level, 0.0), group))
-    scene.add(line.buffer, engine.render.Instance.at(v(TRACK_TO, level, 0.0), math.Quat.from_rotation_y(std.f32.PI), WHITE, WHITE, group + 1))
+    if (TRACK_FROM - x).abs() < MACHINE_REACH { scene.add(line.buffer, thing(v(TRACK_FROM, level, 0.0), group)) }
+    if (TRACK_TO - x).abs() < MACHINE_REACH { scene.add(line.buffer, engine.render.Instance.at(v(TRACK_TO, level, 0.0), math.Quat.from_rotation_y(std.f32.PI), WHITE, WHITE, group + 1)) }
+    group += 2
     let shelf = sky_post.sorting.plant.SHELF
     let middle = shelf.center()
-    scene.add(line.shelf, kit.worn(v(middle.x, shelf.max.y, middle.z), group + 2))
-    scene.add(line.pier, thing(v(middle.x, shelf.min.y, middle.z), group + 3))
-    let is_here = (plant.car - middle.x).abs() < sky_post.sorting.plant.CAR_HALF.x
-    kit.light(mut scene, sky_post.sorting.models.shelf_lamp(), if is_here { RUNS } else { COUNTS }, 1.1, 2.1)
+    if (middle.x - x).abs() < MACHINE_REACH {
+        scene.add(line.shelf, kit.worn(v(middle.x, shelf.max.y, middle.z), group))
+        scene.add(line.pier, thing(v(middle.x, shelf.min.y, middle.z), group + 1))
+        let is_here = (plant.car - middle.x).abs() < sky_post.sorting.plant.CAR_HALF.x
+        kit.light(mut scene, sky_post.sorting.models.shelf_lamp(), if is_here { RUNS } else { COUNTS }, 1.1, 2.1)
+        group += 2
+    }
+    if (plant.car - x).abs() < MACHINE_REACH { group = kit.wagon(mut scene, world, group) }
+    group
+}
+
+priv fn Kit.wagon(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, first: u64) -> u64 {
+    let line = kit.line
+    let plant = world.sorting.plant
     let wagon = sky_post.sorting.plant.car_box(plant.car)
     let at = v(wagon.center().x, wagon.max.y, 0.0)
-    scene.add(line.wagon, kit.worn(at, group + 4))
-    group += 5
+    scene.add(line.wagon, kit.worn(at, first))
+    let group = first + 1
     for board in sky_post.sorting.plant.car_boards(plant.car) {
         let size = board.max.sub(board.min)
         let is_gate = size.z > size.x
@@ -95,7 +115,7 @@ fn Kit.railway(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.W
         if world.crew.carriers[i].bracing && sky_post.sorting.machines.is_aboard(plant, world.crew.bodies[i].center) { break true }
     } else { false }
     let brake = math.Quat.from_rotation_z(if is_braced { 0.0 } else { -0.33 })
-    let pivot = at.add(v(sky_post.sorting.models.BOGIE - 0.71, -0.54, sky_post.sorting.models.GAUGE + 0.055))
+    let pivot = at.add(sky_post.sorting.models.BRAKE)
     scene.add(line.brake, engine.render.Instance.at(pivot, brake, WHITE, WHITE, group))
     group += 1
     let turn = math.Quat.from_rotation_z(-(plant.car - sky_post.sorting.plant.CAR_FROM) / sky_post.sorting.models.TYRE)
@@ -106,14 +126,13 @@ fn Kit.railway(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.W
             group += 1
         }
     }
-    line.skyline(mut scene, time)
-    kit.banks(mut scene, time, x, 0.0, 48.0, 144.0)
     group
 }
 
-priv fn Line.skyline(line: Line, mut scene: engine.render.Scene, time: f32) {
+priv fn Line.skyline(line: Line, mut scene: engine.render.Scene, time: f32, eye: f32) {
     for n in 0..OFFICES.len() {
         let x = 50.0 + n.to_f32() * OFFICE_STEP
+        if (x - eye).abs() > REACH + OFFICE_STEP { continue }
         let z: f32 = -20.0
         let tower = engine.render.Instance.at(v(x, OFFICES[n], z), math.Quat.IDENTITY, v(1.0, if n % 2 == 0 { 1.0 } else { 1.12 }, 1.0), WHITE, engine.render.NO_OUTLINE)
         scene.add_unshaded(line.offices[n % 2], tower.made_of(engine.render.FAR, 0.0, 0.0))
