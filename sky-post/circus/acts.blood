@@ -1,0 +1,234 @@
+/// The animals that skip while the two turn the rope, first one after the other and then in twos. Pure but for
+/// what it reports.
+namespace sky_post.circus.acts
+
+const DT: f32 = sky_post.world.DT
+const AISLE: f32 = -2.7
+/// How long somebody who tripped sits there.
+const SITS: f32 = 1.2
+/// From the middle of the ring to each of two.
+const BESIDE: f32 = 0.95
+
+/// Who skips together, and how many clean turns that takes.
+@derive(Copy)
+pub struct Turn { pub who: [bool; 3], pub needs: u64 }
+
+const NOBODY: Turn = Turn { who: [false, false, false], needs: 0 }
+/// The goat, the hare and the elephant, in this order.
+const GOAT: [bool; 3] = [true, false, false]
+const HARE: [bool; 3] = [false, true, false]
+const ELEPHANT: [bool; 3] = [false, false, true]
+const FRIENDS: [bool; 3] = [true, true, false]
+const COUPLE: [bool; 3] = [false, true, true]
+
+/// At the gate only the goat and the hare. In the rehearsal the elephant is new, and in the end it jumps
+/// with the hare.
+const TURNS: [[Turn; 3]; 2] = [
+    [Turn { who: GOAT, needs: 3 }, Turn { who: HARE, needs: 3 }, NOBODY],
+    [Turn { who: ELEPHANT, needs: 2 }, Turn { who: FRIENDS, needs: 2 }, Turn { who: COUPLE, needs: 2 }],
+]
+const COUNTS: [u64; 2] = [2, 3]
+/// After so many bad turns, of any kind, the animals watch the rope and jump with it, and after so many one clean
+/// turn is enough.
+const WATCHES: u64 = 4
+const LETS_OFF: u64 = 8
+
+@derive(Copy)
+pub struct Act {
+    /// Which of the two ropes it is.
+    pub n: u64
+    pub beasts: [sky_post.circus.skip.Beast; 3]
+    pub turn: u64 = 0
+    pub skips: u64 = 0
+    pub trips: u64 = 0
+    /// Trips and hops of only one, over the whole act.
+    pub slips: u64 = 0
+    pub whirl: sky_post.circus.skip.Whirl = sky_post.circus.skip.Whirl {}
+    was_on: [Option<u64>; 2] = [.None, .None]
+    /// Whether each stands on a tub of their own, or hops over it.
+    pub are_set: bool = false
+    pub is_done: bool = false
+}
+
+/// What one step of it was.
+@derive(Copy, Eq)
+pub enum Step { Nothing, Cleared, Tripped, Through }
+
+priv fn ropes(act: Act) -> sky_post.circus.Ropes { sky_post.circus.ROPES[act.n] }
+
+pub fn spot(n: u64, beast: u64) -> math.Vec3 { math.Vec3.new(sky_post.circus.ROPES[n].queue - 1.7 * beast.to_f32(), sky_post.circus.ROPES[n].floor, AISLE) }
+
+pub fn helper(n: u64, beast: u64) -> math.Vec3 { math.Vec3.new(sky_post.circus.ROPES[n].help - 1.25 * beast.to_f32(), sky_post.circus.ROPES[n].floor, AISLE - 0.5) }
+
+pub fn fresh(n: u64) -> Act {
+    let kinds: [sky_post.circus.skip.Kind; 3] = [.Goat, .Hare, .Elephant]
+    let beasts = [sky_post.circus.skip.Beast { kind: .Goat, at: math.Vec3.ZERO }; 3]
+    for b in 0..3u64 { beasts[b] = sky_post.circus.skip.Beast { kind: kinds[b], at: spot(n, b), yaw: 1.2 } }
+    Act { n, beasts }
+}
+
+/// Everybody is through already, for whoever begins further on.
+pub fn Act.finish(mut act: Act) {
+    act.is_done = true
+    act.turn = COUNTS[act.n]
+    for b in 0..3u64 {
+        act.beasts[b].stage = .Helps
+        act.beasts[b].at = helper(act.n, b)
+        act.beasts[b].clock = 0.0
+    }
+}
+
+pub fn Act.now(act: Act) -> Turn { if act.turn < COUNTS[act.n] { TURNS[act.n][act.turn] } else { NOBODY } }
+
+pub fn Act.turns(act: Act) -> u64 { COUNTS[act.n] }
+
+/// Whoever keeps tripping them is let off some.
+pub fn Act.needs(act: Act) -> u64 {
+    if act.slips >= LETS_OFF { return 1 }
+    let let_off = act.trips / 2
+    let needs = act.now().needs
+    if let_off + 1 >= needs { 1 } else { needs - let_off }
+}
+
+/// Whether this one is in the act at all. The elephant only comes for the rehearsal.
+pub fn Act.has(act: Act, beast: u64) -> bool { TURNS[act.n].any(|turn| turn.who[beast]) }
+
+priv fn Act.is_wanted_later(act: Act, beast: u64) -> bool {
+    for n in (act.turn + 1)..COUNTS[act.n] { if TURNS[act.n][n].who[beast] { return true } }
+    false
+}
+
+/// Whether all whose turn it is hop, so that the rope may come.
+pub fn Act.is_ready(act: Act) -> bool {
+    let turn = act.now()
+    if turn.needs == 0 { return false }
+    for b in 0..3u64 { if turn.who[b] && act.beasts[b].stage != .Skips { return false } }
+    true
+}
+
+/// Where this one skips.
+priv fn Act.place(act: Act, beast: u64) -> math.Vec3 {
+    let who = act.now().who
+    let count: u64 = 0
+    for is_in in who { if is_in { count += 1 } }
+    let is_left = beast == 0 || beast == 2
+    let aside: f32 = if count < 2 { 0.0 } else if is_left { -BESIDE } else { BESIDE }
+    math.Vec3.new(ropes(act).middle() + aside, ropes(act).floor, 0.0)
+}
+
+/// Moves the animals on. Returns whether the elephant came down just now.
+pub fn Act.step(mut act: Act) -> bool {
+    let has_stamped = false
+    let here = ropes(act)
+    let who = act.now().who
+    for b in 0..3u64 {
+        if !act.has(b) { continue }
+        let beast = act.beasts[b]
+        let door = math.Vec3.new(here.middle(), here.floor, AISLE)
+        match beast.stage {
+            .Queues => {
+                beast.yaw = sky_post.circus.skip.turned(beast.yaw, 1.2, 6.0 * DT)
+                if who[b] && act.are_set { beast.stage = .ComesIn }
+            }
+            .GoesBack => {
+                let has_to_leave_ring = beast.at.z > AISLE + 0.3
+                let is_there = beast.walk(if has_to_leave_ring { door } else { spot(act.n, b) }, DT)
+                if is_there && !has_to_leave_ring { beast.stage = .Queues }
+            }
+            .ComesIn => {
+                let place = act.place(b)
+                let is_beside = (beast.at.x - door.x).abs() < 0.1 || beast.at.z > AISLE + 0.1
+                let is_there = beast.walk(if is_beside { place } else { door }, DT)
+                if is_there && is_beside {
+                    beast.stage = .Skips
+                    beast.clock = 0.0
+                }
+            }
+            .Skips => {
+                let hop = beast.kind.hop()
+                let was_up = beast.lift() > 0.0
+                // Nobody turns the rope, so it waits with its feet on the ground.
+                if act.are_set || was_up { beast.clock += DT }
+                if beast.clock >= hop.period() { beast.clock -= hop.period() }
+                beast.yaw = sky_post.circus.skip.turned(beast.yaw, 0.35, 8.0 * DT)
+                if was_up && beast.lift() == 0.0 && beast.kind == .Elephant { has_stamped = true }
+            }
+            .Sits(left) => {
+                beast.stage = if left > DT { .Sits(left - DT) } else { .Skips }
+                beast.clock = 0.0
+            }
+            .GoesOut => {
+                let is_out = beast.at.z < AISLE + 0.1 || beast.at.x > here.middle() + 1.4
+                if beast.walk(if is_out { helper(act.n, b) } else { door }, DT) && is_out { beast.stage = .Helps }
+            }
+            .Helps => beast.yaw = sky_post.circus.skip.turned(beast.yaw, 0.5, 6.0 * DT)
+        }
+        act.beasts[b] = beast
+    }
+    has_stamped
+}
+
+priv fn Act.watches(act: Act) -> bool { act.slips >= WATCHES }
+
+/// The two hop, and the rope sets off. Whoever watches it by now and has its feet on the ground will be at the top
+/// when it comes by.
+pub fn Act.sets_off(mut act: Act) {
+    if !act.watches() || !act.is_ready() { return }
+    let turn = act.now()
+    for b in 0..3u64 {
+        let hop = act.beasts[b].kind.hop()
+        if turn.who[b] && act.beasts[b].lift() == 0.0 { act.beasts[b].clock = hop.rest + hop.crouch + hop.air * 0.5 - sky_post.circus.skip.TURN }
+    }
+}
+
+/// The rope has come round. Whoever skips was in the air, or was not.
+pub fn Act.judge(mut act: Act) -> Step {
+    if !act.is_ready() { return .Nothing }
+    let turn = act.now()
+    let is_clean = true
+    for b in 0..3u64 { if turn.who[b] && act.beasts[b].lift() <= sky_post.circus.skip.LOW { is_clean = false } }
+    if !is_clean {
+        act.trips += 1
+        act.slips += 1
+        act.skips = 0
+        // One pulls the other down.
+        for b in 0..3u64 { if turn.who[b] { act.beasts[b].stage = .Sits(SITS) } }
+        return .Tripped
+    }
+    act.skips += 1
+    if act.skips < act.needs() { return .Cleared }
+    for b in 0..3u64 {
+        if !turn.who[b] { continue }
+        act.beasts[b].stage = if act.is_wanted_later(b) { .GoesBack } else { .GoesOut }
+        act.beasts[b].clock = 0.0
+    }
+    act.turn += 1
+    act.skips = 0
+    act.trips = 0
+    .Through
+}
+
+/// Whether all of them are through and at the curtain.
+pub fn Act.are_through(act: Act) -> bool {
+    if act.turn < COUNTS[act.n] { return false }
+    for b in 0..3u64 { if act.has(b) && act.beasts[b].stage != .Helps { return false } }
+    true
+}
+
+/// How long from now a rope that sets off right now finds everybody in the air, and how well: the lowest of them,
+/// over what it takes. Below zero somebody trips.
+pub fn Act.clearance(act: Act, after: f32) -> f32 {
+    let turn = act.now()
+    let least: f32 = 9.0
+    for b in 0..3u64 {
+        if !turn.who[b] { continue }
+        let hop = act.beasts[b].kind.hop()
+        let will_jump_with_it = act.watches() && act.beasts[b].lift() == 0.0
+        if will_jump_with_it {
+            least = least.min(hop.height - sky_post.circus.skip.LOW)
+            continue
+        }
+        least = least.min(hop.lift_at(hop.found_at(act.beasts[b].clock + after)) - sky_post.circus.skip.LOW)
+    }
+    if turn.needs == 0 { -1.0 } else { least }
+}

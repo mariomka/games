@@ -1,0 +1,183 @@
+/// The ropes behind the scenes, and what somebody can do in the full map that the bot does not try.
+namespace sky_post.circus.flying
+
+const DT: f32 = sky_post.world.DT
+const STILL: engine.input.Intent = engine.input.Intent {}
+
+test "a hoist only rises with somebody on it, hooks in at the top and comes down again" {
+    let fly = sky_post.circus.flies.Fly {}
+    fly.grab(0, 0)
+    for _ in 0..240u64 { let _ = fly.step(false, DT) }
+    assert fly.up == 0.0
+    assert fly.step(true, DT)
+    for _ in 0..240u64 { let _ = fly.step(true, DT) }
+    assert fly.up == 1.0
+    fly.let_go(0)
+    for _ in 0..240u64 { let _ = fly.step(true, DT) }
+    assert fly.up == 1.0
+    for _ in 0..960u64 { let _ = fly.step(true, DT) }
+    assert fly.up == 0.0
+}
+
+/// One on the first platform and the other under its rope, who jumps for it.
+fn hoisted() -> sky_post.world.World {
+    let world = sky_post.world.World.on(.Circus)
+    world.checkpoint = sky_post.circus.AT_BACKSTAGE
+    let hoist = sky_post.circus.HOISTS[0]
+    world.crew.place(0, math.Vec3.new((hoist.from + hoist.to) * 0.5, hoist.floor + 1.2, 0.0))
+    world.crew.place(1, math.Vec3.new(hoist.ends[0].x, hoist.floor + 0.87, 0.0))
+    for _ in 0..60u64 { world.step([STILL, STILL]) }
+    for _ in 0..360u64 { world.step([STILL, engine.input.Intent { jump_held: true }]) }
+    world
+}
+
+test "whoever hangs from a rope lifts the other to the next floor" {
+    let world = hoisted()
+    assert world.circus.flies[0].riders[0] == .Some(1)
+    assert world.crew.bodies[0].grounded && world.crew.bodies[0].center.y > sky_post.circus.LOFT + 0.8
+}
+
+test "nobody drops a partner who is on the way up" {
+    let world = sky_post.world.World.on(.Circus)
+    world.checkpoint = sky_post.circus.AT_BACKSTAGE
+    let hoist = sky_post.circus.HOISTS[0]
+    world.crew.place(0, math.Vec3.new((hoist.from + hoist.to) * 0.5, hoist.floor + 1.2, 0.0))
+    world.crew.place(1, math.Vec3.new(hoist.ends[0].x, hoist.floor + 0.87, 0.0))
+    for _ in 0..60u64 { world.step([STILL, STILL]) }
+    // The one below hammers on the key.
+    for n in 0..200u64 { world.step([STILL, engine.input.Intent { jump_held: n / 12 % 2 == 0 }]) }
+    let highest: f32 = 0.0
+    for n in 0..240u64 {
+        world.step([STILL, engine.input.Intent { jump_held: n / 12 % 2 == 0 }])
+        highest = highest.max(world.crew.bodies[0].center.y)
+    }
+    assert highest > sky_post.circus.LOFT + 0.8
+}
+
+/// How high the higher one gets when they jump on the carpet this many steps apart.
+fn struck(apart: u64) -> (f32, bool) {
+    let world = sky_post.world.World.on(.Circus)
+    world.checkpoint = sky_post.circus.AT_GATE
+    for i in 0..2u64 { world.crew.place(i, math.Vec3.new(sky_post.circus.STRIKER + (if i == 0 { -0.7 } else { 0.7 }), 0.87, 0.0)) }
+    let highest: f32 = 0.0
+    let has_rung = false
+    for n in 0..240u64 {
+        world.step([engine.input.Intent { jump_held: n > 10 && n < 60 }, engine.input.Intent { jump_held: n > 10 + apart && n < 60 + apart }])
+        highest = highest.max(world.crew.bodies[0].center.y)
+        for moment in world.take_moments() { if moment is .Circus(.Struck(_)) { has_rung = true } }
+    }
+    (highest, has_rung)
+}
+
+test "only two who land together ring the bell of the fair" {
+    let (high, has_rung) = struck(4)
+    assert has_rung && high > sky_post.circus.STAMPS[2].y - sky_post.level.STAMP_REACH
+    let (low, has_rung_alone) = struck(100)
+    assert !has_rung_alone && low < high - 1.5
+}
+
+test "whoever falls into the deep net gets over only if the partner holds them from the far side" {
+    for is_held in [true, false] {
+        let world = sky_post.world.World.on(.Circus)
+        world.checkpoint = sky_post.circus.AT_GAP
+        for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[world.checkpoint].places[i]) }
+        for _ in 0..30u64 { world.step([STILL, STILL]) }
+        world.circus.net_out = 1.0
+        world.crew.place(0, math.Vec3.new(sky_post.circus.FAR + 1.4, sky_post.circus.HIGH + 0.87, 0.0))
+        world.crew.place(1, math.Vec3.new(sky_post.circus.DRUM - 4.0, sky_post.circus.DEEP_NET_TOP + 1.6, 0.0))
+        world.crew.rope.length = 16.0
+        let holds = engine.input.Intent { brace_held: is_held }
+        for _ in 0..480u64 { world.step([holds, STILL]) }
+        assert world.falls == 0
+        assert (world.crew.bodies[1].center.x > sky_post.circus.FAR) == is_held
+    }
+}
+
+test "each act shows other animals, and after some bad turns they watch the rope" {
+    let act = sky_post.circus.acts.fresh(0)
+    assert !act.has(2) && sky_post.circus.acts.fresh(1).has(2)
+    act.are_set = true
+    for _ in 0..1200u64 {
+        let _ = act.step()
+        if act.is_ready() { break }
+    }
+    assert act.is_ready()
+    act.slips = 4
+    // At whatever moment it stands on the ground, the rope finds it in the air.
+    let tried: u64 = 0
+    for n in 0..160u64 {
+        let copy = act
+        for _ in 0..n { let _ = copy.step() }
+        if copy.beasts[0].lift() > 0.0 { continue }
+        tried += 1
+        copy.sets_off()
+        for _ in 0..(sky_post.circus.skip.TURN / DT).to_u64() { let _ = copy.step() }
+        assert copy.judge() == .Cleared
+    }
+    assert tried > 40
+}
+
+test "letters, stamps and benches are in reach of somebody and inside nothing" {
+    let route = sky_post.circus.route()
+    for stamp in route.stamps { for block in route.blocks {
+        let box = block.solid
+        let is_inside = stamp.x > box.min.x && stamp.x < box.max.x && stamp.y > box.min.y && stamp.y < box.max.y && stamp.z > box.min.z && stamp.z < box.max.z
+        assert !is_inside
+    } }
+    for n in 0..route.letters.len() {
+        let note = route.letters[n]
+        assert route.area_at(note.x) == n
+        let height = note.y - sky_post.circus.path_height(note.x)
+        assert height > 0.8 && height < 2.2
+    }
+    for bench in route.benches { assert (bench.y - sky_post.circus.path_height(bench.x)).abs() < 0.01 }
+}
+
+/// One stands across and the other is still at the cannon. Returns the seconds until both are across.
+fn seconds_to_follow(left: u64, by_companion: bool) -> Option<f32> {
+    let world = sky_post.world.World.on(.Circus)
+    let stop = sky_post.circus.AT_CANNON
+    world.checkpoint = stop
+    world.crew.place(left, world.route.checkpoints[stop].places[left])
+    world.crew.place(1 - left, math.Vec3.new(sky_post.circus.LAST + 2.0, sky_post.circus.LAST_TOP, 0.0))
+    world.crew.rope.length = 60.0
+    let mate = sky_post.companion.Companion { seat: left }
+    for _ in 0..7200u64 {
+        let intents: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+        intents[left] = if by_companion { mate.play(mut world, engine.input.Intent {}) } else { sky_post.circus.hands.know(world, left, left, 0) }
+        world.step(intents)
+        let body = world.crew.bodies[left]
+        if body.grounded && body.center.x > sky_post.circus.LAST { return .Some(world.seconds) }
+    }
+    .None
+}
+
+test "the cannon fires whoever was left behind by themselves" {
+    for left in 0..2u64 {
+        assert seconds_to_follow(left, false).is_some()
+        assert seconds_to_follow(left, true).is_some()
+    }
+}
+
+test "the companion leaves the rope of a hoist to a person who goes to it" {
+    for hero in 0..2u64 {
+        let world = sky_post.world.World.on(.Circus)
+        let stop = 9u64
+        world.checkpoint = stop
+        for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[stop].places[i]) }
+        let rope = sky_post.circus.HOISTS[0].ends[0].x
+        world.crew.place(hero, math.Vec3.new(rope, sky_post.circus.HOISTS[0].floor, 0.0))
+        world.crew.place(1 - hero, math.Vec3.new(rope - 0.9, sky_post.circus.HOISTS[0].floor, 0.0))
+        let mate = sky_post.companion.Companion { seat: 1 - hero }
+        let intents: [engine.input.Intent; 2] = [engine.input.Intent {}, engine.input.Intent {}]
+        let has_boarded = false
+        for _ in 0..1200u64 {
+            // The person hops at the rope until it holds them.
+            intents[hero] = engine.input.Intent { jump_held: world.circus.flies[0].riders[0].is_none() && (world.seconds * 2.0).fract() < 0.5 }
+            intents[1 - hero] = mate.play(mut world, intents[hero])
+            world.step(intents)
+            if world.circus.flies[0].up > 0.5 { has_boarded = true }
+        }
+        assert has_boarded
+    }
+}

@@ -7,7 +7,7 @@ const folder = process.argv[2];
 if (!folder) throw Error("Choose an output directory");
 mkdirSync(folder, {recursive: true});
 const address = "http://localhost:" + (process.env.WEB_PORT ?? "18996");
-const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon"];
+const maps = ["islands", "winter", "storm", "roofs", "desert", "forest", "sea", "moon", "circus", "sorting", "mine", "volcano"];
 const chapter = process.argv[3] ? maps.indexOf(process.argv[3]) : 0;
 const visits = process.argv.slice(4).map(Number);
 if (chapter < 0 || (process.argv[3] && !visits.length) || visits.some(x => !Number.isSafeInteger(x) || x < 0)) {

@@ -104,20 +104,24 @@ pub struct Hop {
     pub crouch: f32
     pub air: f32
     pub height: f32
-    /// Clean turns before they are through.
-    pub needs: u64
 }
 
 pub fn Kind.hop(kind: Kind) -> Hop {
     match kind {
-        .Goat => Hop { rest: 0.40, crouch: 0.36, air: 0.60, height: 0.95, needs: 3 }
-        .Hare => Hop { rest: 0.12, crouch: 0.18, air: 0.52, height: 1.10, needs: 4 }
+        .Goat => Hop { rest: 0.40, crouch: 0.36, air: 0.60, height: 0.95 }
+        .Hare => Hop { rest: 0.12, crouch: 0.18, air: 0.52, height: 1.10 }
         // Takes ages to make up its mind.
-        .Elephant => Hop { rest: 0.45, crouch: 1.00, air: 0.58, height: 0.62, needs: 3 }
+        .Elephant => Hop { rest: 0.45, crouch: 1.00, air: 0.58, height: 0.66 }
     }
 }
 
 pub fn Hop.period(hop: Hop) -> f32 { hop.rest + hop.crouch + hop.air }
+
+/// How high it is so long after it left the ground.
+pub fn Hop.lift_at(hop: Hop, seconds: f32) -> f32 {
+    let t = seconds / hop.air
+    if t <= 0.0 || t >= 1.0 { 0.0 } else { 4.0 * t * (1.0 - t) * hop.height }
+}
 
 /// Where in the next hop a rope that sets off now would find them: how long after they left the ground.
 pub fn Hop.found_at(hop: Hop, clock: f32) -> f32 { (clock + TURN).rem_euclid(hop.period()) - hop.rest - hop.crouch }
@@ -127,9 +131,9 @@ pub enum Stage {
     Queues
     ComesIn
     Skips
-    /// The rope was at their feet. They sit down, dizzy and a little offended.
+    /// The rope was at their feet. They sit down, dizzy and a little offended, and then try again.
     Sits(f32)
-    /// Back to the end of the queue.
+    /// Back to their place, because it is their turn again later.
     GoesBack
     /// Off to the curtain, very pleased.
     GoesOut
@@ -144,26 +148,14 @@ pub struct Beast {
     pub yaw: f32 = 0.0
     /// Seconds into its hop, and then into the next one.
     pub clock: f32 = 0.0
-    pub skips: u64 = 0
-    pub trips: u64 = 0
-    /// The place in the queue.
-    pub place: u64
     pub stride: f32 = 0.0
-}
-
-/// Somebody who tripped a few times is let through after fewer.
-pub fn Beast.needs(beast: Beast) -> u64 {
-    let let_off = beast.trips / 2
-    let needs = beast.kind.hop().needs
-    if let_off + 1 >= needs { 1 } else { needs - let_off }
 }
 
 /// Height of the feet above the sawdust.
 pub fn Beast.lift(beast: Beast) -> f32 {
     if beast.stage != .Skips { return 0.0 }
     let hop = beast.kind.hop()
-    let t = (beast.clock - hop.rest - hop.crouch) / hop.air
-    if t <= 0.0 || t >= 1.0 { 0.0 } else { 4.0 * t * (1.0 - t) * hop.height }
+    hop.lift_at(beast.clock - hop.rest - hop.crouch)
 }
 
 /// How deep it crouches now, from 0 to 1.
@@ -195,16 +187,24 @@ pub fn turned(yaw: f32, goal: f32, share: f32) -> f32 {
 
 // The rope that the animals turn.
 
-/// One round takes this long at first, and each one is this much quicker, down to the quickest.
-const SLOWEST: f32 = 1.34
-const QUICKER: f32 = 0.93
-const QUICKEST: f32 = 0.90
 /// They swing it to and fro this long before they start, so that everybody sees it coming.
 const WARNS: f32 = 1.5
-const WANTED: u64 = 6
+/// Whoever steps out for less than this does not stop it.
+const FORGIVES: f32 = 0.7
+const LETS_OFF: f32 = 14.0
+
+/// How it goes in a ring: seconds for the first round, how much quicker each one is, down to the quickest, and
+/// how many clean ones it takes.
+@derive(Copy)
+pub struct Pace { pub slowest: f32, pub quicker: f32, pub quickest: f32, pub wanted: u64 }
+
+pub const REHEARSED: Pace = Pace { slowest: 1.34, quicker: 0.93, quickest: 0.90, wanted: 6 }
+/// A longer rope that starts faster and ends faster than the other one.
+pub const SHOWN: Pace = Pace { slowest: 1.22, quicker: 0.955, quickest: 0.84, wanted: 10 }
 
 @derive(Copy)
 pub struct Ring {
+    pub pace: Pace
     /// Seconds of swinging to and fro, or the angle once it goes round.
     pub warning: f32 = 0.0
     pub angle: f32 = 0.0
@@ -212,15 +212,22 @@ pub struct Ring {
     pub skips: u64 = 0
     pub trips: u64 = 0
     pub is_done: bool = false
+    /// Seconds since both were in it, and how long they have been at it in all.
+    away: f32 = 9.0
+    tried: f32 = 0.0
 }
 
 pub fn Ring.period(ring: Ring) -> f32 {
-    let period = SLOWEST
-    for _ in 0..ring.skips { period = (period * QUICKER).max(QUICKEST) }
+    let period = ring.pace.slowest
+    for _ in 0..ring.skips { period = (period * ring.pace.quicker).max(ring.pace.quickest) }
     period
 }
 
-pub fn Ring.needs(ring: Ring) -> u64 { if ring.trips >= 5 { 1 } else { WANTED - ring.trips } }
+/// Each trip takes one off, and so does each while that goes by without getting there.
+pub fn Ring.needs(ring: Ring) -> u64 {
+    let let_off = ring.trips + (ring.tried / LETS_OFF).to_u64()
+    if let_off + 1 >= ring.pace.wanted { 1 } else { ring.pace.wanted - let_off }
+}
 
 /// How far round it is, in radians from hanging down.
 pub fn Ring.turned(ring: Ring) -> f32 {
@@ -233,7 +240,9 @@ pub fn Ring.to_go(ring: Ring) -> Option<f32> { if ring.is_going { .Some((TAU - r
 
 /// Runs once per step. Returns whether it came by at the bottom just now.
 pub fn Ring.step(mut ring: Ring, are_in: bool, dt: f32) -> bool {
-    if ring.is_done || !are_in {
+    ring.away = if are_in { 0.0 } else { ring.away + dt }
+    if are_in { ring.tried += dt }
+    if ring.is_done || ring.away > FORGIVES {
         ring.is_going = false
         ring.warning = (ring.warning - dt * 3.0).max(0.0)
         ring.angle = 0.0
