@@ -16,13 +16,15 @@ priv fn tones(make: sky_post.volcano.Make) -> (math.Vec3, math.Vec3) {
         .Causeway => (v(0.52, 0.50, 0.64), v(0.27, 0.24, 0.40))
         .Pumice => (v(0.84, 0.61, 0.40), v(0.66, 0.40, 0.27))
         .Bridge => (v(0.63, 0.46, 0.44), v(0.41, 0.25, 0.29))
+        .Glass => (v(0.36, 0.63, 0.67), v(0.13, 0.22, 0.38))
+        .Crown => (v(0.69, 0.69, 0.78), v(0.35, 0.32, 0.47))
         .Ledge => (v(0.50, 0.53, 0.61), v(0.28, 0.27, 0.37))
     }
 }
 
 /// A point of the rim seen from above, with where it faces.
 @derive(Copy)
-struct Rim { at: math.Vec2, way: math.Vec2, slice: u64 }
+struct Rim { at: math.Vec2, way: math.Vec2, slice: u64, roof: f32 = 64.0 }
 
 /// Points along a slice, and how far each stands out. A column has a flat face between two grooves.
 priv fn beats(make: sky_post.volcano.Make) -> Vec<(f32, f32)> {
@@ -59,7 +61,24 @@ priv fn flank_of(n: u64, side: u64) -> Vec<Rim> {
         ways.push(math.Vec2.new(-along.y * sign, along.x * sign))
     }
     for k in 0..out.len() { out[k].way = if k == 0 { math.Vec2.new(-0.7, 0.7 * sign) } else if k == last { math.Vec2.new(0.7, 0.7 * sign) } else { ways[k] } }
-    out
+    if sky_post.volcano.arches(n).is_empty() { return out }
+    // A steep change of depth needs both corners at the same x. Otherwise the mesh draws
+    // a diagonal through the last open slice, right down to the base of the cliff.
+    let rim: Vec<Rim> = [out[0]]
+    let left: f32 = 64.0
+    for k in 1..last {
+        let middle = (out[k].at.x + out[k + 1].at.x) * 0.5
+        let right = sky_post.volcano.soffit(n, middle)
+        if (right - left).abs() > 0.42 {
+            rim.push(Rim { roof: left, ..out[k] })
+            rim.push(Rim { roof: right, ..out[k] })
+        } else {
+            rim.push(Rim { roof: (left + right) * 0.5, ..out[k] })
+        }
+        left = right
+    }
+    rim.push(out[last])
+    rim
 }
 
 /// The end of a rock from its front to its back, without the two corners.
@@ -89,9 +108,8 @@ priv fn worn(n: u64, r: u64, k: u64, rim: Rim) -> f32 {
     let depth = DEPTHS[r]
     let make = sky_post.volcano.ROCKS[n].make
     let rough = luck(n * 311 + k * 17 + r * 71)
-    let foot = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -1.3, -2.4][r]
-    // Where the lake lies lower, more of a rock is within reach.
-    if n > sky_post.volcano.BANKS[sky_post.volcano.CHIMNEY] - 1 && r < 13 { foot = 0.0 }
+    // Do not flare toward a climber when the lava has yet to reach the next bank.
+    let foot: f32 = if r == 13 { -1.65 } else { 0.0 }
     // The side that people climb stays upright.
     let is_climbed = rim.way.x < -0.6
     let lean = if is_climbed { 0.0 } else { (0.03 + 0.10 * luck(n * 7 + 5)) * (depth - 0.4).clamp(0.0, 5.0) * if r > 10 { 0.0 } else { 1.0 } }
@@ -100,6 +118,8 @@ priv fn worn(n: u64, r: u64, k: u64, rim: Rim) -> f32 {
         .Flow => [0.20f32, 0.03, -0.08, 0.05, 0.16, 0.02, 0.10, 0.02, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0][r]
         .Pumice => [0.12f32, 0.0, 0.03, 0.12, 0.22, 0.28, 0.16, 0.24, 0.12, 0.10, 0.0, 0.0, 0.0, 0.0][r]
         .Bridge => [0.12f32, 0.0, 0.0, 0.19, 0.04, 0.20, 0.02, 0.14, 0.0, 0.10, 0.0, 0.0, 0.0, 0.0][r]
+        .Glass => [0.12f32, 0.0, 0.02, 0.14, 0.25, 0.28, 0.14, 0.05, 0.22, 0.07, 0.0, 0.0, 0.0, 0.0][r]
+        .Crown => [0.15f32, 0.0, 0.08, 0.04, 0.13, 0.20, 0.03, 0.21, 0.12, 0.04, 0.0, 0.0, 0.0, 0.0][r]
         .Ledge => [0.12f32, 0.0, 0.02, 0.14, 0.03, 0.16, 0.02, 0.18, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0][r]
     }
     let grain: f32 = match make { .Causeway => 0.0f32, .Pumice => 0.22, .Ledge => 0.16, _ => 0.10 }
@@ -114,12 +134,14 @@ priv fn bed(n: u64, r: u64, k: u64) -> f32 {
 
 priv fn spot(n: u64, rim: Rim, r: u64, k: u64) -> math.Vec3 {
     let is_side = rim.slice < 100
-    let depth = bed(n, r, k)
-    let deep = if is_side { depth.min(sky_post.volcano.soffit(n, rim.at.x)) } else { depth }
+    let arched = sky_post.volcano.ROCKS[n].make is .Bridge | .Ledge | .Crown
+    let seed = if is_side && arched { (rim.at.x.abs() * 10.0).to_u64() } else { k }
+    let depth = bed(n, r, seed)
+    let deep = depth.min(rim.roof)
     // Where an arch cuts the wall short, it ends as it is there and not as its foot would be.
     let row = r
     while row > 0 && DEPTHS[row] > deep + 0.6 { row -= 1 }
-    let inset = worn(n, row, k, rim)
+    let inset = worn(n, row, seed, rim)
     // The lid keeps its points in line, so that the plates can be cut between them.
     let is_corner = is_side && (rim.way.x.abs() - 0.7).abs() < 0.0001
     let way = if r == 0 && is_side { math.Vec2.new(if is_corner { rim.way.x.signum() } else { 0.0 }, if rim.at.y > 0.0 { 1.0 } else { -1.0 }) } else { rim.way }
@@ -135,6 +157,8 @@ priv fn stain(n: u64, r: u64, k: u64, slice: u64, side: math.Vec3) -> math.Vec3 
     let grain = 0.62 * luck(n * 19 + r * 211) + 0.38 * luck(n * 29 + (k + r * 2) / 5 * 3 + r * 57)
     let tone = match make {
         .Causeway => side.scale(0.72 + 0.62 * luck(n * 71 + slice * 13)).scale(0.92 + 0.16 * grain)
+        .Glass => side.lerp(v(0.20, 0.64, 0.65), 0.43 * luck(n * 7 + slice * 5 + r / 3)).scale(0.7 + 0.55 * grain)
+        .Crown => side.lerp(v(0.53, 0.59, 0.76), 0.5 * luck(n * 17 + r * 9)).scale(0.72 + 0.5 * grain)
         .Bridge | .Ledge => side.lerp(v(0.62, 0.40, 0.36), 0.55 * luck(n * 5 + r * 37)).scale(0.80 + 0.30 * grain)
         _ => side.scale(0.76 + 0.44 * grain)
     }
@@ -170,6 +194,8 @@ priv fn plates(n: u64) -> Vec<Plate> {
         .Flow => (1.70f32, 0.62f32, 0.975f32)
         .Pumice => (1.75f32, 0.70f32, 0.945f32)
         .Bridge => (1.35f32, 0.55f32, 0.97f32)
+        .Glass => (1.63f32, 0.90f32, 0.976f32)
+        .Crown => (1.23f32, 0.36f32, 0.964f32)
         .Ledge => (1.25f32, 0.66f32, 0.965f32)
     }
     let across = ((sky_post.volcano.reach(n) - rock.from) / pitch).to_u64() + 3
@@ -266,7 +292,7 @@ priv fn folds(mut pen: engine.shape.Pen, n: u64) {
         let x = rock.from + (i.to_f32() + 0.35 + 0.4 * luck(q)) * 2.6
         let z = (if i % 2 == 0 { 1.0f32 } else { -1.0 }) * (1.3 + 1.1 * luck(q + 1))
         let near = for vent in sky_post.volcano.VENTS { if vent.rock == n && vent.away(v(x, 0.0, z)) < 2.6 { break true } } else { false }
-        if near { continue }
+        if near || !sky_post.volcano.bears(n, v(x, 0.0, z), 1.20) { continue }
         for ring in 0..3u64 {
             let size = 0.34 + ring.to_f32() * 0.27
             let points: Vec<math.Vec3> = []
@@ -284,7 +310,7 @@ priv fn folds(mut pen: engine.shape.Pen, n: u64) {
 priv fn sloped(broken: f32, wide: f32, p: math.Vec3) -> math.Vec3 { UP.scale(-broken * (p.x / wide) - broken.abs() - 0.02) }
 
 /// An upright six-sided column with its top on the origin and a worn edge.
-priv fn organ_pipe(mut pen: engine.shape.Pen, at: math.Vec3, wide: f32, tall: f32, seed: u64, lid: math.Vec3, side: math.Vec3) {
+fn organ_pipe(mut pen: engine.shape.Pen, at: math.Vec3, wide: f32, tall: f32, seed: u64, lid: math.Vec3, side: math.Vec3) {
     let turned = luck(seed) * 0.6
     let broken = wide * 0.34 * (luck(seed + 1) - 0.3)
     for k in 0..6u64 {
@@ -347,7 +373,9 @@ fn basalt(n: u64) -> Stone {
             if a.y - d.y < 0.001 && b.y - c.y < 0.001 { continue }
             let out = v(rim[k].way.x + rim[m].way.x, if r == 0 { 1.6 } else { 0.0 }, rim[k].way.y + rim[m].way.y)
             pen.paint(if r == 0 { lid.scale(1.22).lerp(v(0.98, 0.80, 0.66), 0.20) } else { stain(n, r, k, rim[k].slice, side) })
-            pen.quad(a, b, c, d, out)
+            // At a vertical seam one or both halves can close down to a line.
+            if a != b && b != c { pen.flat(a, b, c, out) }
+            if c != d && a != d { pen.flat(a, c, d, out) }
         }
     }
     // Behind the clefts between two columns the rock goes on, dark and whole.
@@ -364,17 +392,14 @@ fn basalt(n: u64) -> Stone {
     }
     // The roof of each arch runs from the front to the back and down its two feet.
     for k in 0..last {
-        let middle = (front[k].at.x + front[k + 1].at.x) * 0.5
-        for (from, to, _) in sky_post.volcano.arches(n) {
-            if middle <= from || middle >= to { continue }
-            let a = v(front[k].at.x, -sky_post.volcano.soffit(n, front[k].at.x), front[k].at.y - 0.1)
-            let b = v(front[k + 1].at.x, -sky_post.volcano.soffit(n, front[k + 1].at.x), front[k + 1].at.y - 0.1)
-            let c = v(back[k + 1].at.x, b.y, back[k + 1].at.y + 0.1)
-            let d = v(back[k].at.x, a.y, back[k].at.y + 0.1)
-            let hollow = v((from + to) * 0.5 - middle, -1.2, 0.0)
-            pen.paint(EMBER.lerp(side, 0.45 + 0.3 * luck(k + n)))
-            pen.quad(a, b, c, d, hollow)
-        }
+        if front[k].roof == 64.0 && front[k + 1].roof == 64.0 { continue }
+        let a = v(front[k].at.x, -front[k].roof, front[k].at.y - 0.1)
+        let b = v(front[k + 1].at.x, -front[k + 1].roof, front[k + 1].at.y - 0.1)
+        let c = v(back[k + 1].at.x, b.y, back[k + 1].at.y + 0.1)
+        let d = v(back[k].at.x, a.y, back[k].at.y + 0.1)
+        let hollow = v(b.y - a.y, a.x - b.x, 0.0)
+        pen.paint(EMBER.lerp(side, 0.45 + 0.3 * luck(k + n)))
+        pen.quad(a, b, c, d, hollow)
     }
     // Veins still warm in the clefts of the older stone.
     for k in 0..rim.len() - 1 {
@@ -385,7 +410,7 @@ fn basalt(n: u64) -> Stone {
         let b = spot(n, rim[k + 1], r + 1, k + 1).add(off)
         if a.y - b.y < 0.05 { continue }
         let c = spot(n, rim[k], r + 1, k).add(off)
-        pen.paint(v(0.94, 0.30, 0.12))
+        pen.paint(if rock.make == .Glass { v(0.20, 0.89, 0.88) } else { v(0.94, 0.30, 0.12) })
         pen.flat(a, b.lerp(c, 0.42), b.lerp(c, 0.60), off)
     }
     let above: Vec<math.Vec3> = [spot(n, front[k], 0, k) for k in 0..front.len()]

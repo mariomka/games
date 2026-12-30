@@ -2,7 +2,7 @@
 namespace sky_post.volcano.words
 
 @derive(Copy, Eq)
-pub enum Hint { Leap, Haul(u64), Sink, Plug, Flood }
+pub enum Hint { Leap, Haul(u64), Sink, Plug, Ask(u64), Slant(u64), Raft, Send, Flood }
 
 pub fn Hint.pair(hint: Hint, say: sky_post.languages.Volcano) -> view str {
     match hint {
@@ -10,6 +10,10 @@ pub fn Hint.pair(hint: Hint, say: sky_post.languages.Volcano) -> view str {
         .Haul(_) => say.haul.pair
         .Sink => say.sink.pair
         .Plug => say.plug.pair
+        .Ask(_) => say.ask
+        .Slant(_) => say.slant.pair
+        .Raft => say.raft.pair
+        .Send => say.send.pair
         .Flood => say.flood
     }
 }
@@ -20,17 +24,25 @@ pub fn Hint.solo(hint: Hint, say: sky_post.languages.Volcano, has_hold: bool) ->
         .Haul(_) => if has_hold { say.haul.holds } else { say.haul.free }
         .Sink => say.sink.solo
         .Plug => say.plug.solo
+        .Ask(_) => say.ask
+        .Slant(_) => if has_hold { say.slant.solo } else { say.haul.free }
+        .Raft => say.raft.solo
+        .Send => say.send.solo
         .Flood => say.flood
     }
 }
 
 pub fn Hint.has_hold(hint: Hint, world: sky_post.world.World, hero: u64) -> bool {
     let _ = world.seconds
-    hint == .Haul(hero)
+    hint == .Haul(hero) || hint == .Slant(hero)
 }
 
 pub fn Hint.seats(hint: Hint) -> [Option<u64>; 3] {
-    if hint is .Haul(i) { [.None, .Some(i), .Some(i)] } else { [.None, .None, .None] }
+    match hint {
+        .Haul(i) | .Slant(i) => [.None, .Some(i), .Some(i)]
+        .Ask(i) => [.None, .Some(i), .None]
+        _ => [.None, .None, .None]
+    }
 }
 
 pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
@@ -39,10 +51,26 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     let a = bodies[0].center
     let b = bodies[1].center
     let point = world.checkpoint
-    if point != state.bank || point + 1 == sky_post.volcano.BANKS.len() { return .None }
+    if point != state.bank || world.delivered { return .None }
+    if point + 1 == sky_post.volcano.BANKS.len() {
+        let near = a.x.max(b.x) > sky_post.volcano.PADS[0].x - 3.0
+        if near && state.waited > 2.4 && state.heat == 0.0 { return .Volcano(.Send) }
+        return .None
+    }
     let top: u64 = if a.y > b.y { 0 } else { 1 }
     let split = (a.y - b.y).abs() > 2.8 && bodies[top].grounded
     if point == 0 && state.waited < 11.0 { return .None }
+    for i in 0..2u64 {
+        let .Some(n) = state.riding[i] else { continue }
+        let jet = sky_post.volcano.VENTS[n]
+        if jet.valve is .Some(p) && state.springs[n].strong && state.springs[n].height > 0.82 {
+            let yellow = sky_post.volcano.VENTS[p]
+            let partner = 1 - i
+            if world.crew.carriers[partner].bracing && yellow.away(bodies[partner].center) < sky_post.volcano.RADIUS { return .Volcano(.Ask(partner)) }
+        }
+        let learning = jet.drift > 0.0 && !jet.optional && !world.crew.carriers[i].holds_reel()
+        if learning && state.waited > 3.6 && state.springs[n].height > 1.2 { return .Volcano(.Slant(i)) }
+    }
     if split && state.waited > 6.4 && !world.crew.carriers[top].holds_reel() { return .Volcano(.Haul(top)) }
     if point == 0 { return .Volcano(.Leap) }
     if point == 1 {
@@ -52,12 +80,21 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     }
     let near = a.y.min(b.y) - sky_post.volcano.HALF - state.lava
     if state.rising && near < 2.5 { return .Volcano(.Flood) }
+    let from = sky_post.volcano.BANKS[point]
+    let to = sky_post.volcano.BANKS[point + 1]
+    if state.waited > 1.6 {
+        for n in from..to {
+            let stone = sky_post.volcano.ROCKS[n]
+            if stone.travel <= 0.0 || sky_post.volcano.sailed(world, n) > 0.1 { continue }
+            if a.x.max(b.x) > stone.from - 3.8 { return .Volcano(.Raft) }
+        }
+    }
     if state.waited > 3.2 && !split {
-        for p in [4u64, 6, 10] {
-            let at = sky_post.volcano.VENTS[p]
-            if at.rock != sky_post.volcano.BANKS[point] { continue }
+        for n in 0..sky_post.volcano.VENTS.len() {
+            let .Some(p) = sky_post.volcano.VENTS[n].valve else { continue }
+            if sky_post.volcano.VENTS[p].rock != from { continue }
             let shut = state.springs[p].seal > 0.45
-            let ready = state.springs[p + 1].strong && state.springs[p + 1].height > 0.0
+            let ready = state.springs[n].strong && state.springs[n].height > 0.0
             if !shut && !ready { return .Volcano(.Plug) }
         }
     }

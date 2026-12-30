@@ -166,14 +166,20 @@ test "the pumice still keeps boots out when one carrier stays and the other stra
     let bot = sky_post.bot.Bot {}
     let deepest: f32 = 0.0
     let steps: u64 = 0
-    for (second, i) in [(9.0f32, 0u64), (18.0, 0), (55.0, 1)] {
+    let away = math.Vec2.new(0.0, -1.0)
+    let tries = [
+        (9.0f32, 0u64, away, IDLE), (18.0, 0, away, IDLE), (55.0, 1, away, IDLE),
+        (77.0, 0, away, PLANT), (83.0, 1, math.Vec2.X, PLANT), (94.0, 0, math.Vec2.X, PLANT),
+        (136.0, 0, away, PLANT), (136.0, 0, math.Vec2.new(0.71, -0.71), PLANT), (141.0, 0, math.Vec2.X, IDLE),
+    ]
+    for (second, i, run, mate) in tries {
         while path.seconds < second { path.step(bot.play(path)) }
         let world = path.clone()
         let holds = false
         for _ in 0..600u64 {
-            let hands = [IDLE, IDLE]
+            let hands = [mate, mate]
             holds = !(world.crew.bodies[i].grounded && holds)
-            hands[i] = engine.input.Intent { run: math.Vec2.new(0.0, -1.0), jump_held: holds }
+            hands[i] = engine.input.Intent { run, jump_held: holds }
             world.step(hands)
             if world.falls > 0 { break }
             steps += 1
@@ -189,7 +195,7 @@ test "the pumice still keeps boots out when one carrier stays and the other stra
             }
         }
     }
-    assert steps >= 90 && deepest < 0.01
+    assert steps >= 650 && deepest < 0.01
 }
 
 test "the companion waits by the lip if the rider lets a whole turn go by" {
@@ -276,7 +282,7 @@ test "a late rider can use stored pressure at any phase and catch the next burst
         let waiting: u64 = 0
         for _ in 0..710u64 {
             let body = world.crew.bodies[1]
-            let below = feet(world, 1) < 0.1
+            let below = feet(world, 1) - lid(world, VENTS[5].rock) < 0.1
             if below && body.grounded && VENTS[5].away(body.center) < RADIUS { waiting += 1 }
             hands[1] = engine.input.Intent { run: sky_post.bot.steer(body, VENTS[5].x, 0.0) }
             world.step(hands)
@@ -291,4 +297,144 @@ test "a late rider can use stored pressure at any phase and catch the next burst
         assert strokes == 2
         assert world.checkpoint == 4 && world.falls == 0
     }
+}
+
+test "the foam moves out over the chasm and a rider has to take the jump" {
+    let n: u64 = 10
+    let spring = VENTS[n]
+    let world = start_on(8)
+    stand(mut world, 0, spring.rock, spring.x, spring.z)
+    stand(mut world, 1, spring.rock, spring.x - 1.75, -0.5)
+    let crossed = false
+    for _ in 0..(PERIOD + 25) {
+        world.step([HAUL, IDLE])
+        if world.volcano.riding[0] == .Some(n) && world.volcano.springs[n].age == RISE {
+            let at = world.crew.bodies[0].center
+            let here = spring.at(world).add(spring.offset(spring.lift))
+            assert at.x > ROCKS[spring.rock].to && at.x < ROCKS[spring.rock + 1].from
+            assert at.distance(here.add(v(0.0, HALF, 0.0))) < 0.06
+            crossed = true
+        }
+        assert world.checkpoint == 8
+        assert !world.take_moments().any(|m| m is .Jumped(_))
+    }
+    assert crossed
+}
+
+test "one planted pair of boots drives both carriers, and an empty raft comes back" {
+    for (point, n) in [(12u64, 22u64), (13, 24), (15, 28)] {
+        let world = start_on(point)
+        let at = ROCKS[n].from + 2.4
+        for i in 0..2u64 { stand(mut world, i, n, at + i.to_f32() * 1.45) }
+        for _ in 0..30u64 { world.step([IDLE, IDLE]) }
+        assert sailed(world, n) < 0.001
+        for _ in 0..80u64 { world.step([PLANT, IDLE]) }
+        let along = sailed(world, n)
+        assert along > 3.1 && along < 3.3
+        assert lid(world, n) < ROCKS[n].top - 0.35
+        for i in 0..2u64 {
+            let boot = world.crew.bodies[i].center
+            assert (boot.x - at - i.to_f32() * 1.45 - along).abs() < 0.03
+            assert (feet(world, i) - lid(world, n)).abs() < 0.03
+        }
+        for _ in 0..12u64 { world.step([IDLE, IDLE]) }
+        assert (sailed(world, n) - along).abs() < 0.001
+        for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[point].places[i]) }
+        for _ in 0..110u64 { world.step([IDLE, IDLE]) }
+        assert sailed(world, n).abs() < 0.001 && (lid(world, n) - ROCKS[n].top).abs() < 0.001
+        assert world.falls == 0
+    }
+}
+
+test "the balloon leaks if either valve is released and a launch happens only once" {
+    let last = BANKS.len() - 1
+    let world = start_on(last)
+    for i in 0..2u64 { stand(mut world, i, BANKS[last], PADS[i].x, PADS[i].z) }
+    for _ in 0..240u64 { world.step([PLANT, IDLE]) }
+    assert !world.delivered && world.volcano.heat == 0.0
+    for _ in 0..120u64 { world.step([PLANT, PLANT]) }
+    assert !world.delivered && world.volcano.heat > 0.55
+    for _ in 0..120u64 { world.step([IDLE, PLANT]) }
+    assert !world.delivered && world.volcano.heat == 0.0
+    for _ in 0..205u64 { world.step([PLANT, PLANT]) }
+    assert world.delivered && world.volcano.heat == 1.0
+    let sent: u64 = 0
+    for moment in world.take_moments() { if moment is .Delivered { sent += 1 } }
+    assert sent == 1
+}
+
+test "a companion on the raft or at the launch leaves the decisive brace to the person" {
+    for h in 0..2u64 {
+        for point in [12u64, BANKS.len() - 1] {
+            let world = start_on(point)
+            let mate = sky_post.companion.Companion { seat: 1 - h }
+            let n = if point == 12 { 22u64 } else { BANKS[point] }
+            let here = if point == 12 { ROCKS[n].from + 3.0 } else { PADS[h].x }
+            stand(mut world, h, n, here, 0.3)
+            stand(mut world, 1 - h, n, here - 1.4, -0.65)
+            for _ in 0..320u64 {
+                let both = [IDLE, IDLE]
+                both[1 - h] = mate.play(mut world, IDLE)
+                world.step(both)
+                assert !world.delivered && world.volcano.heat == 0.0
+                assert sailed(world, n).abs() < 0.001
+            }
+            if point == 12 { continue }
+            assert world.volcano.plugs[1 - h] && !world.volcano.plugs[h]
+            for _ in 0..220u64 {
+                let both = [PLANT, PLANT]
+                both[1 - h] = mate.play(mut world, PLANT)
+                world.step(both)
+            }
+            assert world.delivered
+        }
+    }
+}
+
+test "the edge stamps have room for both boots, including the one on the sinking crust" {
+    for (number, point, n) in [(1u64, 1u64, 3u64), (3, 6, 11), (4, 9, 15), (6, 13, 23), (7, 15, 27), (8, 17, 30)] {
+        let world = start_on(point)
+        let at = STAMPS[number]
+        assert bears(n, at, 0.30)
+        stand(mut world, 0, n, at.x, at.z)
+        stand(mut world, 1, n, at.x, 0.0)
+        for _ in 0..15u64 { world.step([IDLE, IDLE]) }
+        assert standing(world, 0) == .Some(n) && world.stamps[number] && world.falls == 0
+    }
+}
+
+test "the four high stamps are within a ride of the small spout, boiler, secret slant and summit" {
+    for (number, point, n) in [(0u64, 0u64, 0u64), (2, 4, 5), (5, 11, 14), (9, 22, 27)] {
+        for who in 0..2u64 {
+            let world = start_on(point)
+            let jet = VENTS[n]
+            stand(mut world, who, jet.rock, jet.x, jet.z)
+            if jet.valve is .Some(p) { stand(mut world, 1 - who, VENTS[p].rock, VENTS[p].x, VENTS[p].z) }
+            else { stand(mut world, 1 - who, jet.rock, jet.x - 1.65, -0.22) }
+            let rode = false
+            for _ in 0..(PERIOD + RISE) {
+                let both = [IDLE, IDLE]
+                let spring = world.volcano.springs[n]
+                if jet.valve.is_some() && !spring.strong { both[1 - who] = PLANT }
+                if world.volcano.riding[who] == .Some(n) && spring.height > 0.9 {
+                    rode = true
+                    both[who] = HAUL
+                }
+                world.step(both)
+                if world.stamps[number] { break }
+            }
+            assert rode && world.stamps[number] && world.falls == 0
+        }
+    }
+}
+
+test "a departing basket leaves no wall at the empty cradle" {
+    let point = BANKS.len() - 1
+    let world = start_on(point)
+    for i in 0..2u64 { stand(mut world, i, BANKS[point], PADS[i].x, PADS[i].z) }
+    let here = basket_base(0.0).add(v(0.0, HALF + 0.1, 0.0))
+    assert !sky_post.crew.is_free(here, world.solids)
+    for _ in 0..435u64 { world.step([PLANT, PLANT]) }
+    assert world.delivered && sky_post.crew.is_free(here, world.solids)
+    assert !sky_post.crew.is_free(basket_base(flight(world)).add(v(0.0, HALF, 0.0)), world.solids)
 }

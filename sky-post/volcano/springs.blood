@@ -18,12 +18,15 @@ pub struct Vent {
     pub x: f32
     pub z: f32 = 0.0
     pub lift: f32
+    /// Horizontal run at full height. The mouth stays put and the foam moves.
+    pub drift: f32 = 0.0
+    pub optional: bool = false
     pub late: bool = false
     pub is_small: bool = false
     pub valve: Option<u64> = .None
 }
 
-pub const VENTS: [Vent; 12] = [
+pub const VENTS: [Vent; 28] = [
     Vent { rock: 0, x: 3.2, lift: 3.1, is_small: true },
     Vent { rock: 0, x: 7.1, lift: 6.7, late: true },
     Vent { rock: 5, x: 56.5, lift: 7.65, z: 0.35 },
@@ -34,8 +37,28 @@ pub const VENTS: [Vent; 12] = [
     Vent { rock: 10, x: 113.0, lift: 9.0, late: true, valve: .Some(6) },
     Vent { rock: 11, x: 128.0, lift: 7.35 },
     Vent { rock: 13, x: 145.6, lift: 7.7, late: true },
-    Vent { rock: 14, x: 153.7, lift: 2.0, late: true, is_small: true },
-    Vent { rock: 14, x: 156.4, lift: 8.8, valve: .Some(10) },
+    // Tilted water in the gallery, then a short cut over the broken floor.
+    Vent { rock: 14, x: 159.5, lift: 6.85, drift: 4.65, z: 0.85, late: true },
+    Vent { rock: 15, x: 179.4, lift: 5.1, drift: 5.3, z: -0.9 },
+    Vent { rock: 17, x: 202.6, lift: 2.0, is_small: true },
+    Vent { rock: 17, x: 206.8, lift: 8.95, drift: 3.65, valve: .Some(12) },
+    Vent { rock: 18, x: 223.4, lift: 4.4, drift: 6.9, z: -1.6, optional: true, late: true },
+    // Land on a raft. At the second lock the valve and the slant are on different rocks.
+    Vent { rock: 23, x: 288.45, lift: 7.1, z: 0.45 },
+    Vent { rock: 25, x: 317.3, lift: 2.0, is_small: true },
+    Vent { rock: 26, x: 324.5, lift: 8.95, drift: 5.9, valve: .Some(16) },
+    // Four landings before the lake boils over.
+    Vent { rock: 29, x: 380.35, lift: 7.45, z: -0.6, late: true },
+    Vent { rock: 31, x: 401.15, lift: 7.8, z: 0.35 },
+    Vent { rock: 32, x: 409.1, lift: 2.0, is_small: true },
+    Vent { rock: 32, x: 413.45, lift: 8.75, drift: 4.15, valve: .Some(20) },
+    Vent { rock: 33, x: 430.4, lift: 8.45, late: true },
+    // High above the cloud deck, on the windward lip of the crater.
+    Vent { rock: 34, x: 447.45, lift: 7.35, drift: 5.8, z: 0.95 },
+    Vent { rock: 36, x: 477.1, lift: 2.0, is_small: true },
+    Vent { rock: 37, x: 484.5, lift: 9.5, drift: 5.0, valve: .Some(24) },
+    Vent { rock: 38, x: 498.6, lift: 2.0, is_small: true },
+    Vent { rock: 38, x: 503.2, lift: 11.25, drift: 7.9, valve: .Some(26) },
 ]
 
 @derive(Copy)
@@ -47,11 +70,17 @@ pub struct Spring {
     /// Free jets follow the lake clock. Valve jets start their own stroke when a boot lands.
     pub age: u64 = EBB
     pub priming: u64 = 0
+    pub held: u64 = 0
     pub base: f32 = 0.0
 }
 
 pub fn Vent.at(vent: Vent, world: sky_post.world.World) -> math.Vec3 {
     v(vent.x, lid(world, vent.rock), vent.z)
+}
+
+pub fn Vent.offset(vent: Vent, height: f32) -> math.Vec3 {
+    let fraction = height / vent.lift
+    v(vent.drift * fraction, height, if vent.drift > 0.0 { -vent.z * fraction } else { 0.0 })
 }
 
 pub fn Vent.age(vent: Vent, ticks: u64) -> u64 {
@@ -94,7 +123,22 @@ priv fn diverted(mut world: sky_post.world.World, n: u64, p: u64, at: math.Vec3)
     let underfoot = world.volcano.riding.any(|seat| seat == .Some(n))
     let ready = world.crew.bodies.any(|body| body.grounded && (body.center.y - HALF - at.y).abs() < 0.15 && VENTS[n].away(body.center) < RADIUS)
     let charged = world.volcano.springs[p].seal == 1.0
-    if spring.age < EBB { spring.age += 1 }
+    // Empty foam collapses. A boot already back at the mouth forces the last water out
+    // through the sides, ready to fire again even if the first rider fell off at the lip.
+    if !underfoot && spring.height > 0.0 && (ready || spring.age >= RISE) {
+        let drain: f32 = if ready { 0.90 } else { 0.17 }
+        spring.height = (spring.height - drain).max(0.0)
+        spring.age = if spring.height == 0.0 { EBB } else { CREST + 1 }
+        world.volcano.springs[n] = spring
+        return
+    }
+    // When the partner is still climbing, a planted rider can draw on the last of the pressure.
+    let planted = for i in 0..2u64 {
+        if world.volcano.riding[i] == .Some(n) && world.crew.carriers[i].bracing && world.crew.carriers[i].holds_reel() { break true }
+    } else { false }
+    let holding = spring.strong && planted && spring.age == CREST - 36 && spring.held < 56
+    if holding { spring.held += 1 }
+    else if spring.age < EBB { spring.age += 1 }
     if spring.age == EBB {
         spring.strong = false
         spring.base = 0.0
@@ -106,6 +150,7 @@ priv fn diverted(mut world: sky_post.world.World, n: u64, p: u64, at: math.Vec3)
     if starts || builds {
         spring.strong = charged
         spring.priming = 0
+        spring.held = 0
         spring.base = if builds { spring.height } else { 0.0 }
         spring.age = 0
         world.tell(.Volcano(.Burst(at, charged)))
@@ -140,17 +185,19 @@ fn pump(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
         let spring = world.volcano.springs[n]
         for i in 0..2u64 {
             if world.volcano.riding[i] != .Some(n) { continue }
-            let change = at.y + spring.height + HALF - bodies[i].center.y
+            let rise = at.y + spring.height + HALF - bodies[i].center.y
             let rising = spring.height >= old && spring.height > 0.0
-            if !rising || !bodies[i].grounded || change.abs() > 0.2 {
+            if !rising || !bodies[i].grounded || rise.abs() > 0.2 {
                 world.volcano.riding[i] = .None
                 continue
             }
-            world.crew.bodies[i].center.y += change
-            world.crew.deck_velocity[i].y = change / DT
+            let travel = vent.offset(spring.height - old)
+            let change = math.Vec3 { y: rise, ..travel }
+            world.crew.bodies[i].center = world.crew.bodies[i].center.add(change)
+            world.crew.deck_velocity[i] = change.scale(1.0 / DT)
             if sky_post.partner.on_shoulders(bodies[1 - i], bodies[i]) {
-                world.crew.bodies[1 - i].center.y += change
-                world.crew.deck_velocity[1 - i].y = change / DT
+                world.crew.bodies[1 - i].center = world.crew.bodies[1 - i].center.add(change)
+                world.crew.deck_velocity[1 - i] = change.scale(1.0 / DT)
             }
         }
     }
@@ -166,7 +213,8 @@ fn ride(mut world: sky_post.world.World) {
         let spring = world.volcano.springs[n]
         if spring.height <= 0.0 || spring.age > CREST { continue }
         let at = vent.at(world)
-        let top = at.y + spring.height + HALF
+        let offset = vent.offset(spring.height)
+        let top = at.y + offset.y + HALF
         let best: Option<u64> = .None
         let closest = RADIUS
         for i in 0..2u64 {
@@ -176,11 +224,13 @@ fn ride(mut world: sky_post.world.World) {
             // Until the foam is a step clear of the shore, footing follows the stone below.
             let step = if previous[i] == .Some(n) { sky_post.tuning.STEP_HEIGHT } else { 0.0 }
             let meets = under >= -0.002 && under < 0.035 + drop + step && body.velocity.y <= 0.0
-            if !meets || vent.away(body.center) > closest { continue }
+            if !meets { continue }
+            let distance = vent.away(body.center.sub(offset))
+            if distance > closest { continue }
             let spot = math.Vec3 { y: top, ..body.center }
             if engine.physics.capsule_capsule(spot, world.crew.bodies[1 - i].center, sky_post.crew.TUNING).is_some() { continue }
             best = .Some(i)
-            closest = if previous[i] == .Some(n) { 0.0 } else { vent.away(body.center) }
+            closest = if previous[i] == .Some(n) { 0.0 } else { distance }
         }
         let .Some(who) = best else { continue }
         world.volcano.riding[who] = .Some(n)

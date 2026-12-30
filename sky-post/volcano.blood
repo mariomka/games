@@ -15,8 +15,8 @@ pub const HOT_SECONDS: f32 = 1.15
 pub struct State {
     pub ticks: u64 = 0
     /// Where the slices of each rock begin among the solids.
-    pub first: [u64; 17] = [0; 17]
-    pub springs: [Spring; 12] = [Spring {}; 12]
+    pub first: [u64; 41] = [0; 41]
+    pub springs: [Spring; 28] = [Spring {}; 28]
     pub riding: [Option<u64>; 2] = [.None; 2]
     pub lava: f32 = WATERLINE
     pub rising: bool = false
@@ -24,6 +24,8 @@ pub struct State {
     pub stood: [u64; 2] = [0; 2]
     pub waited: f32 = 0.0
     pub bank: u64 = 0
+    pub heat: f32 = 0.0
+    pub plugs: [bool; 2] = [false; 2]
     falls: u64 = 0
     returns: u64 = 0
 }
@@ -35,6 +37,8 @@ pub enum News {
     Plugged(math.Vec3)
     Sinking(math.Vec3)
     Scorched(math.Vec3)
+    Driven(math.Vec3)
+    Sent(math.Vec3)
 }
 
 fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
@@ -46,7 +50,7 @@ pub fn start(mut world: sky_post.world.World) { world.volcano = State { first: f
 priv fn flood(mut world: sky_post.world.World) {
     let point = world.checkpoint
     let floor = ROCKS[BANKS[point]].top
-    let in_chimney = point >= CHIMNEY && point + 1 < BANKS.len()
+    let in_chimney = point >= CHIMNEY && point < RIM
     let target = floor + if in_chimney { -HEAD_START } else { WATERLINE }
     let back = world.returns.len() > world.volcano.returns
     let arrived = point != world.volcano.bank
@@ -72,7 +76,8 @@ priv fn flood(mut world: sky_post.world.World) {
     let started = world.crew.bodies.any(|body| body.center.x > ROCKS[BANKS[point]].to - 3.2)
     world.volcano.rising = in_chimney && (world.volcano.rising || started)
     if world.volcano.rising {
-        world.volcano.lava = (world.volcano.lava + FLOOD_SPEED * DT).min(END.y - 0.5)
+        let surge = ((target - world.volcano.lava) * 1.6).clamp(0.0, 3.25)
+        world.volcano.lava = (world.volcano.lava + (FLOOD_SPEED + surge) * DT).min(ROCKS[BANKS[RIM]].top - 0.5)
     } else {
         world.volcano.lava += (target - world.volcano.lava).clamp(-8.0 * DT, 3.0 * DT)
     }
@@ -81,33 +86,49 @@ priv fn flood(mut world: sky_post.world.World) {
 }
 
 /// A still boot presses the crust down much faster than a running one. The two weights add.
-priv fn sink(mut world: sky_post.world.World) {
+priv fn sink(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
     let stood = [standing(world, 0), standing(world, 1)]
     for n in 0..ROCKS.len() {
         let rock = ROCKS[n]
         if !rock.is_loose() { continue }
         let dip = rock.top - lid(world, n)
         let load: f32 = 0.0
+        let driving = false
         for i in 0..2u64 {
             if stood[i] != .Some(n) { continue }
+            if intents[i].brace_held { driving = true }
             let speed = world.crew.bodies[i].velocity
             let runs = math.Vec2.new(speed.x, speed.z).length() > 2.0
             let weight: f32 = if i == 0 { 0.56 } else { 0.83 }
             load += if runs { weight * 0.27 } else { weight }
         }
+        let along = sailed(world, n)
+        let travel = along
+        if rock.travel > 0.0 {
+            // Plant on the raft to force the water out of its stern. It still sinks.
+            // Jumping off frees the empty raft to drift home against the next shelf.
+            load *= 0.34
+            if driving {
+                if along == 0.0 { world.tell(.Volcano(.Driven(v(rock.from, rock.top, 0.0)))) }
+                travel = (along + 4.8 * DT).min(rock.travel)
+            } else if load == 0.0 {
+                travel = (along - 5.4 * DT).max(0.0)
+            }
+        }
         let next = if load > 0.0 { (dip + load * DT).min(12.0) } else { (dip - 1.45 * DT).max(0.0) }
         if dip < 0.65 && next >= 0.65 { world.tell(.Volcano(.Sinking(v((rock.from + rock.to) * 0.5, rock.top - next, 0.0)))) }
-        if next == dip { continue }
+        if next == dip && (travel - along).abs() < 0.00005 { continue }
         let first = world.volcano.first[n]
         let parts: Vec<math.Aabb> = []
-        for k in first..world.volcano.first[n + 1] { parts.push(sky_post.level.moved(world.route.blocks[k].solid, v(0.0, -next, 0.0))) }
+        for k in first..world.volcano.first[n + 1] { parts.push(sky_post.level.moved(world.route.blocks[k].solid, v(travel, -next, 0.0))) }
         world.carry(first, parts)
     }
 }
 
 pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent; 2]) {
     flood(mut world)
-    sink(mut world)
+    sink(mut world, intents)
+    lift_basket(mut world)
     pump(mut world, intents)
     // Hot heels make the first few strides quick. With no direction held nobody takes a step.
     for i in 0..2u64 {
@@ -118,8 +139,8 @@ pub fn before(mut world: sky_post.world.World, mut intents: [engine.input.Intent
 }
 
 pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2]) {
-    let _ = intents
     ride(mut world)
+    post(mut world, intents)
     for i in 0..2u64 {
         if standing(world, i) is .Some(rock) { world.volcano.stood[i] = rock }
         let at = world.crew.bodies[i].center
@@ -135,10 +156,15 @@ pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bo
     let out: Vec<math.Vec3> = []
     let last = centers[0].x.min(centers[1].x)
     let first = centers[0].x.max(centers[1].x)
+    if world.checkpoint + 1 == BANKS.len() && first > END.x - 9.5 {
+        let high = 7.15 + 1.7 * world.volcano.heat + flight(world).min(6.6)
+        out.push(CRADLE.add(v(0.0, high, 0.0)))
+        out.push(PADS[0])
+    }
     for vent in VENTS {
         let ahead = vent.x - first
         let due = if is_early { 8.0f32 } else { 6.0 }
-        if ahead > due || last > vent.x + 2.2 || vent.is_small { continue }
+        if ahead > due || last > vent.x + vent.drift + 2.2 || vent.is_small || vent.optional { continue }
         let base = lid(world, vent.rock)
         out.push(v(vent.x, base, 0.0))
         out.push(v(ROCKS[vent.rock + 1].from + 1.0, base + vent.lift + 1.4, 0.0))
@@ -151,21 +177,27 @@ pub fn sights(world: sky_post.world.World, centers: [math.Vec3; 2], is_early: bo
 pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.View> {
     let n = world.checkpoint
     let broken = n + 1 < BANKS.len() && BANKS[n + 1] > BANKS[n] + 1
-    let narrow = n >= CHIMNEY && n + 1 < BANKS.len()
-    if !broken && !narrow { return .None }
+    let narrow = n >= CHIMNEY && n < RIM
+    let wall = n == 6 || n == 22
+    if !broken && !narrow && !wall { return .None }
     let home = world.route.checkpoints[n].places[1]
     let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
     let count = world.returns.len()
     let back = count > 0 && world.seconds - world.returns[count - 1].seconds < 0.6
-    let show = home.x + if n == 1 { -1.7 } else { 1.85 }
+    let flat = n == 1 || n == 11 || n == 12 || n == 15
+    let from_river = n == 13 || n == 14 || n == 21 || n == 22
+    let show = if from_river { ROCKS[BANKS[n]].from } else { home.x + if flat { -1.7 } else { 1.85 } }
     if !back && first < show - if is_held { 0.45 } else { 0.0 } { return .None }
     let near = ROCKS[BANKS[n]]
     let far = ROCKS[BANKS[n + 1]]
-    let left = home.x - 0.8
-    let right = if n == 1 { (first + 9.0).min(far.from + 6.0) } else { far.from + 2.3 }
+    // Never cut from a whole river crossing straight to the far side of the next one.
+    // Grow the view with the front runner and keep the last shore on its left.
+    let left = (home.x - 0.8).min(first - 6.0)
+    let target = far.from + if flat { 6.0 } else { 2.3 }
+    let right = (first + if flat { 8.5 } else { 10.0 }).min(target)
     let foot = world.crew.bodies[0].center.y.min(world.crew.bodies[1].center.y) - HALF
     let landed = (foot - far.top + 0.6).clamp(0.0, 1.0)
-    let up = if n == 1 { 0.0f32 } else { landed * 5.0 }
+    let up = if flat { 0.0f32 } else { landed * 4.2 }
     .Some(sky_post.film.View {
         low: v(left + up, near.top - 1.2 + up * 0.6, -1.0),
         high: v(right + up, far.top + 6.6 + up, 1.0),
