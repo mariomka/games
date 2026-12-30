@@ -74,7 +74,7 @@ just play --map winter --visit 100 --shots build/compare/mac --size 1920x1080 --
 just web-shots build/compare/chrome winter 100
 ```
 
-`just test-web` runs the compiled module in V8. It checks three tours of all eight maps, the story from one map to the next, saving, the title, seating, options, pause, audio samples and delivery by the pair and both solo characters. Then it breaks the workers, the downloads and the GPU one by one and checks that the next map arrives or the game says why not. `just web-faults` rebuilds the page with `just web` and runs the faults in Chrome. To test an existing bundle without rebuilding it, run `WEB_ROOT=build/trial node sky-post/web/faults-page.mjs`.
+`just test-web` runs the compiled module in V8. It checks six tours of every listed map, the story from one map to the next, saving, the title, seating, options, pause, audio samples and delivery by the pair and both solo characters. Then it breaks the workers, the downloads and the GPU one by one and checks that the next map arrives or the game says why not. `just web-faults` rebuilds the page with `just web` and runs the faults in Chrome. To test an existing bundle without rebuilding it, run `WEB_ROOT=build/trial node sky-post/web/faults-page.mjs`.
 
 `just web-shots` launches a separate headless Chrome with a disposable profile and a private DevTools pipe. Set `CHROME` to the executable if needed. The test advances Blood at 60 display steps per second and submits only the frames selected by `sky-post/shots.blood`. Use the live game to measure performance.
 
