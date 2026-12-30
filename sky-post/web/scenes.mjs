@@ -18,6 +18,12 @@ const count = !has("--only") ? maps.length : after("--only") === "pages" ? 0 : 1
 const pictures = after("--pictures");
 if (pictures) mkdirSync(pictures, {recursive: true});
 
+// Whether the saved story has the last of the sixteen scenes.
+function hasSeenAll() {
+    const story = JSON.parse(localStorage.getItem("correo-del-cielo.v1") ?? "[]").at(-1) ?? "";
+    return !!(Number(/^seen (\d+)$/m.exec(story)?.[1]) >> 15 & 1);
+}
+
 // The pages of the menu and the maps, on top of what every game is watched for.
 function watchMaps(maps) {
     const probe = window.probe;
@@ -121,7 +127,14 @@ try { await withChrome(async ({send, tab, evaluate, open, events}) => {
                 await until(seen => seen.played > played + 2.2);
                 await press("Space");
                 if (maps[n + 1]) await until(seen => seen.state === 1 && seen.chapter === maps[n + 1], 120);
-                else await until(seen => seen.chapter !== chapter, 120);
+                else {
+                    // The last scene plays on the islands too, and is written down when the title comes.
+                    await until(seen => seen.chapter !== chapter, 120);
+                    for (const end = Date.now() + 120000; !await evaluate(hasSeenAll);) {
+                        if (Date.now() > end) throw Error("The last scene did not end");
+                        await wait(50);
+                    }
+                }
                 await wait(1500);
             });
         }
