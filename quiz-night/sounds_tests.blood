@@ -1,0 +1,178 @@
+namespace quiz_night.sounds_tests
+
+priv fn peak(mut sounds: quiz_night.sounds.Sounds, volume: quiz_night.game.Volume, blocks: u64) -> f32 {
+    let highest: f32 = 0.0
+    let samples = [0.0f32; 2048]
+    for _ in 0..blocks {
+        sounds.render(volume, mut samples)
+        for sample in samples {
+            assert sample >= -1.0 && sample <= 1.0
+            highest = highest.max(sample.abs())
+        }
+    }
+    highest
+}
+
+test "answers and the win play above the music and terminate, with a silent mode and a music switch" {
+    let sounds = quiz_night.sounds.Sounds.new()
+    let game = quiz_night.game.Game.new(1)
+    let song = peak(mut sounds, .All, 20)
+    assert song > 0.001 && song < 0.08
+    let _ = peak(mut sounds, .Effects, 6)
+    assert peak(mut sounds, .Effects, 3) == 0.0
+    for cue in 1..4u64 {
+        game.phase = if cue == 3 { .Winner } else { .Reveal }
+        game.cursor = if cue == 2 { 1 } else { 0 }
+        let previous: quiz_night.game.Phase = if cue == 3 { .Reveal } else { .Question }
+        sounds.cue(previous, game)
+        let highest = peak(mut sounds, .Effects, 60)
+        assert highest > 0.08 && highest < 0.8
+        sounds.cue(game.phase, game)
+        assert peak(mut sounds, .Effects, 3) == 0.0
+    }
+    let _ = peak(mut sounds, .Silent, 6)
+    sounds.cue(.Reveal, game)
+    assert peak(mut sounds, .Silent, 60) == 0.0
+}
+
+test "a bouncing die sounds on each hit, once when hurried, and never while paused" {
+    let sounds = quiz_night.sounds.Sounds.new()
+    let game = quiz_night.game.Game.new(23)
+    game.phase = .Move
+    sounds.cue(.Pass, game)
+    sounds.bounce(0.0, quiz_night.die.CONTACTS[0] - 0.01)
+    assert peak(mut sounds, .Effects, 5) == 0.0
+    let previous: f32 = 1.0
+    for t in quiz_night.die.CONTACTS {
+        sounds.bounce(t - 0.01, t + 0.01)
+        let hit = peak(mut sounds, .Effects, 9)
+        assert hit > 0.03 && hit < previous
+        previous = hit
+        sounds.bounce(t, t)
+        assert peak(mut sounds, .Effects, 4) == 0.0
+    }
+    sounds.bounce(0.0, quiz_night.die.SECONDS)
+    assert peak(mut sounds, .Effects, 10) > 0.08
+    assert peak(mut sounds, .Effects, 40) == 0.0
+}
+
+priv fn rms(samples: [f32]) -> f32 {
+    let energy: f32 = 0.0
+    for sample in samples { energy += sample * sample }
+    (energy / samples.len().to_f32()).sqrt()
+}
+
+test "all six wooden taps stand clear of even the loudest music and die out in 64 ms" {
+    // Measure both buses after the stereo mixer, in the same 2823-frame windows.
+    let sounds = quiz_night.sounds.Sounds.new()
+    let samples = [0.0f32; 5646]
+    let music: f32 = 0.0
+    for _ in 0..400u64 {
+        sounds.render(.All, mut samples)
+        music = music.max(rms(samples[0..samples.len()]))
+    }
+    assert music > 0.001
+    let _ = peak(mut sounds, .Effects, 6)
+    let game = quiz_night.game.Game.new(23)
+    game.phase = .Walk
+    for step in 1..7u64 {
+        game.step = step
+        sounds.cue(.Walk, game, true)
+        sounds.render(.Effects, mut samples)
+        let level = rms(samples[0..samples.len()])
+        assert level > music * 2.5 && level < 0.09
+        assert peak(mut sounds, .Effects, 3) == 0.0
+    }
+    let _ = peak(mut sounds, .Silent, 6)
+    sounds.cue(.Walk, game, true)
+    assert peak(mut sounds, .Silent, 4) == 0.0
+}
+
+test "a walk makes exactly one tap at every landing, including the last, paused and hurried walks" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        let sounds = quiz_night.sounds.Sounds.new()
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+        let samples = [0.0f32; 1470]
+        for die in 1..7u64 {
+            table.game.players[0].space = quiz_night.board.CENTRE
+            table.game.phase = .Move
+            table.game.die = die
+            table.shown = quiz_night.die.SECONDS
+            table.game.cursor = 0
+            table.press(.Accept, deck)
+            let count: u64 = 0
+            let playing = false
+            for frame in 1..81u64 {
+                let before = table.game.phase
+                let landed = table.tick(deck, 1.0 / 60.0)
+                sounds.cue(before, table.game, landed)
+                sounds.render(.Effects, mut samples)
+                let level = rms(samples[0..samples.len()])
+                let onset = !playing && level > 0.001
+                assert onset == landed
+                playing = level > 0.001
+                if onset {
+                    count += 1
+                    assert level > 0.065 && level < 0.15
+                    assert (frame.to_f32() / 60.0 - count.to_f32() * 0.21).abs() <= 0.017
+                }
+            }
+            assert count == die && table.game.phase == .Question
+        }
+        table.game.phase = .Move
+        table.shown = quiz_night.die.SECONDS
+        table.game.players[0].space = 0
+        table.game.die = 3
+        let routes = table.game.options()
+        for i in 0..routes.len() {
+            if routes[i].stops[3] == quiz_night.board.CENTRE { table.game.cursor = i }
+        }
+        table.press(.Accept, deck)
+        table.press(.Back, deck)
+        let moved = table.tick(deck, 2.0)
+        sounds.cue(.Walk, table.game, moved)
+        assert peak(mut sounds, .Effects, 6) == 0.0
+        table.press(.Back, deck)
+        table.press(.Accept, deck)
+        assert table.game.phase == .Category
+        sounds.cue(.Walk, table.game, false)
+        let tap = peak(mut sounds, .Effects, 4)
+        assert tap > 0.16 && tap < 0.33
+        assert peak(mut sounds, .Effects, 30) == 0.0
+    }
+}
+
+test "pause lets a controller switch sound and screen without disturbing a question" {
+    provide { std.sys.Host } {
+        let files = std.r#test.TempDir.new_in("/tmp", "quiz-sound")?
+        defer std.r#test.TempDir.close(move files)?
+        let home = files.path()
+        let deck = quiz_night.deck.load()?
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(7))
+        while table.game.phase != .Walk { table.press(.Accept, deck) }
+        while table.game.phase == .Walk { assert table.tick(deck, quiz_night.game.STEP_SECONDS) }
+        let saved = std.json.encode(table.game)
+        assert quiz_night.save.volume(home) == .All
+        table.press(.Back, deck)
+        table.press(.Down, deck)
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        assert table.volume == .Effects && table.menu == .Pause
+        table.press(.Right, deck)
+        assert table.volume == .Silent
+        quiz_night.save.set_volume(home, table.volume)?
+        assert quiz_night.save.volume(home) == .Silent
+        table.press(.Left, deck)
+        assert table.volume == .Effects
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        assert table.toggle_screen && table.menu == .Pause
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        assert table.menu == .Quit && !table.closing
+        table.press(.Back, deck)
+        table.press(.Back, deck)
+        assert table.menu == .Closed && std.json.encode(table.game) == saved
+    }
+}
