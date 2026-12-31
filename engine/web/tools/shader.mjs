@@ -46,8 +46,9 @@ function translate(metal, name) {
     return ["fn " + name + "(" + args.join(", ") + ") -> " + result + " {", ...locals, body, "}\n"].join("\n");
 }
 
-// `clay` says whether the game is made of the materials of night-toys or of those of sky-post.
-export function shader(panoramaId, {metal = native, phone = false, clay = false} = {}) {
+// `clay` says whether the game is made of the materials of night-toys or of those of sky-post, and `mixed` whether a game
+// of clay needs both. `finish` can change the last pass.
+export function shader(panoramaId, {metal = native, phone = false, clay = false, mixed = false, finish = code => code} = {}) {
     const revision = createHash("sha256").update(metal).digest("hex");
     if (!scene.startsWith("// engine/shader.blood " + revision + "\n")) {
         throw Error("Metal changed. Compare the WebGPU passes, then update the digest in scene.wgsl to " + revision);
@@ -62,5 +63,5 @@ export function shader(panoramaId, {metal = native, phone = false, clay = false}
     const shared = helpers.map(name => translate(metal, name));
     const ink = phone ? effects.replace("texture_multisampled_2d", "texture_2d") : effects;
     return ["diagnostic(off, derivative_uniformity);", uniforms, "const PANORAMA = " + panoramaId + "u;",
-        "const MULTISAMPLED = " + !phone + ";", "const CLAY = " + clay + ";", ...shared, scene, ink].join("\n");
+        "const MULTISAMPLED = " + !phone + ";", "const CLAY = " + clay + ";", "const MIXED = " + mixed + ";", ...shared, scene, finish(ink)].join("\n");
 }

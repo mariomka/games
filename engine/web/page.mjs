@@ -165,6 +165,27 @@ function linesOf(ctx, words, size, face, width, button, phone) {
     return lines;
 }
 
+// The height of a text at this size, for a game that fits its letters to their boxes. Too much for any box if a word
+// is wider than its line.
+export function measure(phone) {
+    const ctx = new OffscreenCanvas(1, 1).getContext("2d");
+    const known = new Map();
+    return (words, size, face, width) => {
+        const key = [face, size, width, words].join(" ");
+        if (known.has(key)) return known.get(key);
+        const room = width / advanceOf(face);
+        const lines = linesOf(ctx, words, size, face, room, name => name, phone);
+        const isWide = lines.some(line => line.width > room * 1.001);
+        const height = isWide ? 1e6 : lines.reduce((sum, line) => sum + line.height, 0);
+        if (known.size > 2000) known.clear();
+        known.set(key, height);
+        return height;
+    };
+}
+
+// The local fonts have different advances and baselines from the two native faces.
+const advanceOf = face => face === 2 ? 0.96 : 0.95;
+
 function label(ctx, data, words, pictures, button, phone) {
     const f = at => data.getFloat32(at, true);
     const u = at => data.getUint32(at, true);
@@ -181,8 +202,7 @@ function label(ctx, data, words, pictures, button, phone) {
     }
     const size = phone ? Math.max(16, f(Label.size)) : f(Label.size), face = u(Label.face), align = u(Label.align);
     const start = u(Label.start), text = decoder.decode(words.subarray(start, start + u(Label.length)));
-    // The local fonts have different advances and baselines from the two native faces.
-    const advance = face === 2 ? 0.96 : 0.95;
+    const advance = advanceOf(face);
     // A hugging panel keeps paper on both sides of the words, so they wrap before its edge.
     const paper = align === 2 ? size * 2.2 : 0, room = w - paper;
     const lines = linesOf(ctx, text, size, face, room / advance, button, phone);

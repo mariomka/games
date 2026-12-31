@@ -8,7 +8,11 @@ const codes = {
     ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
 };
 
-// `touch` says whether there are controls on the glass, and `layout` which. See `controls`.
+// What still belongs to the game while somebody writes in a text field.
+const beside = ["Enter", "Escape", "ArrowLeft", "ArrowRight", "ArrowDown", "ArrowUp"];
+
+// `touch` says whether there are controls on the glass, and `layout` which. See `controls`. With `anyFinger` a tap counts
+// even while another finger rests on the glass.
 export function input(surface, memory, sound, signal, touch, layout, motors) {
     const portrait = matchMedia("(orientation: portrait)");
     const view = surface.parentElement;
@@ -41,6 +45,8 @@ export function input(surface, memory, sound, signal, touch, layout, motors) {
     window.addEventListener("keydown", event => {
         if (!event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) sound();
         if (event.altKey || !(event.code in codes)) return;
+        const isWriting = event.target instanceof HTMLInputElement;
+        if (isWriting && (event.isComposing || !beside.includes(event.code))) return;
         const bit = 1n << BigInt(codes[event.code]);
         if (event.metaKey || event.ctrlKey) {
             if (event.code !== "KeyP") return;
@@ -107,7 +113,7 @@ export function input(surface, memory, sound, signal, touch, layout, motors) {
     }, {signal});
     surface.addEventListener("pointerleave", () => { inside = false; }, {signal});
     surface.addEventListener("pointerdown", e => {
-        if (e.button !== 0 || !e.isPrimary) return;
+        if (e.button !== 0 || !(e.isPrimary || layout?.anyFinger)) return;
         point(e);
         if (e.pointerType !== "touch") sound();
         pointerId = e.pointerId;

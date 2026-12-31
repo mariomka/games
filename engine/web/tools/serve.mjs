@@ -26,7 +26,7 @@ function inlineScripts(data, compressed) {
 const types = {
     ".html": "text/html; charset=utf-8", ".css": "text/css", ".mjs": "text/javascript",
     ".js": "text/javascript", ".json": "application/json", ".wasm": "application/wasm",
-    ".wgsl": "text/plain", ".txt": "text/plain", ".woff2": "font/woff2",
+    ".wgsl": "text/plain", ".txt": "text/plain", ".woff2": "font/woff2", ".tsv": "text/tab-separated-values",
     ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg",
     ".webmanifest": "application/manifest+json",
 };
