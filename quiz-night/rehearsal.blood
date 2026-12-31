@@ -37,6 +37,14 @@ priv fn Driver.tap(mut d: Driver, deck: quiz_night.deck.Deck, key: quiz_night.ga
     d.poll(deck)
 }
 
+priv fn Driver.pick(mut d: Driver, deck: quiz_night.deck.Deck, choice: quiz_night.game.Choice) needs { engine.Host, engine.MacHost } fails { engine.HostError } {
+    for _ in 0..d.table.choices().len() {
+        if d.table.choices()[d.table.choice] == choice { return d.tap(deck, .Accept) }
+        d.tap(deck, .Down)
+    }
+    fail engine.HostError { message: "Partida de prueba: falta una opción del menú" }
+}
+
 priv fn Driver.shot(mut d: Driver, options: Options, art: quiz_night.art.Art, name: str) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
     // Exercise the same Metal scene and page layout even in a run without PNGs.
     d.world.camera = quiz_night.camera.Camera {}
@@ -54,6 +62,18 @@ priv fn expect(ok: bool, message: str) fails { engine.HostError } {
 /// Render the real extremes of the files, including the widest supported typed name.
 priv fn Driver.examples(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
     if options.shots.is_empty() { return }
+    d.table.game.phase = .Reveal
+    d.table.game.awarded = true
+    d.table.game.cursor = 0
+    for category in 0..6u64 {
+        d.table.game.category = category
+        d.table.game.players[0].earned = 1 << category
+        let i = for i in 0..deck.cards.len() { if deck.category[i] == category { break i } } else { 0u64 }
+        d.table.game.card = quiz_night.deck.Card { prompt: deck.cards[i].prompt.clone(), answers: deck.cards[i].answers.clone() }
+        d.table.game.players[0].child = false
+        d.shot(options, art, "award-${quiz_night.art.COLOUR_NAMES[category]}")?
+    }
+    d.table.game.phase = .Pass
     d.table.game.players[0].name = "WWWWWWWWWWWW"
     d.table.game.players[0].space = 0
     d.shot(options, art, "long-name")?
@@ -94,12 +114,16 @@ priv fn Driver.examples(mut d: Driver, options: Options, art: quiz_night.art.Art
 priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck, count: u64, goal: u64) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
     d.keyboard = options.keyboard
     d.poll(deck)
+    d.shot(options, art, "first-start")?
+    d.tap(deck, .Back)
+    expect(d.table.menu == .Start, "inicio")?
+    d.pick(deck, .New)?
     for _ in 0..8u64 {
         if d.table.game.count == count { break }
         d.tap(deck, .Right)
     }
     expect(d.table.game.count == count, "número de jugadores")?
-    d.shot(options, art, "start")?
+    d.shot(options, art, "count")?
     d.tap(deck, .Accept)
     for i in 0..count {
         expect(d.table.game.phase == .Player && d.table.game.turn == i && d.table.game.cursor == 0, "nombre")?
@@ -116,9 +140,10 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
         d.tap(deck, .Accept)
     }
     if goal == 6 { d.tap(deck, .Right) }
-    expect(d.table.game.phase == .Length && d.table.game.goal == goal, "duración")?
-    d.shot(options, art, "length")?
+    expect(d.table.menu == .New, "duración")?
+    d.shot(options, art, "new-game")?
     d.tap(deck, .Accept)
+    expect(d.table.game.phase == .Pass && d.table.game.goal == goal, "duración elegida")?
     d.shot(options, art, "turn")?
     let turns: u64 = 0
     let tried_final = false
@@ -161,9 +186,22 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
             d.shot(options, art, "pause")?
             let saved = std.json.encode(d.table.game)
             d.table = quiz_night.game.Table.open(quiz_night.save.decode(saved, 2))
-            expect(d.table.menu == .Resume && std.json.encode(d.table.game) == saved, "guardar y continuar")?
-            d.shot(options, art, "resume")?
-            d.tap(deck, .Accept)
+            expect(d.table.menu == .Start && std.json.encode(d.table.game) == saved, "guardar y continuar")?
+            d.table.can_close = true
+            d.shot(options, art, "start")?
+            d.pick(deck, .New)?
+            d.shot(options, art, "new-over-saved")?
+            d.pick(deck, .People)?
+            expect(d.table.menu == .Replace, "aviso")?
+            d.shot(options, art, "replace")?
+            d.tap(deck, .Back)
+            d.tap(deck, .Back)
+            d.pick(deck, .Resume)?
+            d.tap(deck, .Back)
+            d.pick(deck, .Home)?
+            d.tap(deck, .Back)
+            expect(d.table.menu == .Start && !d.table.closing && std.json.encode(d.table.game) == saved, "volver al inicio")?
+            d.pick(deck, .Resume)?
         }
         let final = d.table.game.is_final
         let miss = if final { !tried_final } else { turns % 7 == 1 }
@@ -188,9 +226,13 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
     d.shot(options, art, "winner")?
     let winner = d.table.game.turn + 1
     let people = if count == 1 { "1 jugador" } else { "$count jugadores" }
-    std.sys.Stdio.eprintln("$people · $goal quesitos · $turns turnos · gana el jugador $winner")
+    std.sys.Stdio.eprintln("$people · $goal colores · $turns turnos · gana el jugador $winner")
     d.tap(deck, .Accept)
-    expect(d.table.game.phase == .Pass && d.table.game.count == count, "otra partida")?
+    expect(d.table.menu == .New, "otra partida")?
+    d.shot(options, art, "again")?
+    let other: quiz_night.game.Choice = if goal == 3 { .Long } else { .Short }
+    d.pick(deck, other)?
+    expect(d.table.game.phase == .Pass && d.table.game.count == count && d.table.game.goal != goal, "otra duración")?
     d.examples(options, art, deck)?
 }
 
@@ -199,10 +241,12 @@ priv fn rehearse(options: Options, art: quiz_night.art.Art, deck: quiz_night.dec
     if options.frames > 0 { return measure(options, art, deck)? }
     let slot = engine.MacHost.plug_fake_pad()
     let driver = Driver { world: quiz_night.scene.load()?, slot, table: quiz_night.game.Table.open(quiz_night.game.Game.new(23)) }
+    driver.table.can_close = true
     if !options.film.is_empty() { return driver.film(options, art, deck)? }
     for count in [1u64, 2, 5, 8] {
         for goal in [3u64, 6] {
             driver.table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+            driver.table.can_close = true
             driver.keyboard = false
             if !options.rehearse { return driver.play(options, art, deck, options.players, options.goal)? }
             driver.play(options, art, deck, count, goal)?
@@ -250,7 +294,9 @@ priv fn measure(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck
     let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
     table.game.count = options.players
     table.game.goal = 6
+    table.game.seated = true
     if options.rehearse { profile("Preparación", options, art, deck, mut world, mut table)? }
+    table.menu = .Closed
     table.game.phase = .Pass
     for i in 1..options.players {
         table.game.players[i].space = i * 3
@@ -292,6 +338,7 @@ priv fn Driver.film(mut d: Driver, options: Options, art: quiz_night.art.Art, de
     d.table.game.seed = 1001
     d.table.game.count = options.players
     d.hold(options, art, deck, 25)?
+    d.tap(deck, .Accept)
     d.tap(deck, .Accept)
     d.hold(options, art, deck, 17)?
     for i in 0..options.players {

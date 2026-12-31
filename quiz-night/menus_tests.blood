@@ -1,0 +1,188 @@
+/// Walks the menus with real key codes and with a controller, never by setting a menu directly.
+namespace quiz_night.menus_tests
+
+struct Hands {
+    controls: quiz_night.controls.Controls = quiz_night.controls.Controls {}
+    pad: bool
+    deck: quiz_night.deck.Deck
+}
+
+priv fn Hands.tap(mut hands: Hands, mut table: quiz_night.game.Table, key: quiz_night.game.Key) {
+    let (code, x, y, button): (u64, f32, f32, u32) = match key {
+        .Accept => (36, 0.0, 0.0, engine.input.PAD_A)
+        .Back => (53, 0.0, 0.0, engine.input.PAD_B)
+        .Left => (123, -1.0, 0.0, 0)
+        .Right => (124, 1.0, 0.0, 0)
+        .Up => (126, 0.0, 1.0, 0)
+        .Down => (125, 0.0, -1.0, 0)
+        _ => return
+    }
+    let down = engine.input.Snapshot {}
+    let up = engine.input.Snapshot {}
+    if hands.pad {
+        down.pad_count = 1
+        down.pads[0] = engine.input.Pad { id: 107, stick_x: x, stick_y: y, buttons: button }
+        up.pad_count = 1
+        up.pads[0] = engine.input.Pad { id: 107 }
+    } else { down.keys[code / 64] = 1 << (code % 64) }
+    let _ = hands.controls.read(up, mut table, hands.deck)
+    let _ = hands.controls.read(down, mut table, hands.deck)
+    let _ = hands.controls.read(up, mut table, hands.deck)
+}
+
+priv fn Hands.pick(mut hands: Hands, mut table: quiz_night.game.Table, choice: quiz_night.game.Choice) {
+    for _ in 0..table.choices().len() {
+        if table.choices()[table.choice] == choice { break }
+        hands.tap(mut table, .Down)
+    }
+    assert table.choices()[table.choice] == choice
+    hands.tap(mut table, .Accept)
+}
+
+/// Three named people in the middle of a question, as a family would leave it.
+priv fn unfinished(deck: quiz_night.deck.Deck) -> quiz_night.game.Table {
+    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+    table.can_close = true
+    table.game.count = 3
+    while table.game.phase != .Question {
+        table.press(.Accept, deck)
+        table.press(.Hurry, deck)
+        if table.game.phase == .Category { table.press(.Accept, deck) }
+    }
+    table.game.players[0].name = "Ñoño"
+    table.game.players[0].child = true
+    table.game.players[0].deck_chosen = true
+    table.game.players[1].earned = 5
+    table
+}
+
+priv fn same_people(game: quiz_night.game.Game) -> bool {
+    let p: view quiz_night.game.Player = game.players[0]
+    game.count == 3 && p.name == "Ñoño" && p.child && p.deck_chosen && game.players[1].name == "Abuelo"
+}
+
+test "the pause and the start screen both reach a new game of either length with the same people" {
+    provide { std.sys.Host } {
+        for pad in [false, true] {
+            for from_start in [false, true] {
+                for goal in [3u64, 6] {
+                    let hands = Hands { pad, deck: quiz_night.deck.load()? }
+                    let table = unfinished(hands.deck)
+                    let saved = std.json.encode(table.game)
+                    let other: quiz_night.game.Choice = if goal == 3 { .Short } else { .Long }
+                    hands.tap(mut table, .Back)
+                    assert table.menu == .Pause
+                    if from_start { hands.pick(mut table, .Home) }
+                    let origin = table.menu
+                    hands.pick(mut table, .New)
+                    assert table.menu == .New
+                    hands.pick(mut table, other)
+                    assert table.menu == .Replace && table.choices()[table.choice] == .Keep
+                    hands.tap(mut table, .Accept)
+                    assert table.menu == .New && table.choices()[table.choice] == other
+                    hands.tap(mut table, .Accept)
+                    hands.tap(mut table, .Back)
+                    assert table.menu == .New && table.choices()[table.choice] == other
+                    hands.tap(mut table, .Back)
+                    assert table.menu == origin && std.json.encode(table.game) == saved
+                    hands.pick(mut table, .New)
+                    hands.pick(mut table, other)
+                    hands.pick(mut table, .Replace)
+                    assert table.menu == .Closed && table.game.phase == .Pass && table.game.goal == goal
+                    assert same_people(table.game) && table.game.players[1].earned == 0
+                }
+            }
+        }
+    }
+}
+
+test "changing the players asks once, keeps their names and backs out to the start screen" {
+    provide { std.sys.Host } {
+        for pad in [false, true] {
+            let hands = Hands { pad, deck: quiz_night.deck.load()? }
+            let table = unfinished(hands.deck)
+            hands.tap(mut table, .Back)
+            hands.pick(mut table, .New)
+            hands.pick(mut table, .People)
+            assert table.menu == .Replace
+            hands.pick(mut table, .Replace)
+            assert table.menu == .Closed && table.game.phase == .Count && same_people(table.game)
+            hands.tap(mut table, .Back)
+            assert table.menu == .New
+            hands.tap(mut table, .Back)
+            assert table.menu == .Start && table.choices()[0] == .New
+            hands.pick(mut table, .New)
+            hands.pick(mut table, .People)
+            assert table.menu == .Closed && table.game.phase == .Count
+            for _ in 0..10u64 { hands.tap(mut table, .Accept) }
+            assert table.menu == .New && same_people(table.game)
+            hands.tap(mut table, .Back)
+            assert table.menu == .Closed && table.game.phase == .Player && table.game.turn == 2 && table.game.cursor == 2
+            hands.tap(mut table, .Accept)
+            hands.pick(mut table, .Long)
+            assert table.menu == .Closed && table.game.phase == .Pass && table.game.goal == 6 && same_people(table.game)
+        }
+    }
+}
+
+test "the winner screen leads to another game without a question or home without a saved game" {
+    provide { std.sys.Host } {
+        for pad in [false, true] {
+            let hands = Hands { pad, deck: quiz_night.deck.load()? }
+            let table = unfinished(hands.deck)
+            table.game.phase = .Winner
+            table.game.cursor = 0
+            hands.tap(mut table, .Accept)
+            assert table.menu == .New
+            hands.tap(mut table, .Back)
+            assert table.menu == .Closed && table.game.phase == .Winner
+            hands.tap(mut table, .Right)
+            hands.tap(mut table, .Accept)
+            assert table.menu == .Start && table.choices()[0] == .New
+            hands.pick(mut table, .New)
+            hands.pick(mut table, .Long)
+            assert table.menu == .Closed && table.game.phase == .Pass && table.game.goal == 6 && same_people(table.game)
+            table.game.phase = .Winner
+            hands.tap(mut table, .Back)
+            assert table.menu == .Start && !table.closing
+        }
+    }
+}
+
+test "Back from any screen ends on the start screen and never closes the game" {
+    provide { std.sys.Host } {
+        for pad in [false, true] {
+            let hands = Hands { pad, deck: quiz_night.deck.load()? }
+            let table = quiz_night.game.Table.open(quiz_night.game.Game.new(5))
+            table.can_close = true
+            for _ in 0..4u64 { hands.tap(mut table, .Back) }
+            assert table.menu == .Start && table.choices() == [.New, .Close]
+            let dice: u64 = 77
+            let seen: Vec<quiz_night.game.Menu> = []
+            let keys: [quiz_night.game.Key; 7] = [.Accept, .Accept, .Accept, .Down, .Right, .Up, .Back]
+            for step in 0..6000u64 {
+                let key = keys[quiz_night.deck.random(mut dice, 7)]
+                let closes = table.menu == .Start && table.choices()[table.choice] == .Close
+                if closes && key == .Accept { continue }
+                hands.tap(mut table, key)
+                assert !table.closing
+                if !seen.contains(table.menu) { seen.push(table.menu) }
+                if step % 97 == 0 {
+                    // Backing out of a turn only pauses it. From there, home is one choice away.
+                    for _ in 0..40u64 {
+                        if table.menu == .Start { break }
+                        if table.menu == .Pause { hands.pick(mut table, .Home) } else { hands.tap(mut table, .Back) }
+                    }
+                    assert table.menu == .Start && !table.closing
+                }
+            }
+            assert seen.len() == 5
+            for _ in 0..40u64 { if table.menu != .Start { if table.menu == .Pause { hands.pick(mut table, .Home) } else { hands.tap(mut table, .Back) } } }
+            assert table.choices()[table.choices().len() - 1] == .Close
+            hands.pick(mut table, .Close)
+            assert table.closing
+            table.can_close = false
+            assert !table.choices().contains(.Close)
+        }
+    }
+}

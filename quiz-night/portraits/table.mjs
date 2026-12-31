@@ -100,6 +100,6 @@ function icon() {
 export function bakeTable(draw) {
     draw('card', 1024, 840, stationery(), 1024)
     draw('title', 900, 210, title(), 1350)
-    draw('fireworks', 840, 270, celebration(), 840)
+    draw('celebration', 840, 270, celebration(), 840)
     draw('icon', 1024, 1024, icon(), 1024)
 }
