@@ -248,4 +248,3 @@ await check("first downloads fail", {paint: {fails: true}, dropped: 6});
     assert.equal(open.size, 0);
 }
 console.log("Every fault ends in the next map or in a message");
-process.exit(0);

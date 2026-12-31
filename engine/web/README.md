@@ -26,6 +26,8 @@ For a new game, pass its first language as `page` to `bundle`. Put `<!-- share -
 
 The home page uses a picture from `tools/share/` only when its filename matches the listed games. Join their sorted folder names with `+` and add a Spanish description to `previews` in `tools/games.mjs`. Without a group picture the first game's preview stands in.
 
+Before upload, `node tools/test-published.mjs` runs each published game's checks against the Wasm built by `just pages`. Each test has 90 seconds. On timeout the runner names the file, asks Node for a stack trace and stops the child if it still has not exited five seconds later. Let tests finish naturally. A forced exit can [deadlock Node while it shuts down V8 workers](https://github.com/nodejs/node/pull/66171).
+
 To preview under a subpath, copy the output to an empty directory as `games/`, serve its parent with `python3 -m http.server 18998 --bind 127.0.0.1 --directory PATH_TO_PARENT` and open [localhost:18998/games/](http://localhost:18998/games/).
 
 To publish **only after approval**, merge the tested commit into `main` and push it. Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. In **Actions → Publish games → Run workflow**, select **main** and run it. The [manual workflow](../../.github/workflows/pages.yml) builds on Ubuntu x64 with read-only repository access. A run from another branch only builds and keeps the site as an artifact for three days. Only the separate deployment job can publish. Pushes and pull requests never start it. Check the URL in the deployment summary and play through a checkpoint.
