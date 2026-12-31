@@ -46,7 +46,7 @@ See the [site build and release steps](../../engine/web/README.md#games-site). `
 
 ## Controller layouts
 
-Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) after a button press with the tab focused. Face symbols follow the active controller family. Reconnecting the same model in the same browser slot restores the seat. If the slot changes, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
+Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) after a button press with the tab focused. Face symbols follow the active controller family. When two pads label the same face button differently, the game shows its position. Reconnecting the same model in the same browser slot restores the seat. If the slot changes, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
 
 On the Microntek USB Joystick (`0079:0006`), bottom, right, top and left correspond to indices `2 1 0 3`. Chromium's [Mac mapper](https://github.com/chromium/chromium/blob/159.0.8154.113/device/gamepad/gamepad_standard_mappings_mac.mm#L333-L342) converts the hat and sticks but leaves the [clockwise face buttons](https://github.com/libretro/retroarch-joypad-autoconfig/blob/master/udev/Microntek%20%20%20%20%20%20%20%20%20%20%20%20%20%20USB%20Joystick%20%20%20%20%20%20%20%20%20%20.cfg) in device order despite `mapping: "standard"`. The host draws the positions and corrects this product name and ID with 16 buttons and four axes, or the raw 12-button, ten-axis HID layout with its hat on axis 9. [Other devices share this ID](https://github.com/mdqinc/SDL_GameControllerDB/issues/202). Unknown raw layouts cannot claim a seat.
 

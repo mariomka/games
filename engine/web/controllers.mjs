@@ -127,7 +127,8 @@ export function controllers(Pad, Snapshot) {
                 slots.set(pad.index, slot);
             }
             first ??= slot;
-            showPositions ||= slot.symbols === numbered || slot.symbols === generic;
+            const differentFaces = first.symbols !== slot.symbols;
+            showPositions ||= differentFaces || slot.symbols === numbered || slot.symbols === generic;
             const buttons = bits(keys);
             let dx = held(15) - held(14), dy = held(12) - held(13);
             // The unconverted HID hat is axis 9. Neutral is outside [-1, 1] or zero at startup.
