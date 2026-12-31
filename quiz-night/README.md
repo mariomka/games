@@ -7,6 +7,7 @@ For a double-click launch, run `just quiz-night-app` once and open `build/¡Lo t
 - Use the stick or D-pad to move, the bottom face button to confirm and the right one to go back. On the keyboard use the arrows, Return and Escape. Command-F switches to full screen.
 - Pick the player count. For each person, move up or down between name, piece and age. Left and right change a field. You can also type a name. Confirm once to move to the next person. Each piece belongs to one player, so choosing someone else's swaps the two.
 - Collect three colours in a short game or all six in a long one. Roll once and pick a lit space. On the star you pick the subject too. Move to select an answer, then confirm. The next player goes after each question.
+- Confirm during the roll to settle the die immediately, or during a hop to finish the walk. Neither press selects an answer. The front of each stand shows the colours collected.
 - Once you have enough colours, the others choose the subject of your final question on your next turn. A miss means another try next turn.
 - Pause with the back button or Escape for full screen, sound, restart and quit. On the sound row, switch between music and effects, effects alone and silence. The setting is remembered.
 
@@ -20,7 +21,7 @@ For off-screen PNGs create a folder, then run `just quiz-night --shots DIR --pla
 
 Run `just quiz-night --frames 300 --players 8 --size 1920x1080` for off-screen Metal frame times on the full board.
 
-Use `just quiz-night --film build/walk.bgra --size 800x450` to append two sample turns to a raw BGRA movie at 30 frames per second. During play the renderer limits larger displays to the pixel count of a full HD television.
+Use `just quiz-night --film build/walk.bgra --size 800x450` to append two sample turns and a win to a raw BGRA movie at 30 frames per second. During play the renderer limits larger displays to the pixel count of a full HD television.
 
 ## Art and questions
 

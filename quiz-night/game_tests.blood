@@ -116,3 +116,56 @@ test "the same colour pays only once and a paused walk cannot finish itself" {
         assert table.game.turn == 1 && table.game.phase == .Pass
     }
 }
+
+test "forty eight full tables finish with mixed ages, misses, skips and interrupted turns" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        for seed in 1..49u64 {
+            let dice = seed + 101
+            let table = quiz_night.game.Table.open(quiz_night.game.Game.new(seed))
+            table.game.count = 8
+            table.game.goal = if seed % 2 == 0 { 3 } else { 6 }
+            for i in 0..8u64 { table.game.players[i].child = (seed + i) % 3 == 0 }
+            table.game.phase = .Pass
+            let prompts = Set.new<str>()
+            for turn in 0..400u64 {
+                assert table.game.phase == .Pass && table.game.turn == turn % 8
+                table.press(.Accept, deck)
+                if table.game.phase == .Move {
+                    table.press(.Hurry, deck)
+                    if quiz_night.deck.random(mut dice, 4) == 0 { table.press(.Left, deck) }
+                    table.press(.Accept, deck)
+                    assert table.game.phase == .Walk
+                    if turn % 13 == 4 {
+                        let saved = std.json.encode(table.game)
+                        table = quiz_night.game.Table.open(quiz_night.save.decode(saved, 7))
+                        assert table.menu == .Resume
+                        table.press(.Accept, deck)
+                    }
+                    if turn % 2 == 0 { table.press(.Hurry, deck) }
+                    else { while table.game.phase == .Walk { assert table.tick(deck, 0.16) } }
+                }
+                if table.game.phase == .Category {
+                    if table.game.is_final {
+                        for _ in 0..quiz_night.deck.random(mut dice, 6) { table.press(.Right, deck) }
+                    }
+                    table.press(.Accept, deck)
+                }
+                assert table.game.phase == .Question && table.game.cursor == quiz_night.game.NONE
+                assert prompts.insert(table.game.card.prompt.clone())
+                let right = quiz_night.deck.random(mut dice, 3) != 0
+                for _ in 0..4u64 {
+                    table.press(.Down, deck)
+                    if table.game.correct() == right { break }
+                }
+                table.press(.Accept, deck)
+                assert table.game.phase == .Reveal && table.game.correct() == right
+                table.press(.Accept, deck)
+                if table.game.phase == .Winner { break }
+            }
+            assert table.game.phase == .Winner
+            assert table.game.players[table.game.turn].score() == table.game.goal
+            assert table.game.standings().len() == 8
+        }
+    }
+}
