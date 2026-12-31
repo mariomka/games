@@ -22,6 +22,7 @@ const server = createServer(async (request, response) => {
     if (verdict === "gone" || !/^[\w./-]+$/.test(name) || name.includes("..")) return response.writeHead(404).end();
     try {
         const data = readFileSync(join(root, name));
+        if (verdict === "windowed") response.setHeader("Permissions-Policy", "fullscreen=()");
         response.writeHead(200, {"Content-Type": types[extname(name)] ?? "application/octet-stream", "Cache-Control": "no-store"});
         if (verdict === "trickle" || verdict === "partial") {
             // Spread a real download over 28 s, longer than the 25 s without progress allowed at startup.
@@ -128,6 +129,7 @@ const faults = {
     "Retry script stalls": {loads: 15, serve: name => name === "retry.js" ? "stall" : undefined},
     "GPU never opens": {language: "en", opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
+    "Full screen blocked on desktop": {windowed: true},
     "Frame throws during play": {language: "en", frame: true},
     "Another tab is saving": {saving: true},
     "nothing": {},
@@ -242,6 +244,20 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
             await browseIn(fault.language ?? "es");
+            if (fault.windowed) {
+                serve = file => file === "index.html" ? "windowed" : undefined;
+                await open(address);
+                const title = await until(seen => !seen.message && seen.draws > 10, 40);
+                await press("KeyF");
+                await until(seen => seen.draws > title.draws + 10, 5);
+                assert.ok(await evaluate(() => {
+                    const note = document.querySelector("#fullscreen");
+                    const rect = note.getBoundingClientRect();
+                    return !document.fullscreenElement && note.textContent && rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight;
+                }), "the player must see why F did nothing");
+                console.log("ok   " + name);
+                continue;
+            }
             if (fault.loads) {
                 serve = fault.serve;
                 const from = Date.now();
