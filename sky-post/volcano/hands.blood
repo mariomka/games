@@ -32,7 +32,10 @@ priv fn last_ground(world: sky_post.world.World, i: u64) -> u64 {
 /// From a spring or a high ledge one can plant and haul. The companion leaves the climbing to the person.
 priv fn hold(world: sky_post.world.World, i: u64, is_mate: bool) -> engine.input.Intent {
     let me = world.crew.bodies[i]
-    let rock = sky_post.volcano.ROCKS[last_ground(world, i)]
+    let from = last_ground(world, i)
+    let rock = sky_post.volcano.ROCKS[from]
+    // On a raft even a brace to catch the rider would start the engine.
+    if is_mate && rock.travel > 0.0 { return go(me, rock.from + sky_post.volcano.sailed(world, from) + 1.1, lane(i)) }
     if me.center.x < rock.from + 0.65 { return go(me, rock.from + 1.1, lane(i)) }
     // A missed jump after a fling leaves spare rope out. A climber on the floor cannot
     // take in that slack from below, so the companion helps only while asked to reel.
@@ -47,8 +50,10 @@ priv fn follows(world: sky_post.world.World, i: u64, vent: sky_post.volcano.Vent
     let over = you.center.y > to.top + HALF - 0.4
     let is_safe = you.grounded && last_ground(world, 1 - i) > vent.rock
     let can_climb = world.crew.carriers[1 - i].bracing
-    let at_wall = to.from - me.center.x < 1.1
-    let run = sky_post.bot.steer(me, to.from + 1.8, lane(i))
+    // A pull from the high raft also drives it away from its starting point.
+    let edge = to.from + sky_post.volcano.sailed(world, vent.rock + 1)
+    let at_wall = edge - me.center.x < 1.1
+    let run = sky_post.bot.steer(me, edge + 1.8, lane(i))
     let jump = me.grounded && (is_safe || over && !at_wall && you.center.x > vent.x + 0.6)
     let climb = can_climb && (!is_mate || world.crew.carriers[1 - i].holds_reel())
     engine.input.Intent { run, jump_held: jump || !me.grounded && me.velocity.y > 0.0, reel_held: climb }
@@ -62,9 +67,14 @@ priv fn approach(world: sky_post.world.World, i: u64, n: u64, behind: bool) -> e
     let you = world.crew.bodies[1 - i]
     let rock = sky_post.volcano.ROCKS[vent.rock - 1]
     let age = vent.age(world.volcano.ticks)
-    let time = if behind { 152u64 } else { 223u64 }
+    let across = behind && last_ground(world, 1 - i) == vent.rock
+    // At the lip the follower no longer needs the two metre run-up.
+    let time = if across { 112u64 } else if behind { 152 } else { 223 }
     let run_up = ((vent.x - me.center.x - 0.65) * 20.0).to_u64()
     let in_time = vent.valve.is_some() || age >= PERIOD - time && (behind || PERIOD - age > run_up)
+    // Keep the weight off the loose stone until the bubbles, but give a rider
+    // already across the full length of rope to stand on the mouth.
+    if across && me.grounded && !in_time { return go(me, rock.to - 0.4, lane(i)) }
     let is_late = me.center.x > rock.to - 1.15 && me.velocity.x > 3.0
     let goes = !behind || you.center.x > rock.to || world.volcano.riding[1 - i] == .Some(n)
     if me.grounded && !is_late && (!in_time || !goes) { return go(me, rock.to - if behind { 2.4 } else { 1.6 }, lane(i)) }
@@ -173,7 +183,11 @@ priv fn send_mail(world: sky_post.world.World, i: u64, mate: bool) -> engine.inp
     let side = if mate { 1 - (chosen ?? 0) } else { i }
     let pad = sky_post.volcano.PADS[side]
     if mate && chosen.is_none() {
-        let beside = (you.center.x - 1.2).min(sky_post.volcano.PADS[0].x - 1.65)
+        // Waiting behind the first ring would tether the person short of the far bench.
+        let past = you.center.x > sky_post.volcano.PADS[1].x
+        let rim = sky_post.volcano.ROCKS[sky_post.volcano.ROCKS.len() - 1]
+        let stop = if past { rim.to - 1.2 } else { sky_post.volcano.PADS[0].x - 1.65 }
+        let beside = (you.center.x - 1.2).min(stop)
         return go(me, beside, lane(i))
     }
     if sky_post.volcano.pad_of(me) == .Some(side) && (me.center.x - pad.x).abs() < 0.45 { return BRACE }
@@ -190,6 +204,10 @@ priv fn onward(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine
     if finished { return send_mail(world, i, mate) }
     if rock.travel > 0.0 { return by_water(world, i, from, mate) }
     if from >= sky_post.volcano.BANKS[world.checkpoint + 1] {
+        // The raft drifts home after the jump. Keep the rope anchored through the climb.
+        let off_raft = !you.grounded && sky_post.volcano.ROCKS[last_ground(world, 1 - i)].travel > 0.0
+        let needs_rope = me.center.y > you.center.y + sky_post.volcano.HAUL_GAP || world.crew.carriers[i].bracing
+        if mate && me.grounded && off_raft && needs_rope { return hold(world, i, mate) }
         return go(me, rock.from + 2.5, lane(i))
     }
     // A hard pull can throw the companion up past the first half of a slab. Land and

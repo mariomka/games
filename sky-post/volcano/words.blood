@@ -2,12 +2,12 @@
 namespace sky_post.volcano.words
 
 @derive(Copy, Eq)
-pub enum Hint { Leap, Haul(u64), Sink, Plug, Ask(u64), Slant(u64), Raft, Send, Flood }
+pub enum Hint { Leap, Haul(u64), Rescue(u64), Sink, Plug, Ask(u64), Slant(u64), Raft, Send, Flood }
 
 pub fn Hint.pair(hint: Hint, say: sky_post.languages.Volcano) -> view str {
     match hint {
         .Leap => say.leap.pair
-        .Haul(_) => say.haul.pair
+        .Haul(_) | .Rescue(_) => say.haul.pair
         .Sink => say.sink.pair
         .Plug => say.plug.pair
         .Ask(_) => say.ask
@@ -22,6 +22,7 @@ pub fn Hint.solo(hint: Hint, say: sky_post.languages.Volcano, has_hold: bool) ->
     match hint {
         .Leap => say.leap.solo
         .Haul(_) => if has_hold { say.haul.holds } else { say.haul.free }
+        .Rescue(_) => if has_hold { say.haul.holds } else { "{swap}  {switch}" }
         .Sink => say.sink.solo
         .Plug => say.plug.solo
         .Ask(_) => if has_hold { say.haul.holds } else { say.ask }
@@ -35,15 +36,44 @@ pub fn Hint.solo(hint: Hint, say: sky_post.languages.Volcano, has_hold: bool) ->
 pub fn Hint.has_hold(hint: Hint, world: sky_post.world.World, hero: u64) -> bool {
     let _ = world.seconds
     // Ask names the person on yellow. It is the other carrier who can pull from the jet.
-    hint == .Haul(hero) || hint == .Slant(hero) || hint == .Ask(1 - hero)
+    hint == .Haul(hero) || hint == .Rescue(hero) || hint == .Slant(hero) || hint == .Ask(1 - hero)
 }
 
 pub fn Hint.seats(hint: Hint) -> [Option<u64>; 3] {
     match hint {
-        .Haul(i) | .Slant(i) => [.None, .Some(i), .Some(i)]
+        .Haul(i) | .Rescue(i) | .Slant(i) => [.None, .Some(i), .Some(i)]
         .Ask(i) => [.None, .Some(i), .None]
         _ => [.None, .None, .None]
     }
+}
+
+priv fn climbed(world: sky_post.world.World, i: u64, jet: sky_post.volcano.Vent) -> bool {
+    let other = world.crew.bodies[1 - i].center
+    let bank = sky_post.volcano.ROCKS[jet.rock + 1]
+    other.x > jet.x + jet.drift && other.y >= bank.top + sky_post.volcano.HALF
+}
+
+/// Yellow has only a moment to let go. A solo rider on blue sees a different
+/// instruction for the same event, to keep pulling until the jump.
+pub fn is_urgent(session: sky_post.session.Session, wanted: sky_post.words.Hint) -> bool {
+    let previous = session.tip
+    if wanted is .Volcano(.Rescue(_)) { return true }
+    if previous is .Volcano(.Rescue(i)) {
+        // A swinging partner may touch the bank for a single step without catching the jet.
+        return wanted != .Volcano(.Leap) || session.world.volcano.riding[1 - i].is_some()
+    }
+    if previous is .Volcano(.Haul(i)) && !session.world.crew.bodies[i].grounded { return true }
+    // At the lip the climber may be the one who must brace and pull the rider up.
+    if previous is .Volcano(.Slant(i)) {
+        let .Some(n) = session.world.volcano.riding[i] else { return true }
+        if climbed(session.world, i, sky_post.volcano.VENTS[n]) { return true }
+    }
+    let jump = previous == .Volcano(.Leap) || previous is .Volcano(.Haul(_)) && wanted == .Volcano(.Leap)
+    if jump { return true }
+    let cue = if previous is .Volcano(.Ask(_)) { previous } else { wanted }
+    let .Volcano(.Ask(plug)) = cue else { return false }
+    let on_blue = session.solo is .Some(solo) && solo.guest.is_none() && solo.hero != plug
+    !on_blue || session.world.volcano.riding[1 - plug].is_none()
 }
 
 pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
@@ -59,21 +89,38 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
         return .None
     }
     let top: u64 = if a.y > b.y { 0 } else { 1 }
-    let split = (a.y - b.y).abs() > 2.8 && bodies[top].grounded
+    let split = (a.y - b.y).abs() > sky_post.volcano.HAUL_GAP && bodies[top].grounded
     if point == 0 && state.waited < 11.0 { return .None }
+    let from = sky_post.volcano.BANKS[point]
+    let next = sky_post.volcano.ROCKS[from + 1]
+    let high_raft = next.travel > 0.0 && next.top > sky_post.volcano.ROCKS[from].top + sky_post.volcano.HALF
+    let boarding = high_raft && state.stood.any(|n| n == from)
     for i in 0..2u64 {
+        // A brace on the upper deck would sail away from the rider below.
+        if boarding && state.stood[1 - i] == from + 1 && bodies[i].grounded { return .Volcano(.Leap) }
         let .Some(n) = state.riding[i] else { continue }
         let jet = sky_post.volcano.VENTS[n]
+        // On a keyboard the rider releases the reel to use the same key for the jump.
+        if boarding && !split && state.springs[n].height > sky_post.volcano.HAUL_GAP { return .Volcano(.Leap) }
         if jet.valve is .Some(p) && state.springs[n].strong && state.springs[n].height > 0.82 {
             let yellow = sky_post.volcano.VENTS[p]
             let partner = 1 - i
             if world.crew.carriers[partner].bracing && yellow.away(bodies[partner].center) < sky_post.volcano.RADIUS { return .Volcano(.Ask(partner)) }
         }
         let learning = jet.drift > 0.0 && !jet.optional && !world.crew.carriers[i].holds_reel()
-        if learning && state.waited > 3.6 && state.springs[n].height > 1.2 { return .Volcano(.Slant(i)) }
+        if learning && state.waited > 3.6 && state.springs[n].height > 1.2 && !climbed(world, i, jet) { return .Volcano(.Slant(i)) }
     }
-    if split && state.waited > 6.4 && !world.crew.carriers[top].holds_reel() { return .Volcano(.Haul(top)) }
-    if point == 0 { return .Volcano(.Leap) }
+    let show_pull = point == 0 || !world.crew.carriers[top].holds_reel()
+    if split && state.waited > 6.4 && show_pull {
+        // Bracing drives the raft. Only the player on deck can anchor this rescue.
+        if boarding && state.stood[top] == from + 1 { return .Volcano(.Rescue(top)) }
+        return .Volcano(.Haul(top))
+    }
+    if boarding { return .None }
+    // The spring empties while both carriers are still in the air above the next bank.
+    let to = sky_post.volcano.BANKS[point + 1]
+    let below = bodies[0].grounded && state.stood[0] < to || bodies[1].grounded && state.stood[1] < to
+    if point == 0 { return if below { .Volcano(.Leap) } else { .None } }
     if point == 1 {
         for n in [2u64, 3] {
             if sky_post.volcano.ROCKS[n].top - sky_post.volcano.lid(world, n) > 0.62 { return .Volcano(.Sink) }
@@ -81,16 +128,15 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     }
     let near = a.y.min(b.y) - sky_post.volcano.HALF - state.lava
     if state.rising && near < 2.5 { return .Volcano(.Flood) }
-    let from = sky_post.volcano.BANKS[point]
-    let to = sky_post.volcano.BANKS[point + 1]
     if state.waited > 1.6 {
         for n in from..to {
             let stone = sky_post.volcano.ROCKS[n]
             if stone.travel <= 0.0 || sky_post.volcano.sailed(world, n) > 0.1 { continue }
+            if state.stood.any(|seat| seat > n) { continue }
             if a.x.max(b.x) > stone.from - 3.8 { return .Volcano(.Raft) }
         }
     }
-    if state.waited > 3.2 && !split {
+    if state.waited > 3.2 && !split && below {
         for n in 0..sky_post.volcano.VENTS.len() {
             let .Some(p) = sky_post.volcano.VENTS[n].valve else { continue }
             if sky_post.volcano.VENTS[p].rock != from { continue }
