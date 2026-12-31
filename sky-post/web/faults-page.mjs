@@ -551,7 +551,7 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         // A controller connected to the machine running the test must not claim a seat on the emulated tablet.
         const plugged = await tab("Page.addScriptToEvaluateOnNewDocument", {source:
             "Navigator.prototype.getGamepads = () => [{connected:true, index:0, id:'USB Pad', mapping:'standard', axes:[0,0], buttons:[]}]"});
-        await openSave(book.replace("letters 5", "place 800\\nsolo 1\\nletters 5"));
+        await openSave(book.replace("letters 5", "meter 1\\nplace 800\\nsolo 1\\nletters 5"));
         await tab("Page.removeScriptToEvaluateOnNewDocument", plugged);
         const tap = async (x, y) => {
             await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x, y}]});
@@ -595,6 +595,11 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         const [pause] = remaining;
         await tap(pause.x, pause.y);
         await until(seen => seen.state === 0, 5);
+        const bottom = await evaluate(() => {
+            const view = document.querySelector("#view");
+            return view.offsetTop + view.clientHeight;
+        });
+        assert.ok(bottom <= 320 - 24, "the menu scrolls behind the frame counter");
         console.log("ok   " + tablet);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");

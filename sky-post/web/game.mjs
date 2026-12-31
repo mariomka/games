@@ -42,6 +42,7 @@ export async function openGame(canvas, options) {
     // The GPU fills the screen. Only the paper and its hit targets scroll between the system bars.
     const paper = touch ? document.querySelector("#paper") : null;
     const view = paper?.parentElement;
+    let meterRoom = 0;
     const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
     const paint = painter(phone);
     const art = pictures(paint, name => {
@@ -53,6 +54,7 @@ export async function openGame(canvas, options) {
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     // The page can give up before there is a game, even while the GPU is still on its way.
     events.signal.addEventListener("abort", () => {
+        if (meterRoom) view.style.marginBottom = "";
         coming?.drop();
         art.close();
         paint.close();
@@ -62,8 +64,9 @@ export async function openGame(canvas, options) {
 
     function measurePaper(wide, high) {
         const x = wide / Math.max(1, canvas.clientWidth), y = high / Math.max(1, canvas.clientHeight);
+        // The fixed counter shortens the scrolling page but leaves the landscape at full height.
         wasm.sky_pixels(game, wide, high, view.offsetLeft * x, view.offsetTop * y,
-            view.clientWidth * x, view.clientHeight * y);
+            view.clientWidth * x, (view.clientHeight + meterRoom) * y);
     }
 
     const card = graphics(canvas, {memory, code, phone, rotates: handheld, signal: events.signal,
@@ -207,6 +210,12 @@ export async function openGame(canvas, options) {
         if (touch) {
             keys.panel.show(wasm.sky_touch(game));
             const height = wasm.sky_paper(game);
+            const room = height ? wasm.sky_meter_room(game) : 0;
+            if (room !== meterRoom) {
+                meterRoom = room;
+                view.style.marginBottom = room ? room + "px" : "";
+                changed();
+            }
             if (keys.page(Math.abs(height), height >= 0)) changed();
         }
         return onlyShots && (shot || coming.isUrgent) ? settle(state) : state;
