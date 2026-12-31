@@ -8,6 +8,8 @@ pub struct Seat {
     pub yaw: f32 = 0.0
     pub flight: f32 = 0.0
     pub riser: f32 = 0.0
+    /// 0 for the toy whose turn it is, 1 for the others and anything between as the turn passes.
+    pub waiting: f32 = 0.0
 }
 
 pub struct Layout {
@@ -30,8 +32,15 @@ pub fn point(space: u64) -> math.Vec3 {
 
 pub fn radius(space: u64) -> f32 { if space == quiz_night.board.CENTRE { 1.96 } else { 1.0 } }
 
-/// Everybody waiting stands at this share of the size they have on their own turn.
-pub const WAITING: f32 = 0.68
+/// Three numbers set how much the turn shows. Every size and place on the board follows from them.
+/// How much bigger than its stop calls for the toy whose turn it is stands.
+pub const PLAYING: f32 = 1.12
+/// The others, as a share of the toy whose turn it is.
+pub const WAITING: f32 = 0.50
+/// Extra size while waiting, only for toys hard to recognise when small: lamb, duck and mouse. Stands stay equal.
+pub const HELP: [f32; 8] = [1.0, 1.0, 1.12, 1.0, 1.10, 1.0, 1.20, 1.0]
+/// Alone on the wide centre.
+const LARGEST: f32 = 1.38 * PLAYING
 /// The turn passes while the camera moves in, and never outlasts a press of the button.
 const PASS_SECONDS: f32 = 0.30
 
@@ -55,18 +64,18 @@ priv fn waiting_seat(place: u64, count: u64) -> Seat {
     let rows = (count + cols - 1) / cols
     let row = index / cols
     let across = std.num.min(cols, count - row * cols)
-    let share: f32 = if count == 1 { 1.04 } else if count == 2 { 0.78 } else if count <= 4 { 0.68 } else { 0.50 }
-    let size = share * WAITING
+    let share: f32 = if count == 1 { 1.04 } else if count == 2 { 0.96 } else if count <= 4 { 0.84 } else { 0.60 }
+    let size = share * PLAYING * WAITING
     let x = ((index % cols).to_f32() - 0.5 * (across - 1).to_f32()) * size * 1.72
     let z = (row.to_f32() - 0.5 * (rows - 1).to_f32()) * size * 1.72
-    Seat { at: math.Vec3.new(x, 0.0, z), size, riser: (rows - row - 1).to_f32() * size * 0.51 }
+    Seat { at: math.Vec3.new(x, 0.0, z), size, riser: (rows - row - 1).to_f32() * size * 0.51, waiting: 1.0 }
 }
 
 /// The player at the front of a shared stop, with the others in an arc behind. `index` counts only the others.
 /// They follow in the order they play, so a turn moves everybody one place round. A pair just trade sizes.
 priv fn shared_seat(active: bool, index: u64, others: u64, side: f32 = 1.0) -> Seat {
-    let size: f32 = if others == 0 { 1.04 } else if others == 1 { 0.80 } else if others == 2 { 0.68 } else if others <= 4 { 0.64 } else { 0.60 }
-    let small = size * WAITING * (if others == 1 { 0.92 } else if others <= 4 { 0.90 } else { 0.81 })
+    let size = PLAYING * (if others == 0 { 1.04f32 } else if others == 1 { 0.80 } else if others == 2 { 0.67 } else if others <= 4 { 0.63 } else { 0.58 })
+    let small = size * WAITING
     let front = if others == 0 { math.Vec3.ZERO } else if others == 1 { math.Vec3.new(0.40 * side, 0.0, 0.08) } else { math.Vec3.new(0.0, 0.0, 0.24) }
     if active { return Seat { at: front, size } }
     // Radians between neighbours. A single companion stands at the side.
@@ -74,14 +83,14 @@ priv fn shared_seat(active: bool, index: u64, others: u64, side: f32 = 1.0) -> S
     let angle = if others == 1 { -1.36 * side } else { (index.to_f32() - 0.5 * (others - 1).to_f32()) * step }
     let reach = ((size + small) * 0.83).max(if others > 4 { 0.86 } else { 0.0 })
     let at = front.add(math.Vec3.new(angle.sin() * reach, 0.0, -angle.cos() * reach))
-    Seat { at, size: small, riser: angle.cos().max(0.0) * size * (if others > 4 { 1.12 } else { 1.0 }) }
+    Seat { at, size: small, riser: angle.cos().max(0.0) * size * (if others > 4 { 1.12 } else { 1.0 }), waiting: 1.0 }
 }
 
 /// The largest anybody may be while waiting. A crowded stop makes the player on it smaller, and the rest follow.
 priv fn limit(places: [u64], turn: u64) -> f32 {
     let others: u64 = 0
     for i in 0..places.len() { if i != turn && places[i] == places[turn] { others += 1 } }
-    WAITING * (shared_seat(true, 0, others).size * radius(places[turn])).min(1.38)
+    WAITING * (shared_seat(true, 0, others).size * radius(places[turn])).min(LARGEST)
 }
 
 priv fn seat(places: [u64], player: u64, turn: u64, floor: f32, most: f32) -> Seat {
@@ -103,14 +112,14 @@ priv fn seat(places: [u64], player: u64, turn: u64, floor: f32, most: f32) -> Se
     let active = player == turn
     let local = if shared { shared_seat(active, index, count, side) } else { waiting_seat(index, count) }
     let r = radius(space)
-    let size = (local.size * r).min(if active { 1.38 } else { most })
+    let size = (local.size * r).min(if active { LARGEST } else { most })
     let at = point(space).add(local.at.scale(r)).add(math.Vec3.Y.scale(quiz_night.models.TOP + floor))
-    Seat { at, size, yaw: -at.x * 0.035, riser: local.riser * r }
+    Seat { at, size, yaw: -at.x * 0.035, riser: local.riser * r, waiting: local.waiting }
 }
 
 /// Swap sizes and places together, as one player steps back and the next comes forward.
 priv fn Seat.towards(a: Seat, b: Seat, t: f32) -> Seat {
-    Seat { at: a.at.lerp(b.at, t), size: a.size.lerp(b.size, t), yaw: a.yaw.lerp(b.yaw, t), riser: a.riser.lerp(b.riser, t) }
+    Seat { at: a.at.lerp(b.at, t), size: a.size.lerp(b.size, t), yaw: a.yaw.lerp(b.yaw, t), riser: a.riser.lerp(b.riser, t), waiting: a.waiting.lerp(b.waiting, t) }
 }
 
 pub fn is_setup(phase: quiz_night.game.Phase) -> bool { phase is .Count | .Player | .Length }
@@ -211,7 +220,7 @@ pub fn arrange(table: quiz_night.game.Table, seconds: f32) -> Layout {
         let yaw = here.yaw.lerp(there.yaw, blend) + flight * delta.x.atan2(delta.z.abs().max(0.2)) * 0.72
         let at = here.at.lerp(there.at, blend).add(math.Vec3.Y.scale(flight * 1.09))
         let size = here.size.lerp(there.size, blend)
-        layout.seats[i] = Seat { at, size, yaw, flight, riser: here.riser.lerp(there.riser, blend) }
+        layout.seats[i] = Seat { at, size, yaw, flight, riser: here.riser.lerp(there.riser, blend), waiting: here.waiting }
         if i == g.turn { layout.focus = layout.seats[i] }
     }
     layout
