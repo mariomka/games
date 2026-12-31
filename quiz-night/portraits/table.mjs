@@ -14,13 +14,28 @@ const brass = `<linearGradient id="brass" x2=".28" y2="1">
     <stop offset=".88" stop-color="#bd642f"/><stop offset="1" stop-color="#f9b34d"/>
 </linearGradient>`
 
-function firework(size, colour, core) {
+// A ribbon rosette, a string of paper flags and a curl of ribbon suit any win, on any day.
+function rosette(size) {
     return `<g transform="scale(${size / 60})">
-        ${repeat(12, i => rotate(i * 30, `<path d="M0 -17Q1 -32 -3 -48" stroke="${colour}" stroke-width="${i % 3 ? 3 : 5}" stroke-linecap="round" fill="none"/>
-            <circle r="2.5" cy="-56" cx="-5" fill="${core}"/>
-            <path d="M4 -16L7 -32" stroke="${core}" stroke-linecap="round" stroke-width="2.5"/>`))}
-        ${star(0, 0, 12, core)}
+        <path d="M-14 24L-36 92L-17 81L-3 98L8 30Z" fill="#c23c40" stroke="#542037" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M14 24L36 92L17 81L3 98L-8 30Z" fill="#e25a45" stroke="#542037" stroke-width="4" stroke-linejoin="round"/>
+        ${repeat(14, i => rotate(i * 360 / 14, `<path d="M-13 -34Q0 -62 13 -34L6 0H-6Z" fill="${i % 2 ? '#ffd15c' : '#f6a93b'}" stroke="#542037" stroke-width="3.5" stroke-linejoin="round"/>`))}
+        <circle r="35" fill="#c23c40" stroke="#542037" stroke-width="4"/>
+        <circle r="27" fill="#fff5da"/>
+        <path transform="scale(.235)" d="M0 -87L25 -28L88 -25L40 17L55 79L0 45L-55 79L-40 17L-88 -25L-25 -28Z" fill="#f6a93b" stroke="#542037" stroke-width="13" stroke-linejoin="round"/>
     </g>`
+}
+
+function flags() {
+    const colours = ['#e25a45', '#ffcb52', '#4fb79d', '#6fb4ec', '#f08fb2', '#a884ea']
+    const at = t => [t * 272 - 6, 53 + 74 * Math.sin(t * Math.PI) - 12 * t]
+    const cord = repeat(21, i => `${i ? 'L' : 'M'}${at(i / 20).map(n => n.toFixed(1)).join(' ')}`)
+    return repeat(6, i => {
+        const [ax, ay] = at((i + .13) / 6), [bx, by] = at((i + .87) / 6)
+        const [dx, dy] = [bx - ax, by - ay]
+        const tip = [(ax + bx) / 2 - dy * 1.2, (ay + by) / 2 + dx * 1.2]
+        return `<path d="M${ax} ${ay}L${bx} ${by}L${tip[0]} ${tip[1]}Z" fill="${colours[i]}" stroke="#542037" stroke-width="3.5" stroke-linejoin="round"/>`
+    }) + `<path d="${cord}" stroke="#fff0c4" stroke-width="4.5" fill="none" stroke-linecap="round"/>`
 }
 
 function stationery() {
@@ -67,11 +82,8 @@ function title() {
 }
 
 function celebration() {
-    const side = `${place(99, 138, firework(80, '#dc7641', '#fbaf27'))}
-        ${place(222, 85, firework(42, '#a44250', '#e79537'))}
-        ${star(71, 33, 22, '#f4ae29', 10)}${star(196, 184, 25, '#e74941', 8)}
-        ${star(250, 149, 16, '#efac2e')}${star(165, 235, 13, '#f7a922')}
-        <path d="M242 246Q261 236 248 219C233 205 218 227 241 229Q269 226 277 196" stroke="#f8a925" stroke-width="6" fill="none" stroke-linecap="round"/>`
+    const side = `${flags()}${place(66, 176, rotate(-9, rosette(47)))}
+        ${star(171, 186, 21, '#f4ae29', 10)}${star(214, 158, 12, '#e25a45', -8)}`
     return side + `<g transform="translate(840 0) scale(-1 1)">${side}</g>`
 }
 
