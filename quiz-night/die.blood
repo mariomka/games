@@ -1,10 +1,13 @@
 /// A rounded die with 21 solid pips. The game has already rolled before the first bounce.
 namespace quiz_night.die
 
-pub const SECONDS: f32 = 0.81
-pub const CONTACTS: [f32; 3] = [0.52, 0.82, 0.965]
-const HALF: f32 = 1.02
-const EDGE: f32 = 0.225
+/// Start once the camera has pulled back from the previous close-up.
+pub const RELEASE: f32 = 0.35
+pub const SECONDS: f32 = 1.47
+/// Seconds from the button press. The sound and the geometry share these exact contacts.
+pub const CONTACTS: [f32; 5] = [0.67, 1.02, 1.24, 1.38, SECONDS]
+pub const HALF: f32 = 1.02
+pub const EDGE: f32 = 0.225
 const FELT: f32 = 0.055
 
 /// Turn the top face to its place on the unrotated die. Opposite faces add up to seven.
@@ -65,20 +68,48 @@ pub fn support(turn: math.Quat) -> f32 {
     (HALF - EDGE) * (vertical.x.abs() + vertical.y.abs() + vertical.z.abs()) + EDGE
 }
 
-priv fn bounce(t: f32, start: f32, end: f32, height: f32) -> f32 {
-    let p = ((t - start) / (end - start)).clamp(0.0, 1.0)
-    4.0 * height * p * (1.0 - p)
+@derive(Copy)
+pub struct Lane {
+    pub left: bool
+    pub front_blocked: bool = false
+    pub side_blocked: bool = false
 }
 
-pub fn roll(n: u64, elapsed: f32, left: bool) -> Throw {
-    let t = (elapsed / SECONDS).clamp(0.0, 1.0)
-    let way: f32 = if left { -1.0 } else { 1.0 }
+/// Throw from the near rim onto the felt between spokes. Clear the near pieces first,
+/// then prefer an empty crossing. If both sides are busy the rebound also has to clear them.
+pub fn lane(game: quiz_night.game.Game) -> Lane {
+    let left = false
+    let right = false
+    let front = false
+    for i in 0..game.count {
+        let space = game.players[i].space
+        if (space >= 11 && space <= 13) || space == 30 || space == 31 { front = true }
+        if space == 32 || space == 33 { left = true }
+        if space == 28 || space == 29 { right = true }
+    }
+    let away = quiz_night.placement.point(game.players[game.turn].space).x >= 0.0
+    let both = left && right
+    Lane { left: if left == right { away } else { !left }, front_blocked: front || both, side_blocked: both }
+}
+
+/// Horizontal positions and remaining spin at release and at each subsequent impact.
+const X: [f32; 6] = [-0.85, 2.72, 5.40, 5.60, 5.69, 5.73]
+const Z: [f32; 6] = [8.20, 4.71, 0.12, -0.08, -0.14, -0.16]
+const SPIN: [f32; 6] = [17.6, 9.0, 2.6, 0.80, 0.22, 0.0]
+
+pub fn roll(n: u64, elapsed: f32, lane: Lane) -> Throw {
+    let i: u64 = 0
+    while i + 1 < CONTACTS.len() && elapsed > CONTACTS[i] { i += 1 }
+    let start = if i == 0 { RELEASE } else { CONTACTS[i - 1] }
+    let t = ((elapsed - start) / (CONTACTS[i] - start)).clamp(0.0, 1.0)
+    let heights: [f32; 5] = [if lane.front_blocked { 2.85 } else { 1.65 }, if lane.side_blocked { 3.92 } else { 1.80 }, 0.62, 0.21, 0.055]
+    let release_height: f32 = if lane.front_blocked { 4.35 } else { 1.0 }
+    let launch = if i == 0 { release_height * (1.0 - t) } else { 0.0 }
+    let height = launch + 4.0 * heights[i] * t * (1.0 - t)
+    let way: f32 = if lane.left { -1.0 } else { 1.0 }
     let rest = math.Quat.from_rotation_y(way * 0.24).mul(side(n).conjugate())
-    let spin = (1.0 - t) * (1.0 - t) * 0.68 + (1.0 - t) * 0.32
-    let turn = math.Quat.from_rotation_x(8.7 * spin).mul(math.Quat.from_rotation_z(-way * 4.7 * spin)).mul(rest)
-    let fall = (t / CONTACTS[0]).min(1.0)
-    let height = 2.85 * (1.0 - fall * fall) + bounce(t, CONTACTS[0], CONTACTS[1], 0.74)
-        + bounce(t, CONTACTS[1], CONTACTS[2], 0.17) + bounce(t, CONTACTS[2], 1.0, 0.012)
-    let at = math.Vec3.new(way * (5.10 - spin * 1.22), FELT + support(turn) + height, -4.8 * spin)
+    let spin = SPIN[i].lerp(SPIN[i + 1], t)
+    let turn = math.Quat.from_rotation_x(0.88 * spin).mul(math.Quat.from_rotation_z(way * 0.59 * spin)).mul(rest)
+    let at = math.Vec3.new(way * X[i].lerp(X[i + 1], t), FELT + support(turn) + height, Z[i].lerp(Z[i + 1], t))
     Throw { at, turn }
 }

@@ -70,7 +70,7 @@ test "every destination rises and the hopping counter lands on its chosen tile e
         table.press(.Accept, deck)
         let start = quiz_night.placement.arrange(table, 0.0)
         assert !table.tick(deck, quiz_night.game.STEP_SECONDS * 0.5)
-        let halfway = quiz_night.placement.arrange(table, 0.075)
+        let halfway = quiz_night.placement.arrange(table, quiz_night.game.STEP_SECONDS * 0.5)
         assert halfway.seats[0].at.y > start.seats[0].at.y + 0.9
         assert halfway.seats[0].flight > 0.99
         table.press(.Hurry, deck)
@@ -87,15 +87,100 @@ test "all six rolls keep the rounded cube above the board and end with the right
         let outward = quiz_night.die.side(face).mul_vec3(math.Vec3.Y)
         let opposite = quiz_night.die.side(7 - face).mul_vec3(math.Vec3.Y)
         assert outward.dot(opposite) < -0.999
-        for i in 0..101u64 {
-            let t = i.to_f32() * 0.01 * quiz_night.die.SECONDS
-            let die = quiz_night.die.roll(face, t, face % 2 == 0)
-            assert die.at.y >= quiz_night.die.support(die.turn)
-        }
         for left in [false, true] {
-            let die = quiz_night.die.roll(face, 2.0, left)
+            let lane = quiz_night.die.Lane { left }
+            let first = quiz_night.die.roll(face, quiz_night.die.RELEASE, lane)
+            let distance: f32 = 0.0
+            let previous = first.at
+            for i in 0..301u64 {
+                let t = i.to_f32() / 300.0 * quiz_night.die.SECONDS
+                let die = quiz_night.die.roll(face, t, lane)
+                assert die.at.y >= quiz_night.die.support(die.turn)
+                let delta = die.at.sub(previous)
+                distance += (delta.x * delta.x + delta.z * delta.z).sqrt()
+                previous = die.at
+            }
+            assert distance > 9.5 && distance < 11.0
+            for contact in quiz_night.die.CONTACTS {
+                let impact = quiz_night.die.roll(face, contact, lane)
+                assert (impact.at.y - quiz_night.die.support(impact.turn) - 0.055).abs() < 0.001
+            }
+            let die = quiz_night.die.roll(face, 2.0, lane)
             assert die.turn.mul_vec3(outward).dot(math.Vec3.Y) > 0.999
             assert die.at.y < 1.08
+        }
+    }
+}
+
+/// Distance to the rounded cube, in its own coordinate system.
+priv fn clearance(die: quiz_night.die.Throw, point: math.Vec3) -> f32 {
+    let local = die.turn.conjugate().mul_vec3(point.sub(die.at))
+    let core = quiz_night.die.HALF - quiz_night.die.EDGE
+    let outside = math.Vec3.new((local.x.abs() - core).max(0.0), (local.y.abs() - core).max(0.0), (local.z.abs() - core).max(0.0))
+    outside.length() - quiz_night.die.EDGE
+}
+
+test "a throw clears a toy on any stop even when both crossing spokes are occupied" {
+    let game = quiz_night.game.Game.new(23)
+    for busy in [false, true] {
+        game.count = if busy { 3 } else { 1 }
+        game.players[1].space = 28
+        game.players[2].space = 32
+        for space in 0..quiz_night.board.SPACES {
+            game.players[0].space = space
+            let lane = quiz_night.die.lane(game)
+            assert lane.side_blocked == busy
+            if space == 28 || space == 29 { assert lane.left }
+            if space == 32 || space == 33 { assert !lane.left }
+            let centre = quiz_night.placement.point(space)
+            let size: f32 = if space == quiz_night.board.CENTRE { 1.38 } else { 1.04 }
+            for frame in 42..180u64 {
+                let t = frame.to_f32() / 120.0
+                let die = quiz_night.die.roll(6, t, lane)
+                // Allow for a raised tile, the toy's wide arms, its head and turn marker.
+                let rise = ((t - (quiz_night.die.SECONDS - 0.17)) / 0.17).clamp(0.0, 1.0)
+                let base = centre.add(math.Vec3.Y.scale(quiz_night.models.TOP + rise * 0.59))
+                assert clearance(die, base.add(math.Vec3.Y.scale(0.92 * size))) > 1.20 * size
+                assert clearance(die, base.add(math.Vec3.Y.scale(1.64 * size))) > 0.85 * size
+                assert clearance(die, base.add(math.Vec3.Y.scale(3.13 * size))) > 0.43 * size
+            }
+        }
+    }
+}
+
+test "the whole die stays between the caption and score row from release through rest" {
+    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+    table.game.count = 3
+    for origin in [0u64, 6, 12, 18, 36] {
+        for crowded in [false, true] {
+            table.game.players[0].space = origin
+            table.game.players[1].space = if crowded { 28 } else { origin }
+            table.game.players[2].space = if crowded { 32 } else { origin }
+            let lane = quiz_night.die.lane(table.game)
+            for aspect in [1.6f32, 1.777778] {
+                let camera = quiz_night.camera.Camera {}
+                table.game.phase = .Pass
+                table.shown = 1.0
+                let _ = camera.follow(table, quiz_night.placement.arrange(table, 0.0), aspect, 0.0)
+                table.game.phase = .Move
+                let layout = quiz_night.placement.arrange(table, 0.0)
+                for frame in 1..181u64 {
+                    let t = frame.to_f32() / 120.0
+                    table.shown = t
+                    let pose = camera.follow(table, layout, aspect, t)
+                    if t < quiz_night.die.RELEASE { continue }
+                    let rig = engine.camera.Rig { pitch: pose.pitch, fov_y: 0.45 }
+                    let shot = engine.camera.Shot { target: pose.target, distance: pose.distance }
+                    let projection = rig.view_projection(shot, aspect)
+                    let die = quiz_night.die.roll(1, t, lane)
+                    for j in 0..8u64 {
+                        let corner = math.Vec3.new(if j & 1 == 0 { -1.0 } else { 1.0 }, if j & 2 == 0 { -1.0 } else { 1.0 }, if j & 4 == 0 { -1.0 } else { 1.0 })
+                        let point = die.at.add(die.turn.mul_vec3(corner.scale(quiz_night.die.HALF)))
+                        let clip = projection.mul_vec4(point.extend(1.0))
+                        assert clip.x.abs() < clip.w && clip.y.abs() < clip.w * 0.69
+                    }
+                }
+            }
         }
     }
 }
