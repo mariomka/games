@@ -773,6 +773,13 @@ priv fn behind_advice(world: sky_post.world.World, view: math.Mat4, strip: f32, 
 
 /// Advice makes room when someone is low in the picture, and comes back once they are well above.
 priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
+    // The flight in from the title has no advice. Its last turn must not lift the first instruction.
+    if session.stage != .Playing {
+        session.is_someone_low = false
+        session.raised_seconds = 0.0
+        session.dodge = .Center
+        return
+    }
     let view = session.rig.view_projection(session.shown_shot(), aspect)
     let lowest: f32 = 0.0
     let highest: f32 = 1.0
@@ -821,18 +828,25 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
     let can_move = aside == .Center && !fixed && sky_post.maps.season_of(session.world.route.map) == 0
     let finds = if can_move { behind_advice(session.world, view, strip, scale) } else { UnderAdvice {} }
     let over_find = finds.above.is_some() && !finds.below
-    let rise = if over_find { LAST_CLEAR } else { TOO_LOW }
-    let clear = if over_find { TOO_LOW } else { HIGH_ENOUGH }
+    // Once an instruction is down, a landing only moves it if the boots will actually
+    // reach the paper. At sea the whole bubble needs room.
+    let just_shown = session.tip_seconds <= dt
+    let same = !at_sea && session.tip != .None && !just_shown
+    let boots = 1.0 - sky_post.words.LOW_STRIP * scale
+    let rise = if same { boots } else if over_find { LAST_CLEAR } else { TOO_LOW }
+    let clear = if same && aside == .Hidden { boots } else if over_find { TOO_LOW } else { HIGH_ENOUGH }
     let is_low = lowest > if session.is_someone_low { clear } else { rise }
     // Both carriers take precedence. Only lift for a find when the top is free.
-    let just_shown = session.tip_seconds <= dt
     let drop_early = over_find && (just_shown || session.raised_seconds < RAISED_SECONDS - SETTLE_SECONDS)
     let in_the_way = (aside != .Center || drop_early) && !is_low
-    let lift = is_low || finds.below && finds.above.is_none()
+    // Both floor plates and the stamp between them enter at the bottom of the picture.
+    let on_floor = session.tip == .Plates && session.title.is_over
+    let lift = is_low || on_floor || finds.below && finds.above.is_none()
     session.raised_seconds = if in_the_way { 0.0 } else if lift { RAISED_SECONDS } else { (session.raised_seconds - dt).max(0.0) }
-    let rising = is_low && !session.is_someone_low
+    let rising = lift && !session.is_someone_low
     let was_unseen = session.dodge == .Hidden && session.is_someone_low
-    session.is_someone_low = session.raised_seconds > 0.0
+    let stays_up = same && session.is_someone_low && !was_unseen && !in_the_way
+    session.is_someone_low = session.raised_seconds > 0.0 || stays_up
     // Choose a side on the way up, never halfway through the instruction.
     if rising && !has_letter && highest > strip + STRIP_TALL && finds.above is .Some(x) {
         if x > STRIP_ASIDE { aside = .Left }
@@ -851,7 +865,7 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
         return
     }
     let beside_letter = at_sea && session.dodge == .Right
-    let may_return = !session.is_someone_low || session.dodge == .Hidden || has_letter && !beside_letter
+    let may_return = !session.is_someone_low || session.dodge == .Hidden || has_letter && !beside_letter || rising && !at_sea
     if may_return { session.dodge = .Center }
 }
 
