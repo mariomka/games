@@ -37,7 +37,7 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let rig = session.rig
     let centers = session.shown_centers()
     let middle = centers[0].lerp(centers[1], 0.5)
-    let hud = sky_post.words.shown(session)
+    let hud = sky_post.words.for_screen(session, screen.height)
     let reading = hud.main is .Letter(_) || session.world.delivered
     let edge = (width * 0.17).min(height * 0.37).clamp(120.0, 152.0)
     // On a short phone a whole carrier can cross a line of type while the lens catches up.
@@ -46,7 +46,7 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let naming = hud.banner.is_some() || short && session.title.may_return() && hud.advice != .LetGo
     let introducing = short && !reading && session.tip == .None && session.may_introduce()
     let top = if reading { 130.0 } else if naming { hud.phone_title_bottom(width, session.area) } else { 14.0 }
-    let announcing = short && (session.notice_seconds > 0.0 || hud.advice == .Rebuilt)
+    let announcing = short && (hud.advice == .Rebuilt || !reading && session.notice_seconds > 0.0)
     let bottom = if announcing { hud.phone_notice_space(width).max(66.0) } else if session.world.delivered || hud.advice != .None || introducing { 66.0 } else { 15.0 }
     let tan = (rig.fov_y * 0.5).tan()
     let back = rig.eye(source).sub(source.target).normalize_or_zero()
@@ -125,7 +125,9 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let lift = ((aim.dot(up) * 0.33).clamp(-0.4, 0.53) + (top - bottom) / height * preferred * tan).clamp(lower, upper.max(lower))
     let dt = (session.clock_seconds - lens.last).clamp(0.0, 0.1)
     lens.last = session.clock_seconds
-    lens.glide(session, beside, goal, lift, screen, if is_new { ARRIVES } else { dt })
+    let narrow = hud.has_screen && screen.height < sky_post.words.LETTER_ROOM && (hud.main is .Letter(_) || announcing)
+    let paper: Option<[f32; 2]> = if narrow { .Some([above, below]) } else { .None }
+    lens.glide(session, beside, goal, lift, screen, paper, if is_new { ARRIVES } else { dt })
     engine.camera.Shot { target: source.target.add(lens.beside).add(up.scale(lens.lift)), distance: lens.distance }
 }
 
@@ -142,7 +144,7 @@ const VIEW_TYPE: f32 = 58.0
 const VIEW_WIDE: f32 = 0.70
 
 /// Moves on towards where it should be. A view is shown whole, between the thumbs.
-priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: math.Vec3, distance: f32, lift: f32, screen: engine.input.Snapshot, dt: f32) {
+priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: math.Vec3, distance: f32, lift: f32, screen: engine.input.Snapshot, paper: Option<[f32; 2]>, dt: f32) {
     let rig = session.rig
     let back = rig.eye(session.shot).sub(session.shot.target).normalize_or_zero()
     let right = math.Vec3.Y.cross(back).normalize_or_zero()
@@ -170,6 +172,17 @@ priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: ma
         }
         lens.view_distance = needed.max((high + low) / (2.0 * tall))
         lens.view_lift = (high - low) * 0.5
+        // A held view normally has equal margins. Borrow from the empty one for a letter or
+        // a three-line notice, keeping the same distance and the same spring.
+        if paper is .Some(room) {
+            for center in centers {
+                let at = center.sub(session.shot.target)
+                let depth = lens.view_distance - at.dot(back)
+                let lower = at.dot(up) + 1.40 - depth * room[0]
+                let upper = at.dot(up) - 1.12 + depth * room[1]
+                lens.view_lift = lens.view_lift.clamp(lower, upper.max(lower))
+            }
+        }
     }
     let stiffness = FOLLOWS.lerp(SETTLES, held)
     let away = beside.scale(1.0 - held)
