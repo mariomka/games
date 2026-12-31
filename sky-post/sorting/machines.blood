@@ -134,6 +134,8 @@ pub struct Plant {
     pub whirls: [Option<Whirl>; 2] = [.None, .None]
     /// How long each has pulled, or run away from the drum.
     pulling: [f32; 2] = [0.0, 0.0]
+    /// One creak per tug on a pair, even while the other end is still being wound.
+    has_refused: bool = false
     pub door: f32 = 0.0
     pub belts: [f32; 4] = [-6.0, -6.0, -6.0, -0.9]
     /// How far each has run, for the eye.
@@ -189,6 +191,8 @@ pub fn Plant.axle(plant: Plant, n: u64) -> math.Vec3 {
 pub fn Plant.runs_on(plant: Plant, drum: Option<u64>) -> bool { if drum is .Some(n) { plant.charges[n] > 0.0 } else { true } }
 
 pub fn Plant.is_whirling(plant: Plant) -> bool { plant.whirls[0].is_some() || plant.whirls[1].is_some() }
+
+pub fn Plant.is_unwinding(plant: Plant, n: u64) -> bool { plant.whirls.any(|one| one is .Some(whirl) && whirl.drum == n) }
 
 /// Whether something has hold of them, so that no button does anything.
 pub fn Plant.is_busy(plant: Plant, i: u64) -> bool {
@@ -358,7 +362,7 @@ pub fn run(mut world: sky_post.world.World, first: u64, mut intents: [engine.inp
     }
     plant.returns = world.returns.len()
     for n in 0..COUNT {
-        let is_turning = plant.whirls.any(|one| one is .Some(whirl) && whirl.drum == n)
+        let is_turning = plant.is_unwinding(n)
         let was_running = plant.charges[n] > 0.0
         if !is_turning { plant.charges[n] = (plant.charges[n] - dt).max(0.0) }
         if was_running && plant.charges[n] == 0.0 { world.tell(.Sorting(.Stopped(n))) }
@@ -405,7 +409,7 @@ priv fn drive(mut world: sky_post.world.World, mut plant: Plant, first: u64, pla
     for n in 0..COUNT {
         let .Lift(l) = sky_post.sorting.plant.DRUMS[n].job else { continue }
         let lift = sky_post.sorting.plant.LIFTS[l]
-        let is_turning = plant.whirls.any(|one| one is .Some(whirl) && whirl.drum == n)
+        let is_turning = plant.is_unwinding(n)
         let goal = if is_turning { 0.0 } else { ((plant.winds[n].abs() - lift.slack) / (lift.turns - lift.slack)).clamp(0.0, 1.0) * lift.rise }
         let box = sky_post.sorting.plant.lift_box(l, plant.lifts[l])
         // It never comes down on somebody who dangles in the shaft.
@@ -803,6 +807,7 @@ pub fn weigh(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
     let after = (plant.wound.abs() * 2.0).floor()
     if after > before && !plant.is_whirling() { world.tell(.Sorting(.Wound(after.to_u64()))) }
     if after < before && plant.is_whirling() && old == plant.drum { world.tell(.Sorting(.Unwound(after.to_u64()))) }
+    let pulling = false
     for i in 0..2u64 {
         let n = pulled_drum(world, plant, i)
         let intent = intents[i]
@@ -813,11 +818,13 @@ pub fn weigh(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
         // Planted feet guard against a stray step, never against a deliberate tug.
         let is_held = world.crew.carriers[1 - i].bracing
         let is_pulling = !plant.is_whirling() && plant.winds[n].abs() >= FEWEST && (hauls || runs_off && !is_held)
+        pulling = pulling || is_pulling
         plant.pulling[i] = if is_pulling { plant.pulling[i] + DT * (if hauls { AWAY_SECONDS / PULL_SECONDS } else { 1.0 }) } else { 0.0 }
         if plant.pulling[i] < AWAY_SECONDS || plant.is_whirling() || plant.is_busy(0) || plant.is_busy(1) { continue }
         plant.pulling = [0.0, 0.0]
         start(mut world, mut plant, n)
     }
+    if !pulling { plant.has_refused = false }
     world.sorting.plant = plant
 }
 
@@ -848,7 +855,8 @@ priv fn start(mut world: sky_post.world.World, mut plant: Plant, n: u64) {
         .Pair(other) => {
             // One alone gives in for nothing: the rope only slips.
             if plant.winds[other].abs() < PAIRED || turns < PAIRED {
-                world.tell(.Sorting(.Refused(n)))
+                if !plant.has_refused { world.tell(.Sorting(.Refused(n))) }
+                plant.has_refused = true
                 return
             }
             let shorter = turns.min(plant.winds[other].abs())
