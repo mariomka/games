@@ -1,0 +1,97 @@
+/// Keep the horizon level. A handoff is a new close-up, never a sweep across the whole table.
+namespace quiz_night.camera
+
+@derive(Copy)
+pub struct Pose {
+    pub pitch: f32 = 0.735
+    pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 0.25, z: 3.26 }
+    pub distance: f32 = 42.6
+}
+
+@derive(Copy)
+pub struct Camera {
+    current: Pose = Pose {}
+    start: Pose = Pose {}
+    previous: Option<quiz_night.game.Phase> = .None
+    last: f32 = -1.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Keep the same pixel budget when moving the window from a laptop to a 4K television.
+pub fn viewport(width: u32, height: u32) -> engine.WindowSize {
+    let pixels = width.to_f32() * height.to_f32()
+    let scale = (2_073_600.0f32 / pixels.max(1.0)).sqrt().min(1.0)
+    engine.WindowSize {
+        width: (width.to_f32() * scale).round().max(1.0).to_u32(),
+        height: (height.to_f32() * scale).round().max(1.0).to_u32(),
+    }
+}
+
+pub fn framing(g: quiz_night.game.Game, layout: quiz_night.placement.Layout) -> Pose {
+    let selected = layout.seats[g.turn]
+    let together = selected.size < 1.05 && g.players[g.turn].space == quiz_night.board.CENTRE
+    match g.phase {
+        .Count | .Player | .Length => Pose { pitch: 0.36, target: v(0.0, 2.00, 1.4), distance: 19.8 }
+        .Pass => {
+            if together { Pose { pitch: 0.60, target: v(0.0, 1.59, 0.30), distance: 17.6 } }
+            else { Pose { pitch: 0.45, target: selected.at.add(v(0.0, 1.19 * selected.size, 0.0)), distance: 11.6 * selected.size.max(0.95) } }
+        }
+        .Walk => {
+            // Track the path under the feet. Following every rise of the hop would shake the lens.
+            let feet = selected.at.sub(math.Vec3.Y.scale(selected.flight * 1.09))
+            let end = quiz_night.placement.point(layout.selected)
+            let target = feet.lerp(end, 0.19).add(v(0.0, 0.94, 0.45))
+            Pose { pitch: 0.61, target, distance: 25.8 }
+        }
+        .Question | .Reveal => {
+            // Leave room for an answer card in the middle and a reaction beside it.
+            let distance = 12.35 * selected.size.max(0.85)
+            let target = selected.at.add(v(distance * 0.303, 1.24 * selected.size, 0.0))
+            Pose { pitch: 0.39, target, distance }
+        }
+        _ => Pose {}
+    }
+}
+
+priv fn Pose.towards(a: Pose, b: Pose, t: f32) -> Pose {
+    Pose { pitch: a.pitch.lerp(b.pitch, t), target: a.target.lerp(b.target, t), distance: a.distance.lerp(b.distance, t) }
+}
+
+pub fn Camera.follow(mut camera: Camera, table: quiz_night.game.Table, layout: quiz_night.placement.Layout, aspect: f32, seconds: f32) -> Pose {
+    let phase = table.game.phase
+    let goal = framing(table.game, layout)
+    let narrow = (1.62 / aspect).max(1.0)
+    if phase == .Question || phase == .Reveal {
+        let x = layout.seats[table.game.turn].at.x
+        goal.target.x = x + goal.distance * narrow * aspect.min(1.778) * 0.17
+    }
+    let dt = seconds - camera.last
+    let cut = camera.previous.is_none() || dt < 0.0 || dt > 0.35
+    let changed = camera.previous != .Some(phase)
+    if cut {
+        camera.start = goal
+        camera.current = goal
+    } else if changed {
+        camera.start = if phase == .Pass {
+            Pose { distance: goal.distance * 1.18, pitch: goal.pitch + 0.045, ..goal }
+        } else { camera.current }
+    }
+    let duration: f32 = match phase {
+        .Move => 0.46
+        .Walk => 0.32
+        .Question | .Category => 0.26
+        .Pass => 0.32
+        _ => 0.21
+    }
+    let t = (table.shown / duration).clamp(0.0, 1.0)
+    let pose = camera.start.towards(goal, t * t * (3.0 - 2.0 * t))
+    if phase == .Walk && !cut {
+        pose.target = camera.current.target.lerp(pose.target, 1.0 - (-10.0 * dt).exp())
+    }
+    camera.current = pose
+    camera.previous = .Some(phase)
+    camera.last = seconds
+    pose.distance *= narrow
+    pose
+}

@@ -20,6 +20,8 @@ For off-screen PNGs create a folder, then run `just quiz-night --shots DIR --pla
 
 Run `just quiz-night --frames 300 --players 8 --size 1920x1080` for off-screen Metal frame times on the full board.
 
+Use `just quiz-night --film build/walk.bgra --size 800x450` to append two sample turns to a raw BGRA movie at 30 frames per second. During play the renderer limits larger displays to the pixel count of a full HD television.
+
 ## Art and questions
 
 The pieces use the articulated models from Juguetes de noche. The small portraits are renders of those same toys. The table uses the wood painting from Correo del cielo. Rebuild the PNGs with `just quiz-night-art` on a Mac with Node and `rsvg-convert`. Neither tool is needed to play.

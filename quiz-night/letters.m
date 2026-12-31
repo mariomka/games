@@ -27,11 +27,22 @@ uint32_t quiz_has_glyphs(const uint8_t *bytes, size_t count, uint32_t face) {
 
 float quiz_text_height(const uint8_t *bytes, size_t count, uint32_t face, float size, float width) {
     @autoreleasepool {
+        // Names, scores and hints recur on every turn. Only measure new layouts on the game thread.
+        static NSCache<NSArray *, NSNumber *> *heights;
+        if (!heights) {
+            heights = [NSCache new];
+            heights.countLimit = 512;
+        }
+        NSString *words = decoded(bytes, count);
+        NSArray *key = @[ words, @(face), @(size), @(width) ];
+        NSNumber *known = [heights objectForKey:key];
+        if (known) return known.floatValue;
         NSAttributedString *text =
-            [[NSAttributedString alloc] initWithString:decoded(bytes, count)
-                                            attributes:@{NSFontAttributeName : faceFor(face, size)}];
+            [[NSAttributedString alloc] initWithString:words attributes:@{NSFontAttributeName : faceFor(face, size)}];
         NSRect bounds = [text boundingRectWithSize:NSMakeSize(width, CGFLOAT_MAX)
                                            options:NSStringDrawingUsesLineFragmentOrigin];
-        return ceil(bounds.size.height);
+        float height = ceil(bounds.size.height);
+        [heights setObject:@(height) forKey:key];
+        return height;
     }
 }

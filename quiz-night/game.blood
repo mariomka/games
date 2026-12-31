@@ -100,7 +100,8 @@ pub struct Table {
     pub closing: bool = false
     pub typing: bool = false
     pub elapsed: f32 = 0.0
-    pub celebration: f32 = 0.0
+    /// Time on the current screen. A restored turn always opens on a settled picture.
+    pub shown: f32 = 10.0
     pub volume: Volume = .All
     pub toggle_screen: bool = false
     pub save_failed: bool = false
@@ -189,6 +190,7 @@ pub fn Table.tick(mut table: Table, deck: quiz_night.deck.Deck, seconds: f32) ->
     table.elapsed = 0.0
     table.game.step += 1
     if table.game.step < table.game.die { return true }
+    table.shown = 0.0
     let path = table.game.options()[table.game.cursor]
     let end = path.stops[table.game.die]
     table.game.players[table.game.turn].space = end
@@ -203,12 +205,18 @@ pub fn Table.tick(mut table: Table, deck: quiz_night.deck.Deck, seconds: f32) ->
     true
 }
 
-/// This clock only redraws the confetti. It never advances a turn or writes a save.
+pub fn Table.rolling(table: Table) -> bool { table.game.phase == .Move && table.shown < quiz_night.die.SECONDS }
+
+/// True only if a label on the page has changed. The 3D scene animates independently.
 pub fn Table.animate(mut table: Table, seconds: f32) -> bool {
-    if table.game.phase != .Winner || table.menu != .Closed || table.celebration >= 4.0 { return false }
-    let before = table.celebration
-    table.celebration = (before + seconds).min(4.0)
-    (before * 20.0).to_u64() != (table.celebration * 20.0).to_u64()
+    if table.menu != .Closed { return false }
+    let before = table.shown
+    let rolling = table.rolling()
+    table.shown = (before + seconds).min(60.0)
+    if table.game.phase == .Winner && before < 4.0 {
+        return (before * 20.0).to_u64() != (table.shown * 20.0).to_u64()
+    }
+    rolling && !table.rolling()
 }
 
 priv fn Game.change(mut game: Game, forward: bool, vertical: bool) {
@@ -341,6 +349,20 @@ priv fn Table.settle_name(mut table: Table) {
 
 pub fn Table.press(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
     if key == .Idle { return }
+    let previous = table.game.phase
+    if table.menu == .Closed && key != .Back && key != .Delete {
+        if table.rolling() {
+            table.shown = quiz_night.die.SECONDS
+            if key == .Accept || key == .Hurry { return }
+        } else if key == .Hurry {
+            table.shown = 10.0
+        }
+    }
+    table.apply(key, deck)
+    if previous != table.game.phase { table.shown = 0.0 }
+}
+
+priv fn Table.apply(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
     if table.game.phase == .Walk && table.menu == .Closed && key != .Back && key != .Delete {
         table.game.step = table.game.die - 1
         let _ = table.tick(deck, STEP_SECONDS)
@@ -395,10 +417,7 @@ pub fn Table.press(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
             table.game.ask(deck, chosen)
         }
         .Question => table.game.answer()
-        .Reveal => {
-            table.celebration = 0.0
-            table.game.next()
-        }
+        .Reveal => table.game.next()
         .Winner => table.game.begin(if table.game.cursor == 0 { .Pass } else { .Count })
     }
 }

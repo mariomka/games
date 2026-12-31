@@ -8,6 +8,7 @@ struct Driver {
     controls: quiz_night.controls.Controls = quiz_night.controls.Controls {}
     rests: engine.joy_con.Rests = engine.joy_con.Rests {}
     keyboard: bool = false
+    clock: f32 = 1.45
 }
 
 priv fn Driver.poll(mut d: Driver, deck: quiz_night.deck.Deck) needs { engine.Host } {
@@ -38,9 +39,10 @@ priv fn Driver.tap(mut d: Driver, deck: quiz_night.deck.Deck, key: quiz_night.ga
 
 priv fn Driver.shot(mut d: Driver, options: Options, art: quiz_night.art.Art, name: str) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
     if options.shots.is_empty() { return }
+    d.world.camera = quiz_night.camera.Camera {}
     engine.Host.write(quiz_night.page.draw(d.table, options.size.width.to_f32(), options.size.height.to_f32(), d.controls.pad, art))
     engine.Host.save_next("${options.shots}/$name.png")
-    let frame = d.world.paint(d.table, art, options.size, 0.53)
+    let frame = d.world.paint(d.table, art, options.size, d.clock)
     let _ = engine.Host.draw(frame, d.world.brush.scene)?
 }
 
@@ -79,6 +81,10 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
         if turns == count { d.shot(options, art, "next")? }
         d.tap(deck, .Accept)
         if d.table.game.phase == .Move {
+            if turns == 0 {
+                let _ = d.table.animate(0.49)
+                d.shot(options, art, "throw")?
+            }
             d.tap(deck, .Right)
             d.tap(deck, .Left)
             if turns == 0 { d.shot(options, art, "move")? }
@@ -124,6 +130,7 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
         if turns == count + 1 { d.shot(options, art, "midgame")? }
         d.tap(deck, .Accept)
         expect(d.table.game.phase == .Reveal && d.table.game.correct() != miss, "respuesta")?
+        let _ = d.table.animate(if miss { 0.50 } else { 0.19 })
         if turns == 0 { d.shot(options, art, "right")? }
         if turns == 1 { d.shot(options, art, "wrong")? }
         d.tap(deck, .Accept)
@@ -143,6 +150,7 @@ priv fn rehearse(options: Options, art: quiz_night.art.Art, deck: quiz_night.dec
     if options.frames > 0 { return measure(options, art, deck)? }
     let slot = engine.MacHost.plug_fake_pad()
     let driver = Driver { world: quiz_night.scene.load()?, slot, table: quiz_night.game.Table.open(quiz_night.game.Game.new(23)) }
+    if !options.film.is_empty() { return driver.film(options, art, deck)? }
     for count in [1u64, 2, 5, 8] {
         for goal in [3u64, 6] {
             driver.table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
@@ -176,4 +184,53 @@ priv fn measure(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck
         last = start
     }
     std.sys.Stdio.eprintln(report.summary())
+}
+
+/// Record at 30 Hz through the same renderer, including everything between button presses.
+priv fn Driver.hold(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck, frames: u64) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
+    let dt: f32 = 1.0 / 30.0
+    for i in 0..frames {
+        let stepped = d.table.tick(deck, dt)
+        let changed = d.table.animate(dt)
+        if i == 0 || stepped || changed {
+            engine.Host.write(quiz_night.page.draw(d.table, options.size.width.to_f32(), options.size.height.to_f32(), d.controls.pad, art))
+        }
+        d.clock += dt
+        let frame = d.world.paint(d.table, art, options.size, d.clock)
+        engine.Host.save_next(options.film)
+        let _ = engine.Host.draw(frame, d.world.brush.scene)?
+    }
+}
+
+priv fn Driver.film(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac } fails { engine.HostError } {
+    d.poll(deck)
+    d.table.game.count = options.players
+    d.hold(options, art, deck, 25)?
+    d.tap(deck, .Accept)
+    d.hold(options, art, deck, 17)?
+    for _ in 0..options.players { d.tap(deck, .Accept) }
+    if options.goal == 6 { d.tap(deck, .Down) }
+    d.tap(deck, .Accept)
+    for turn in 0..2u64 {
+        d.hold(options, art, deck, 24)?
+        d.tap(deck, .Accept)
+        d.hold(options, art, deck, 32)?
+        d.tap(deck, .Right)
+        d.hold(options, art, deck, 10)?
+        d.tap(deck, .Accept)
+        d.hold(options, art, deck, 46)?
+        if d.table.game.phase == .Category {
+            d.tap(deck, .Accept)
+            d.hold(options, art, deck, 14)?
+        }
+        expect(d.table.game.phase == .Question, "fin del recorrido")?
+        for _ in 0..4u64 {
+            d.tap(deck, .Down)
+            if d.table.game.correct() == (turn == 0) { break }
+        }
+        d.hold(options, art, deck, 10)?
+        d.tap(deck, .Accept)
+        d.hold(options, art, deck, 32)?
+        d.tap(deck, .Accept)
+    }
 }
