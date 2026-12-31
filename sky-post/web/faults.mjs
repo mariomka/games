@@ -196,16 +196,22 @@ await check("first downloads fail", {paint: {fails: true}, dropped: 6});
 {
     // A page goes on the screen without a picture that never comes, and gets it if it does.
     const paint = (begin({hangs: true, paint: {late: 5}}), painter(false));
-    const page = pictures(paint);
-    page.begin(built(1).plan);
-    const [id] = built(1).plan.pages.keys();
+    const spares = new Map(["letter", "album-page", "device-keys-left", "device-keys-right-en", "device-pad"].map(name => [name, {}]));
+    const page = pictures(paint, name => spares.get(name));
+    const {plan} = built(1);
+    page.begin(plan);
+    const id = name => [...plan.pages].find(([, file]) => file === name)[0];
+    const photo = id("letter-1");
+    const visible = new Set([photo, ...[...spares.keys()].map(id)]);
     let seconds = 0;
-    while (!page.prepare(new Set([id]))) { seconds += FRAME; paint.tend(FRAME); assert.ok(seconds < 3, "the page never came"); }
-    assert.equal(page.get(id), undefined);
-    assert.equal(page.missing, 1);
+    while (!page.prepare(visible)) { seconds += FRAME; paint.tend(FRAME); assert.ok(seconds < 3, "the page never came"); }
+    for (const [name, spare] of spares) assert.equal(page.get(id(name)), spare, name + " must still be legible offline");
+    assert.equal(page.get(photo), undefined);
+    assert.equal(page.missing, visible.size);
     for (const {reply} of held.splice(0)) reply();
     await settle();
     assert.equal(page.missing, 0);
+    for (const [name, spare] of spares) assert.ok(page.get(id(name)) && page.get(id(name)) !== spare);
     page.close();
     paint.close();
     assert.equal(open.size, 0);

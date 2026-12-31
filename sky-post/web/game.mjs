@@ -44,7 +44,10 @@ export async function openGame(canvas, options) {
     const view = paper?.parentElement;
     const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
     const paint = painter(phone);
-    const art = pictures(paint);
+    const art = pictures(paint, name => {
+        const image = document.getElementById("spare-" + name);
+        if (image?.naturalWidth) return image;
+    });
     const listen = {signal: events.signal};
     const {load, save, conflict} = choice.follow(SAVE, saveSlots(SAVE, 12, [8]));
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
