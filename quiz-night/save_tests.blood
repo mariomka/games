@@ -7,6 +7,7 @@ test "older players remain readable and get name suggestions when next edited" {
     game.players[0] = move old
     let table = quiz_night.game.Table.open(move game)
     table.press(.Accept, quiz_night.deck.Deck {})
+    table.press(.Accept, quiz_night.deck.Deck {})
     assert table.editing() && table.game.players[0].child
 }
 
@@ -17,7 +18,8 @@ test "reopening the file resumes every stage of a turn and preserves the exact c
         defer std.r#test.TempDir.close(move files)?
         let home = files.path()
         let table = quiz_night.game.Table.open(quiz_night.save.load(home, 42))
-        assert table.game.phase == .Count && table.menu == .Closed
+        assert table.game.phase == .Count && table.menu == .Start
+        table.press(.Accept, deck)
         table.press(.Accept, deck)
         assert table.edit("ñoño")
         while table.game.phase != .Pass { table.press(.Accept, deck) }
@@ -28,7 +30,7 @@ test "reopening the file resumes every stage of a turn and preserves the exact c
             let before = std.json.encode(table.game)
             quiz_night.save.write(home, table.game)?
             table = quiz_night.game.Table.open(quiz_night.save.load(home, 19))
-            assert table.menu == .Resume
+            assert table.menu == .Start && table.choices()[0] == .Resume
             assert std.json.encode(table.game) == before
             assert table.game.players[0].name == "Ñoño"
             table.press(.Accept, deck)
@@ -58,15 +60,14 @@ test "a saved final can be declined or continued without giving another roll" {
         table.press(.Left, deck)
         let saved = std.json.encode(table.game)
         table = quiz_night.game.Table.open(quiz_night.save.decode(saved, 41))
-        table.press(.Back, deck)
-        assert table.menu == .Quit
-        table.press(.Accept, deck)
-        assert table.menu == .Resume
+        assert table.menu == .Start
         table.press(.Down, deck)
         table.press(.Accept, deck)
-        assert table.menu == .New
+        table.press(.Accept, deck)
+        assert table.menu == .Replace
         table.press(.Back, deck)
-        assert std.json.encode(table.game) == saved
+        table.press(.Back, deck)
+        assert table.menu == .Start && std.json.encode(table.game) == saved
         table.press(.Accept, deck)
         assert table.game.cursor == 5 && table.game.is_final && table.menu == .Closed
         table.press(.Accept, deck)
@@ -75,15 +76,39 @@ test "a saved final can be declined or continued without giving another roll" {
         table.press(.Back, deck)
         table.press(.Down, deck)
         table.press(.Accept, deck)
-        assert table.menu == .Restart
         table.press(.Accept, deck)
-        assert table.game.card.prompt == question && table.menu == .Pause
-        table.press(.Down, deck)
-        table.press(.Accept, deck)
+        assert table.menu == .Replace && table.game.card.prompt == question
         table.press(.Down, deck)
         table.press(.Accept, deck)
         assert table.game.phase == .Pass && table.game.players[0].score() == 0
         assert table.game.piles[5].used.contains(question)
+    }
+}
+
+test "saves from before the start screen keep their game and their people" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(42))
+        while table.game.phase != .Walk { table.press(.Accept, deck) }
+        table.game.players[0].name = "Ñoño"
+        for phase in [quiz_night.game.Phase.Pass, .Walk, .Winner, .Length] {
+            table.game.phase = phase
+            table.game.cursor = 0
+            let text = std.json.encode(table.game)
+            let old = text.replace("\"seated\":true,", "")
+            assert old != text && !old.contains("seated")
+            let opened = quiz_night.game.Table.open(quiz_night.save.decode(old, 9))
+            assert opened.game.seated && opened.game.players[0].name == "Ñoño"
+            let unfinished = phase == .Pass || phase == .Walk
+            assert (opened.choices()[0] == .Resume) == unfinished
+            if unfinished { assert std.json.encode(opened.game) == text }
+            else {
+                opened.press(.Accept, deck)
+                assert opened.menu == .New
+                opened.press(.Accept, deck)
+                assert opened.game.phase == .Pass && opened.game.players[0].name == "Ñoño"
+            }
+        }
     }
 }
 

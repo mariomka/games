@@ -6,11 +6,16 @@ pub const PIECES: [str; 8] = ["Oso", "Robot", "Oveja", "Drag√≥n", "Pato", "Ping√
 pub const NONE: u64 = 4
 pub const STEP_SECONDS: f32 = 0.21
 
+/// Length is only a picture now, but older saves may still name it.
 @derive(Copy, Eq, std.Json)
 pub enum Phase { Count, Player, Length, Pass, Move, Walk, Category, Question, Reveal, Winner }
 
 @derive(Copy, Eq)
-pub enum Menu { Closed, Resume, Pause, Restart, New, Quit }
+pub enum Menu { Closed, Start, Pause, New, Replace }
+
+/// Everything a menu can offer. The page draws these in the same order the keys walk them.
+@derive(Copy, Eq)
+pub enum Choice { Resume, New, Volume, Screen, Home, Close, Short, Long, People, Keep, Replace }
 
 @derive(Copy, Eq, std.Json)
 pub enum Volume { All, Effects, Silent }
@@ -66,6 +71,8 @@ pub struct Game {
     pub phase: Phase = .Count
     pub players: Vec<Player> = []
     pub count: u64 = 5
+    /// These people have sat down before, so a new game need not ask who they are.
+    pub seated: bool = false
     pub goal: u64 = 3
     pub turn: u64 = 0
     pub cursor: u64 = 0
@@ -115,7 +122,11 @@ pub struct Table {
     pub game: Game
     pub menu: Menu = .Closed
     pub choice: u64 = 0
+    /// The screen that opened the new-game screen, and what was picked there.
     parent: Menu = .Closed
+    picked: u64 = 0
+    /// Only a desktop app can close itself. A browser tab leaves this off.
+    pub can_close: bool = false
     pub closing: bool = false
     pub typing: bool = false
     pub elapsed: f32 = 0.0
@@ -127,8 +138,16 @@ pub struct Table {
 }
 
 pub fn Table.open(move game: Game) -> Table {
-    let menu: Menu = if game.started() { .Resume } else { .Closed }
-    Table { game: move game, menu }
+    Table { game: move game, menu: .Start }
+}
+
+/// The picture on screen. The start and new-game screens line everybody up, whatever the game was doing.
+pub fn Table.stage(table: Table) -> Phase {
+    match table.menu {
+        .Start => .Count
+        .New | .Replace => .Length
+        .Closed | .Pause => table.game.phase
+    }
 }
 
 pub fn cycle(index: u64, total: u64, forward: bool) -> u64 {
@@ -141,6 +160,7 @@ priv fn Game.begin(mut game: Game, phase: Phase) {
         player.space = quiz_night.board.CENTRE
         player.earned = 0
     }
+    if phase == .Pass { game.seated = true }
     game.phase = phase
     game.turn = 0
     game.cursor = 0
@@ -255,7 +275,6 @@ priv fn Game.change(mut game: Game, forward: bool) {
                 game.players[game.turn].deck_chosen = true
             }
         }
-        .Length => game.goal = if game.goal == 3 { 6 } else { 3 }
         .Move => game.cursor = cycle(game.cursor, game.options().len(), forward)
         .Category => game.cursor = cycle(game.cursor, 6, forward)
         .Question => {
@@ -269,55 +288,90 @@ priv fn Game.change(mut game: Game, forward: bool) {
 }
 
 priv fn Table.open_menu(mut table: Table, menu: Menu) {
-    if menu == .Quit || menu == .Restart || menu == .New { table.parent = table.menu }
     table.choice = 0
     table.menu = menu
 }
 
-pub fn Table.items(table: Table) -> u64 { if table.menu == .Pause { 5 } else { 2 } }
-
-priv fn Table.menu_key(mut table: Table, key: Key) {
-    if key == .Back {
-        let parent: Menu = match table.menu {
-            .New | .Restart | .Quit => table.parent
-            .Resume => .Quit
-            _ => .Closed
-        }
-        table.open_menu(parent)
+/// People who have never sat down go to the setup first. It ends on this same screen.
+priv fn Table.open_new(mut table: Table) {
+    if !table.game.seated {
+        table.game.begin(.Count)
+        table.open_menu(.Closed)
         return
     }
-    let sound = table.menu == .Pause && table.choice == 2
-    if sound && (key == .Accept || key == .Left || key == .Right) {
+    table.parent = table.menu
+    table.open_menu(.New)
+    table.choice = if table.game.goal == 6 { 1 } else { 0 }
+}
+
+pub fn Table.choices(table: Table) -> Vec<Choice> {
+    match table.menu {
+        .Closed => []
+        .Start => {
+            let list: Vec<Choice> = []
+            if table.game.started() { list.push(.Resume) }
+            list.push(.New)
+            if table.can_close { list.push(.Close) }
+            list
+        }
+        .Pause => [.Resume, .New, .Volume, .Screen, .Home]
+        .New => [.Short, .Long, .People]
+        .Replace => [.Keep, .Replace]
+    }
+}
+
+/// Nothing is lost until this runs, so an unfinished game is only asked about once.
+priv fn Table.start_over(mut table: Table) {
+    if table.picked == 2 { table.game.begin(.Count) }
+    else {
+        table.game.goal = if table.picked == 0 { 3 } else { 6 }
+        table.game.begin(.Pass)
+    }
+    table.open_menu(.Closed)
+}
+
+priv fn Table.menu_back(mut table: Table) {
+    match table.menu {
+        .New => {
+            let parent = table.parent
+            table.open_menu(parent)
+        }
+        .Replace => table.keep()
+        .Pause => table.open_menu(.Closed)
+        // The start screen is the way out of everything else. Back never closes the game.
+        .Start | .Closed => ()
+    }
+}
+
+priv fn Table.keep(mut table: Table) {
+    table.menu = .New
+    table.choice = table.picked
+}
+
+priv fn Table.menu_key(mut table: Table, key: Key) {
+    if key == .Back { return table.menu_back() }
+    let chosen = table.choices()[table.choice]
+    if chosen == .Volume && (key == .Accept || key == .Left || key == .Right) {
         table.volume = table.volume.change(key != .Left)
         return
     }
     if key != .Accept {
-        table.choice = cycle(table.choice, table.items(), key == .Down || key == .Right)
+        table.choice = cycle(table.choice, table.choices().len(), key == .Down || key == .Right)
         return
     }
-    match table.menu {
-        .Closed => ()
-        .Resume => table.open_menu(if table.choice == 0 { .Closed } else { .New })
-        .Pause => {
-            if table.choice == 3 { table.toggle_screen = true }
-            else { table.open_menu(if table.choice == 0 { .Closed } else if table.choice == 1 { .Restart } else { .Quit }) }
+    match chosen {
+        .Resume => table.open_menu(.Closed)
+        .New => table.open_new()
+        .Volume => ()
+        .Screen => table.toggle_screen = true
+        .Home => table.open_menu(.Start)
+        .Close => table.closing = true
+        .Short | .Long | .People => {
+            table.picked = table.choice
+            if table.game.started() { table.open_menu(.Replace) } else { table.start_over() }
         }
-        .Restart | .New => {
-            if table.choice == 0 {
-                let back = table.parent
-                table.open_menu(back)
-                return
-            }
-            table.game.begin(if table.menu == .New { .Count } else { .Pass })
-            table.open_menu(.Closed)
-        }
-        .Quit => {
-            if table.choice == 1 { table.closing = true }
-            else {
-                let back = table.parent
-                table.open_menu(back)
-            }
-        }
+        .Keep => table.keep()
+        .Replace => table.start_over()
     }
 }
 
@@ -418,13 +472,16 @@ priv fn Table.apply(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
     if key == .Delete { return }
     if key == .Back {
         match table.game.phase {
-            .Count | .Winner => table.open_menu(.Quit)
+            .Count => if table.game.seated {
+                table.menu = .Start
+                table.open_new()
+            } else { table.open_menu(.Start) }
+            .Winner => table.open_menu(.Start)
             .Player => {
                 if table.game.cursor > 0 { table.game.cursor -= 1 }
                 else if table.game.turn > 0 { table.game.edit_player(table.game.turn - 1, 2) }
                 else { table.game.phase = .Count }
             }
-            .Length => table.game.edit_player(table.game.count - 1, 2)
             _ => table.open_menu(.Pause)
         }
         return
@@ -439,24 +496,23 @@ priv fn Table.apply(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
             if table.game.cursor < 2 { table.game.cursor += 1 }
             else if table.game.turn + 1 < table.game.count { table.game.edit_player(table.game.turn + 1, 0) }
             else {
-                table.game.cursor = 0
-                table.game.phase = .Length
+                table.game.seated = true
+                table.open_new()
             }
         }
-        .Length => table.game.begin(.Pass)
         .Pass => table.game.roll()
         .Move => {
             table.elapsed = 0.0
             table.game.step = 0
             table.game.phase = .Walk
         }
-        .Walk => ()
+        .Walk | .Length => ()
         .Category => {
             let chosen = table.game.cursor
             table.game.ask(deck, chosen)
         }
         .Question => table.game.answer()
         .Reveal => table.game.next()
-        .Winner => table.game.begin(if table.game.cursor == 0 { .Pass } else { .Count })
+        .Winner => if table.game.cursor == 0 { table.open_new() } else { table.open_menu(.Start) }
     }
 }

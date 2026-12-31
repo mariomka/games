@@ -3,7 +3,7 @@
 const folder = "quiz-night/art/";
 const large = ["sky-post/art/wood.png"];
 const small = ["geography", "history", "science", "arts", "screen", "sports", "choice"].map(name => folder + name + ".png");
-const pages = ["bear", "robot", "lamb", "dragon", "duck", "penguin", "mouse", "octopus", "card", "title", "fireworks"]
+const pages = ["bear", "robot", "lamb", "dragon", "duck", "penguin", "mouse", "octopus", "card", "title", "celebration"]
     .map(name => folder + name + ".png");
 
 export const layers = {large, small};
