@@ -61,7 +61,7 @@ export const games = [{
     },
 }, {
     folder: "quiz-night",
-    isPublished: false,
+    isPublished: true,
     tests: ["quiz-night/web/test.mjs"],
     recipe: "quiz-night-web",
     cover: "cover",

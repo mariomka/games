@@ -2,7 +2,7 @@
 
 The same game as on the Mac, with the renderer, input, sound and page of [`engine/web`](../../engine/web/README.md). The rules, the board, the questions and the sounds are the same files.
 
-It is not on the public site yet. `isPublished` in [`tools/games.mjs`](../../tools/games.mjs) is the switch. `SITE_ALL=1 just pages` builds the whole site with it into `build/pages/`, to look at it here.
+It is on the public site at [mariomka.github.io/games/quiz-night](https://mariomka.github.io/games/quiz-night/). `just pages` builds the whole site into `build/pages/`, to look at it here.
 
 ## Play it
 

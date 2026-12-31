@@ -6,7 +6,7 @@ Small games written in [Blood](https://github.com/anomalyco/blood) on a shared 3
 | --- | --- | --- |
 | [Correo del cielo](sky-post/) | 1–2, local | [Play](https://mariomka.github.io/games/sky-post/) |
 | [Juguetes de noche](night-toys/) | 1–2, local, ages 5 and up | [Play](https://mariomka.github.io/games/night-toys/) |
-| [¡Lo tengo!](quiz-night/) | 1–8, sharing one screen, in Spanish | [Build it](quiz-night/web/README.md) |
+| [¡Lo tengo!](quiz-night/) | 1–8, sharing one screen, in Spanish | [Play](https://mariomka.github.io/games/quiz-night/) |
 
 [Browse the games](https://mariomka.github.io/games/) on a phone or computer with WebGPU.
 
