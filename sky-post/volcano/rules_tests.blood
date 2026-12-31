@@ -121,6 +121,89 @@ test "a planted boot diverts one burst and releasing early loses the pressure" {
     }
 }
 
+test "a full plug survives release and two empty turns but pays for just one ride" {
+    for (point, p) in [(3u64, 3u64), (4, 5), (14, 14), (17, 18)] {
+        let yellow = VENTS[p]
+        let blue = VENTS[p + 1]
+        assert blue.valve == .Some(p)
+        for plug in 0..2u64 {
+            let world = start_on(point)
+            stand(mut world, plug, yellow.rock, yellow.x, yellow.z)
+            stand(mut world, 1 - plug, yellow.rock, yellow.x - 1.65)
+            let inputs = [IDLE, IDLE]
+            inputs[plug] = PLANT
+            for _ in 0..60u64 { world.step(inputs) }
+            assert world.volcano.springs[p].stored == .Some(plug)
+            for _ in 0..(2 * PERIOD) {
+                world.step([IDLE, IDLE])
+                assert world.volcano.springs[p + 1].height == 0.0
+                assert sky_post.volcano.words.hint(world) != .Volcano(.Plug)
+            }
+            stand(mut world, 1 - plug, blue.rock, blue.x, blue.z)
+            for _ in 0..80u64 { world.step([IDLE, IDLE]) }
+            assert world.volcano.springs[p + 1].strong && world.volcano.springs[p].stored.is_none()
+            assert world.volcano.springs[p].seal == 0.0 && world.falls == 0
+            let bursts: u64 = 0
+            for moment in world.take_moments() { if moment is .Volcano(.Burst(_, true)) { bursts += 1 } }
+            assert bursts == 1
+        }
+    }
+}
+
+test "sealing late strengthens the same weak rise without dropping the rider" {
+    for plug in 0..2u64 {
+        let world = start_on(3)
+        stand(mut world, plug, 6, VENTS[3].x)
+        stand(mut world, 1 - plug, 6, VENTS[4].x)
+        for _ in 0..70u64 { world.step([IDLE, IDLE]) }
+        assert world.volcano.springs[4].height > 0.1 && !world.volcano.springs[4].strong
+        let hands = [IDLE, IDLE]
+        hands[plug] = PLANT
+        for _ in 0..180u64 {
+            let last = feet(world, 1 - plug)
+            // Once it catches, release the plug so the anchored end cannot pull the rider off.
+            if world.volcano.springs[4].strong {
+                hands[plug] = IDLE
+                hands[1 - plug] = HAUL
+            }
+            world.step(hands)
+            assert feet(world, 1 - plug) + 0.01 >= last
+            assert world.volcano.riding[1 - plug] == .Some(4)
+        }
+        assert world.volcano.springs[4].height > 8.0 && world.volcano.springs[3].stored.is_none()
+        assert world.falls == 0
+    }
+}
+
+test "a solo seal commits the companion to blue while the person chooses when to climb" {
+    for (point, p) in [(3u64, 3u64), (4, 5)] {
+        let valve = VENTS[p]
+        for hero in 0..2u64 {
+            let world = start_on(point)
+            let mate = sky_post.companion.Companion { seat: 1 - hero }
+            stand(mut world, hero, valve.rock, valve.x)
+            stand(mut world, 1 - hero, valve.rock, valve.x - 2.5)
+            let full = false
+            let climbed = false
+            for _ in 0..900u64 {
+                let spout = world.volcano.springs[p + 1]
+                if world.volcano.springs[p].stored == .Some(hero) { full = true }
+                if spout.strong && spout.height > 1.6 { climbed = true }
+                let lip = ROCKS[valve.rock].to
+                let heading = world.crew.bodies[hero].center.x
+                let climb = engine.input.Intent { run: math.Vec2.X, reel_held: true, jump_held: heading > lip - 0.4, only_jumps: true }
+                let human = if climbed { climb } else if full { IDLE } else { PLANT }
+                let both = [human, human]
+                both[1 - hero] = mate.play(mut world, human)
+                if !climbed { assert !both[1 - hero].reel_held }
+                world.step(both)
+                if world.checkpoint > point || world.falls > 0 { break }
+            }
+            assert full && climbed && world.checkpoint == point + 1 && world.falls == 0
+        }
+    }
+}
+
 priv fn dip(i: u64, runs: bool) -> f32 {
     let world = start_on(1)
     stand(mut world, i, 2, ROCKS[2].from + 0.45, 0.0)
