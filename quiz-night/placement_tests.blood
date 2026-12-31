@@ -258,3 +258,90 @@ test "the winner is always in the middle, with room for all the other toys to ap
         }
     }
 }
+
+priv fn close(a: quiz_night.placement.Seat, b: quiz_night.placement.Seat) -> bool {
+    a.at.sub(b.at).length() < 0.001 && (a.size - b.size).abs() < 0.001 && (a.riser - b.riser).abs() < 0.001
+}
+
+test "whoever is playing stands well above everybody else, apart or sharing any stop" {
+    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+    table.menu = .Closed
+    for phase in [quiz_night.game.Phase.Pass, .Move, .Walk, .Category, .Question, .Reveal] {
+        table.game.phase = phase
+        for count in 2..9u64 {
+            table.game.count = count
+            for turn in 0..count {
+                table.game.turn = turn
+                for apart in [0u64, 1, 5] {
+                    for i in 0..count { table.game.players[i].space = 7 + i * apart / 2 }
+                    let layout = quiz_night.placement.arrange(table, 1.0)
+                    for i in 0..count { if i != turn { assert layout.seats[i].size < layout.seats[turn].size * 0.70 } }
+                }
+            }
+        }
+    }
+}
+
+test "a turn passes without a jump, grows one toy as it shrinks the other and is over in time" {
+    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+    table.menu = .Closed
+    for shared in [false, true] {
+        for count in [2u64, 5, 8] {
+            table.game.count = count
+            for i in 0..count { table.game.players[i].space = if shared { 7 } else { i * 3 } }
+            table.game.card.prompt = ""
+            table.game.phase = .Pass
+            table.game.turn = 0
+            table.shown = 0.0
+            let opening = quiz_night.placement.arrange(table, 0.0)
+            assert opening.seats[0].size > opening.seats[count - 1].size
+            table.game.card.prompt = "¿Qué?"
+            table.game.phase = .Reveal
+            table.game.turn = count - 1
+            table.shown = 2.0
+            let last = quiz_night.placement.arrange(table, 0.0)
+            table.game.phase = .Pass
+            table.game.turn = 0
+            table.shown = 0.0
+            for frame in 0..19u64 {
+                let now = quiz_night.placement.arrange(table, 0.0)
+                if frame == 0 { for i in 0..count { assert close(now.seats[i], last.seats[i]) } }
+                assert now.seats[0].size >= last.seats[0].size - 0.0001
+                assert now.seats[count - 1].size <= last.seats[count - 1].size + 0.0001
+                last = now
+                let _ = table.animate(1.0 / 60.0)
+            }
+            table.shown = 10.0
+            let settled = quiz_night.placement.arrange(table, 0.0)
+            for i in 0..count { assert close(last.seats[i], settled.seats[i]) }
+            assert close(last.focus, settled.seats[0])
+        }
+    }
+}
+
+test "each hop starts where the last one landed, even through occupied stops" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+        table.menu = .Closed
+        table.game.count = 8
+        for i in 0..8u64 { table.game.players[i].space = i / 2 }
+        table.game.phase = .Move
+        table.game.die = 4
+        table.shown = 10.0
+        table.game.cursor = for i in 0..table.game.options().len() { if table.game.options()[i].stops[1] == 1 { break i } } else { 0u64 }
+        table.press(.Accept, deck)
+        for _ in 0..4u64 {
+            table.elapsed = quiz_night.game.STEP_SECONDS
+            let landing = quiz_night.placement.arrange(table, 0.0)
+            table.elapsed = 0.0
+            table.game.step += 1
+            if table.game.step == table.game.die {
+                table.game.players[0].space = landing.selected
+                table.game.phase = .Question
+            }
+            let next = quiz_night.placement.arrange(table, 0.0)
+            for i in 0..8u64 { assert close(landing.seats[i], next.seats[i]) }
+        }
+    }
+}

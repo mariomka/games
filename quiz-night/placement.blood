@@ -16,6 +16,8 @@ pub struct Layout {
     pub path: [u64; 7] = [0; 7]
     pub seats: [Seat; 8] = [Seat {}; 8]
     pub selected: u64 = quiz_night.board.SPACES
+    /// Where the player whose turn it is ends up, for a camera that never waits for them to grow.
+    pub focus: Seat = Seat {}
 }
 
 pub fn point(space: u64) -> math.Vec3 {
@@ -28,29 +30,87 @@ pub fn point(space: u64) -> math.Vec3 {
 
 pub fn radius(space: u64) -> f32 { if space == quiz_night.board.CENTRE { 1.96 } else { 1.0 } }
 
-/// The last row is centred independently so no two faces have to sit on top of one another.
-priv fn seat(places: [u64], player: u64, turn: u64, floor: f32) -> Seat {
-    let space = places[player]
-    let count: u64 = 0
-    let index: u64 = 0
-    for i in 0..places.len() {
-        if places[i] == space {
-            count += 1
-            if i < player && i != turn { index += 1 }
-        }
+/// Everybody waiting stands at this share of the size they have on their own turn.
+pub const WAITING: f32 = 0.68
+/// The turn passes while the camera moves in, and never outlasts a press of the button.
+const PASS_SECONDS: f32 = 0.30
+
+/// Places by row from the back, in the order they run round the stop from its front left.
+priv fn ring(index: u64, count: u64) -> u64 {
+    match count {
+        3 => [2u64, 0, 1][index]
+        4 => [2u64, 0, 1, 3][index]
+        5 => [3u64, 0, 1, 2, 4][index]
+        6 => [3u64, 0, 1, 2, 5, 4][index]
+        7 => [6u64, 3, 0, 1, 2, 5, 4][index]
+        8 => [6u64, 3, 0, 1, 2, 5, 7, 4][index]
+        _ => index
     }
-    if player == turn { index = count - 1 }
+}
+
+/// A stop with nobody playing on it. The last row is centred so no two faces sit on top of one another.
+priv fn waiting_seat(place: u64, count: u64) -> Seat {
+    let index = ring(place, count)
     let cols: u64 = if count >= 5 { 3 } else if count > 1 { 2 } else { 1 }
     let rows = (count + cols - 1) / cols
     let row = index / cols
     let across = std.num.min(cols, count - row * cols)
-    let size: f32 = if count == 1 { 1.04 } else if count == 2 { 0.64 } else if count <= 4 { 0.56 } else { 0.38 }
-    size = (size * radius(space)).min(1.38)
-    let x = ((index % cols).to_f32() - 0.5 * (across - 1).to_f32()) * size * 1.65
-    let z = (row.to_f32() - 0.5 * (rows - 1).to_f32()) * size * 1.64
-    let at = point(space).add(math.Vec3.new(x, quiz_night.models.TOP + floor, z))
-    let riser = (rows - row - 1).to_f32() * size * 0.51
-    Seat { at, size, yaw: -at.x * 0.035, riser }
+    let share: f32 = if count == 1 { 1.04 } else if count == 2 { 0.78 } else if count <= 4 { 0.68 } else { 0.50 }
+    let size = share * WAITING
+    let x = ((index % cols).to_f32() - 0.5 * (across - 1).to_f32()) * size * 1.72
+    let z = (row.to_f32() - 0.5 * (rows - 1).to_f32()) * size * 1.72
+    Seat { at: math.Vec3.new(x, 0.0, z), size, riser: (rows - row - 1).to_f32() * size * 0.51 }
+}
+
+/// The player at the front of a shared stop, with the others in an arc behind. `index` counts only the others.
+/// They follow in the order they play, so a turn moves everybody one place round. A pair just trade sizes.
+priv fn shared_seat(active: bool, index: u64, others: u64, side: f32 = 1.0) -> Seat {
+    let size: f32 = if others == 0 { 1.04 } else if others == 1 { 0.80 } else if others == 2 { 0.68 } else if others <= 4 { 0.64 } else { 0.60 }
+    let small = size * WAITING * (if others == 1 { 0.92 } else if others <= 4 { 0.90 } else { 0.81 })
+    let front = if others == 0 { math.Vec3.ZERO } else if others == 1 { math.Vec3.new(0.40 * side, 0.0, 0.08) } else { math.Vec3.new(0.0, 0.0, 0.24) }
+    if active { return Seat { at: front, size } }
+    // Radians between neighbours. A single companion stands at the side.
+    let step: f32 = if others <= 2 { 2.15 } else if others == 3 { 1.35 } else if others == 4 { 1.02 } else if others == 5 { 0.86 } else { 0.64 }
+    let angle = if others == 1 { -1.36 * side } else { (index.to_f32() - 0.5 * (others - 1).to_f32()) * step }
+    let reach = ((size + small) * 0.83).max(if others > 4 { 0.86 } else { 0.0 })
+    let at = front.add(math.Vec3.new(angle.sin() * reach, 0.0, -angle.cos() * reach))
+    Seat { at, size: small, riser: angle.cos().max(0.0) * size * (if others > 4 { 1.12 } else { 1.0 }) }
+}
+
+/// The largest anybody may be while waiting. A crowded stop makes the player on it smaller, and the rest follow.
+priv fn limit(places: [u64], turn: u64) -> f32 {
+    let others: u64 = 0
+    for i in 0..places.len() { if i != turn && places[i] == places[turn] { others += 1 } }
+    WAITING * (shared_seat(true, 0, others).size * radius(places[turn])).min(1.38)
+}
+
+priv fn seat(places: [u64], player: u64, turn: u64, floor: f32, most: f32) -> Seat {
+    let space = places[player]
+    let shared = places[turn] == space
+    let seats = places.len()
+    // Everybody waits in player order. On the stop of whoever is playing, the next to play comes first.
+    let first = if shared { turn + 1 } else { 0u64 }
+    let count: u64 = 0
+    let index: u64 = 0
+    let side: f32 = 1.0
+    for i in 0..seats {
+        let other = (first + i) % seats
+        if places[other] != space || other == turn { continue }
+        count += 1
+        if (player + seats - first % seats) % seats > i { index += 1 }
+        side = if (if player == turn { other } else { player }) < turn { 1.0 } else { -1.0 }
+    }
+    let active = player == turn
+    let local = if shared { shared_seat(active, index, count, side) } else { waiting_seat(index, count) }
+    let r = radius(space)
+    let size = (local.size * r).min(if active { 1.38 } else { most })
+    let at = point(space).add(local.at.scale(r)).add(math.Vec3.Y.scale(quiz_night.models.TOP + floor))
+    Seat { at, size, yaw: -at.x * 0.035, riser: local.riser * r }
+}
+
+/// Swap sizes and places together, as one player steps back and the next comes forward.
+priv fn Seat.towards(a: Seat, b: Seat, t: f32) -> Seat {
+    Seat { at: a.at.lerp(b.at, t), size: a.size.lerp(b.size, t), yaw: a.yaw.lerp(b.yaw, t), riser: a.riser.lerp(b.riser, t) }
 }
 
 pub fn is_setup(phase: quiz_night.game.Phase) -> bool { phase is .Count | .Player | .Length }
@@ -109,10 +169,26 @@ pub fn arrange(table: quiz_night.game.Table, seconds: f32) -> Layout {
         before[g.turn] = layout.path[g.step]
         after[g.turn] = layout.path[g.step + 1]
     }
+    // Ease the others over the whole walk, whatever stops it passes.
+    let start = [0u64; 8]
+    for i in 0..g.count { start[i] = g.players[i].space }
+    let most = limit(start[0..g.count], g.turn)
+    let after_walk = if walking {
+        start[g.turn] = layout.selected
+        limit(start[0..g.count], g.turn)
+    } else { most }
     // Give each intermediate landing two frames at 60 Hz with the stand on the tile.
     let plant = if g.step == 0 { 0.0f32 } else { 1.0 / 30.0 }
     let t = ((table.elapsed - plant) / (quiz_night.game.STEP_SECONDS - plant)).clamp(0.0, 1.0)
     let blend = t * t * (3.0 - 2.0 * t)
+    let passed = if phase == .Pass { (table.shown / PASS_SECONDS).clamp(0.0, 1.0) } else { 1.0 }
+    let handover = passed * passed * (3.0 - 2.0 * passed)
+    // Before the first question nobody has played, so nobody hands over.
+    let opening = g.card.prompt.is_empty()
+    let previous = if opening { g.turn } else { (g.turn + g.count - 1) % g.count }
+    let earlier_most = limit(before[0..g.count], previous)
+    let progress = (g.step.to_f32() + blend) / g.die.to_f32()
+    let now_most = most.lerp(after_walk, progress.clamp(0.0, 1.0))
     for i in 0..g.count {
         if is_setup(phase) {
             layout.seats[i] = display(g, phase, i)
@@ -122,18 +198,21 @@ pub fn arrange(table: quiz_night.game.Table, seconds: f32) -> Layout {
             layout.seats[i] = podium(g.count, g.turn, i)
             continue
         }
-        let here = seat(before[0..g.count], i, g.turn, layout.floor[before[i]])
+        let here = seat(before[0..g.count], i, g.turn, layout.floor[before[i]], now_most)
         if !walking {
-            layout.seats[i] = here
+            let earlier = seat(before[0..g.count], i, previous, layout.floor[before[i]], earlier_most)
+            layout.seats[i] = earlier.towards(here, handover)
+            if i == g.turn { layout.focus = here }
             continue
         }
-        let there = seat(after[0..g.count], i, g.turn, layout.floor[after[i]])
+        let there = seat(after[0..g.count], i, g.turn, layout.floor[after[i]], now_most)
         let flight = if i == g.turn { 4.0 * t * (1.0 - t) } else { 0.0 }
         let delta = there.at.sub(here.at)
         let yaw = here.yaw.lerp(there.yaw, blend) + flight * delta.x.atan2(delta.z.abs().max(0.2)) * 0.72
         let at = here.at.lerp(there.at, blend).add(math.Vec3.Y.scale(flight * 1.09))
         let size = here.size.lerp(there.size, blend)
         layout.seats[i] = Seat { at, size, yaw, flight, riser: here.riser.lerp(there.riser, blend) }
+        if i == g.turn { layout.focus = layout.seats[i] }
     }
     layout
 }
