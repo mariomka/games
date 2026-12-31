@@ -5,7 +5,9 @@ import { saveSlots } from "./storage.mjs";
 import { page } from "./page.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
-import { isPhone } from "./display.mjs";
+import { haptics } from "./haptics.mjs";
+import { Pulse } from "./layout.mjs";
+import { isHandheld, isPhone } from "./display.mjs";
 
 const SAVE = "correo-del-cielo.v1";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -31,7 +33,8 @@ export async function openGame(canvas, options) {
     if (!navigator.gpu) throw Error("This browser has no WebGPU");
     const events = options.lifetime ?? new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
-    const touch = mode === 0 && phone;
+    const handheld = isHandheld();
+    const touch = mode === 0 && handheld;
     const portrait = matchMedia("(orientation: portrait)");
     let game, wasm, shot, coming, sizeChanged = false;
     const memory = () => wasm.memory.buffer;
@@ -41,14 +44,20 @@ export async function openGame(canvas, options) {
     // The GPU fills the screen. Only the paper and its hit targets scroll between the system bars.
     const paper = touch ? document.querySelector("#paper") : null;
     const view = paper?.parentElement;
-    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
+    let meterRoom = 0;
+    const motors = touch || mode ? null : haptics(Pulse, memory, events.signal);
+    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch, {trackTouches: true}, motors);
     const paint = painter(phone);
-    const art = pictures(paint);
+    const art = pictures(paint, name => {
+        const image = document.getElementById("spare-" + name);
+        if (image?.naturalWidth) return image;
+    });
     const listen = {signal: events.signal};
     const {load, save, conflict} = choice.follow(SAVE, saveSlots(SAVE, 12, [8]));
     const code = fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(response => response.text());
     // The page can give up before there is a game, even while the GPU is still on its way.
     events.signal.addEventListener("abort", () => {
+        if (meterRoom) view.style.marginBottom = "";
         coming?.drop();
         art.close();
         paint.close();
@@ -58,11 +67,12 @@ export async function openGame(canvas, options) {
 
     function measurePaper(wide, high) {
         const x = wide / Math.max(1, canvas.clientWidth), y = high / Math.max(1, canvas.clientHeight);
+        // The fixed counter shortens the scrolling page but leaves the landscape at full height.
         wasm.sky_pixels(game, wide, high, view.offsetLeft * x, view.offsetTop * y,
-            view.clientWidth * x, view.clientHeight * y);
+            view.clientWidth * x, (view.clientHeight + meterRoom) * y);
     }
 
-    const card = graphics(canvas, {memory, code, phone, signal: events.signal,
+    const card = graphics(canvas, {memory, code, phone, rotates: handheld, signal: events.signal,
         measure: (wide, high) => { if (game && touch) measurePaper(wide, high); }});
     function resize() {
         sizeChanged = false;
@@ -87,8 +97,9 @@ export async function openGame(canvas, options) {
             card.gpu.show(land);
             art.begin(plan);
         },
-        sky_expect: (at, count) => art.expect(new Uint32Array(memory(), at, count)),
+        sky_expect: (at, count, maps) => art.expect(new Uint32Array(memory(), at, count), maps === 1),
         engine_host_poll(at) { keys.poll(at, !sheet.isWaiting); },
+        engine_host_vibrate: motors?.vibrate ?? (() => {}),
         engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
         engine_host_write: sheet.write,
@@ -203,6 +214,12 @@ export async function openGame(canvas, options) {
         if (touch) {
             keys.panel.show(wasm.sky_touch(game));
             const height = wasm.sky_paper(game);
+            const room = height ? wasm.sky_meter_room(game) : 0;
+            if (room !== meterRoom) {
+                meterRoom = room;
+                view.style.marginBottom = room ? room + "px" : "";
+                changed();
+            }
             if (keys.page(Math.abs(height), height >= 0)) changed();
         }
         return onlyShots && (shot || coming.isUrgent) ? settle(state) : state;

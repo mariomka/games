@@ -1,0 +1,124 @@
+namespace quiz_night.deck
+
+pub const KEYS: [str; 6] = ["geography", "history", "science", "arts", "screen", "sports"]
+
+@derive(std.Json)
+pub struct Card {
+    pub prompt: str = ""
+    pub answers: Vec<str> = []
+    pub right: u64 = 0
+}
+
+pub struct Deck {
+    pub cards: Vec<Card> = []
+    pub category: Vec<u64> = []
+}
+
+pub struct Error { pub problem: str }
+
+pub fn count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+pub fn Deck.add(mut deck: Deck, text: str, child: bool) fails { Error } {
+    let fields: u64 = if child { 5 } else { 6 }
+    let counts = [0u64; 6]
+    let line_no: u64 = 0
+    let prompts = Set.new<str>()
+    for line in text.lines() {
+        line_no += 1
+        let parts = line.split("\t")
+        if parts.len() != fields { fail Error { problem: "Número de columnas incorrecto en la línea $line_no" } }
+        let kind: u64 = 0
+        while kind < 6 && KEYS[kind] != parts[0] { kind += 1 }
+        if kind == 6 { fail Error { problem: "Categoría desconocida en la línea $line_no" } }
+        let answers: Vec<str> = []
+        for i in 1..fields {
+            let limit: u64 = if i == 1 { 110 } else { 34 }
+            let bad = parts[i].is_empty() || parts[i].trim() != parts[i] || count(parts[i]) > limit || parts[i].contains("[")
+            if bad { fail Error { problem: "Texto incorrecto en la línea $line_no" } }
+            if i == 1 { continue }
+            for other in answers {
+                if std.text.eq_fold(other, parts[i]) { fail Error { problem: "Respuesta repetida en la línea $line_no" } }
+            }
+            answers.push(parts[i].clone())
+        }
+        if !prompts.insert(std.text.lower(parts[1])) { fail Error { problem: "Pregunta repetida en la línea $line_no" } }
+        deck.cards.push(Card { prompt: parts[1].clone(), answers: move answers })
+        deck.category.push(kind + if child { 6u64 } else { 0u64 })
+        counts[kind] += 1
+    }
+    for i in 0..6u64 {
+        if counts[i] == 0 { fail Error { problem: "Faltan preguntas de ${KEYS[i]}" } }
+    }
+}
+
+pub fn load() -> Deck needs { std.sys.Fs } fails { Error } {
+    let deck = Deck {}
+    for file in ["adults", "children"] {
+        let source = std.sys.Fs.read_text("quiz-night/questions/$file.tsv") catch {
+            _ => fail Error { problem: "No se puede leer $file.tsv" }
+        }
+        deck.add(source, file == "children") catch {
+            Error { problem } => fail Error { problem: "$file.tsv · $problem" }
+        }
+    }
+    deck
+}
+
+@overflow(wrap)
+pub fn random(mut seed: u64, n: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 32) % n
+}
+
+@derive(std.Json)
+pub struct History {
+    pub used: Vec<str> = []
+    /// Only this prefix may be recycled before the current game has seen every card.
+    pub carried: u64 = 0
+}
+
+/// One discard pile for each age and colour. Prompts stay valid when rows change order.
+pub fn Deck.deal(deck: Deck, pile: u64, mut history: History, mut seed: u64) -> Card {
+    let all: Vec<u64> = []
+    let available: Vec<u64> = []
+    for i in 0..deck.cards.len() {
+        if deck.category[i] != pile { continue }
+        all.push(i)
+        if !history.used.contains(deck.cards[i].prompt) { available.push(i) }
+    }
+    if available.is_empty() {
+        let last = history.used[history.used.len() - 1].clone()
+        if history.carried > 0 && history.carried < history.used.len() {
+            let current: Vec<str> = [history.used[i].clone() for i in history.carried..history.used.len()]
+            history.used = move current
+            for i in all {
+                if !history.used.contains(deck.cards[i].prompt) { available.push(i) }
+            }
+        }
+        history.carried = 0
+        // All present-day cards may have been used in one game, even after an updated TSV.
+        if available.is_empty() {
+            history.used.clear()
+            for i in all {
+                if all.len() == 1 || last != deck.cards[i].prompt { available.push(i) }
+            }
+        }
+    }
+    let index = available[random(mut seed, available.len())]
+    let source: view Card = deck.cards[index]
+    history.used.push(source.prompt.clone())
+    let card = Card { prompt: source.prompt.clone() }
+    let pool: Vec<u64> = [i for i in 0..source.answers.len()]
+    while !pool.is_empty() {
+        let i = random(mut seed, pool.len())
+        if pool[i] == 0 { card.right = card.answers.len() }
+        card.answers.push(source.answers[pool[i]].clone())
+        let last = pool.pop() ?? 0
+        if i < pool.len() { pool[i] = last }
+    }
+    card
+}

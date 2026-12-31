@@ -16,6 +16,100 @@ priv fn played(hero: Option<u64>) -> sky_post.session.Session {
     session
 }
 
+test "both carriers stay in sight from the arrival caption to the first step" {
+    let session = sky_post.session.Session.new(false)
+    session.tell(.ToSorting, .GoOn)
+    let seen = 0u64
+    for _ in 0..1500u64 {
+        session.advance(STILL, FRAME)
+        if session.world.route.map != .Sorting || session.world.seconds < 0.6 { continue }
+        let aspect = 1280.0f32 / 720.0
+        let view = session.rig.view_projection(session.shown_shot(), aspect)
+        let centers = session.shown_centers()
+        let pia = view.mul_vec4(centers[0].extend(1.0))
+        let olmo = view.mul_vec4(centers[1].extend(1.0))
+        let apart = (pia.x / pia.w - olmo.x / olmo.w).abs() * aspect * 0.5
+        assert apart > 0.05
+        seen += 1
+        if session.stage == .Playing { break }
+    }
+    assert seen > 180 && session.stage == .Playing
+}
+
+test "on the cloud line the driver can see when to brake and keeps the nose in sight as the letter opens" {
+    let screen = engine.input.Snapshot { width: 960, height: 720 }
+    let aspect = screen.width.to_f32() / screen.height.to_f32()
+    for hero in 0..2u64 {
+        let session = sky_post.session.Session.new(false)
+        session.go_to(.Sorting)
+        session.start_at(4)
+        session.play_as(.Some(hero))
+        session.show_solo(hero)
+        let saw_letter = false
+        let saw_signal = false
+        while session.world.checkpoint == 4 && session.world.seconds < LIMIT {
+            session.advance(screen, FRAME)
+            let plant = session.world.sorting.plant
+            let is_driving = plant.car_speed > 0.0 && sky_post.sorting.machines.is_aboard(plant, session.world.crew.bodies[hero].center)
+            if !is_driving { continue }
+            let half = sky_post.sorting.plant.CAR_HALF
+            let front = math.Vec3.new(plant.car + half.x, sky_post.sorting.plant.LINE, half.z)
+            let view = session.rig.view_projection(session.shown_shot(), aspect)
+            let corner = view.mul_vec4(front.extend(1.0))
+            assert corner.x < corner.w
+            if sky_post.words.open_letter(session.world) == .Some(2) { saw_letter = true }
+            for stamp in sky_post.sorting.plant.STAMPS {
+                if stamp.over != .Rails { continue }
+                let gap = stamp.x - front.x - sky_post.sorting.plant.STAMP_LONG
+                if gap < 0.0 || gap > sky_post.sorting.plant.BRAKING_ROOM || gap > plant.car_left { continue }
+                let light = math.Vec3.new(stamp.x, stamp.base, 0.0).add(sky_post.sorting.models.signal(half.z))
+                let signal = view.mul_vec4(light.extend(1.0))
+                assert signal.x.abs() < signal.w && signal.y.abs() < signal.w
+                saw_signal = true
+            }
+        }
+        assert saw_letter && saw_signal
+    }
+}
+
+priv fn wind_beside_letter(hero: Option<u64>, width: u32, letter: u64) {
+    let screen = engine.input.Snapshot { width, height: 720 }
+    let aspect = screen.width.to_f32() / screen.height.to_f32()
+    let edge = sky_post.words.letter_edge(aspect)
+    let session = sky_post.session.Session.new(hero.is_none())
+    session.go_to(.Sorting)
+    session.begin()
+    session.play_as(hero)
+    if hero is .Some(seat) { session.show_solo(seat) }
+    let seen = false
+    while session.world.seconds < LIMIT {
+        session.advance(screen, FRAME)
+        let is_open = sky_post.words.open_letter(session.world) == .Some(letter)
+        if seen && !is_open { break }
+        if !is_open { continue }
+        seen = true
+        let view = session.rig.view_projection(session.shown_shot(), aspect)
+        for center in session.shown_centers() {
+            let hat = view.mul_vec4(center.add(math.Vec3.Y.scale(0.85)).extend(1.0))
+            let beside = 0.5 + 0.5 * hat.x / hat.w
+            let down = 0.5 - 0.5 * hat.y / hat.w
+            let beside_page = down < 0.66 * (aspect * sky_post.words.WIDEST).min(1.0)
+            if beside_page { assert beside > edge + 0.03 }
+            assert beside < 1.0
+        }
+    }
+    assert seen
+}
+
+test "the first hoist leaves the winding carrier clear of the second letter" {
+    wind_beside_letter(.Some(1), 1280, 1)
+}
+
+test "the double drum leaves the winding carrier clear of the fourth letter on a narrow screen" {
+    wind_beside_letter(.None, 960, 3)
+    wind_beside_letter(.Some(1), 960, 3)
+}
+
 test "the bot gets to the end without a fall" {
     let session = played(.None)
     assert session.world.delivered && session.world.falls == 0

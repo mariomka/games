@@ -86,6 +86,7 @@ pub struct State {
     is_trying: bool = false
     pub bars: [sky_post.circus.rig.Trapeze; 7] = hung()
     pub flies: [sky_post.circus.flies.Fly; 4] = [sky_post.circus.flies.Fly {}; 4]
+    pub is_blocked_below: bool = false
     pub cannon: sky_post.circus.rig.Cannon = sky_post.circus.rig.Cannon { breech: BREECH }
     /// Who flies out of the cannon, or on from a bar.
     pub shot: [bool; 2] = [false, false]
@@ -348,7 +349,7 @@ priv fn draw_curtains(mut world: sky_post.world.World, mut state: State) {
 
 // The podiums that go down.
 
-priv fn stands_on(body: engine.physics.Body, box: math.Aabb) -> bool {
+pub fn stands_on(body: engine.physics.Body, box: math.Aabb) -> bool {
     body.grounded && (feet(body).y - box.max.y).abs() < 0.12 && body.center.x > box.min.x - 0.36 && body.center.x < box.max.x + 0.36 && body.center.z > box.min.z - 0.36 && body.center.z < box.max.z + 0.36
 }
 
@@ -441,6 +442,7 @@ priv fn swing(mut world: sky_post.world.World, mut state: State, intents: [engin
 
 /// Behind the scenes: whoever hangs from the end of a rope lifts the platform at the other one.
 priv fn hoist(mut world: sky_post.world.World, mut state: State, intents: [engine.input.Intent; 2]) {
+    state.is_blocked_below = false
     for n in 0..HOISTS.len() {
         let spec = HOISTS[n]
         let sides: u64 = if spec.ends[0] == spec.ends[1] { 1 } else { 2 }
@@ -472,7 +474,10 @@ priv fn hoist(mut world: sky_post.world.World, mut state: State, intents: [engin
         let was = state.flies[n]
         let is_loaded = world.crew.bodies.any(|body| stands_on(body, box) || !body.grounded && body.center.x > box.min.x && body.center.x < box.max.x && body.center.z.abs() < HOIST_DEEP && feet(body).y > box.max.y && feet(body).y < box.max.y + 2.4)
         if state.flies[n].step(is_loaded, DT) { say(mut world, .Hoisted(box.center())) }
-        if is_somebody_under && state.flies[n].up < was.up { state.flies[n].up = was.up }
+        if is_somebody_under && state.flies[n].up < was.up {
+            state.flies[n].up = was.up
+            state.is_blocked_below = true
+        }
         for side in 0..sides {
             let rider = state.flies[n].riders[side]
             if rider is .Some(i) {
@@ -699,7 +704,10 @@ pub fn after(mut world: sky_post.world.World, intents: [engine.input.Intent; 2])
     let _ = intents
     let state = world.circus
     for n in 0..2u64 { if !state.acts[n].is_done { turn_rope(mut world, mut state, n) } }
-    for n in 0..2u64 { skip_for_them(mut world, mut state, n) }
+    for n in 0..2u64 {
+        skip_for_them(mut world, mut state, n)
+        state.rings[n].follow_turn(DT)
+    }
     join_in(mut state)
     toss(mut world, mut state)
     strike(mut world, mut state)
@@ -802,16 +810,12 @@ priv fn skip_for_them(mut world: sky_post.world.World, mut state: State, n: u64)
 /// After so many clean jumps of the two each animal comes in as well.
 const JOINS: [u64; 3] = [2, 4, 6]
 
-/// How high somebody of the troupe is, always in time with the rope.
+/// The little hops of the applause follow the last full jump.
 pub fn State.lift_of(state: State, n: u64) -> f32 {
-    let ring = state.rings[FINALE]
-    if state.troupe[n].stage != .Skips || !ring.is_going { return 0.0 }
-    let hop = state.troupe[n].kind.hop()
-    let ago = ring.angle / (std.f32.PI * 2.0) * ring.period()
-    let left = ring.period() - ago
-    let from_low = if ago < left { ago } else { -left }
-    // Nobody jumps at the first turn who has not been in the air before it.
-    if ago < left && ring.skips == 0 { 0.0 } else { hop.lift_at(from_low + hop.air * 0.5) }
+    let jump = state.troupe[n].lift()
+    if !state.rings[FINALE].is_done { return jump }
+    let joy = (6.0 - state.cheer).clamp(0.0, 1.0)
+    jump.max((state.cheer * 6.0 + n.to_f32()).sin().abs() * 0.22 * joy)
 }
 
 priv fn join_in(mut state: State) {
@@ -824,6 +828,7 @@ priv fn join_in(mut state: State) {
             .ComesIn => if beast.walk(stage_spot(n), DT) { beast.stage = .Skips }
             _ => beast.yaw = sky_post.circus.skip.turned(beast.yaw, 0.0, 6.0 * DT)
         }
+        if beast.stage == .ComesIn || beast.stage == .Skips { beast.skip_with(ring, DT) }
         state.troupe[n] = beast
     }
 }
@@ -859,6 +864,16 @@ const SCENES: [Scene; 10] = [
 /// The flight has a picture of its own that goes along with it.
 const FLIGHT: Scene = Scene { from: 220.8, to: 254.6, until: .Past, low: math.Vec3 { x: 220.6, y: 9.8, z: -1.0 }, high: math.Vec3 { x: 243.0, y: 19.4, z: 1.0 } }
 
+/// Keep the far landing and leave the paper and a hat's brim to the left of the nearer carrier.
+priv fn picture(world: sky_post.world.World, first: f32, low: math.Vec3, high: math.Vec3, is_wide: bool) -> sky_post.film.View {
+    let from = low
+    if sky_post.words.open_letter(world).is_some() {
+        let share = sky_post.words.letter_edge(1.0) + 0.035
+        from.x = low.x.min(first - (high.x - first) * share / (1.0 - share))
+    }
+    sky_post.film.View { low: from, high, yaw: 0.05, is_wide }
+}
+
 /// The one picture the camera settles on, at a place that needs it.
 pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.View> {
     let a = world.crew.bodies[0].center.x
@@ -867,8 +882,12 @@ pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.
     let first = a.min(b)
     let last = a.max(b)
     if last > FLIGHT.from - ease && first < FLIGHT.to && first > FLIGHT.from - 3.0 && first < FLIGHT.to - 1.4 {
-        let flown = ((first - BRINK) / (LAST - BRINK)).clamp(0.0, 1.0)
-        return .Some(sky_post.film.View { low: FLIGHT.low.add(v(flown * 29.0, -flown * 1.6, 0.0)), high: FLIGHT.high.add(v(flown * 20.0, -flown * 2.0, 0.0)), yaw: 0.05, is_wide: true })
+        // Lead the flight early, so the camera never has to rush to catch up at the landing.
+        let remaining = ((LAST - first) / (LAST - BRINK)).clamp(0.0, 1.0)
+        let flown = 1.0 - remaining * remaining
+        let low = FLIGHT.low.add(v(flown * 29.0, -flown * 1.6, 0.0))
+        let high = FLIGHT.high.add(v(flown * 20.0, -flown * 2.0, 0.0))
+        return .Some(picture(world, first, low, high, true))
     }
     for scene in SCENES {
         // Over a gap one of them is far ahead of the other. Everywhere else both have to be there.
@@ -878,7 +897,7 @@ pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.
         if !is_here || is_over { continue }
         // The net that is rolled out under the gap belongs in the picture.
         let deeper = if scene.from == 105.0 { world.circus.net_out * 3.4 } else { 0.0 }
-        return .Some(sky_post.film.View { low: scene.low.sub(v(0.0, deeper, 0.0)), high: scene.high, yaw: 0.05, is_wide: is_gap })
+        return .Some(picture(world, first, scene.low.sub(v(0.0, deeper, 0.0)), scene.high, is_gap))
     }
     .None
 }
@@ -934,7 +953,7 @@ pub fn other_ropes(session: sky_post.session.Session, x: f32) -> Vec<Vec<math.Ve
     for n in 0..2u64 {
         if (ROUNDS[n].at - x).abs() > 40.0 { continue }
         let ends = held_ends(n)
-        out.push(sky_post.circus.skip.strung(ends[0], ends[1], state.rings[n].turned(), ROUNDS[n].floor))
+        out.push(state.rings[n].strung(ends[0], ends[1]))
     }
     for n in 0..HOISTS.len() {
         let hoist = HOISTS[n]

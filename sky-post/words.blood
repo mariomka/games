@@ -3,10 +3,12 @@ namespace sky_post.words
 
 /// The part of the width that the height may be before text shrinks.
 pub const WIDEST: f32 = 0.60
-/// The landing lane needs one short line to the right of the leap.
+/// Advice to the right of a leap or swing.
 pub const BANK_WIDTH: f32 = 0.43
 /// Where the low strip begins, measured from the bottom in scaled picture heights.
 pub const LOW_STRIP: f32 = 0.125
+/// Height of one line of advice, including the paper behind it.
+pub const ADVICE_HEIGHT: f32 = 0.072
 const LETTER_SECONDS: f32 = 9.0
 /// How near a pipe has to be before the game says what it does.
 const HOUSE_SEEN: f32 = 3.0
@@ -140,16 +142,31 @@ pub enum Hint {
 /// Says something nice to know, and nothing they need to get on.
 priv fn Hint.is_remark(hint: Hint) -> bool { hint == .Aloft || hint == .Pipe || hint == .Home || hint == .Summit }
 
-/// Where raised advice starts, in screen heights from the top: below the name of a new area, and
-/// there for a while after the name has gone, so that it does not hop while they read.
+/// A rider on the rising jet passes through the usual line below the area name.
+pub fn Hint.needs_title_space(hint: Hint) -> bool { hint is .LetGo | .Volcano(.Slant(_) | .Haul(_)) }
+
+/// When the carriers hang on the left, the far bank leaves room for a low instruction.
+pub fn bank_width(hint: Hint) -> Option<f32> {
+    match hint {
+        .Winter(.Climb) => .Some(0.37)
+        .Sorting(.Catch(_)) => .Some(BANK_WIDTH)
+        .Sea(.Stream) => .Some(sky_post.sea.words.width_of(hint))
+        _ => .None
+    }
+}
+
+/// Where raised advice starts, in screen heights from the top.
 pub fn raised_top(session: sky_post.session.Session) -> f32 {
     // At full travel the next envelope sits just above the high basket.
     if session.tip == .Baskets { return 0.30 }
     // The hoist can keep the area name off screen for the owl's whole nap.
     let above_owl = session.tip is .Forest(.Hoist(_)) && session.world.forest.owl.wing is .Lying(_)
     if above_owl && session.title.place.is_none() { return 0.10 }
-    let is_new = session.stage == .Playing && session.title.keeps_the_top()
-    let is_below = is_new && session.tip != .LetGo
+    let fixed = session.tip != .None && session.world.route.map != .Sea
+    let age: Option<f32> = if fixed { .Some(session.tip_seconds) } else { .None }
+    let is_new = session.stage == .Playing && session.title.keeps_the_top(age)
+    let leaves_floor_clear = session.tip == .Plates && session.title.is_over
+    let is_below = is_new && !session.tip.needs_title_space() && !leaves_floor_clear
     if is_below { 0.25 } else { 0.10 }
 }
 
@@ -181,7 +198,10 @@ pub fn shown(session: sky_post.session.Session) -> Shown {
     let world = session.world
     let anchor = anchor_of(session)
     let has_screen = session.seats.pad_ids[0] == engine.input.SCREEN || session.seats.pad_ids[1] == engine.input.SCREEN
-    Shown { main: main(session), map: world.route.map, letters_total: world.route.letters.len(), stamps_total: world.route.stamps.len(), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), devices: devices(session), anchor, voice: voice(session, anchor), plugged: plugged(session), has_screen, seats: if session.asking is .Some(asking) { .Some(asking.sheet()) } else { .None }, can_restart: world.can_restart(), is_spoilt: world.desert.grains > 0.0, menu: session.menu.at_rest(), found: session.progress, shelf: session.shelf, sheet: if session.telling is .Some(telling) { .Some(telling.sheet()) } else { .None }, pointed: session.pointer.pointed }
+    let menu = session.menu.at_rest()
+    // Leaving a story always returns to the title, even when it takes place on a later map.
+    if session.telling.is_some() { menu.is_away = false }
+    Shown { main: main(session), map: world.route.map, letters_total: world.route.letters.len(), stamps_total: world.route.stamps.len(), advice: advice(session), is_advice_high: is_advice_high(session), raised_top: raised_top(session), dodge: if session.tip == .LetGo { .Center } else { session.dodge }, banner: banner_of(session), letters: world.letters_found(), stamps: world.stamps_found(), devices: devices(session), anchor, voice: voice(session, anchor), plugged: plugged(session), has_screen, seats: if session.asking is .Some(asking) { .Some(asking.sheet()) } else { .None }, can_restart: world.can_restart(), is_spoilt: world.desert.grains > 0.0, menu, found: session.progress, shelf: session.shelf, sheet: if session.telling is .Some(telling) { .Some(telling.sheet()) } else { .None }, pointed: session.pointer.pointed }
 }
 
 /// How to speak to someone who plays alone.
@@ -299,8 +319,7 @@ priv fn voice(session: sky_post.session.Session, anchor: Option<u64>) -> Option<
 
 priv fn banner_of(session: sky_post.session.Session) -> Option<sky_post.title.Shown> {
     let is_playing = session.stage == .Playing && !session.menu.is_open() && !session.world.delivered
-    // Advice for a swing takes the same place, and matters more.
-    let is_free = session.tip != .LetGo
+    let is_free = !session.tip.needs_title_space()
     let .Some(place) = session.title.place else { return .None }
     if is_playing && is_free { .Some(sky_post.title.Shown { area: session.area, place }) } else { .None }
 }
@@ -592,7 +611,8 @@ pub fn Hint.solo_text(hint: Hint, say: sky_post.languages.Words, voice: Voice) -
     sky_post.languages.fill(hint.solo(say, voice, jump == climb), [
         ("jump", jump), ("climb", climb), ("brace", Press.Brace.key(say.keys, hero, device)), ("run", Press.Run.key(say.keys, hero, device)),
         ("reel", sea_reel(say.keys, hero, device)), ("greet", greet_key(hero, device, true)),
-        ("call", key_on(hero, device, "E", "E", "@left")), ("swap", key_on(hero, device, "Q", "Q", "@right")), ("other", say.carriers[1 - hero].clone()),
+        ("call", key_on(hero, device, "E", "E", "@left")), ("swap", key_on(hero, device, "Q", "Q", "@right")), ("switch", say.web.buttons.swap.clone()),
+        ("other", say.carriers[1 - hero].clone()),
     ])
 }
 
@@ -690,6 +710,18 @@ pub fn Shown.advice_text(shown: Shown) -> str {
     if shown.voice is .Some(voice) { shown.advice.solo_text(say, voice) } else { shown.advice.text(say, shown.devices, shown.anchor) }
 }
 
+priv fn Shown.left_owner(shown: Shown) -> u64 {
+    if shown.voice is .Some(voice) {
+        return match voice.device {
+            .LeftHand => voice.hero
+            .RightHand => 1 - voice.hero
+            .Pad(_) => 0
+        }
+    }
+    let swapped = shown.devices[0] == .RightHand || shown.devices[1] == .LeftHand
+    if swapped { 1 } else { 0 }
+}
+
 pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut spots: Vec<sky_post.pointer.Spot>) -> engine.text.Page {
     let page = engine.text.Page.new()
     let language = shown.menu.language()
@@ -698,7 +730,7 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut sp
     let height = full.min(width * WIDEST)
     let pads: [Option<u64>; 2] = [.None, .None]
     for i in 0..2u64 { if shown.devices[i] is .Pad(id) { pads[i] = .Some(id) } }
-    let desk = sky_post.pages.Desk { art, language, say, pads, plugged: shown.plugged, has_screen: shown.has_screen, is_alone: shown.voice.is_some(), width, height, full, pointed: shown.pointed }
+    let desk = sky_post.pages.Desk { art, language, say, pads, plugged: shown.plugged, has_screen: shown.has_screen, is_alone: shown.voice.is_some(), left_owner: shown.left_owner(), width, height, full, pointed: shown.pointed }
     let active = match shown.main {
         .Playing | .Ending | .Letter(_) => true
         _ => false
@@ -739,7 +771,10 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut sp
         }
         let left = if has_letter { corner[0] + corner[2] + height * 0.03 } else { width * 0.04 }
         // The longest advice has to fit beside someone, in a narrow window too.
-        let aside = if shown.map == .Sea {
+        let bank = bank_width(shown.advice)
+        let aside = if bank is .Some(amount) {
+            width * amount
+        } else if shown.map == .Sea {
             width * sky_post.sea.words.width_of(shown.advice)
         } else if rope_width(shown.map, shown.advice) is .Some(share) {
             width * share
@@ -748,7 +783,7 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut sp
         } else { (width * 0.56).max((height * 0.97).min(width * 0.65)) }
         let span: [f32; 2] = match shown.dodge {
             .Left => if shown.is_advice_high && !has_letter { [width * 0.03, aside] } else { [left, width * 0.96 - left] }
-            .Right => if shown.is_advice_high && (!has_letter || shown.map == .Sea) { [width * 0.97 - aside, aside] } else { [left, width * 0.96 - left] }
+            .Right => if (shown.is_advice_high || bank.is_some()) && (!has_letter || shown.map == .Sea) { [width * 0.97 - aside, aside] } else { [left, width * 0.96 - left] }
             _ => [left, width * 0.96 - left]
         }
         let message = if shown.advice is .Sea(_) { sea_lines(advice, span[1], height * 0.0265) } else { advice }
@@ -788,7 +823,7 @@ fn sea_lines(text: str, wide: f32, size: f32) -> str {
 
 /// A strip of paper that fits its words, `down` pixels from the top, in the middle of `span`: left and width.
 priv fn prompt(mut page: engine.text.Page, text: str, span: [f32; 2], height: f32, down: f32) {
-    strip(mut page, text, engine.text.rgba(span[0], down, span[1], height * 0.072), height * 0.0265)
+    strip(mut page, text, engine.text.rgba(span[0], down, span[1], height * ADVICE_HEIGHT), height * 0.0265)
 }
 
 /// Words that do not fit in one row get a little smaller, and then a second row. The key to press comes
@@ -942,5 +977,7 @@ pub fn card(mut page: engine.text.Page, card: Card, text: str, place: [f32; 4]) 
         size: tall * 0.0357, color: ink(1.0), panel: engine.text.rgba(1.0, 0.84, 0.42, 1.0), border: ink(1.0),
         shape: engine.text.rgba(tall * 0.025, tall * 0.0046, tall * 0.007, 0.0), align: engine.text.HUGGED,
     }
-    page.write(card.note, engine.text.rgba(left, top + tall * 0.965, wide, tall * 0.0786), small)
+    // Let the words use the full width of the letter. A hugging panel takes its own margins.
+    let padding = small.size * MARGINS
+    page.write(card.note, engine.text.rgba(left - padding * 0.5, top + tall * 0.965, wide + padding, tall * 0.0786), small)
 }

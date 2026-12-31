@@ -1,0 +1,118 @@
+namespace quiz_night.deck_tests
+
+test "a game that straddles the bottom of a pile uses older games first" {
+    let history = std.json.decode<quiz_night.deck.History>("{\"used\":[\"First\",\"Second\"]}")?
+    assert history.used.len() == 2 && history.carried == 0
+    let deck = quiz_night.deck.Deck {}
+    for prompt in ["First", "Second", "Third", "Fourth"] {
+        deck.cards.push(quiz_night.deck.Card { prompt: prompt.clone(), answers: ["A", "B", "C", "D"] })
+        deck.category.push(0)
+    }
+    let seed: u64 = 42
+    let game = quiz_night.game.Table.open(quiz_night.game.Game.new(seed))
+    game.game.piles[0] = move history
+    game.game.phase = .Length
+    game.press(.Accept, deck)
+    let seen = Set.new<str>()
+    for turn in 0..4u64 {
+        let card = deck.deal(0, mut game.game.piles[0], mut seed)
+        assert (card.prompt == "First" || card.prompt == "Second") == (turn >= 2)
+        assert seen.insert(card.prompt)
+    }
+    assert game.game.piles[0].used.len() == 4
+}
+
+priv fn fits(text: str, face: u32, size: f32, width: f32, height: f32) -> bool needs { quiz_night.letters.Mac } {
+    if quiz_night.letters.Mac.has_glyphs(text, face) == 0 { return false }
+    for scale in [1.0f32, 0.6666667, 0.33333334] {
+        let used = quiz_night.letters.fit(text, face, size * scale, width * scale, height * scale)
+        if used < 24.0 * scale { return false }
+        let printed = quiz_night.letters.Mac.height(text, face, used, width * scale)
+        if printed > height * scale { return false }
+    }
+    true
+}
+
+test "all rows in both files parse, have distinct questions and fit in the Mac typefaces" {
+    provide { std.sys.Host, quiz_night.letters.Mac } {
+        let deck = quiz_night.deck.load()?
+        let seen = Set.new<str>()
+        for i in 0..deck.cards.len() {
+            let card: view quiz_night.deck.Card = deck.cards[i]
+            let child = deck.category[i] >= 6
+            assert seen.insert(std.text.lower(card.prompt))
+            assert fits(card.prompt, engine.text.HEAVY, if child { 53.0 } else { 48.0 }, 857.0, 203.0)
+            let size: f32 = if child { 44.0 } else { 40.0 }
+            let height: f32 = if child { 96.0 } else { 77.0 }
+            for j in 0..card.answers.len() {
+                assert fits(card.answers[j], engine.text.ROUND, size, 740.0, height)
+            }
+        }
+        for face in [engine.text.ROUND, engine.text.HEAVY] {
+            assert quiz_night.letters.Mac.has_glyphs("¿¡ñáéíóúüÑÁÉÍÓÚÜ«»º", face) == 1
+        }
+    }
+}
+
+test "the widest letters still fit a full question and answer" {
+    provide { quiz_night.letters.Mac } {
+        let text = ""
+        for _ in 0..110u64 { text.push("W") }
+        assert fits(text, engine.text.HEAVY, 48.0, 857.0, 203.0)
+        assert fits(text[0..34].clone(), engine.text.ROUND, 40.0, 740.0, 77.0)
+        assert fits(text, engine.text.HEAVY, 53.0, 857.0, 203.0)
+        assert fits(text[0..34].clone(), engine.text.ROUND, 44.0, 740.0, 96.0)
+    }
+}
+
+priv fn rejected(row: str) -> bool {
+    let deck = quiz_night.deck.Deck {}
+    let others = "history\tQ2\ta\tb\tc\nscience\tQ3\ta\tb\tc\narts\tQ4\ta\tb\tc\nscreen\tQ5\ta\tb\tc\nsports\tQ6\ta\tb\tc"
+    deck.add("$row\n$others", true) catch { quiz_night.deck.Error { .. } => return true }
+    false
+}
+
+test "a malformed line cannot silently shift a correct answer or empty a category" {
+    assert !rejected("geography\t¿Dónde?\ta\tb\tc")
+    assert rejected("geography\tQ\ta\tb")
+    assert rejected("geography\tQ\ta\tb\tc\td")
+    assert rejected("world\tQ\ta\tb\tc")
+    assert rejected("geography\tQ2\ta\tb\tc")
+    assert rejected("geography\tQ\tÁrbol\tárbol\tc")
+    assert rejected("geography\tQ\ta\t\tc")
+    assert rejected("geography\tQ\t[2:a]\tb\tc")
+    let large = ""
+    for _ in 0..110u64 { large.push("ñ") }
+    assert !rejected("geography\t$large\ta\tb\tc")
+    assert rejected("geography\t${large}a\ta\tb\tc")
+    assert rejected("geography\tQ\t$large\tb\tc")
+}
+
+test "each age and colour empties before a repeat and keeps the right answer when shuffled" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        let seed: u64 = 4567
+        for pile in 0..12u64 {
+            let ids: Vec<u64> = [i for i in 0..deck.cards.len() if deck.category[i] == pile]
+            let history = quiz_night.deck.History {}
+            let last = ""
+            let positions = Set.new<u64>()
+            for _ in 0..2u64 {
+                let seen = Set.new<str>()
+                for _ in ids {
+                    let card = deck.deal(pile, mut history, mut seed)
+                    assert ids.len() == 1 || card.prompt != last
+                    assert seen.insert(std.text.lower(card.prompt))
+                    let found = for i in ids { if deck.cards[i].prompt == card.prompt { break i } } else { deck.cards.len() }
+                    assert found < deck.cards.len()
+                    assert deck.cards[found].answers[0] == card.answers[card.right]
+                    assert card.answers.len() == if pile < 6 { 4u64 } else { 3u64 }
+                    for answer in card.answers { assert deck.cards[found].answers.contains(answer) }
+                    let _ = positions.insert(card.right)
+                    last = card.prompt.clone()
+                }
+            }
+            if ids.len() > 10 { assert positions.len() > 1 }
+        }
+    }
+}

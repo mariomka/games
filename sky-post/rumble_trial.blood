@@ -1,0 +1,188 @@
+/// A pad check on its own, without running a game or opening its save.
+namespace sky_post.rumble_trial
+
+const ORDER: [sky_post.rumble.Kind; 3] = [.Pull, .Catch, .Land]
+const LEVELS: [sky_post.rumble.Level; 3] = [.Soft, .Medium, .Strong]
+/// The same three hits at every level, taken from the original controller check.
+const ORIGINAL: [f32; 3] = [0.42, 0.55, 0.62]
+/// The number row of a Mac keyboard, 1 through 9.
+const KEYS: [u64; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+const TAB: u64 = 48
+
+@derive(Copy, Eq)
+struct Sample {
+    pad: u64
+    slot: u64
+}
+
+fn Sample.level(sample: Sample) -> sky_post.rumble.Level { LEVELS[sample.slot / ORDER.len()] }
+
+fn Sample.hit(sample: Sample) -> sky_post.rumble.Hit {
+    let n = sample.slot % ORDER.len()
+    sky_post.rumble.Hit.from_soft(ORDER[n], ORIGINAL[n])
+}
+
+@derive(Copy, Eq)
+struct Screen {
+    pad: u64 = 0
+    number: u64 = 0
+    slot: Option<u64> = .None
+    playing: bool = false
+    can_switch: bool = false
+    ready: bool = false
+}
+
+struct Trial {
+    screen: Screen = Screen {}
+    n: u64 = 0
+    wait: f32 = 1.0
+    rest: f32 = 0.0
+    played: Vec<u64> = []
+    keys: u64 = 0
+    repeat: Option<u64> = .None
+}
+
+/// Finish one pad's nine samples before starting the next. After the last one,
+/// Tab chooses where to repeat a sample. Leave discovery open for late arrivals.
+priv fn Trial.choose(mut trial: Trial, snapshot: engine.input.Snapshot, tab: bool) {
+    let ids = [0u64; 4]
+    let count = 0u64
+    let current: Option<u64> = .None
+    let untested: Option<u64> = .None
+    for p in 0..snapshot.pad_count.to_u64() {
+        let pad = snapshot.pads[p]
+        if !sky_post.rumble.capable(pad) { continue }
+        let tested = for id in trial.played { if id == pad.id { break true } } else { false }
+        if !tested && untested.is_none() { untested = .Some(count) }
+        if pad.id == trial.screen.pad { current = .Some(count) }
+        ids[count] = pad.id
+        count += 1
+    }
+    let switchable = count > 1 && untested.is_none()
+    let switching = switchable && tab && current.is_some()
+    let index = current ?? (untested ?? 0)
+    if switching {
+        index = (index + 1) % count
+    } else if trial.n == KEYS.len() && trial.wait <= 0.0 {
+        index = untested ?? index
+    }
+    if ids[index] != trial.screen.pad {
+        trial.n = if untested.is_some() { 0 } else { KEYS.len() }
+        trial.wait = 1.0
+        trial.repeat = .None
+        // Tab then Space compares the same hit. An unplug never selects a hit.
+        let slot: Option<u64> = if switching { trial.screen.slot } else { .None }
+        trial.screen = Screen { pad: ids[index], slot, ready: true }
+    }
+    trial.screen.number = index + 1
+    trial.screen.can_switch = switchable
+}
+
+/// A deliberate replay leaves the automatic sequence where it was. Keep only the
+/// latest request during the rest and drop it on focus loss or a change of pad.
+fn Trial.next(mut trial: Trial, snapshot: engine.input.Snapshot, dt: f32, ready: bool = true, clicked: Option<u64> = .None) -> Option<Sample> {
+    let pressed = snapshot.keys[0] & ~trial.keys
+    trial.keys = snapshot.keys[0]
+    trial.screen.ready = ready
+    if !ready {
+        trial.repeat = .None
+        trial.screen.playing = false
+        return .None
+    }
+    let step = dt.min(0.1)
+    trial.wait -= step
+    trial.rest = (trial.rest - step).max(0.0)
+    trial.screen.playing = trial.screen.playing && trial.rest > sky_post.rumble.REST - 0.30
+    let previous = trial.screen.pad
+    trial.choose(snapshot, pressed & (1u64 << TAB) != 0)
+    let pad = trial.screen.pad
+    if pad == 0 || previous != pad { return .None }
+    if pressed & (1u64 << engine.input.LEFT_HAND.jump) != 0 { trial.repeat = trial.screen.slot }
+    for i in 0..KEYS.len() { if pressed & (1u64 << KEYS[i]) != 0 { trial.repeat = .Some(i) } }
+    if clicked.is_some() { trial.repeat = clicked }
+    if trial.rest > 0.0 { return .None }
+    let slot = trial.repeat ?? trial.n
+    if trial.repeat.is_none() {
+        if trial.n == KEYS.len() || trial.wait > 0.0 { return .None }
+        trial.n += 1
+        if trial.n == KEYS.len() { trial.played.push(pad) }
+    }
+    trial.repeat = .None
+    trial.wait = 1.5
+    trial.rest = sky_post.rumble.REST
+    trial.screen.slot = .Some(slot)
+    trial.screen.playing = true
+    .Some(Sample { pad, slot })
+}
+
+priv fn run() needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    let language = sky_post.languages.preferred(engine.Host.languages())
+    let title = sky_post.languages.ALL[language.n].menu.vibration
+    engine.Host.open(title, engine.WindowSize { width: 640, height: 420 })?
+    engine.Host.set_icon("sky-post/art/icon.png")
+    let pictures = devices()?
+    let scene = engine.render.Scene.new()
+    let trial = Trial {}
+    let rests = engine.joy_con.Rests {}
+    let report_in = 0.25f32
+    let last = std.perf.now_ns()
+    let written: Option<(Screen, u32, u32)> = .None
+    let pointer = sky_post.pointer.Pointer {}
+    std.sys.Stdio.eprintln("Soft, medium, strong. Each controller gets a pull, a catch and a hard landing at each level.")
+    std.sys.Stdio.eprintln("Press 1–9 or click a number to try it again. Space repeats the last one. Tab switches controllers after the comparison.")
+    std.sys.Stdio.eprintln("Listening for new controllers. Press Escape or close the window to finish.")
+    loop {
+        let snapshot = engine.Host.poll()
+        if snapshot.close_requested != 0 || snapshot.is_down(engine.input.KEY_ESCAPE) { break }
+        let now = std.perf.now_ns()
+        let dt = (now - last).to_f64() / 1_000_000_000.0
+        last = now
+        rests.join(mut snapshot, dt)
+        report_in -= dt.to_f32()
+        let report = report_in <= 0.0
+        let ready = sky_post.rumble.match_pads(mut snapshot, report)
+        if report { report_in = 0.25 }
+        let click: Option<u64> = .None
+        if snapshot.mouse.has_pressed != 0 && trial.screen.ready {
+            if pointer.at(snapshot.mouse.pressed_x, snapshot.mouse.pressed_y) is .Some(.Row(slot)) { click = .Some(slot) }
+        }
+        let previous = trial.screen.pad
+        let sample = trial.next(snapshot, dt.to_f32(), ready, click)
+        if previous != 0 && previous != trial.screen.pad { engine.MacHost.vibrate(previous, []) }
+        let width = snapshot.width.to_f32()
+        let height = snapshot.height.to_f32()
+        let wanted = (trial.screen, snapshot.width, snapshot.height)
+        if written != .Some(wanted) {
+            engine.Host.write(page(trial.screen, language, pictures, width, height, mut pointer))
+            written = .Some(wanted)
+        }
+        if sample is .Some(play) { engine.MacHost.vibrate(play.pad, play.hit().pattern(play.level())) }
+        let frame = engine.look.Look {}.frame(engine.look.View {
+            rig: engine.camera.Rig { pitch: 0.0 },
+            shot: engine.camera.Shot { target: math.Vec3.ZERO, distance: 5.0 },
+            width, height, seconds: 0.0, feet: [math.Vec3.ZERO; 2],
+        })
+        let _ = engine.Host.draw(frame, scene)?
+    }
+    if trial.screen.pad != 0 { engine.MacHost.vibrate(trial.screen.pad, []) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { engine.MacHost, engine.Host.Mac } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--list" {
+            engine.MacHost.discover_controllers()
+            let snapshot = engine.Host.poll()
+            let rests = engine.joy_con.Rests {}
+            rests.join(mut snapshot, 0.0)
+            let _ = sky_post.rumble.match_pads(mut snapshot, true)
+            return 0
+        }
+        if args.len() > 0 {
+            std.sys.Stdio.eprintln("Usage: just rumble [--list]")
+            return 1
+        }
+        run() catch { engine.HostError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+        0
+    }
+}

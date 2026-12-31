@@ -1,6 +1,6 @@
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 
-shim := "engine/mac/host.m"
+shim := "engine/mac/host.m engine/mac/haptics.m engine/mac/haptics.h engine/mac/haptics_tests.m"
 
 [group('Workspace')]
 default:
@@ -9,6 +9,7 @@ default:
 # Each game keeps its own recipes. All recipes run from the workspace root.
 import 'sky-post/justfile'
 import 'night-toys/justfile'
+import 'quiz-night/justfile'
 
 # Install the pinned Blood compiler into ~/.blood
 [group('Workspace')]
@@ -37,6 +38,13 @@ fmt:
 test *target:
     blood test {{ target }}
 
+# Exercise the native controller adapter with fake devices, without opening a window or driving a motor.
+[group('Workspace')]
+test-mac-haptics:
+    mkdir -p build
+    xcrun clang -std=c23 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework GameController -framework CoreHaptics -framework QuartzCore engine/mac/haptics_tests.m -o build/test-mac-haptics
+    ./build/test-mac-haptics
+
 # Build all native games and the engine sandbox.
 [group('Workspace')]
 build: _build-sky-post _build-night-toys
@@ -54,10 +62,11 @@ types:
     blood run engine.gen.main > build/types.h
     mv build/types.h engine/mac/types.h
 
-# Check the home page of the site in every language.
+# Check the home page in every language and the resources on game pages.
 [group('Workspace')]
 test-pages:
     node tools/tests/home.test.mjs
+    node tools/tests/game.test.mjs
 
 # Produce the static site without changing the locally served game.
 [group('Workspace')]

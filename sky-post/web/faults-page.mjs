@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
-import { withChrome } from "../../engine/web/tools/chrome.mjs";
+import { ignoreGamepads, withChrome } from "../../engine/web/tools/chrome.mjs";
 
 const root = process.env.WEB_ROOT ?? "build/web";
 const [pictures, only] = process.argv.slice(2);
@@ -22,6 +22,7 @@ const server = createServer(async (request, response) => {
     if (verdict === "gone" || !/^[\w./-]+$/.test(name) || name.includes("..")) return response.writeHead(404).end();
     try {
         const data = readFileSync(join(root, name));
+        if (verdict === "windowed") response.setHeader("Permissions-Policy", "fullscreen=()");
         response.writeHead(200, {"Content-Type": types[extname(name)] ?? "application/octet-stream", "Cache-Control": "no-store"});
         if (verdict === "trickle" || verdict === "partial") {
             // Spread a real download over 28 s, longer than the 25 s without progress allowed at startup.
@@ -128,6 +129,7 @@ const faults = {
     "Retry script stalls": {loads: 15, serve: name => name === "retry.js" ? "stall" : undefined},
     "GPU never opens": {language: "en", opening: true, before: () => { trouble.hangs = 1; }},
     "GPU lost before the first save": {atTitle: true},
+    "Full screen blocked on desktop": {windowed: true},
     "Frame throws during play": {language: "en", frame: true},
     "Another tab is saving": {saving: true},
     "nothing": {},
@@ -161,11 +163,14 @@ const styles = "Phone stylesheet missing";
 const release = "Finger lifted after leaving controls";
 const doubleTap = "Double tap while the seat picker loads";
 const waitingMenu = "Menu over a slow map";
-const phones = [back, styles, release, doubleTap, waitingMenu];
+const tablet = "Play by touch on a tablet";
+const interrupted = "Release interrupted touches in portrait";
+const phones = [back, styles, release, doubleTap, waitingMenu, tablet, interrupted];
 if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === abandoned || phones.includes(only),
     "Choose one of: " + [...Object.keys(faults), abandoned, ...phones].join(", "));
 
 await withChrome(async ({tab, evaluate, open, events}) => {
+    await ignoreGamepads(tab);
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
     const userAgent = await evaluate(() => navigator.userAgent);
     let said, language;
@@ -240,6 +245,20 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             serve = () => {};
             await evaluate(() => localStorage.clear()).catch(() => {});
             await browseIn(fault.language ?? "es");
+            if (fault.windowed) {
+                serve = file => file === "index.html" ? "windowed" : undefined;
+                await open(address);
+                const title = await until(seen => !seen.message && seen.draws > 10, 40);
+                await press("KeyF");
+                await until(seen => seen.draws > title.draws + 10, 5);
+                assert.ok(await evaluate(() => {
+                    const note = document.querySelector("#fullscreen");
+                    const rect = note.getBoundingClientRect();
+                    return !document.fullscreenElement && note.textContent && rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight;
+                }), "the player must see why F did nothing");
+                console.log("ok   " + name);
+                continue;
+            }
             if (fault.loads) {
                 serve = fault.serve;
                 const from = Date.now();
@@ -485,8 +504,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             delayed++;
             await wait(2600);
         };
-        await openSave(book.replace("letters 5", "place 800\\nsolo 1\\nletters 5"));
-        // Continue and the solo carrier card share this point on the small screen.
+        await openSave(book.replace("letters 5", "place 800\\nsolo 0\\nletters 5"));
+        // Continue and Olmo's card share this point on the small screen.
         const tap = async () => {
             await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 350, y: 112}]});
             await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
@@ -495,6 +514,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         await until(seen => seen.playing && delayed, 5);
         await tap();
         await wait(3000);
+        await press("Space"); // Pía joins with the keyboard.
+        await wait(2300);
         assert.equal((await see()).state, 0, "a second tap on Continue picked an invisible seat");
         await tap();
         await until(seen => seen.state === 1, 5);
@@ -523,6 +544,136 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         } finally { resume(); }
         await until(seen => seen.state === 1 && seen.shown === 1 && !seen.notice, 25);
         console.log("ok   " + waitingMenu);
+    }
+    if (!only || only === tablet) {
+        serve = () => {};
+        await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 800, screenWidth: 1280, screenHeight: 800,
+            deviceScaleFactor: 1, mobile: true});
+        // A controller connected to the machine running the test must not claim a seat on the emulated tablet.
+        const plugged = await tab("Page.addScriptToEvaluateOnNewDocument", {source:
+            "Navigator.prototype.getGamepads = () => [{connected:true, index:0, id:'USB Pad', mapping:'standard', axes:[0,0], buttons:[]}]"});
+        await openSave(book.replace("letters 5", "meter 1\\nplace 800\\nsolo 1\\nletters 5"));
+        await tab("Page.removeScriptToEvaluateOnNewDocument", plugged);
+        const tap = async (x, y) => {
+            await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x, y}]});
+            await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        };
+        await tap(800, 315); // Continue
+        const joined = await until(seen => seen.state === 1, 5);
+        assert.ok(await evaluate(() => document.querySelector("#touch [data-action=jump]")?.offsetWidth >= 48));
+        await tab("Emulation.setDeviceMetricsOverride", {width: 800, height: 1280, screenWidth: 800, screenHeight: 1280,
+            deviceScaleFactor: 1, mobile: true});
+        await until(seen => seen.draws > joined.draws + 10, 5);
+        assert.deepEqual(await evaluate(() => {
+            const canvas = document.querySelector("canvas");
+            return [canvas.width, canvas.height];
+        }), [1280, 800], "a sideways tablet still draws in landscape");
+        // A phone can lose most of its height to browser bars while the game is open.
+        for (const height of [224, 204, 240, 320]) {
+            await tab("Emulation.setDeviceMetricsOverride", {width: 568, height, screenWidth: 568, screenHeight: 320,
+                deviceScaleFactor: 1, mobile: true});
+            const buttons = await evaluate(() => [...document.querySelectorAll("#touch button:not([hidden])")].map(b => {
+                const {x, y, width, height} = b.getBoundingClientRect();
+                return {name: b.dataset.action, x: x + width / 2, y: y + height / 2, r: width / 2};
+            }));
+            assert.equal(buttons.length, 8);
+            for (const a of buttons) for (const b of buttons) {
+                if (a.name >= b.name) continue;
+                assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r, `${a.name} covers ${b.name} at ${height}px`);
+            }
+            const stick = buttons.find(b => b.name === "move");
+            assert.ok(stick.y - stick.r > 114, "stick covers the letter and stamp counts");
+        }
+        // A detachable keyboard can disappear without a disconnect event.
+        const turned = await see();
+        await until(seen => seen.state === 1 && seen.draws > turned.draws + 12, 5);
+        await press("KeyD", 180);
+        const remaining = await evaluate(() => [...document.querySelectorAll("#touch button")].filter(b => b.offsetWidth).map(b => {
+            const rect = b.getBoundingClientRect();
+            return {name: b.dataset.action, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+        }));
+        assert.deepEqual(remaining.map(button => button.name), ["pause"], "no way back to touch after removing the keyboard");
+        const [pause] = remaining;
+        await tap(pause.x, pause.y);
+        await until(seen => seen.state === 0, 5);
+        const bottom = await evaluate(() => {
+            const view = document.querySelector("#view");
+            return view.offsetTop + view.clientHeight;
+        });
+        assert.ok(bottom <= 320 - 24, "the menu scrolls behind the frame counter");
+        console.log("ok   " + tablet);
+    }
+    if (!only || only === interrupted) {
+        serve = () => {};
+        const resize = (width, height) => tab("Emulation.setDeviceMetricsOverride",
+            {width, height, screenWidth: width, screenHeight: height, deviceScaleFactor: 1, mobile: true});
+        await resize(667, 375);
+        // Lose the pointer stream as a sheet slides in over the browser. The browser
+        // still knows about its live touches and releases its captures underneath.
+        function interrupt() {
+            window.missed = [];
+            window.addEventListener("touchstart", event => { window.live = [...event.touches]; }, true);
+            for (const type of ["pointermove", "pointerup", "pointercancel", "lostpointercapture", "touchend", "touchcancel"]) {
+                window.addEventListener(type, event => {
+                    if (missed.includes(type)) event.stopImmediatePropagation();
+                }, true);
+            }
+        }
+        const enabled = await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + interrupt + ")()"});
+        await openSave(book.replace("letters 5", "place 2154\\nsolo 1\\nrun-letters 5\\nletters 5"));
+        await tab("Page.removeScriptToEvaluateOnNewDocument", enabled);
+        const touch = (type, ...touchPoints) => tab("Input.dispatchTouchEvent", {type, touchPoints});
+        await touch("touchStart", {x: 350, y: 112});
+        await touch("touchEnd");
+        const joined = await until(seen => seen.state === 1, 5);
+        await resize(375, 667);
+        await until(seen => seen.draws > joined.draws + 12, 5);
+        const centres = () => evaluate(() => Object.fromEntries([...document.querySelectorAll("#touch button")].map(b => {
+            const rect = b.getBoundingClientRect();
+            return [b.dataset.action, {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}];
+        })));
+        const buttons = await centres();
+        const right = {...buttons.move, y: buttons.move.y + 20, id: 1};
+        const held = () => evaluate(() => {
+            const stick = document.querySelector("#touch [data-action=move] svg");
+            const shift = new DOMMatrix(getComputedStyle(stick).transform);
+            return [Math.sign(Math.round(shift.e)) || 0, Math.sign(Math.round(shift.f)) || 0,
+                ...[...document.querySelectorAll("#touch .held")].map(b => b.dataset.action)];
+        });
+        await evaluate(() => { missed = ["pointerup", "pointercancel", "lostpointercapture"]; });
+        await touch("touchStart", right, {...buttons.brace, id: 2});
+        assert.deepEqual(await held(), [1, 0, "brace"], "down in portrait moves right in the game");
+        // Only the thumb on the anchor remains. Touch identifiers and pointer ids differ.
+        await evaluate(() => window.dispatchEvent(new TouchEvent("touchend", {
+            touches: live.filter(t => t.target.dataset.action === "brace"),
+            changedTouches: live.filter(t => t.target.dataset.action === "move"),
+        })));
+        assert.deepEqual(await held(), [0, 0, "brace"], "release just the missing thumb");
+        await touch("touchEnd");
+        assert.deepEqual(await held(), [0, 0], "the last touch ended but the stick or anchor stayed down");
+        await evaluate(() => { missed.push("touchend", "touchcancel"); });
+        await touch("touchStart", right, {...buttons.jump, id: 2}, {...buttons.reel, id: 3});
+        assert.deepEqual(await held(), [1, 0, "jump", "reel"]);
+        await touch("touchCancel");
+        const lifted = await see();
+        await until(seen => seen.draws > lifted.draws + 2, 5);
+        assert.deepEqual(await held(), [0, 0], "the browser released capture without sending the end events");
+        await touch("touchStart", right);
+        await evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted: true})));
+        assert.deepEqual(await held(), [0, 0], "the stick stayed down on pagehide");
+        await touch("touchEnd");
+        await evaluate(() => { missed = ["pointermove"]; });
+        await touch("touchStart", right);
+        await touch("touchMove", {...right, y: right.y - 44});
+        assert.deepEqual(await held(), [-1, 0], "the stick must follow a touch that moved without a pointer event");
+        await evaluate(() => { missed = []; });
+        const turning = await see();
+        await resize(375, 810);
+        await until(seen => seen.draws > turning.draws + 8, 5);
+        await touch("touchMove", {...(await centres()).move, id: 1});
+        assert.deepEqual(await held(), [0, 0], "browser bars moved the centre under a finger");
+        await touch("touchEnd");
+        console.log("ok   " + interrupted);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
 });

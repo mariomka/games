@@ -1,0 +1,104 @@
+namespace sky_post.pages
+
+const ENDINGS: [sky_post.tale.Tale; 12] = [.ToWinter, .ToStorm, .ToRoofs, .Ending, .ToForest, .ToSea, .ToMoon, .Gift, .ToSorting, .ToMine, .ToVolcano, .Wanted]
+
+test "a delivery marks only its own map, including the last map of each season" {
+    for n in 0..ENDINGS.len() {
+        let seen = [false; 16]
+        seen[sky_post.tale.number(ENDINGS[n])] = true
+        for i in 0..sky_post.maps.ALL.len() {
+            let card = card_progress(i, sky_post.save.Progress {}, seen)
+            assert card.delivered == (n == i)
+            assert card.reached == (i == 0 || i == n || i == n + 1)
+        }
+    }
+}
+
+test "a new shelf, a direct start and a restarted map reveal only what the player has reached" {
+    let fresh = sky_post.save.Progress {}
+    let seen = [false; 16]
+    for n in 0..sky_post.maps.ALL.len() {
+        let card = card_progress(n, fresh, seen)
+        assert card.reached == (n == 0) && !card.delivered
+    }
+    for (n, opening) in [(4u64, sky_post.tale.Tale.Parcels), (8, .Notices)] {
+        seen[sky_post.tale.number(opening)] = true
+        assert card_progress(n, fresh, seen).reached
+        assert !card_progress(n - 1, fresh, seen).delivered
+    }
+    assert card_progress(6, sky_post.save.Progress { place: 1 }, seen).reached
+    assert card_progress(6, sky_post.save.Progress { reached: 1 }, seen).reached
+    let found = fresh
+    found.letters[2] = true
+    found.stamps[1] = true
+    found.stamps[9] = true
+    let card = card_progress(6, found, seen)
+    assert card.reached && !card.delivered
+    assert card.letters == 1 && card.stamps == 2
+    let all = sky_post.save.Progress { letters: [true; 6], stamps: [true; 10], reached: 9000 }
+    let full = card_progress(6, all, seen)
+    assert full.letters == 6 && full.stamps == 10 && !full.delivered
+}
+
+/// Number the prints by map, so a glimpse of a later season or a hidden
+/// painting still sent to the browser is visible to the test.
+priv fn numbered_prints() -> Art {
+    let art = Art {
+        letter: 1, cups: 1, stamps: [[1; 10]; 12], mount: 2, pictures: [[1; 6]; 12],
+        lettered: sky_post.languages.Lettered {}, bough: 1, fence: 1, board: 1,
+        postcards: [1; 23], journeys: [1; 3], marks: [1; 12], dunes: 123, icons: [1; 16],
+    }
+    for n in 0..art.postcards.len() { art.postcards[n] = 100 + n.to_u32() }
+    for n in 0..sky_post.maps.ALL.len() {
+        art.pictures[n][CLUES[n]] = 200 + n.to_u32()
+        art.marks[n] = 300 + n.to_u32()
+    }
+    art
+}
+
+priv fn printed(page: engine.text.Page, picture: u32) -> bool {
+    for label in page.labels { if label.picture == picture { return true } }
+    false
+}
+
+test "the desert keeps its clue until arrival, then shows the dunes instead of the parcel room" {
+    let session = sky_post.session.Session.new(false)
+    session.menu.open(.Maps)
+    let desert = sky_post.maps.chapter(.Desert)
+    session.menu.map = desert
+    let art = numbered_prints()
+    for arrived in [false, true] {
+        session.menu.seen[sky_post.tale.number(.Parcels)] = arrived
+        let spots: Vec<sky_post.pointer.Spot> = []
+        let page = sky_post.words.page(sky_post.words.shown(session), art, 1280.0, 720.0, mut spots)
+        assert !printed(page, art.postcards[12])
+        assert printed(page, art.dunes) == arrived
+        assert printed(page, art.pictures[desert][CLUES[desert]]) != arrived
+    }
+}
+
+test "the page requests only the four visible paintings or clues, plus earned postmarks" {
+    let session = sky_post.session.Session.new(false)
+    session.menu.open(.Maps)
+    let art = numbered_prints()
+    for season in 0..3u64 {
+        let first = season * sky_post.maps.PER_PAGE
+        session.menu.map = first + 1
+        session.menu.seen[sky_post.tale.number(ENDINGS[first])] = true
+        session.shelf[first + 1].letters[3] = true
+        session.shelf[first + 1].stamps[4] = true
+        session.shelf[first + 1].stamps[8] = true
+        for touch in [false, true] {
+            let shown = sky_post.words.shown(session)
+            shown.has_screen = touch
+            let spots: Vec<sky_post.pointer.Spot> = []
+            let page = sky_post.words.page(shown, art, 915.0, 412.0, mut spots)
+            assert page.text.contains("1/6") && page.text.contains("2/10")
+            for n in 0..sky_post.maps.ALL.len() {
+                assert printed(page, map_views(art)[n]) == (n == first || n == first + 1)
+                assert printed(page, 200 + n.to_u32()) == (n == first + 2 || n == first + 3)
+                assert printed(page, 300 + n.to_u32()) == (n == first)
+            }
+        }
+    }
+}

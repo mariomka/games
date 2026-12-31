@@ -1,0 +1,115 @@
+/// A rounded die with 21 solid pips. The game has already rolled before the first bounce.
+namespace quiz_night.die
+
+/// Start once the camera has pulled back from the previous close-up.
+pub const RELEASE: f32 = 0.35
+pub const SECONDS: f32 = 1.47
+/// Seconds from the button press. The sound and the geometry share these exact contacts.
+pub const CONTACTS: [f32; 5] = [0.67, 1.02, 1.24, 1.38, SECONDS]
+pub const HALF: f32 = 1.02
+pub const EDGE: f32 = 0.225
+const FELT: f32 = 0.055
+
+/// Turn the top face to its place on the unrotated die. Opposite faces add up to seven.
+pub fn side(n: u64) -> math.Quat {
+    let quarter = std.f32.PI * 0.5
+    match n {
+        1 => math.Quat.IDENTITY
+        2 => math.Quat.from_rotation_x(quarter)
+        3 => math.Quat.from_rotation_z(-quarter)
+        4 => math.Quat.from_rotation_z(quarter)
+        5 => math.Quat.from_rotation_x(-quarter)
+        _ => math.Quat.from_rotation_x(std.f32.PI)
+    }
+}
+
+pub fn spots(n: u64) -> Vec<math.Vec2> {
+    let points: Vec<math.Vec2> = []
+    let s: f32 = 0.515
+    if n % 2 == 1 { points.push(math.Vec2.ZERO) }
+    if n > 1 {
+        points.push(math.Vec2.new(-s, -s))
+        points.push(math.Vec2.new(s, s))
+    }
+    if n >= 4 {
+        points.push(math.Vec2.new(s, -s))
+        points.push(math.Vec2.new(-s, s))
+    }
+    if n == 6 {
+        points.push(math.Vec2.new(s, 0.0))
+        points.push(math.Vec2.new(-s, 0.0))
+    }
+    points
+}
+
+pub fn mesh() -> engine.mesh.Mesh {
+    let clay = night_toys.looks.shapes.Clay.new()
+    clay.box(0xfff6df, math.Vec3.ZERO, math.Vec3.splat(HALF), EDGE)
+    for n in 1..7u64 {
+        clay.pen.place(math.Vec3.ZERO, side(n), math.Vec3.ONE)
+        clay.pen.paint(quiz_night.models.rgb(if n == 1 { 0xc92236 } else { 0x321727 }))
+        let r: f32 = if n == 1 { 0.29 } else { 0.181 }
+        for point in spots(n) {
+            clay.pen.ball(math.Vec3.new(point.x, HALF, point.y), math.Vec3.new(r, 0.018, r), 16)
+        }
+    }
+    clay.pen.mesh
+}
+
+@derive(Copy)
+pub struct Throw {
+    pub at: math.Vec3
+    pub turn: math.Quat
+}
+
+/// Height of the lowest corner below the centre, including the rounded edge.
+pub fn support(turn: math.Quat) -> f32 {
+    let vertical = turn.conjugate().mul_vec3(math.Vec3.Y)
+    (HALF - EDGE) * (vertical.x.abs() + vertical.y.abs() + vertical.z.abs()) + EDGE
+}
+
+@derive(Copy)
+pub struct Lane {
+    pub left: bool
+    pub front_blocked: bool = false
+    pub side_blocked: bool = false
+}
+
+/// Throw from the near rim onto the felt between spokes. Clear the near pieces first,
+/// then prefer an empty crossing. If both sides are busy the rebound also has to clear them.
+pub fn lane(game: quiz_night.game.Game) -> Lane {
+    let left = false
+    let right = false
+    let front = false
+    for i in 0..game.count {
+        let space = game.players[i].space
+        if (space >= 11 && space <= 13) || space == 30 || space == 31 { front = true }
+        if space == 32 || space == 33 { left = true }
+        if space == 28 || space == 29 { right = true }
+    }
+    let away = quiz_night.placement.point(game.players[game.turn].space).x >= 0.0
+    let both = left && right
+    Lane { left: if left == right { away } else { !left }, front_blocked: front || both, side_blocked: both }
+}
+
+/// Horizontal positions and remaining spin at release and at each subsequent impact.
+const X: [f32; 6] = [-0.85, 2.72, 5.40, 5.60, 5.69, 5.73]
+const Z: [f32; 6] = [8.20, 4.71, 0.12, -0.08, -0.14, -0.16]
+const SPIN: [f32; 6] = [17.6, 9.0, 2.6, 0.80, 0.22, 0.0]
+
+pub fn roll(n: u64, elapsed: f32, lane: Lane) -> Throw {
+    let i: u64 = 0
+    while i + 1 < CONTACTS.len() && elapsed > CONTACTS[i] { i += 1 }
+    let start = if i == 0 { RELEASE } else { CONTACTS[i - 1] }
+    let t = ((elapsed - start) / (CONTACTS[i] - start)).clamp(0.0, 1.0)
+    let heights: [f32; 5] = [if lane.front_blocked { 2.85 } else { 1.65 }, if lane.side_blocked { 3.92 } else { 1.80 }, 0.62, 0.21, 0.055]
+    let release_height: f32 = if lane.front_blocked { 4.35 } else { 1.0 }
+    let launch = if i == 0 { release_height * (1.0 - t) } else { 0.0 }
+    let height = launch + 4.0 * heights[i] * t * (1.0 - t)
+    let way: f32 = if lane.left { -1.0 } else { 1.0 }
+    let rest = math.Quat.from_rotation_y(way * 0.24).mul(side(n).conjugate())
+    let spin = SPIN[i].lerp(SPIN[i + 1], t)
+    let turn = math.Quat.from_rotation_x(0.88 * spin).mul(math.Quat.from_rotation_z(way * 0.59 * spin)).mul(rest)
+    let at = math.Vec3.new(way * X[i].lerp(X[i + 1], t), FELT + support(turn) + height, Z[i].lerp(Z[i + 1], t))
+    Throw { at, turn }
+}

@@ -2,7 +2,7 @@ import { buildChapter } from "./chapter.mjs";
 import { fetchFile } from "./files.mjs";
 import * as structs from "./layout.mjs";
 import { packer } from "./packed.mjs";
-import { isWorld } from "./pictures.mjs";
+import { isWorld, mapPrintWidth } from "./pictures.mjs";
 import { hire } from "./worker.mjs";
 
 // Nothing in here waits without an end. Frames look at how far each thing has got and push it on, so
@@ -92,13 +92,16 @@ export function painter(phone) {
 
 // The pictures on the page, by what they are, so they outlive a change of map. Whatever is neither
 // on the page nor expected on the next one is closed.
-export function pictures(paint) {
+export function pictures(paint, spare) {
     const cards = new Map();
     let plan, visible = new Set(), expected = new Set();
+    let smallPrints = false;
     // A stamp of this map is also a layer of its landscape, at the size it has there.
-    function key(id) {
+    function key(id, print) {
         const page = plan.pages.get(id);
-        return page ? page + " 0" : [...plan.large, ...plan.small][id - 1] + " 512";
+        if (!page) return [...plan.large, ...plan.small][id - 1] + " 512";
+        const small = print && mapPrintWidth(page);
+        return (small ? "maps/" : "") + page + " 0";
     }
     function request() {
         for (const [name, card] of cards) {
@@ -114,12 +117,23 @@ export function pictures(paint) {
     }
     const missing = () => [...visible].filter(name => !cards.get(name).image);
     function prepare(ids) {
-        visible = new Set([...ids].map(key));
+        const next = [...ids].map(id => key(id, smallPrints));
+        // A slow print must not take the last connection before the controls arrive.
+        if (smallPrints) next.sort((a, b) => Number(b.includes("icon-")) - Number(a.includes("icon-")));
+        visible = new Set(next);
         request();
-        return missing().every(name => cards.get(name).waited > LATE);
+        // Postcards have their own paper underneath. Keep selection live while the pictures arrive.
+        return smallPrints || missing().every(name => cards.get(name).waited > LATE);
     }
-    function expect(ids) {
-        expected = new Set([...ids].map(key));
+    // A small copy never counts as loaded. Refresh the page when the original arrives.
+    function get(id) {
+        const card = cards.get(key(id, smallPrints));
+        return card.image ?? spare?.(card.name);
+    }
+    function expect(ids, maps = false) {
+        smallPrints = maps;
+        // The next scene always needs the original, even if a print is visible now.
+        expected = new Set([...ids].map(id => key(id, false)));
         request();
     }
     function close() {
@@ -128,7 +142,7 @@ export function pictures(paint) {
         request();
     }
     return {
-        prepare, expect, close, begin: next => { plan = next; }, get: id => cards.get(key(id)).image,
+        prepare, expect, close, get, begin: next => { plan = next; },
         get missing() { return missing().length; },
     };
 }

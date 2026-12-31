@@ -10,6 +10,8 @@ const WATERLINE: f32 = -2.70
 const FLOOD_SPEED: f32 = 0.64
 const HEAD_START: f32 = 6.8
 pub const HOT_SECONDS: f32 = 1.15
+/// Height difference at which the upper carrier can offer a pull.
+pub const HAUL_GAP: f32 = 2.8
 
 pub struct State {
     pub ticks: u64 = 0
@@ -27,7 +29,6 @@ pub struct State {
     pub plugs: [bool; 2] = [false; 2]
     pub answered: bool = false
     falls: u64 = 0
-    returns: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -46,14 +47,30 @@ fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
 pub fn start(mut world: sky_post.world.World) { world.volcano = State { first: firsts() } }
 
+priv fn in_chimney(point: u64) -> bool { point >= CHIMNEY && point < RIM }
+
+priv fn waterline(point: u64) -> f32 { ROCKS[BANKS[point]].top + if in_chimney(point) { -HEAD_START } else { WATERLINE } }
+
+priv fn set_lava(mut world: sky_post.world.World, level: f32) {
+    world.volcano.lava = level
+    // The usual fall rule decides who returns, including when a whole rock goes under.
+    world.route.fall_depth = world.route.checkpoints[world.checkpoint].places[0].y - (level + HALF)
+}
+
+pub fn drain(mut world: sky_post.world.World) {
+    // The pressure chamber drains with the lake. No spent stroke blocks a retry.
+    for n in 0..VENTS.len() {
+        if VENTS[n].is_valve() || VENTS[n].valve.is_some() { world.volcano.springs[n] = Spring {} }
+    }
+    set_lava(mut world, waterline(world.checkpoint))
+    world.volcano.rising = false
+}
+
 /// The lava is one lake. It catches up to each new terrace and, once disturbed in the chimney,
 /// keeps coming. It drains to the last landing when a crossing sends both back.
 priv fn flood(mut world: sky_post.world.World) {
     let point = world.checkpoint
-    let floor = ROCKS[BANKS[point]].top
-    let in_chimney = point >= CHIMNEY && point < RIM
-    let target = floor + if in_chimney { -HEAD_START } else { WATERLINE }
-    let back = world.returns.len() > world.volcano.returns
+    let target = waterline(point)
     let arrived = point != world.volcano.bank
     // A resumed world has already settled at the baths before both carriers are placed.
     // On foot they reach the two edges separately and the lake follows them gradually.
@@ -66,28 +83,18 @@ priv fn flood(mut world: sky_post.world.World) {
         world.volcano.riding = [.None; 2]
         world.volcano.stood = [BANKS[point]; 2]
     }
-    if fresh || back {
-        // The pressure chamber drains with the lake. No spent stroke blocks a retry.
-        for n in 0..VENTS.len() {
-            if VENTS[n].is_valve() || VENTS[n].valve.is_some() { world.volcano.springs[n] = Spring {} }
-        }
-        world.volcano.lava = target
-        world.volcano.rising = false
-    }
+    if fresh { drain(mut world) }
     world.volcano.bank = point
     world.volcano.falls = world.falls
-    world.volcano.returns = world.returns.len()
     world.volcano.waited += DT
     let started = world.crew.bodies.any(|body| body.center.x > ROCKS[BANKS[point]].to - 3.2)
-    world.volcano.rising = in_chimney && (world.volcano.rising || started)
+    world.volcano.rising = in_chimney(point) && (world.volcano.rising || started)
     if world.volcano.rising {
         let surge = ((target - world.volcano.lava) * 1.6).clamp(0.0, 3.25)
-        world.volcano.lava = (world.volcano.lava + (FLOOD_SPEED + surge) * DT).min(ROCKS[BANKS[RIM]].top - 0.5)
+        set_lava(mut world, (world.volcano.lava + (FLOOD_SPEED + surge) * DT).min(ROCKS[BANKS[RIM]].top - 0.5))
     } else {
-        world.volcano.lava += (target - world.volcano.lava).clamp(-8.0 * DT, 3.0 * DT)
+        set_lava(mut world, world.volcano.lava + (target - world.volcano.lava).clamp(-8.0 * DT, 3.0 * DT))
     }
-    // The usual fall rule decides who returns, including when a whole rock goes under.
-    world.route.fall_depth = world.route.checkpoints[point].places[0].y - (world.volcano.lava + HALF)
 }
 
 /// A still boot presses the crust down much faster than a running one. The two weights add.
@@ -178,7 +185,7 @@ pub fn view(world: sky_post.world.World, is_held: bool) -> Option<sky_post.film.
     let n = world.checkpoint
     if n + 1 == BANKS.len() { return .Some(launch_view(world)) }
     let broken = n + 1 < BANKS.len() && BANKS[n + 1] > BANKS[n] + 1
-    let narrow = n >= CHIMNEY && n < RIM
+    let narrow = in_chimney(n)
     let wall = n == 6 || n == 8 || n == 10 || n == 22
     let home = world.route.checkpoints[n].places[1]
     let first = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)

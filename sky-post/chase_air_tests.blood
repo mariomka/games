@@ -1,0 +1,62 @@
+namespace sky_post.music
+
+/// A request just after the downbeat, then safety just after the second beat.
+/// The band must finish both beats as it began them, and keep counting through a retry.
+priv fn run_twice(area: Area, danger: f32, split: bool) -> Vec<f32> {
+    let mixer = engine.mixer.Mixer.new()
+    let band = sky_post.instruments.Band.new(mut mixer)
+    let state = State { area, progress: 0.8 }
+    let score = Score { wanted: state, playing: state, step: 4 * BAR }
+    let beat = 3 * score.eighth() * 2
+    let out = Vec.filled<f32>(beat * 12, 0.0)
+    for b in 0..12u64 {
+        let at = b * beat
+        let end = at + beat
+        score.render(band, mut mixer, engine.mixer.Levels {}, mut out.slice_mut(at, at + 2))
+        let runs = b == 1 || b == 3
+        assert score.playing.chase == (if runs { danger } else { 0.0 })
+        let next = if b == 0 || b == 2 { danger } else { 0.0 }
+        let cursor = at + 2
+        while cursor < end {
+            score.wanted.chase = next
+            let until = if split { std.num.min(end, cursor + 2 * (151 + cursor % 907)) } else { end }
+            score.render(band, mut mixer, engine.mixer.Levels {}, mut out.slice_mut(cursor, until))
+            cursor = until
+        }
+        assert score.left == 0 && score.step == 4 * BAR + (b + 1) * 3
+    }
+    out
+}
+
+test "each chase takes the next beat, keeps its place across a retry and lets the last note die away" {
+    for area in [Area.Winter, .Sea, .Volcano] {
+        let quiet = run_twice(area, 0.0, false)
+        let far = run_twice(area, 0.2, false)
+        let near = run_twice(area, 1.0, false)
+        let beat = near.len() / 12
+        assert near == run_twice(area, 1.0, true)
+        assert quiet.view_of()[0..beat] == near.view_of()[0..beat]
+        assert quiet.view_of()[beat..2 * beat] != far.view_of()[beat..2 * beat]
+        assert far.view_of()[beat..2 * beat] != near.view_of()[beat..2 * beat]
+        assert quiet.view_of()[11 * beat..12 * beat] == near.view_of()[11 * beat..12 * beat]
+    }
+}
+
+test "the extra pulse lands halfway through the beat and grows with danger" {
+    for area in [Area.Winter, .Sea, .Volcano] {
+        let hits: Vec<f32> = []
+        for chase in [0.2f32, 1.0] {
+            let mixer = engine.mixer.Mixer.new()
+            let band = sky_post.instruments.Band.new(mut mixer)
+            // Start on the middle eighth. The tune is holding its first note.
+            let state = State { area, chase }
+            let score = Score { wanted: state, playing: state, step: 1 }
+            let half = score.eighth()
+            let out = Vec.filled<f32>(2 * half, 0.0)
+            score.render(band, mut mixer, engine.mixer.Levels {}, mut out)
+            assert energy(out.view_of()[0..half]) == 0.0
+            hits.push(energy(out.view_of()[half..2 * half]))
+        }
+        assert hits[0] > 0.0 && hits[1] > 1.5 * hits[0]
+    }
+}

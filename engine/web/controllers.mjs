@@ -61,7 +61,7 @@ function symbols(id, keys) {
     return generic;
 }
 
-export function controllers(Pad, Snapshot) {
+export function controllers(Pad, Snapshot, motors) {
     const capacity = (Snapshot.pad_count - Snapshot.pads) / Pad.bytes;
     const slots = new Map();
     const halvesBySide = new Map([[left, []], [right, []]]);
@@ -89,12 +89,14 @@ export function controllers(Pad, Snapshot) {
                 available = false;
             }
         }
-        function put(id, x, y, buttons) {
+        motors?.begin();
+        function put(id, x, y, buttons, device) {
             const at = Snapshot.pads + count * Pad.bytes;
             data.setBigUint64(at + Pad.id, id, true);
             data.setFloat32(at + Pad.stick_x, x, true);
             data.setFloat32(at + Pad.stick_y, y, true);
             data.setUint32(at + Pad.buttons, buttons, true);
+            if (motors) data.setUint32(at + Pad.can_vibrate, device && motors.connect(id, device) ? 1 : 0, true);
             count++;
         }
         if (screen) put(screen.id, screen.x, screen.y, screen.read());
@@ -127,7 +129,8 @@ export function controllers(Pad, Snapshot) {
                 slots.set(pad.index, slot);
             }
             first ??= slot;
-            showPositions ||= slot.symbols === numbered || slot.symbols === generic;
+            const differentFaces = first.symbols !== slot.symbols;
+            showPositions ||= differentFaces || slot.symbols === numbered || slot.symbols === generic;
             const buttons = bits(keys);
             let dx = held(15) - held(14), dy = held(12) - held(13);
             // The unconverted HID hat is axis 9. Neutral is outside [-1, 1] or zero at startup.
@@ -138,9 +141,10 @@ export function controllers(Pad, Snapshot) {
             const y = focused ? clamp(-pad.axes[1] + dy) : 0;
             if (buttons || Math.abs(x) > 0.2 || Math.abs(y) > 0.2) current = slot;
             found ||= slot === current;
-            put(slot.id, x, y, buttons);
+            put(slot.id, x, y, buttons, pad);
             if (count === capacity) break;
         }
+        motors?.end();
         if (!found) current = first;
         data.setUint32(Snapshot.pad_count, count, true);
         return pads;

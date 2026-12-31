@@ -12,11 +12,11 @@ priv fn played(hero: Option<u64>) -> sky_post.session.Session {
     session.begin()
     session.play_as(hero)
     if hero is .Some(seat) { session.show_solo(seat) }
-    while !session.world.delivered && session.world.seconds < LIMIT { session.advance(STILL, FRAME) }
+    check_camera(mut session)
     session
 }
 
-test "the bot gets to the end without a fall" {
+test "the bot gets to the end without a fall or a camera jump" {
     let session = played(.None)
     assert session.world.delivered && session.world.falls == 0
     assert session.world.checkpoint == session.world.route.checkpoints.len() - 1
@@ -24,7 +24,64 @@ test "the bot gets to the end without a fall" {
 
 test "Pía and the companion get to the end" { assert played(.Some(0)).world.delivered }
 
-test "Olmo and the companion get to the end" { assert played(.Some(1)).world.delivered }
+test "Olmo and the companion get to the end without a camera jump at the cannon" { assert played(.Some(1)).world.delivered }
+
+test "open letters leave both carriers in sight at the net, gap, lift and cannon" {
+    let world = sky_post.world.World.on(.Circus)
+    for stop in [(1u64, 54.3f32, 63.0f32), (2, 105.3, 107.0), (4, 167.2, 171.6), (5, 220.2, 224.4)] {
+        let y = world.route.letters[stop.0].y - 0.65
+        let centers = [math.Vec3.new(stop.1, y, 0.9), math.Vec3.new(stop.2, y, -0.8)]
+        for i in 0..2u64 { world.crew.place(i, centers[i]) }
+        world.reading = .Some(stop.0)
+        world.letter_seconds = world.seconds
+        for aspect in [1.33f32, 1.78, 2.37] {
+            let film = sky_post.film.Film {}
+            let rig = sky_post.film.RIG
+            let take = sky_post.film.Take { centers, aspect, dt: 1.0 / 60.0, vista: -1.0 }
+            let shot = film.cut(mut rig, world, take)
+            let view = rig.view_projection(shot, aspect)
+            for center in centers {
+                let hat = view.mul_vec4(center.add(math.Vec3.Y.scale(0.9)).extend(1.0))
+                assert 0.5 + 0.5 * hat.x / hat.w > sky_post.words.letter_edge(aspect) + 0.03
+                assert hat.x < hat.w
+            }
+        }
+    }
+}
+
+priv fn fall_below_lift(at: f32, edge: f32, rider: u64, frames: u64) {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Circus)
+    session.begin()
+    session.visit(at)
+    for _ in 0..90u64 { session.advance(STILL, FRAME) }
+    let floor = session.world.checkpoint
+    session.bot = .Some(sky_post.bot.Bot {})
+    for _ in 0..frames { session.advance(STILL, FRAME) }
+    session.bot = .None
+    assert session.world.crew.bodies[rider].center.x > edge
+    assert session.world.crew.bodies[1 - rider].center.x < edge
+    let keys = if rider == 0 { engine.input.RIGHT_HAND } else { engine.input.LEFT_HAND }
+    for frame in 0..210u64 {
+        let input = STILL
+        if session.world.falls == 0 {
+            input.keys[keys.down / 64] |= 1u64 << (keys.down % 64)
+            if frame >= 30 { input.keys[keys.jump / 64] |= 1u64 << (keys.jump % 64) }
+        }
+        session.advance(input, FRAME)
+    }
+    assert session.world.falls == 1
+    assert session.world.checkpoint == floor
+    assert session.world.crew.bodies.all(|body| body.grounded && body.center.x < edge)
+}
+
+test "a fall cannot skip the return ride at the first backstage lift" {
+    fall_below_lift(164.0, sky_post.circus.STAIR, 0, 225)
+}
+
+test "a fall cannot skip the return ride at the double backstage lift" {
+    fall_below_lift(180.0, sky_post.circus.UPSTAIRS, 1, 410)
+}
 
 test "its checkpoints are safe to stand on" {
     for p in 0..sky_post.circus.route().checkpoints.len() {
@@ -41,10 +98,7 @@ const TURNS: f32 = 0.0885
 /// In one frame.
 const LEAPS: f32 = 0.6
 
-test "the camera hardly turns and never jumps" {
-    let session = sky_post.session.Session.new(true)
-    session.go_to(.Circus)
-    session.begin()
+priv fn check_camera(mut session: sky_post.session.Session) {
     for _ in 0..60u64 { session.advance(STILL, FRAME) }
     let before = session.shot.target
     while !session.world.delivered && session.world.seconds < LIMIT {
@@ -53,7 +107,6 @@ test "the camera hardly turns and never jumps" {
         assert session.shot.target.distance(before) < LEAPS
         before = session.shot.target
     }
-    assert session.world.delivered
 }
 
 /// Both stand on their tubs and hop once when the rope would find the goat this long after it left the ground.
@@ -78,6 +131,158 @@ test "a rope in time passes under the goat, and one out of time sits it down" {
     assert good.skips == 1 && good.trips == 0
     let bad = turned_at(-0.20)
     assert bad.skips == 0 && bad.trips == 1
+}
+
+test "the goat and hare finish their last jump even as one leaves and the other goes back for another turn" {
+    let act = sky_post.circus.acts.fresh(1)
+    act.turn = 1
+    act.are_set = true
+    for _ in 0..1200u64 {
+        let _ = act.step()
+        if act.is_ready() { break }
+    }
+    assert act.is_ready()
+    act.skips = act.needs() - 1
+    for b in 0..2u64 {
+        let hop = act.beasts[b].kind.hop()
+        act.beasts[b].clock = hop.rest + hop.crouch + hop.air * 0.5
+    }
+    let before = act.beasts
+    assert act.judge() == .Through
+    assert act.beasts[0].stage == .GoesOut && act.beasts[1].stage == .GoesBack
+    for b in 0..2u64 { assert act.beasts[b].lift() == before[b].lift() }
+    for _ in 0..40u64 { let _ = act.step() }
+    for b in 0..2u64 { assert act.beasts[b].lift() == 0.0 }
+}
+
+test "the companion clears the moving rope when a guest nudges the player off the star" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Circus)
+    session.begin()
+    session.play_as(.Some(0))
+    session.visit(sky_post.circus.ROUNDS[sky_post.circus.FINALE].at)
+    let pia = engine.input.LEFT_HAND
+    let n = sky_post.circus.FINALE
+    let was_outside = false
+    for frame in 0..735u64 {
+        let keys = STILL
+        let body = session.world.crew.bodies[0]
+        let ring = session.world.circus.rings[n]
+        let left = ring.to_go() ?? 1.0
+        let jumping = if body.grounded { left < 0.4 && left > 0.2 } else { body.velocity.y > 0.0 }
+        if frame >= 90 && frame < 211 { keys.keys[0] |= 1u64 << pia.right }
+        if jumping { keys.keys[0] |= 1u64 << pia.jump }
+        if ring.is_going && ring.skips == 4 && !sky_post.circus.is_in_ring(n, body.center) { was_outside = true }
+        session.advance(keys, FRAME)
+    }
+    let ring = session.world.circus.rings[n]
+    assert was_outside && !ring.is_going
+    assert ring.trips == 0 && ring.skips == 4
+}
+
+priv fn finale() -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(true)
+    session.go_to(.Circus)
+    session.visit(sky_post.circus.ROUNDS[sky_post.circus.FINALE].at)
+    session
+}
+
+priv fn show_rope(session: sky_post.session.Session) -> Vec<math.Vec3> {
+    let ends = sky_post.circus.held_ends(sky_post.circus.FINALE)
+    for line in sky_post.circus.other_ropes(session, ends[0].x) {
+        if line[0] == ends[0] && line[line.len() - 1] == ends[1] { return line.clone() }
+    }
+    assert false
+    []
+}
+
+test "the rope swings into the first turn and comes back down without jumping when both leave" {
+    let session = finale()
+    let rope = show_rope(session)
+    let previous = rope[rope.len() / 2]
+    let farthest: f32 = 0.0
+    for frame in 0..440u64 {
+        let keys = STILL
+        if frame == 280 { session.bot = .None }
+        if frame >= 280 && frame < 316 {
+            for key in [1u64, 125] { keys.keys[key / 64] |= 1u64 << (key % 64) }
+        }
+        session.advance(keys, FRAME)
+        let line = show_rope(session)
+        let middle = line[line.len() / 2]
+        farthest = farthest.max(middle.distance(previous))
+        previous = middle
+        if frame == 210 { assert farthest < 0.24 }
+    }
+    assert session.world.circus.rings[sky_post.circus.FINALE].skips > 0
+    assert !session.world.circus.rings[sky_post.circus.FINALE].is_going
+    assert farthest < 0.24
+}
+
+test "the elephants put their rope clear of the troupe after a trip and after the last jump" {
+    for trips in [false, true] {
+        let session = finale()
+        for _ in 0..1800u64 {
+            session.advance(STILL, FRAME)
+            let ring = session.world.circus.rings[sky_post.circus.FINALE]
+            if trips && ring.skips == 7 { session.bot = .None }
+            if ring.is_done || ring.trips > 0 { break }
+        }
+        session.bot = .None
+        for _ in 0..420u64 { session.advance(STILL, FRAME) }
+        let state = session.world.circus
+        assert state.rings[sky_post.circus.FINALE].is_done != trips
+        let line = show_rope(session)
+        for beast in state.troupe {
+            assert beast.stage == .Skips
+            let room: f32 = if beast.kind == .Elephant { 0.9 } else { 0.6 }
+            for point in line {
+                let offset = point.sub(beast.at)
+                let gap = math.Vec2.new(offset.x, offset.z).length()
+                assert gap > room
+            }
+        }
+    }
+}
+
+test "the animals jump into the finale from the ground and land when the applause dies down" {
+    let session = finale()
+    let step: f32 = 0.0
+    for _ in 0..1800u64 {
+        let before = session.world.circus
+        session.advance(STILL, FRAME)
+        let after = session.world.circus
+        for b in 0..3u64 { step = step.max((after.lift_of(b) - before.lift_of(b)).abs()) }
+        if after.rings[sky_post.circus.FINALE].is_done { break }
+    }
+    assert session.world.circus.rings[sky_post.circus.FINALE].is_done
+    for b in 0..3u64 { assert session.world.circus.lift_of(b) > sky_post.circus.skip.LOW }
+    session.bot = .None
+    for _ in 0..420u64 {
+        let before = session.world.circus
+        session.advance(STILL, FRAME)
+        for b in 0..3u64 { step = step.max((session.world.circus.lift_of(b) - before.lift_of(b)).abs()) }
+    }
+    // The hare leaves the ground fastest, at just under 8.5 metres a second.
+    assert step < 0.15
+    for b in 0..3u64 { assert session.world.circus.lift_of(b) == 0.0 }
+}
+
+test "when the carriers trip in the finale the animals finish the jump already begun" {
+    let session = finale()
+    for _ in 0..1200u64 {
+        session.advance(STILL, FRAME)
+        if session.world.circus.rings[sky_post.circus.FINALE].skips == 5 { break }
+    }
+    session.bot = .None
+    for _ in 0..120u64 {
+        session.advance(STILL, FRAME)
+        if session.world.circus.rings[sky_post.circus.FINALE].trips > 0 { break }
+    }
+    assert session.world.circus.rings[sky_post.circus.FINALE].trips == 1
+    for b in 0..2u64 { assert session.world.circus.lift_of(b) > sky_post.circus.skip.LOW }
+    for _ in 0..30u64 { session.advance(STILL, FRAME) }
+    for b in 0..2u64 { assert session.world.circus.lift_of(b) == 0.0 }
 }
 
 /// Both stand where they begin again at the first gap. Then the first one is moved to `at`.

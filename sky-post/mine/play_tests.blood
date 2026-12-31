@@ -82,6 +82,144 @@ priv fn keys(mut snapshot: engine.input.Snapshot, press: engine.input.Intent, ha
     if press.jump_held || press.reel_held { add(mut snapshot, hand.jump) }
 }
 
+test "following the pass cue once clears it before a second pull can send the lamp back" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Mine)
+    session.play_as(.Some(0))
+    session.start_at(0)
+    let run = STILL
+    add(mut run, engine.input.LEFT_HAND.right)
+    let plant = STILL
+    add(mut plant, engine.input.LEFT_HAND.brace)
+    let pull = plant.clone()
+    add(mut pull, engine.input.LEFT_HAND.jump)
+    for _ in 0..100u64 { session.advance(STILL, FRAME) }
+    for _ in 0..115u64 { session.advance(run, FRAME) }
+    while session.tip != .Mine(.Pass) && session.world.seconds < 8.0 { session.advance(plant, FRAME) }
+    assert session.tip == .Mine(.Pass)
+    for _ in 0..20u64 { session.advance(pull, FRAME) }
+    assert session.world.mine.in_flight()
+    assert session.tip != .Mine(.Pass)
+    for _ in 0..30u64 { session.advance(plant, FRAME) }
+    assert session.world.mine.passes == 1 && session.tip != .Mine(.Pass)
+}
+
+test "the far sun tells the new lamp holder to stay until the companion has crossed" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Mine)
+    session.play_as(.Some(1))
+    session.start_at(0)
+    let run = STILL
+    add(mut run, engine.input.RIGHT_HAND.right)
+    let plant = STILL
+    add(mut plant, engine.input.RIGHT_HAND.brace)
+    let pull = plant.clone()
+    add(mut pull, engine.input.RIGHT_HAND.jump)
+    for _ in 0..100u64 { session.advance(STILL, FRAME) }
+    for _ in 0..285u64 { session.advance(run, FRAME) }
+    for _ in 0..45u64 { session.advance(plant, FRAME) }
+    assert session.tip == .Mine(.Pass)
+    for _ in 0..37u64 { session.advance(pull, FRAME) }
+    for _ in 0..30u64 { session.advance(STILL, FRAME) }
+    let shown = sky_post.words.shown(session)
+    assert session.world.mine.holder == 1
+    assert shown.advice == .Mine(.Bridge)
+    assert shown.voice is .Some(voice) && voice.has_hold
+    while session.world.checkpoint == 0 && session.world.seconds < 14.0 { session.advance(STILL, FRAME) }
+    assert session.world.checkpoint == 1 && session.world.falls == 0
+    assert session.tip != .Mine(.Bridge)
+}
+
+test "holding the pass through the companion's jump does not leave the moon lift without power" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Mine)
+    session.play_as(.Some(0))
+    session.start_at(10)
+    let run = STILL
+    add(mut run, engine.input.LEFT_HAND.right)
+    let diagonal = run.clone()
+    add(mut diagonal, engine.input.LEFT_HAND.up)
+    let plant = STILL
+    add(mut plant, engine.input.LEFT_HAND.brace)
+    let pull = plant.clone()
+    add(mut pull, engine.input.LEFT_HAND.jump)
+    for _ in 0..100u64 { session.advance(STILL, FRAME) }
+    for _ in 0..49u64 { session.advance(diagonal, FRAME) }
+    for _ in 0..60u64 { session.advance(run, FRAME) }
+    for _ in 0..176u64 { session.advance(plant, FRAME) }
+    assert session.tip == .Mine(.SwitchLift)
+    for _ in 0..141u64 { session.advance(pull, FRAME) }
+    for _ in 0..300u64 { session.advance(STILL, FRAME) }
+    assert session.world.mine.passes == 1 && session.world.falls == 0
+    assert session.world.crew.bodies[1].center.x > sky_post.mine.BANKS[11].from
+    assert session.world.mine.cages[1][0].rise == sky_post.mine.SHAFTS[1].travel()
+}
+
+test "a crossing retry at the station drops the request to pass on the moving train" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Mine)
+    session.play_as(.Some(0))
+    session.start_at(12)
+    let hand = engine.input.LEFT_HAND
+    let run = 1u64 << hand.right
+    let diagonal = run | (1u64 << hand.up)
+    let plant = 1u64 << hand.brace
+    let screen = STILL
+    // Board the rear cart, then walk off it just before the second signal.
+    for (frames, held) in [(100u64, 0u64), (49, diagonal), (78, run), (239, plant), (107, run)] {
+        screen.keys[0] = held
+        for _ in 0..frames { session.advance(screen, FRAME) }
+    }
+    assert session.tip == .Mine(.Wheels)
+    while session.world.falls == 0 && session.world.seconds < 14.0 { session.advance(STILL, FRAME) }
+    assert session.world.returns.len() == 1
+    assert session.tip != .Mine(.Wheels)
+    for _ in 0..20u64 { session.advance(STILL, FRAME) }
+    assert session.tip == .Mine(.Board)
+}
+
+test "a dropping cart stays under its rider and above a swinging companion" {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Mine)
+    session.play_as(.Some(0))
+    session.start_at(13)
+    let hand = engine.input.LEFT_HAND
+    let run = 1u64 << hand.right
+    let diagonal = run | (1u64 << hand.down)
+    let plant = 1u64 << hand.brace
+    let pull = plant | (1u64 << hand.jump)
+    let swap = plant | (1u64 << engine.input.KEY_Q)
+    let screen = STILL
+    // Switch to the rider as the lamp passes, then pull during the jump.
+    for (frames, held) in [(100u64, 0u64), (77, diagonal), (25, run), (92, 0), (32, run),
+                           (64, plant), (33, pull), (1, swap), (90, plant), (37, pull)] {
+        screen.keys[0] = held
+        for _ in 0..frames { session.advance(screen, FRAME) }
+    }
+    screen.keys[0] = plant
+    let aboard = 0u64
+    let gap = 0.0f32
+    let overlap = 0.0f32
+    for _ in 0..120u64 {
+        session.advance(screen, FRAME)
+        if session.world.falls > 0 { break }
+        let train = session.world.mine.rides[1]
+        if train.drop == 0.0 { continue }
+        let deck = train.wagon(0)
+        let shown = session.shown_centers()
+        if engine.physics.capsule_box(shown[0], sky_post.crew.TUNING, deck) is .Some(contact) {
+            overlap = overlap.max(contact.depth)
+        }
+        if train.aboard(session.world.crew.bodies[1]) {
+            aboard += 1
+            gap = gap.max((shown[1].y - sky_post.crew.TUNING.half_height() - deck.max.y).abs())
+        }
+    }
+    assert aboard > 30 && session.world.falls == 1
+    assert gap < 0.001
+    assert overlap < 0.001
+}
+
 test "both keyboard halves can deliver with one key each for jumping and reeling" {
     let session = sky_post.session.Session.new(false)
     session.go_to(.Mine)

@@ -30,9 +30,9 @@ priv fn Desktop.draw(mut desktop: Desktop) -> engine.text.Page {
     desktop.snapshot.mouse = engine.input.Mouse { has_moved: 0, has_pressed: 0, wheel: 0.0, ..snapshot.mouse }
     desktop.snapshot.keys = [0, 0]
     let icons: [u32; 16] = [1; 16]
-    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[2; 10]; 12], mount: 1, pictures: [[1; 6]; 12], lettered: sky_post.languages.Lettered {}, bough: 1, fence: 1, board: 1, postcards: [1; 23], journeys: [1; 3], marks: [1; 12], icons }
+    let art = sky_post.pages.Art { letter: 1, cups: 1, stamps: [[2; 10]; 12], mount: 1, pictures: [[1; 6]; 12], lettered: sky_post.languages.Lettered {}, bough: 1, fence: 1, board: 1, postcards: [1; 23], dunes: 1, journeys: [1; 3], marks: [1; 12], icons }
     let spots: Vec<Spot> = []
-    let page = sky_post.words.page(sky_post.words.shown(desktop.session), art, snapshot.width.to_f32(), snapshot.height.to_f32(), mut spots)
+    let page = sky_post.words.page(sky_post.words.for_screen(desktop.session, snapshot.height), art, snapshot.width.to_f32(), snapshot.height.to_f32(), mut spots)
     desktop.session.pointer.spots = spots
     page
 }
@@ -48,8 +48,214 @@ priv fn handwriting(page: engine.text.Page) -> [f32; 4] {
     body
 }
 
+priv fn writing(page: engine.text.Page, words: str) -> [f32; 4] {
+    let bytes = std.bytes.of_str(page.text)
+    for label in page.labels {
+        let start = label.start.to_u64()
+        let line = std.text.from_utf8_lossy(bytes[start..start + label.length.to_u64()])
+        if line.contains(words) { return label.rect.to_array() }
+    }
+    assert false
+    [0.0; 4]
+}
+
+test "the sorting bank strip leaves the rope's path clear even on a narrow window" {
+    for width in [480u32, 640] {
+        let desktop = seated(width, 360)
+        desktop.session.go_to(.Sorting)
+        desktop.session.start_at(0)
+        for seat in 0..2u64 {
+            desktop.session.tip = .Sorting(.Catch(seat))
+            let page = desktop.draw()
+            let paper = writing(page, "Al otro lado")
+            assert paper[0] > width.to_f32() * 0.5 && paper[0] + paper[2] <= width.to_f32()
+            assert paper[1] > 300.0 && paper[1] + paper[3] < 360.0
+        }
+    }
+}
+
+test "the stream advice fits beside the boots at the bottom right" {
+    let desktop = seated(640, 360)
+    desktop.session = sky_post.session.Session.new(true)
+    desktop.session.go_to(.Sea)
+    desktop.session.begin()
+    for _ in 0..2040u64 { desktop.session.advance(desktop.snapshot, FRAME) }
+    let page = desktop.draw()
+    let paper = writing(page, "Esperad")
+    assert paper[0] > 384.0 && paper[0] + paper[2] <= 640.0
+    assert paper[1] > 300.0 && paper[1] + paper[3] < 360.0
+}
+
+test "the sorting office and forest captions stay above both counts on narrow postcards" {
+    for width in [480u32, 510, 568, 640] {
+        let phone = seated(width, sky_post.pages.phone_height(.Maps, width.to_f32()).to_u32())
+        phone.snapshot.pad_count = 1
+        phone.snapshot.pads[0].id = engine.input.SCREEN
+        phone.session.menu.place = .Maps
+        for (n, language, name) in [(9u64, "es", "central"), (9, "en", "sorting"), (5, "es", "bosque")] {
+            phone.session.menu.settings.language = sky_post.languages.tagged(language)
+            phone.session.menu.map = n
+            phone.session.shelf[n].letters = [true; 6]
+            phone.session.shelf[n].stamps = [true; 10]
+            let page = phone.draw()
+            let title = writing(page, name)
+            let card = phone.rect(.Map(n))
+            let needs_three = n == 9 && width <= 510
+            let lines = if needs_three { 3.0f32 } else { 2.0 }
+            assert title[1] >= card[1] && title[3] >= lines * 16.0
+            for count in ["6/6", "10/10"] {
+                let box = writing(page, count)
+                assert box[0] >= card[0] && box[0] + box[2] <= card[0] + card[2]
+                assert title[1] + title[3] <= box[1] + 0.001
+                assert box[1] + box[3] <= card[1] + card[3]
+            }
+            assert card[1] + card[3] < phone.rect(.Row(0))[1]
+        }
+    }
+}
+
+test "the phone album leaves space between stamps and their neighbours' names" {
+    for width in [480u32, 510, 568, 640] {
+        let phone = seated(width, sky_post.pages.phone_height(.Album, width.to_f32()).to_u32())
+        phone.snapshot.pad_count = 1
+        phone.snapshot.pads[0].id = engine.input.SCREEN
+        phone.session.menu.settings.language = sky_post.languages.tagged("en")
+        phone.session.go_to(.Moon)
+        phone.session.menu.place = .Album
+        phone.session.progress.stamps = [true; 10]
+        let page = phone.draw()
+        let names = [label.rect.to_array() for label in page.labels if label.picture == 0 && label.size == 16.0]
+        assert names.len() == 10
+        for n in 1..10u64 {
+            if n == 5 { continue }
+            assert names[n - 1][0] + names[n - 1][2] + 6.0 <= names[n][0]
+        }
+        if width <= 510 {
+            let lamp = writing(page, "The lamplighter")
+            let delivery = writing(page, "The delivery")
+            let praise = writing(page, "Tomás")
+            // The widest single word is 94 CSS pixels in the browser's 16 px face.
+            assert lamp[0] + lamp[2] * 0.5 + 47.0 < width.to_f32() - 23.0
+            assert lamp[3] >= 3.0 * 16.0 * 1.2
+            assert lamp[1] + lamp[3] + 76.0 <= delivery[1]
+            assert delivery[1] + delivery[3] <= praise[1]
+            assert praise[0] + praise[2] <= width.to_f32() * 0.83
+            assert praise[1] + praise[3] <= phone.snapshot.height.to_f32() - 30.0
+        }
+    }
+}
+
+test "the finger and solo directions clear each other and the last shortcut on a phone" {
+    let phone = seated(568, sky_post.pages.phone_height(.Controls, 568.0).to_u32())
+    phone.snapshot.pad_count = 2
+    phone.snapshot.pads[0].id = engine.input.SCREEN
+    phone.snapshot.pads[1].id = 21
+    phone.session.menu.place = .Controls
+    let page = phone.draw()
+    let keys = writing(page, "⌘ P")
+    let slide = writing(page, "Para seguir plantado")
+    let solo = writing(page, "A solas,")
+    let header = writing(page, "Pantalla y mando")
+    let stick = writing(page, "@:move")
+    assert header[1] + 0.5 * header[3] + 22.0 < stick[1] + 0.5 * stick[3] - 12.0
+    assert keys[1] + 0.5 * keys[3] + 12.0 < slide[1]
+    assert slide[3] >= 44.0 && solo[3] >= 44.0
+    assert slide[1] + slide[3] < solo[1]
+    assert solo[1] + solo[3] <= phone.snapshot.height.to_f32() - 24.0
+}
+
+test "the two lines asking who plays stay below Back on a narrow phone" {
+    let phone = seated(510, sky_post.pages.phone_height(.Seats, 510.0).to_u32())
+    phone.snapshot.pad_count = 1
+    phone.snapshot.pads[0].id = engine.input.SCREEN
+    phone.session.menu.asks = true
+    phone.session.menu.can_quit = false
+    phone.wait()
+    phone.open(.Play)
+    let prompt = writing(phone.draw(), "Toca la ficha")
+    let back = phone.rect(.Back)
+    assert prompt[1] >= back[1] + back[3]
+    assert prompt[1] + prompt[3] <= phone.rect(.Row(0))[1]
+}
+
+test "a short phone leaves both rows of buttons clear of the area name, the letter and the counts" {
+    let phone = seated(568, 224)
+    phone.snapshot.pad_count = 1
+    phone.snapshot.pads[0].id = engine.input.SCREEN
+    phone.session.go_to(.Circus)
+    phone.session.start_at(0)
+    phone.session.party = .Alone(.Pad(engine.input.SCREEN))
+    phone.session.play_as(.Some(0))
+    let banner = phone.draw()
+    assert sky_post.words.shown(phone.session).banner.is_some()
+    for i in 0..2u64 {
+        let line = banner.labels[i].rect.to_array()
+        assert line[0] >= 124.0 && line[0] + line[2] <= 448.0
+    }
+    phone.session.world.reading = .Some(0)
+    phone.session.world.letter_seconds = phone.session.world.seconds
+    let letter = phone.draw()
+    let paper = letter.labels[0].rect.to_array()
+    let counts = letter.labels[4].rect.to_array()
+    assert counts[2] > 100.0 && counts[0] + counts[2] + 4.0 < paper[0]
+    assert paper[0] >= 124.0 && paper[0] + paper[2] <= 448.0
+    assert handwriting(letter)[2] >= 307.0
+}
+
+test "a short phone shows the letter and then the drum hint or the old save notice" {
+    for older in [false, true] {
+        let phone = seated(568, 204)
+        phone.snapshot.pad_count = 1
+        phone.snapshot.pads[0].id = engine.input.SCREEN
+        phone.session.menu.settings.language = sky_post.languages.tagged("en")
+        phone.session.go_to(.Sorting)
+        phone.session.party = .Alone(.Pad(engine.input.SCREEN))
+        phone.session.play_as(.Some(0))
+        phone.session.visit(11.0)
+        if older { phone.session.notice_seconds = 8.0 }
+        let letter_frames: u64 = 0
+        let advised: u64 = 0
+        for _ in 0..360u64 {
+            let page = phone.draw()
+            let letter = page.text.contains("Letter 1 of 6")
+            let hint = page.text.contains(if older { "Older save" } else { "the belt" })
+            assert !(letter && hint)
+            if letter {
+                assert advised == 0
+                letter_frames += 1
+            }
+            if hint { advised += 1 }
+        }
+        assert letter_frames > 190 && advised > 90
+    }
+}
+
+test "a short phone gives time critical moves priority over the letter" {
+    let phone = seated(568, 204)
+    phone.snapshot.pad_count = 1
+    phone.snapshot.pads[0].id = engine.input.SCREEN
+    phone.session.party = .Alone(.Pad(engine.input.SCREEN))
+    phone.session.play_as(.Some(0))
+    phone.session.visit(11.0)
+    phone.wait()
+    phone.session.world.reading = .Some(0)
+    phone.session.world.letter_seconds = phone.session.world.seconds
+    for action in [sky_post.words.Hint.Launch, .LetGo, .Follow, .Winter(.Return), .Sea(.Air)] {
+        phone.session.tip = action
+        let hud = sky_post.words.for_screen(phone.session, phone.snapshot.height)
+        assert hud.advice == action && hud.main == .Playing
+    }
+    phone.session.tip = .Rebuilt
+    let tall = sky_post.words.for_screen(phone.session, 320)
+    assert tall.main is .Letter(_) && tall.advice == .Rebuilt
+    phone.session.tip = .None
+    phone.session.tip_seconds = 0.1
+    phone.session.world.letter_seconds = phone.session.world.seconds - 5.0
+    assert sky_post.words.for_screen(phone.session, phone.snapshot.height).main == .Playing
+}
+
 test "the stamp clears the handwriting when picking up and rereading every phone letter and delivery note" {
-    for (width, height) in [(568u32, 320u32), (667, 375), (844, 390)] {
+    for (width, height) in [(568u32, 224u32), (568, 320), (667, 375), (844, 390)] {
         for map in sky_post.maps.ALL {
             let phone = seated(width, height)
             phone.snapshot.pad_count = 1
@@ -85,6 +291,23 @@ test "the stamp clears the handwriting when picking up and rereading every phone
             }
         }
     }
+}
+
+test "the controls card follows the keyboard halves chosen by a pair or one player" {
+    let desktop = seated(1280, 720)
+    desktop.session.begin()
+    desktop.session.menu.open(.Pause)
+    desktop.session.menu.place = .Controls
+    desktop.session.party = .Pair([.RightHand, .LeftHand])
+    let keys = desktop.draw().text
+    assert keys.contains("Olmo[1:W] [1:A] [1:S] [1:D]") && keys.contains("Pía[0:↑] [0:←] [0:↓] [0:→]")
+    assert keys.contains("[0:Intro]") && keys.contains("[1:Espacio]")
+    assert keys.contains("[1:R]") && keys.contains("[0:⌫]")
+    desktop.session.play_as(.Some(1))
+    desktop.session.choose_device(.LeftHand)
+    assert desktop.draw().text.contains("[1:Espacio]")
+    desktop.session.choose_device(.RightHand)
+    assert desktop.draw().text.contains("[1:Intro]")
 }
 
 test "phone controls show both chosen controllers whichever carrier took the screen" {
@@ -224,6 +447,32 @@ priv fn Desktop.open(mut desktop: Desktop, item: sky_post.menu.Item) { desktop.c
 
 const DOWN: u64 = engine.input.RIGHT_HAND.down
 const SPACE: u64 = engine.input.LEFT_HAND.jump
+
+test "Options follows vibration support and preserves Back and the switch through a hot plug" {
+    let desktop = seated(800, 600)
+    desktop.open(.Options)
+    let back = desktop.row_of(.Back)
+    desktop.session.menu.row = back
+    desktop.snapshot.pad_count = 1
+    desktop.snapshot.pads[0] = engine.input.Pad { id: 3 }
+    desktop.wait()
+    assert desktop.row_of(.Back) == back
+    desktop.snapshot.pads[0].can_vibrate = 1
+    desktop.wait()
+    assert desktop.session.menu.row == back + 1 && desktop.row_of(.Back) == back + 1
+    assert desktop.row_of(.Vibration) == back
+    desktop.open(.Vibration)
+    assert !desktop.session.menu.settings.vibration
+    assert !desktop.session.kept()[0].settings.vibration
+    desktop.snapshot.pad_count = 0
+    desktop.wait()
+    assert desktop.row_of(.Back) == back && desktop.session.menu.row == back
+    desktop.snapshot.pad_count = 1
+    desktop.wait()
+    assert !desktop.session.menu.settings.vibration && desktop.session.menu.row == back + 1
+    desktop.open(.Vibration)
+    assert desktop.session.menu.settings.vibration
+}
 
 test "the page counts both missing controllers and follows each replacement" {
     let desktop = seated(800, 600)
@@ -404,6 +653,105 @@ test "every page of maps is reached with the mouse, and pointing at a card choos
     assert desktop.session.menu.map == sky_post.maps.PER_PAGE - 2
 }
 
+test "both keyboard halves can turn the postcards and continue a saved trip" {
+    for keys in [engine.input.LEFT_HAND, engine.input.RIGHT_HAND] {
+        let desktop = seated(1280, 720)
+        let point = sky_post.maps.route(.Winter).checkpoints[1]
+        desktop.session.shelf[1] = sky_post.save.Progress { place: (point.from * 10.0).to_u64(), hero: .Some(1) }
+        desktop.open(.Maps)
+        desktop.tap(keys.left)
+        assert desktop.session.menu.map == 11
+        desktop.tap(keys.right)
+        desktop.tap(keys.right)
+        assert desktop.session.menu.map == 1 && desktop.session.menu.can_continue
+        desktop.tap(keys.down)
+        assert desktop.session.menu.row == desktop.row_of(.Continue)
+        desktop.tap(keys.jump)
+        assert !desktop.session.menu.is_open() && desktop.session.world.checkpoint == 1
+        assert desktop.session.solo is .Some(solo) && solo.hero == 1
+    }
+}
+
+test "a pad turns seasons one card at a time and goes back from the album" {
+    let desktop = seated(1920, 1080)
+    desktop.open(.Maps)
+    desktop.snapshot.pad_count = 1
+    desktop.snapshot.pads[0].id = 7
+    for n in 1..13u64 {
+        desktop.snapshot.pads[0].stick_x = 1.0
+        desktop.wait()
+        desktop.snapshot.pads[0].stick_x = 0.0
+        desktop.wait()
+        assert desktop.session.menu.map == n % 12 && desktop.session.menu.row == 0
+        assert desktop.session.world.route.map == sky_post.maps.ALL[n % 12]
+    }
+    desktop.snapshot.pads[0].buttons = engine.input.PAD_B
+    desktop.wait()
+    assert desktop.session.menu.place == .Title
+}
+
+test "touching a postcard keeps the choice of starting over together or with either carrier" {
+    for item in [sky_post.menu.Item.AsPia, .AsOlmo, .Together] {
+        let phone = seated(915, 412)
+        phone.snapshot.pad_count = 1
+        phone.snapshot.pads[0].id = engine.input.SCREEN
+        phone.session.shelf[6] = sky_post.save.Progress { place: 1000, letters: [true; 6] }
+        phone.wait()
+        phone.open(.Maps)
+        phone.click(.MapsAfter)
+        phone.click(.Map(6))
+        assert phone.session.menu.can_continue
+        phone.click(.After(0))
+        assert phone.session.menu.map == 7 && !phone.session.menu.can_continue
+        phone.click(.Before(0))
+        assert phone.session.menu.map == 6 && phone.session.menu.can_continue
+        phone.open(item)
+        assert !phone.session.menu.is_open() && phone.session.world.route.map == .Sea
+        assert phone.session.world.checkpoint == 0 && phone.session.world.letters_found() == 0
+        assert phone.session.progress.letters == [true; 6]
+        if item == .Together { assert phone.session.solo.is_none() }
+        if item == .AsPia { assert phone.session.solo is .Some(solo) && solo.hero == 0 }
+        if item == .AsOlmo { assert phone.session.solo is .Some(solo) && solo.hero == 1 }
+    }
+}
+
+test "in both languages the raised postcard clears both arrows and all the actions" {
+    for (width, height, touch) in [(640u32, 360u32, false), (1024, 768, false), (1920, 1080, false), (568, 320, true), (667, 375, true), (915, 412, true), (1024, 768, true), (1366, 1024, true)] {
+        let desktop = seated(width, height)
+        if touch {
+            desktop.snapshot.pad_count = 1
+            desktop.snapshot.pads[0].id = engine.input.SCREEN
+        }
+        desktop.session.menu.open(.Maps)
+        for language in 0..sky_post.languages.ALL.len() {
+            desktop.session.menu.system.n = language
+            for n in 0..sky_post.maps.ALL.len() {
+                desktop.session.menu.map = n
+                desktop.wait()
+                let first = sky_post.maps.first_beside(n)
+                let chosen = desktop.rect(.Map(n))
+                let arrow = desktop.rect(if first == 0 { .MapsAfter } else { .MapsBefore })
+                let actions = desktop.rect(.Row(0))
+                let right: f32 = 0.0
+                for i in first..first + sky_post.maps.PER_PAGE {
+                    let card = desktop.rect(.Map(i))
+                    assert card[0] > right && card[0] + card[2] < width.to_f32()
+                    assert card[1] > arrow[1] + arrow[3] && card[1] + card[3] < actions[1]
+                    assert i == n || card[1] > chosen[1]
+                    let middle = desktop.session.pointer.at(card[0] + card[2] * 0.5, card[1] + card[3] * 0.5)
+                    assert middle == .Some(.Map(i))
+                    right = card[0] + card[2]
+                }
+                for spot in desktop.session.pointer.spots {
+                    let box = spot.rect
+                    if touch { assert box[2] >= 48.0 && box[3] >= 48.0 }
+                    assert box[1] >= 0.0 && box[1] + box[3] <= height.to_f32()
+                }
+            }
+        }
+    }
+}
+
 test "arrows and the wheel turn the letters, and the wheel stops at both ends" {
     let desktop = seated(1600, 900)
     desktop.open(.Keepsakes)
@@ -499,6 +847,40 @@ test "the page that asks who plays can be left with the mouse, which takes no ca
     }
 }
 
+test "leaving a paused story goes to the main menu even on a later map" {
+    let desktop = seated(1280, 720)
+    let words = sky_post.languages.SPANISH.menu
+    desktop.session.tell(.ToStorm, .GoOn)
+    desktop.wait()
+    desktop.tap(engine.input.KEY_ESCAPE)
+    let page = desktop.draw()
+    assert page.text.contains(words.to_title) && !page.text.contains(words.to_maps)
+    desktop.open(.ToTitle)
+    assert desktop.session.menu.place == .Title && desktop.session.telling.is_none()
+    desktop.session.go_to(.Winter)
+    desktop.session.begin()
+    desktop.session.menu.open(.Pause)
+    assert desktop.draw().text.contains(words.to_maps)
+    desktop.open(.ToTitle)
+    assert desktop.session.menu.place == .Maps
+}
+
+test "a solo tap with only the screen connected starts as the chosen carrier without asking again" {
+    for hero in 0..2u64 {
+        let phone = seated(915, 412)
+        phone.session.menu.asks = true
+        phone.session.menu.can_quit = false
+        phone.snapshot.pad_count = 1
+        phone.snapshot.pads[0].id = engine.input.SCREEN
+        phone.wait()
+        phone.open(.Solo)
+        phone.open(if hero == 0 { .AsPia } else { .AsOlmo })
+        assert phone.session.asking.is_none() && !phone.session.menu.is_open()
+        assert phone.session.party == .Alone(.Pad(engine.input.SCREEN))
+        assert phone.session.solo is .Some(solo) && solo.hero == hero && solo.device == .Some(.Pad(engine.input.SCREEN))
+    }
+}
+
 test "a tap chooses a seat on the card that drew it and it can be released on the screen tile" {
     let desktop = seated(852, 393)
     desktop.session.menu.asks = true
@@ -514,8 +896,11 @@ test "a tap chooses a seat on the card that drew it and it can be released on th
     desktop.click(.GoOn)
     assert desktop.session.asking is .Some(asking) && asking.sheet().seats == [.None, .None]
     desktop.click(.Back)
+    desktop.snapshot.pad_count = 2
+    desktop.snapshot.pads[1].id = 100
     desktop.open(.Solo)
     desktop.open(.AsPia)
+    assert desktop.session.menu.place == .Seats
     desktop.click(.Row(0))
     for _ in 0..70u64 { desktop.wait() }
     assert desktop.session.party == .Alone(.Pad(engine.input.SCREEN))
@@ -543,14 +928,14 @@ test "a swipe across touch targets cannot tap either one but can slide the volum
 }
 
 test "landscape touch targets have room for a thumb and stay inside their pages" {
-    for size in [(852u32, 393u32), (915, 412), (666, 360), (952, 427), (780, 427), (661, 393)] {
+    for size in [(510u32, 307u32), (568, 320), (852, 393), (915, 412), (666, 360), (952, 427), (780, 427), (661, 393)] {
         let desktop = seated(size.0, size.1)
         desktop.snapshot.pad_count = 1
         desktop.snapshot.pads[0] = engine.input.Pad { id: engine.input.SCREEN }
         desktop.session.menu.asks = true
         desktop.session.menu.can_quit = false
         for place in [sky_post.menu.Place.Title, .Pause, .Options, .Controls, .Solo, .Maps, .Keepsakes, .Letters, .Album] {
-            let paper = sky_post.pages.phone_height(place).to_u32()
+            let paper = sky_post.pages.phone_height(place, size.0.to_f32()).to_u32()
             let height = if paper > size.1 { paper } else { size.1 }
             desktop.snapshot.height = height
             desktop.session.menu.place = place

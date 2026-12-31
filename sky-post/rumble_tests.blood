@@ -1,0 +1,241 @@
+namespace sky_post.rumble
+
+const PAIR: [u64; 2] = [17, 9]
+const TICK: f32 = sky_post.world.DT
+
+/// The real crew solver and a pair of recording controllers.
+priv fn stretch(ledge: bool, steps: u64) -> sky_post.rumble_sweep.Recorder {
+    let world = sky_post.world.World.on(.Islands)
+    world.crew = sky_post.crew.Crew.new([math.Vec3.new(-2.0, 0.85, 0.0), math.Vec3.new(-0.5, 0.85, 0.0)])
+    let floor = math.Aabb.new(math.Vec3.new(-20.0, -20.0, -4.0), math.Vec3.new(if ledge { 0.0 } else { 20.0 }, 0.0, 4.0))
+    let state = State {}
+    let recorder = sky_post.rumble_sweep.Recorder {}
+    let brace = engine.input.Intent { brace_held: true }
+    let idle = engine.input.Intent {}
+    let run = engine.input.Intent { run: math.Vec2.new(1.0, 0.0) }
+    for tick in 0..960u64 {
+        let was = before(world)
+        let moves = if tick < 40 { [idle, idle] } else { [brace, run] }
+        world.crew.step(moves, [floor], TICK, mut world.moments)
+        state.listen(was, world)
+        let _ = world.take_moments()
+        if (tick + 1) % steps == 0 { recorder.record(tick, state.take(PAIR, steps.to_f32() * TICK)) }
+    }
+    recorder
+}
+
+test "a braced runner meeting the end of the rope gives each hand a single pull at any display rate" {
+    let power = 0.0f32
+    for steps in [1u64, 2, 4, 8] {
+        let heard = stretch(false, steps)
+        assert heard.log.len() == 2
+        for i in 0..2u64 {
+            let (_, id, hit) = heard.log[i]
+            assert id == PAIR[i] && hit.kind == .Pull
+            if power == 0.0 { power = hit.force }
+            assert power == hit.force
+        }
+    }
+}
+
+test "a fall off a ledge gives both a catch and no repeated buzz while they hang" {
+    let heard = stretch(true, 2)
+    assert heard.log.len() == 2
+    for i in 0..2u64 {
+        let (_, id, hit) = heard.log[i]
+        assert id == PAIR[i] && hit.kind == .Catch
+    }
+}
+
+priv fn tug(mut state: State, pull: f32, slack: f32, ticks: u64) -> Vec<Command> {
+    let world = sky_post.world.World.on(.Islands)
+    let reach = sky_post.tuning.FULL_LENGTH
+    world.crew.bodies[0].center = math.Vec3.ZERO
+    world.crew.bodies[1].center = math.Vec3.new(reach - slack, 0.0, 0.0)
+    for _ in 0..ticks { state.listen(before(world), world) }
+    world.crew.bodies[1].center = math.Vec3.new(reach + 0.4, 0.0, 0.0)
+    for i in 0..5u64 {
+        world.crew.pull = if i == 3 { pull } else { 2.0 }
+        state.listen(before(world), world)
+    }
+    state.take(PAIR, 1.0)
+}
+
+test "a real load after sustained slack is felt, grazing taut and trembling around it are silent" {
+    let state = State {}
+    assert tug(mut state, 28.0, 0.6, 40).len() == 0
+    assert tug(mut state, 95.0, 0.08, 120).len() == 0
+    assert tug(mut state, 95.0, 0.7, 4).len() == 0
+    let first = tug(mut state, 42.0, 0.7, 24)
+    assert first.len() == 2
+    let .Play(_, light) = first[0] else { assert false; return }
+    for _ in 0..12u64 { assert tug(mut state, 150.0, 0.03, 20).len() == 0 }
+    let second = tug(mut state, 95.0, 0.7, 24)
+    assert second.len() == 2
+    let .Play(_, heavy) = second[0] else { assert false; return }
+    assert light.kind == .Pull && light.force < heavy.force
+}
+
+test "impact is measured after braking and belongs to the carrier that landed" {
+    let world = sky_post.world.World.on(.Islands)
+    let state = State {}
+    world.crew.bodies[1].velocity.y = -20.0
+    let start = before(world)
+    world.crew.bodies[1].velocity.y = 0.0
+    world.moments.push(.Landed(1))
+    world.crew.carriers[1].landing = 0.55
+    state.listen(start, world)
+    assert state.take(PAIR, TICK).len() == 0
+    let light = 0.0f32
+    for impact in [0.7f32, 1.0] {
+        world.crew.carriers[1].landing = impact
+        state.listen(start, world)
+        let commands = state.take(PAIR, 1.0)
+        assert commands.len() == 1
+        let .Play(id, hit) = commands[0] else { assert false; return }
+        assert id == PAIR[1] && hit.kind == .Land && hit.force > light
+        light = hit.force
+    }
+    state.listen(before(world), world)
+    assert state.take(PAIR, 1.0).len() == 0
+}
+
+test "a partner landing on shoulders gives both one catch even with a tug in the same picture" {
+    let world = sky_post.world.World.on(.Islands)
+    let state = State {}
+    let was = before(world)
+    world.crew.bodies[0].center = math.Vec3.Y.scale(2.0 * sky_post.crew.TUNING.half_height())
+    world.crew.bodies[1].center = math.Vec3.ZERO
+    for body in mut world.crew.bodies { body.grounded = true }
+    world.crew.carriers[0].landing = 1.0
+    world.moments.push(.Landed(0))
+    world.crew.bodies[0].velocity.x = 8.0
+    world.moments.push(.Tugged(1))
+    state.listen(was, world)
+    let commands = state.take(PAIR, TICK)
+    assert commands.len() == 2
+    for i in 0..2u64 { assert commands[i] is .Play(id, hit) && id == PAIR[i] && hit.kind == .Catch }
+}
+
+test "the trapeze bar alone is silent, catching a faster partner has more weight" {
+    let world = sky_post.world.World.on(.Circus)
+    let state = State {}
+    let start = before(world)
+    world.moments.push(.Circus(.Grabbed(math.Vec3.ZERO)))
+    state.listen(start, world)
+    assert state.take(PAIR, TICK).len() == 0
+    world.circus.catcher = 0
+    let light = 0.0f32
+    for speed in [6.0f32, 15.0] {
+        world.crew.bodies[1].velocity.y = -speed
+        let was = before(world)
+        world.moments.push(.Circus(.Caught(math.Vec3.ZERO)))
+        state.listen(was, world)
+        let commands = state.take(PAIR, 1.0)
+        assert commands.len() == 2
+        let .Play(_, hit) = commands[0] else { assert false; return }
+        assert hit.kind == .Catch && hit.force > light
+        light = hit.force
+    }
+}
+
+test "a lunar tug without an impulse is quiet and a respawn drops a pending blow" {
+    let world = sky_post.world.World.on(.Moon)
+    let state = State {}
+    let start = before(world)
+    world.moments.push(.Tugged(1))
+    state.listen(start, world)
+    assert state.take(PAIR, TICK).len() == 0
+    world.crew.bodies[0].velocity.y = 8.0
+    state.listen(start, world)
+    let commands = state.take(PAIR, TICK)
+    assert commands.len() == 2
+    assert commands[0] is .Play(_, hit) && hit.kind == .Pull
+    world.moments.push(.Respawned(0))
+    state.listen(start, world)
+    assert state.take(PAIR, 1.0).len() == 0
+}
+
+test "a rest follows the pad across a swap and drops new hits instead of delaying them" {
+    let one = Hit { kind: .Land, force: 0.5 }
+    let state = State { pending: [.Some(one), .None] }
+    let first = state.take(PAIR, TICK)
+    assert first.len() == 1 && first[0] == .Play(17, one)
+    state.pending = [.Some(one), .Some(one)]
+    let swapped = state.take([9, 17], 0.3)
+    assert swapped.len() == 2 && swapped[0] == .Stop(17) && swapped[1] == .Play(9, one)
+    state.pending = [.Some(one), .Some(one)]
+    assert state.take([9, 17], 0.3).len() == 0
+    assert state.take([9, 17], 0.1).len() == 0
+    state.pending = [.Some(one), .Some(one)]
+    let next = state.take([9, 17], 0.01)
+    assert next.len() == 1 && next[0] == .Play(17, one)
+    assert state.take([0, 0], TICK).len() == 2
+    assert state.take(PAIR, TICK).len() == 0
+}
+
+test "a quick pause stops a catch only once and keeps the remaining rest on both pads" {
+    let hit = Hit { kind: .Catch, force: 0.6 }
+    let state = State { pending: [.Some(hit); 2] }
+    assert state.take(PAIR, TICK).len() == 2
+    assert state.take([0, 0], 0.05).len() == 2
+    assert state.take([0, 0], 0.05).len() == 0
+    state.pending = [.Some(hit); 2]
+    assert state.take(PAIR, 0.25).len() == 0
+    state.pending = [.Some(hit); 2]
+    assert state.take(PAIR, 0.31).len() == 2
+}
+
+test "soft keeps the earlier three patterns and their original sample peaks" {
+    let pull = Hit.from_soft(.Pull, 0.42).pattern(.Soft)
+    let grip = Hit.from_soft(.Catch, 0.55).pattern(.Soft)
+    let fall = Hit.from_soft(.Land, 0.62).pattern(.Soft)
+    assert pull[0].duration == 22 && pull[1].at == 22 && pull[1].duration == 35
+    assert grip[0].duration == 26 && grip[1].at == 50 && grip[1].duration == 44
+    assert fall[0].duration == 39 && fall[1].at == 39 && fall[1].duration == 34
+    assert (pull[1].low - 0.42).abs() < 0.0001 && pull[0].low == pull[1].low * 0.44
+    assert (grip[1].low - 0.55).abs() < 0.0001 && grip[0].low == grip[1].low * 0.68
+    assert (fall[0].low - 0.62).abs() < 0.0001 && fall[1].low == fall[0].low * 0.35
+    assert pull[1].high == pull[1].low * 0.12 && grip[1].high == grip[1].low * 0.09 && fall[1].high == 0.0
+}
+
+test "the game uses a rising pull, a sharp grip before the weight, and a round fading impact" {
+    assert GAME_LEVEL == .Medium && REST == 0.65
+    let pull = Hit { kind: .Pull, force: 1.0 }.pattern()
+    let grip = Hit { kind: .Catch, force: 1.0 }.pattern()
+    let fall = Hit { kind: .Land, force: 1.0 }.pattern()
+    assert pull == [pulse(0, 26, 0.68, 0.48), pulse(26, 62, 1.0, 0.30)]
+    assert grip == [pulse(0, 60, 0.80, 0.72), pulse(108, 110, 1.0, 0.28)]
+    assert fall == [pulse(0, 82, 1.0, 0.24), pulse(82, 50, 0.52, 0.12)]
+    assert grip[0].high / grip[0].low > pull[0].high / pull[0].low
+    assert fall[1].high / fall[1].low < fall[0].high / fall[0].low
+}
+
+test "every pattern grows with the load, fits inside the rest and leaves space between catches" {
+    for kind in [Kind.Pull, .Catch, .Land] {
+        let duration: u32 = 0
+        for level in [Level.Soft, .Medium, .Strong] {
+            let previous = 0.0f32
+            for n in 0..101u64 {
+                let hit = Hit { kind, force: n.to_f32() / 100.0 }
+                let beats = hit.pattern(level)
+                let peak = beats[0].low.max(beats[1].low)
+                assert previous < peak && peak <= 1.0
+                previous = peak
+                for beat in beats { assert beat.high >= 0.0 && beat.high <= beat.low }
+                assert beats[0].at == 0 && beats[1].at + beats[1].duration <= 275
+                assert beats[1].at >= beats[0].duration
+                assert (beats[1].at > beats[0].duration) == (kind == .Catch)
+                assert (beats[0].low > beats[1].low) == (kind == .Land)
+                if n == 0 {
+                    let motor_time = beats[0].duration + beats[1].duration
+                    assert motor_time > duration
+                    duration = motor_time
+                    if level == .Medium { assert peak == 0.60 }
+                    if level == .Strong { assert peak == 0.82 }
+                }
+            }
+            if level != .Soft { assert previous == 1.0 }
+        }
+    }
+}

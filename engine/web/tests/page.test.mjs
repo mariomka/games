@@ -49,3 +49,30 @@ for (let letters = 4; letters < 90; letters++) {
     const margin = paperBeside("abc ".repeat(letters / 4) + "a".repeat(letters % 4), 500);
     assert.ok(margin >= 20 * 0.8, letters + " letters leave " + margin + " of paper");
 }
+
+// Replacing a controller in the same slot leaves the Blood page and its button tokens unchanged.
+{
+    const key = new TextEncoder().encode("[2:@a]");
+    const {Label} = structs;
+    const memory = new ArrayBuffer(Label.bytes + key.length);
+    const data = new DataView(memory);
+    [0, 0, 180, 60].forEach((value, n) => data.setFloat32(Label.rect + n * 4, value, true));
+    data.setFloat32(Label.size, 20, true);
+    data.setUint32(Label.length, key.length, true);
+    new Uint8Array(memory).set(key, Label.bytes);
+    const pictures = {missing: 0, prepare: () => true};
+    let jump = "A", uploads = 0;
+    const sheet = page({width: 1000, height: 1000}, () => memory, pictures, () => uploads++, () => jump);
+    sheet.write(0, 1, Label.bytes, key.length);
+    sheet.refresh();
+    assert.equal(uploads, 1);
+    jump = "B";
+    sheet.refresh();
+    assert.equal(uploads, 2);
+    sheet.refresh();
+    assert.equal(uploads, 2);
+    sheet.write(0, 0, Label.bytes, 0);
+    jump = "A";
+    sheet.refresh();
+    assert.equal(uploads, 3);
+}
