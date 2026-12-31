@@ -506,6 +506,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         assert.match(saved, /\nplace 4790\n/);
         assert.match(saved.split("|")[1], /\nrun-letters 1\n/);
         assert.match(saved.split("|")[3], /\nrun-letters 7\n/);
+        for (const index of [1, 3]) assert.match(saved.split("|")[index], /\nrebuilt 1\n/);
         assert.equal(savedStory, tale);
         // A failed change stays local until the next edit, without writing on every frame.
         other = new TextEncoder().encode(saved + "|" + savedStory);
