@@ -18,6 +18,7 @@ const TETHERED: [(math.Vec3, f32); 3] = [
 ]
 /// The rock with the rocket in it, behind the way, and where they cut half a moon.
 const ROCKET: math.Vec3 = math.Vec3 { x: 44.0, y: -2.0, z: -15.0 }
+const DERRICK: math.Vec3 = math.Vec3 { x: 127.0, y: -13.6, z: -151.0 }
 const OBSERVATORY: math.Vec3 = math.Vec3 { x: sky_post.moon.X6 - 12.0, y: sky_post.moon.Y6 - 0.6, z: -15.0 }
 const CRESCENT: math.Vec3 = math.Vec3 { x: 268.0, y: 1.0, z: -27.0 }
 /// How long the rope still hangs from a hook after it has swung somebody.
@@ -244,6 +245,8 @@ pub struct Kit {
     gift: u32
     wood: u32
     rocket: u32
+    derrick: u32
+    print: u32
     crescent: u32
     stones: Vec<Boulder>
     lamps: Vec<math.Vec3>
@@ -253,7 +256,7 @@ pub struct Kit {
     stalks: Vec<Piece>
     parcel: u32
     thread: u32
-    lamp: u32
+    lamp: [u32; 3]
     flame: u32
     boards: [u32; 2]
     home: u32
@@ -291,7 +294,8 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
     for n in 0..solids.len() {
         let (solid, tall) = solids[n]
         let size = solid.extents()
-        let model = sky_post.moon_models.pillar(math.Vec2.new(size.x, size.z), tall, 3 + n, make_at(solid.center().x))
+        let scooped = solid.center().z == 0.0 && solid.min.x > sky_post.moon.CRATER.to && solid.max.x <= sky_post.moon.X2
+        let model = sky_post.moon_models.pillar(math.Vec2.new(size.x, size.z), tall, 3 + n, make_at(solid.center().x), scooped)
         rocks.push((ledge(model)?, top_of(solid)))
     }
     let litter: Vec<Piece> = []
@@ -355,10 +359,12 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         gift: engine.Host.upload(sky_post.moon_models.gift())?,
         wood: paint.wood,
         rocket: engine.Host.upload(sky_post.moon_models.rocket())?,
+        derrick: engine.Host.upload(sky_post.moon_models.derrick())?,
+        print: engine.Host.upload(sky_post.winter_models.print())?,
         crescent: engine.Host.upload(sky_post.moon_models.crescent(TALL + CRESCENT.y))?,
         parcel: engine.Host.upload(sky_post.moon_models.parcel())?,
         thread: engine.Host.upload(sky_post.moon_models.thread())?,
-        lamp: engine.Host.upload(sky_post.moon_models.lamp())?,
+        lamp: [engine.Host.upload(sky_post.moon_models.lamp(.Flared))?, engine.Host.upload(sky_post.moon_models.lamp(.Cut))?, engine.Host.upload(sky_post.moon_models.lamp(.Petals))?],
         flame: engine.Host.upload(sky_post.moon_models.flame())?,
         boards: [engine.Host.upload(sky_post.moon_models.pull_board())?, engine.Host.upload(sky_post.moon_models.seesaw_board())?],
         home: engine.Host.upload(sky_post.moon_models.home())?,
@@ -415,6 +421,7 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
         scene.add(piece.mesh, thing(piece.at, group))
         group += 1
     }
+    if x < sky_post.moon.X2 + SEEN { kit.dust(mut scene, world.moon.trails, x) }
     for n in 0..kit.stones.len() {
         let boulder = kit.stones[n]
         let turn = math.Quat.from_rotation_y(n.to_f32() * 2.1)
@@ -427,11 +434,20 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     group = kit.works(mut scene, world, time, group)
     group = kit.storm(mut scene, session, time, group)
     group = kit.furniture(mut scene, group)
-    for foot in kit.lamps {
-        scene.add(kit.lamp, thing(foot, group))
+    for n in 0..kit.lamps.len() {
+        let foot = kit.lamps[n]
+        let nearby = (foot.x - x).abs() < SEEN
+        if !nearby { continue }
+        let quarry = foot.x >= sky_post.moon.X2 && foot.x < sky_post.moon.X3
+        let base: u64 = match make_at(foot.x) {
+            .Slabs => 1
+            .Stepped | .Wedge => 2
+            _ => if quarry { 1 } else { 0 }
+        }
+        scene.add(kit.lamp[base], thing(foot, group + n))
         scene.add_unshaded(kit.flame, thing(foot, engine.render.NO_OUTLINE).made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.75))
-        group += 1
     }
+    group += kit.lamps.len()
     scene.add(kit.boards[0], thing(sky_post.moon.BOARD, group))
     scene.add(kit.boards[1], thing(sky_post.moon.SEESAW_BOARD, group + 1))
     group += 2
@@ -455,9 +471,24 @@ priv fn Kit.beyond(kit: Kit, mut scene: engine.render.Scene, session: sky_post.s
     let facing = math.Quat.from_rotation_arc(math.Vec3.Z, eye.sub(place).normalize_or_zero())
     scene.add_unshaded(kit.rim, engine.render.Instance.at(place, facing, math.Vec3.splat(EARTH_SIZE), WHITE, engine.render.NO_OUTLINE).made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.5))
     scene.only_near(x, REACH)
+    scene.add_unshaded(kit.derrick, stone(DERRICK, engine.render.NO_OUTLINE))
     scene.add_unshaded(kit.crescent, stone(CRESCENT, engine.render.NO_OUTLINE))
     for tile in kit.ground { scene.add_unshaded(tile.mesh, stone(tile.at, engine.render.NO_OUTLINE)) }
     scene.only_near(x, SEEN)
+}
+
+/// One instanced draw for both trails. A shorter boot and a cooler shadow tell the two apart.
+priv fn Kit.dust(kit: Kit, mut scene: engine.render.Scene, trails: [sky_post.moon.Trail; 2], x: f32) {
+    for i in 0..2u64 {
+        let size = if i == 0 { v(0.44, 1.0, 0.24) } else { v(0.51, 1.0, 0.26) }
+        let color = if i == 0 { v(0.52, 0.39, 0.62) } else { v(0.38, 0.42, 0.65) }
+        for mark in trails[i].marks[..trails[i].count] {
+            let nearby = (mark.at.x - x).abs() < 23.0
+            if !nearby { continue }
+            let turn = math.Quat.from_rotation_y(mark.angle)
+            scene.add_unshaded(kit.print, engine.render.Instance.at(mark.at, turn, size, color, engine.render.NO_OUTLINE))
+        }
+    }
 }
 
 /// A lantern or a crane carries its light right across the path of a jump.
