@@ -1,4 +1,5 @@
 // The same offline SVG renderer as the lettering in sky-post. Play only needs the PNGs.
+import { bakeTable } from './table.mjs'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
@@ -52,3 +53,5 @@ const symbols = {
 for (const [name, shape] of Object.entries(symbols)) {
     draw(name, 96, 96, `<g stroke="${ink}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none">${shape}</g>`, 160)
 }
+
+bakeTable(draw)
