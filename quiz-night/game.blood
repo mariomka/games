@@ -31,6 +31,21 @@ priv fn Volume.change(volume: Volume, forward: bool) -> Volume {
 @derive(Copy, Eq)
 pub enum Key { Idle, Left, Right, Up, Down, Accept, Back, Delete, Hurry }
 
+/// What somebody points at with a finger or a mouse.
+@derive(Copy, Eq)
+pub enum Tap {
+    Press(Key)
+    /// One of the choices on show.
+    Pick(u64)
+    /// The arrows of a value, back or forward.
+    Turn(u64, bool)
+    /// A field to change, by its cursor.
+    Field(u64)
+    /// Everything about this person is right. Forward to the next one, or back.
+    Leave(bool)
+    Space(u64)
+}
+
 @derive(std.Json)
 pub struct Player {
     pub name: str
@@ -127,6 +142,8 @@ pub struct Table {
     picked: u64 = 0
     /// Only a desktop app can close itself. A browser tab leaves this off.
     pub can_close: bool = false
+    /// Some phones have no full screen to offer.
+    pub can_fill: bool = true
     pub closing: bool = false
     pub typing: bool = false
     pub elapsed: f32 = 0.0
@@ -314,7 +331,7 @@ pub fn Table.choices(table: Table) -> Vec<Choice> {
             if table.can_close { list.push(.Close) }
             list
         }
-        .Pause => [.Resume, .New, .Volume, .Screen, .Home]
+        .Pause => if table.can_fill { [.Resume, .New, .Volume, .Screen, .Home] } else { [.Resume, .New, .Volume, .Home] }
         .New => [.Short, .Long, .People]
         .Replace => [.Keep, .Replace]
     }
@@ -434,6 +451,54 @@ priv fn Game.edit_player(mut game: Game, player: u64, field: u64) {
     game.turn = player
     game.cursor = field
     if child_name(game.players[player].name) { game.players[player].suggest() }
+}
+
+/// Fingers and mice go straight to a field, so leave the name as the keys would.
+priv fn Table.focus(mut table: Table, field: u64) {
+    if table.game.cursor == 0 && field != 0 { table.settle_name() }
+    table.game.cursor = field
+}
+
+/// The same moves as the keys, without walking through the choices in between.
+pub fn Table.tap(mut table: Table, tap: Tap, deck: quiz_night.deck.Deck) {
+    let open = table.menu == .Closed
+    let setting = open && table.game.phase == .Player
+    match tap {
+        .Press(key) => table.press(key, deck)
+        .Pick(i) => {
+            if !open {
+                if i >= table.choices().len() { return }
+                table.choice = i
+                table.press(.Accept, deck)
+                return
+            }
+            // An answer cannot be taken back, so the first tap only marks it.
+            let marked = table.game.cursor == i || table.game.phase != .Question
+            table.game.cursor = i
+            if marked { table.press(.Accept, deck) } else { table.shown = table.shown.max(0.3) }
+        }
+        .Turn(field, forward) => {
+            if !open { table.choice = field }
+            if setting { table.focus(field) }
+            table.press(if forward { .Right } else { .Left }, deck)
+        }
+        .Field(field) => if setting { table.focus(field) }
+        .Leave(forward) => {
+            if !setting { return }
+            table.focus(if forward { 2 } else { 0 })
+            table.press(if forward { .Accept } else { .Back }, deck)
+        }
+        .Space(space) => {
+            if !open || table.game.phase != .Move || table.rolling() { return }
+            let options = table.game.options()
+            for i in 0..options.len() {
+                if options[i].stops[table.game.die] != space { continue }
+                // They stand close together on a phone. The second tap on the same one walks there.
+                if table.game.cursor == i { table.press(.Accept, deck) } else { table.game.cursor = i }
+                return
+            }
+        }
+    }
 }
 
 pub fn Table.press(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {

@@ -72,12 +72,19 @@ export async function openGame(canvas, options) {
     const awake = waker(events.signal);
     const code = patiently(() => fetchFile(phone ? "phone.wgsl" : "game.wgsl", listen).then(file => file.text()), events.signal);
     const card = graphics(canvas, {memory, code, phone, rotates: touch, signal: events.signal,
-        measure: (wide, high) => { if (game) wasm.quiz_pixels(game, wide, high); }});
+        measure: (wide, high) => { if (game) measurePaper(wide, high); }});
     events.signal.addEventListener("abort", () => {
         for (const image of art?.values() ?? []) image.close();
         if (game) wasm.quiz_close(game);
         card.close();
     }, {once: true});
+
+    // The page keeps clear of the notch while the picture goes under it.
+    function measurePaper(wide, high) {
+        const part = view ? [view.offsetLeft / canvas.clientWidth, view.offsetTop / canvas.clientHeight,
+            view.clientWidth / canvas.clientWidth, view.clientHeight / canvas.clientHeight] : [0, 0, 1, 1];
+        wasm.quiz_pixels(game, wide, high, ...part);
+    }
 
     let done = 0;
     const total = paintings.size + 4;
@@ -187,7 +194,7 @@ export async function openGame(canvas, options) {
     const canFill = document.fullscreenEnabled ? 1 : 0;
     const seed = crypto.getRandomValues(new BigUint64Array(1))[0];
     game = lend([read(GAME), read(VOLUME), adults, children], (...parts) => wasm.quiz_start(...parts, seed, Number(touch), canFill));
-    wasm.quiz_pixels(game, canvas.width, canvas.height);
+    measurePaper(canvas.width, canvas.height);
 
     const changed = () => { sizeChanged = true; };
     window.addEventListener("resize", changed, listen);

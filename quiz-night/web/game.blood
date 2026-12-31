@@ -32,7 +32,12 @@ pub fn start(saved: [u8], volume: [u8], adults: [u8], children: [u8], seed: u64,
             let deck = quiz_night.deck.parse(words(adults), words(children))?
             let table = quiz_night.game.Table.open(quiz_night.save.decode(words(saved), seed))
             table.volume = quiz_night.save.decode_volume(words(volume))
-            return std.hot.box_new(Game { session: quiz_night.session.Session.new(move table, move deck)? })
+            table.can_fill = can_fill == 1
+            let session = quiz_night.session.Session.new(move table, move deck)?
+            session.pointing = true
+            session.handheld = touch == 1
+            if touch == 1 { session.controls.pad = engine.input.SCREEN }
+            return std.hot.box_new(Game { session })
         } catch {
             engine.HostError { message } => Browser.error(message)
             quiz_night.deck.Error { problem } => Browser.error(problem)
@@ -41,10 +46,12 @@ pub fn start(saved: [u8], volume: [u8], adults: [u8], children: [u8], seed: u64,
     }
 }
 
+/// The size of that surface, and which part of it the page covers, from 0 to 1.
 @export("quiz_pixels")
-pub fn pixels(handle: u64, width: u32, height: u32) -> u32 {
+pub fn pixels(handle: u64, width: u32, height: u32, left: f32, top: f32, across: f32, down: f32) -> u32 {
     std.hot.with_box_mut<Game, u32>(handle) { game =>
         game.view = engine.WindowSize { width, height }
+        game.session.paper = [left, top, across, down]
         0
     }
 }
@@ -74,18 +81,34 @@ priv fn Game.frame(mut game: Game, seconds: f64) needs { engine.Host, Browser, q
         let kept = Browser.save(std.json.encode(table.game), std.json.encode(table.volume)) == 1
         game.session.table.save_failed = !kept
     }
-    game.session.write(engine.WindowSize { width: snapshot.width, height: snapshot.height })
+    if game.session.write(engine.WindowSize { width: snapshot.width, height: snapshot.height }) {
+        let table: view quiz_night.game.Table = game.session.table
+        let box = std.simd.f32x4.to_array(game.session.name_box() ?? std.simd.f32x4.splat(0.0))
+        Browser.name(table.game.players[table.game.turn].name, box[0], box[1], box[2], box[3])
+    }
     let _ = game.session.draw(game.view)?
 }
 
-/// Always 1: there is no page without a game behind it.
+/// 0 on the start screen, which is as far back as one can go, and 1 anywhere else.
 @export("quiz_tick")
 pub fn tick(handle: u64, seconds: f64) -> u32 {
     provide { Browser, quiz_night.letters.Mac, engine.MacHost, engine.Host.Mac } {
         std.hot.with_box_mut<Game, u32>(handle) { game =>
             game.frame(seconds) catch { engine.HostError { message } => Browser.error(message) }
-            1
+            if game.session.table.menu == .Start { 0 } else { 1 }
         }
+    }
+}
+
+/// Another turn than the one on the table. Only for tests, which look at every question this way.
+@export("quiz_show")
+pub fn show(handle: u64, saved: [u8]) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.session.table.game = quiz_night.save.decode(words(saved), 1)
+        game.session.table.menu = .Closed
+        game.session.table.shown = 10.0
+        game.session.stale = true
+        0
     }
 }
 

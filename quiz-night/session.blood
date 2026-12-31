@@ -12,6 +12,16 @@ pub struct Session {
     played: f32 = 1.45
     sheet: engine.WindowSize = engine.WindowSize { width: 0, height: 0 }
     pub stale: bool = true
+    /// Whether this host has a pointer worth listening to: a mouse, or fingers on glass.
+    pub pointing: bool = false
+    /// A picture in the hand. Its page is measured in points and laid out for thumbs.
+    pub handheld: bool = false
+    /// Where the page lies inside the picture: left, top, width and height, from 0 to 1.
+    pub paper: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    targets: Vec<quiz_night.page.Target> = []
+    /// Seconds since another screen came up, and which one it was.
+    settled: f32 = 1.0
+    screen: Option<(quiz_night.game.Menu, quiz_night.game.Phase, u64)> = .None
     renamed: bool = false
 }
 
@@ -27,6 +37,11 @@ pub fn Session.turn(mut session: Session, snapshot: engine.input.Snapshot, typed
     let before = session.table.game.phase
     let shown = session.table.shown
     let pressed = session.controls.read(snapshot, mut session.table, session.deck, typed, seconds)
+    let mouse = snapshot.mouse
+    let tapped = session.pointing && mouse.has_pressed != 0 && session.point(mouse.pressed_x, mouse.pressed_y)
+    let screen: Option<(quiz_night.game.Menu, quiz_night.game.Phase, u64)> = .Some((session.table.menu, session.table.game.phase, session.table.game.turn))
+    session.settled = if screen == session.screen { session.settled + seconds } else { 0.0 }
+    session.screen = screen
     if snapshot.is_commanded(engine.input.KEY_F) || session.table.toggle_screen {
         session.table.toggle_screen = false
         engine.Host.toggle_fullscreen()
@@ -36,23 +51,72 @@ pub fn Session.turn(mut session: Session, snapshot: engine.input.Snapshot, typed
     session.sounds.cue(before, session.table.game, walked)
     if session.table.game.phase == .Move { session.sounds.bounce(if before == .Move { shown } else { 0.0 }, session.table.shown) }
     session.sounds.flush(session.table.volume)
-    let changed = pressed || walked || session.renamed
+    let changed = pressed || tapped || walked || session.renamed
     session.renamed = false
     session.stale = session.stale || changed || animated
     if session.table.menu is .Closed | .Start | .New { session.played += seconds.min(0.05) }
     changed
 }
 
-/// Writes the page again only if somebody would see a difference.
-pub fn Session.write(mut session: Session, sheet: engine.WindowSize) needs { engine.Host, quiz_night.letters.Mac } {
-    if !session.stale && sheet == session.sheet { return }
+/// The second tap of an eager finger must not fall through to the next screen.
+const SETTLE: f32 = 0.3
+
+priv fn Session.point(mut session: Session, x: f32, y: f32) -> bool {
+    if session.settled < SETTLE { return false }
+    let used = session.controls.pad != engine.input.SCREEN
+    session.controls.pad = engine.input.SCREEN
+    // What was drawn last lies on top.
+    for i in 0..session.targets.len() {
+        let target = session.targets[session.targets.len() - 1 - i]
+        let box = std.simd.f32x4.to_array(target.rect)
+        let inside = x >= box[0] && y >= box[1] && x < box[0] + box[2] && y < box[1] + box[3]
+        if !inside { continue }
+        session.table.tap(target.tap, session.deck)
+        return true
+    }
+    let paper = session.paper
+    let across = paper[0] + x / session.sheet.width.to_f32().max(1.0) * paper[2]
+    let down = paper[1] + y / session.sheet.height.to_f32().max(1.0) * paper[3]
+    if session.world.space_at(session.table, across, down) is .Some(space) {
+        session.table.tap(.Space(space), session.deck)
+        return true
+    }
+    if session.table.menu == .Closed && (session.table.rolling() || session.table.game.phase == .Walk) {
+        session.table.tap(.Press(.Hurry), session.deck)
+        return true
+    }
+    used
+}
+
+/// Writes the page again only if somebody would see a difference. True when it did.
+pub fn Session.write(mut session: Session, sheet: engine.WindowSize) -> bool needs { engine.Host, quiz_night.letters.Mac } {
+    if !session.stale && sheet == session.sheet { return false }
     session.stale = false
     session.sheet = sheet
-    engine.Host.write(quiz_night.page.draw(session.table, sheet.width.to_f32(), sheet.height.to_f32(), session.controls.pad, session.art))
+    let small = session.small()
+    let drawn = quiz_night.page.compose(session.table, sheet.width.to_f32(), sheet.height.to_f32(), session.controls.pad, session.art, small)
+    engine.Host.write(drawn.page)
+    session.targets = move drawn.targets
+    true
+}
+
+priv fn Session.small(session: Session) -> bool { session.handheld && session.sheet.height < 560 }
+
+/// Where somebody can write the name on show, between its arrows.
+pub fn Session.name_box(session: Session) -> Option<simd<f32, 4>> {
+    if session.table.menu != .Closed || session.table.game.phase != .Player { return .None }
+    // On glass the field is always there. With keys it has to have its turn.
+    if !session.handheld && session.table.game.cursor != 0 { return .None }
+    for target in session.targets {
+        if target.tap != .Field(0) { continue }
+        let box = std.simd.f32x4.to_array(target.rect)
+        return .Some(std.simd.f32x4.from_array([box[0] + box[2] * 0.28, box[1], box[2] * 0.44, box[3]]))
+    }
+    .None
 }
 
 pub fn Session.draw(mut session: Session, view: engine.WindowSize) -> engine.render.Timing needs { engine.Host } fails { engine.HostError } {
-    let frame = session.world.paint(session.table, session.art, view, session.played)
+    let frame = session.world.paint(session.table, session.art, view, session.played, session.small())
     engine.Host.draw(frame, session.world.brush.scene)?
 }
 
