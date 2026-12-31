@@ -157,12 +157,41 @@ pub fn bank_width(hint: Hint) -> Option<f32> {
 
 /// Where raised advice starts, in screen heights from the top.
 pub fn raised_top(session: sky_post.session.Session) -> f32 {
+    // At full travel the next envelope sits just above the high basket.
+    if session.tip == .Baskets { return 0.30 }
+    // The hoist can keep the area name off screen for the owl's whole nap.
+    let above_owl = session.tip is .Forest(.Hoist(_)) && session.world.forest.owl.wing is .Lying(_)
+    if above_owl && session.title.place.is_none() { return 0.10 }
     let fixed = session.tip != .None && session.world.route.map != .Sea
     let age: Option<f32> = if fixed { .Some(session.tip_seconds) } else { .None }
     let is_new = session.stage == .Playing && session.title.keeps_the_top(age)
     let leaves_floor_clear = session.tip == .Plates && session.title.is_over
     let is_below = is_new && !session.tip.needs_title_space() && !leaves_floor_clear
     if is_below { 0.25 } else { 0.10 }
+}
+
+/// When one carrier stands high and the other hangs low, these directions fit in two rows
+/// beside the upper one. The two sets of keys for the baskets need a little more room.
+pub fn rope_width(map: sky_post.maps.Map, tip: Hint) -> Option<f32> {
+    if tip == .Baskets { return .Some(0.40) }
+    let climb = tip == .PullUp && (map == .Desert || map == .Moon)
+    if climb || tip is .Launch | .Forest(.Hoist(_)) { .Some(0.345) } else { .None }
+}
+
+/// Keep both carriers clear of the strip, staying on the same side while there is room.
+pub fn beside(people: [sky_post.title.Box; 2], aspect: f32, top: f32, previous: sky_post.session.Dodge, share: f32) -> sky_post.session.Dodge {
+    let edge = aspect * 0.03
+    let scale = sky_post.title.scale(aspect)
+    let across = sky_post.title.Box { left: edge, right: aspect - edge, top: top * scale, bottom: (top + 0.112) * scale }
+    let width = aspect * share
+    let left = sky_post.title.Box { right: edge + width, ..across }
+    let right = sky_post.title.Box { left: aspect - edge - width, ..across }
+    let spare: f32 = 0.025
+    if !people.any(|person| person.meets(across, spare)) { return .Center }
+    let can_go_left = !people.any(|person| person.meets(left, spare))
+    let can_go_right = !people.any(|person| person.meets(right, spare))
+    if can_go_left && (previous == .Left || !can_go_right) { return .Left }
+    if can_go_right { .Right } else { .Hidden }
 }
 
 pub fn shown(session: sky_post.session.Session) -> Shown {
@@ -245,10 +274,14 @@ priv fn anchor_of(session: sky_post.session.Session) -> Option<u64> {
         .Follow => a.x > b.x
         .Higher => a.y < b.y
         .PullUp => {
-            // The rope goes slack for a step as the climber clears the lip.
+            // The rope can go slack above the lip. The partner still holds until the climber lands.
             let is_level = (a.y - b.y).abs() < sky_post.tuning.CARRIER.half_height()
             let on_rope = first.hanging || first.climbing || second.hanging || second.climbing
-            if first.bracing != second.bracing && (is_level || on_rope) {
+            let bodies = session.world.crew.bodies
+            let holder: u64 = if first.bracing { 0 } else { 1 }
+            let over_edge = bodies[holder].grounded && !bodies[1 - holder].grounded
+            let is_climbing = over_edge && sky_post.maps.season_of(session.world.route.map) < 2
+            if first.bracing != second.bracing && (is_level || on_rope || is_climbing) {
                 first.bracing
             } else if a.y == b.y { return .None } else { a.y > b.y }
         }
@@ -743,6 +776,8 @@ pub fn page(shown: Shown, art: sky_post.pages.Art, width: f32, full: f32, mut sp
             width * amount
         } else if shown.map == .Sea {
             width * sky_post.sea.words.width_of(shown.advice)
+        } else if rope_width(shown.map, shown.advice) is .Some(share) {
+            width * share
         } else if shown.advice is .Winter(.Bank(_)) {
             width * BANK_WIDTH
         } else { (width * 0.56).max((height * 0.97).min(width * 0.65)) }

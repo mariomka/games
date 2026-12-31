@@ -13,6 +13,8 @@ pub struct Lens {
     speed: math.Vec3 = math.Vec3.ZERO
     rise: f32 = 0.0
     zoom: f32 = 0.0
+    /// Distance required to keep both carriers on screen in the previous frame.
+    edge_distance: f32 = 0.0
     /// How often the film had started over by then.
     cuts: u64 = 0
     /// How far it has let go of the carriers for a view, from 0 to 1.
@@ -28,13 +30,23 @@ pub struct Lens {
 /// they ask for.
 pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: engine.input.Snapshot) -> engine.camera.Shot {
     let source = session.shot
-    if session.stage != .Playing || session.menu.is_open() {
+    let is_paused = session.menu.is_open()
+    let is_new = lens.distance == 0.0 || lens.cuts != session.film.cuts
+    if session.stage != .Playing || is_paused && is_new {
         lens.distance = 0.0
         return source
     }
+    let rig = session.rig
+    let back = rig.eye(source).sub(source.target).normalize_or_zero()
+    let right = math.Vec3.Y.cross(back).normalize_or_zero()
+    let up = back.cross(right)
+    if is_paused {
+        // Keep the frame under the page and leave the springs where they were.
+        lens.last = session.clock_seconds
+        return lens.framed(source, up)
+    }
     let width = screen.width.to_f32().max(1.0)
     let height = screen.height.to_f32().max(1.0)
-    let rig = session.rig
     let centers = session.shown_centers()
     let middle = centers[0].lerp(centers[1], 0.5)
     let hud = sky_post.words.for_screen(session, screen.height)
@@ -49,19 +61,15 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let announcing = short && (hud.advice == .Rebuilt || !reading && session.notice_seconds > 0.0)
     let bottom = if announcing { hud.phone_notice_space(width).max(66.0) } else if session.world.delivered || hud.advice != .None || introducing { 66.0 } else { 15.0 }
     let tan = (rig.fov_y * 0.5).tan()
-    let back = rig.eye(source).sub(source.target).normalize_or_zero()
-    let right = math.Vec3.Y.cross(back).normalize_or_zero()
-    let up = back.cross(right)
     let across = tan * (width - 2.0 * edge).max(width * 0.44) / height
     let above = tan * (1.0 - 2.0 * top / height)
     let below = tan * (1.0 - 2.0 * bottom / height)
     let preferred = (source.distance * 0.64).clamp(8.7, 14.0)
     let aim = source.target.sub(middle)
     let lead = (aim.dot(right) * 0.49).clamp(-1.3, 2.9)
-    let is_new = lens.distance == 0.0 || lens.cuts != session.film.cuts
     lens.cuts = session.film.cuts
     let from = if lens.distance == 0.0 { source.distance } else { lens.distance }
-    let beside = middle.add(right.scale(lead)).sub(source.target)
+    let beside = session.film.above(middle).add(right.scale(lead)).sub(source.target)
     beside.x -= sky_post.film.past_wall(rig, engine.camera.Shot { target: source.target.add(beside), distance: from }, session.world, centers)
     let target = source.target.add(beside)
     let shake = sky_post.storm.kick(session.world)
@@ -128,6 +136,10 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let narrow = hud.has_screen && screen.height < sky_post.words.LETTER_ROOM && (hud.main is .Letter(_) || announcing)
     let paper: Option<[f32; 2]> = if narrow { .Some([above, below]) } else { .None }
     lens.glide(session, beside, goal, lift, screen, paper, if is_new { ARRIVES } else { dt })
+    lens.framed(source, up)
+}
+
+priv fn Lens.framed(lens: Lens, source: engine.camera.Shot, up: math.Vec3) -> engine.camera.Shot {
     engine.camera.Shot { target: source.target.add(lens.beside).add(up.scale(lens.lift)), distance: lens.distance }
 }
 
@@ -192,9 +204,20 @@ priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: ma
         sky_post.film.spring(lens.beside.z, away.z, mut lens.speed.z, stiffness, dt),
     )
     let before = lens.distance
-    lens.distance = sky_post.film.spring(lens.distance, distance.lerp(lens.view_distance, held), mut lens.zoom, stiffness, dt)
+    // Leave room from where the phone will be, including its movement relative to the main shot.
+    let aim = lens.framed(session.shot, up)
+    let change = session.film.speed.add(lens.speed).add(up.scale(lens.rise))
+    aim.target = aim.target.add(change.scale(sky_post.film.FORESIGHT))
+    let room = session.film.room_to_return(rig, aim, screen.width.to_f32() / height)
+    let opens = room > before
+    let goal = distance.lerp(lens.view_distance, held)
+    let next = if opens { goal.max(room) } else { goal }
+    let close = if session.world.seconds < session.film.calm_until { stiffness.min(3.5) } else { stiffness }
+    lens.distance = sky_post.film.zoom(lens.distance, next, mut lens.zoom, if opens { 8.0 } else { close }, dt, session.world.route.map)
     lens.lift = sky_post.film.spring(lens.lift, lift.lerp(lens.view_lift, held), mut lens.rise, stiffness, dt)
+    if dt == ARRIVES { lens.edge_distance = 0.0 }
     let free = lens.distance
+    let needed: f32 = 0.0
     // Nobody leaves the picture, however fast they go.
     // At the top of a jet the cap is closer to the tilted lens than the belt.
     let hat = if session.world.route.map == .Volcano { 1.25f32 } else { 1.0 }
@@ -203,11 +226,13 @@ priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: ma
     for center in centers {
         let at = center.sub(session.shot.target.add(lens.beside))
         let z = at.dot(back)
-        lens.distance = lens.distance.max(z + (at.dot(right).abs() + 0.6) / wide)
+        needed = needed.max(z + (at.dot(right).abs() + 0.6) / wide)
         high = high.max(at.dot(up) + hat + z * tan)
         low = low.max(1.0 - at.dot(up) + z * tan)
     }
-    lens.distance = lens.distance.max((high + low) / (2.0 * tan))
+    needed = needed.max((high + low) / (2.0 * tan))
+    let anticipates = session.world.route.map is .Roofs | .Desert
+    lens.distance = if anticipates { sky_post.film.with_room(free, before, needed, mut lens.edge_distance, dt) } else { free.max(needed) }
     // Pushed back by who is about to leave, it goes on from there at that speed.
     let is_pushed = lens.distance > free
     if is_pushed { lens.zoom = lens.zoom.max((lens.distance - before) / dt.max(0.001)) }
