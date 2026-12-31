@@ -43,7 +43,7 @@ export async function openGame(canvas, options) {
     const paper = touch ? document.querySelector("#paper") : null;
     const view = paper?.parentElement;
     let meterRoom = 0;
-    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
+    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch, {trackTouches: true});
     const paint = painter(phone);
     const art = pictures(paint, name => {
         const image = document.getElementById("spare-" + name);

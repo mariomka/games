@@ -164,7 +164,8 @@ const release = "Finger lifted after leaving controls";
 const doubleTap = "Double tap while the seat picker loads";
 const waitingMenu = "Menu over a slow map";
 const tablet = "Play by touch on a tablet";
-const phones = [back, styles, release, doubleTap, waitingMenu, tablet];
+const interrupted = "Release interrupted touches in portrait";
+const phones = [back, styles, release, doubleTap, waitingMenu, tablet, interrupted];
 if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === abandoned || phones.includes(only),
     "Choose one of: " + [...Object.keys(faults), abandoned, ...phones].join(", "));
 
@@ -601,6 +602,78 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         });
         assert.ok(bottom <= 320 - 24, "the menu scrolls behind the frame counter");
         console.log("ok   " + tablet);
+    }
+    if (!only || only === interrupted) {
+        serve = () => {};
+        const resize = (width, height) => tab("Emulation.setDeviceMetricsOverride",
+            {width, height, screenWidth: width, screenHeight: height, deviceScaleFactor: 1, mobile: true});
+        await resize(667, 375);
+        // Lose the pointer stream as a sheet slides in over the browser. The browser
+        // still knows about its live touches and releases its captures underneath.
+        function interrupt() {
+            window.missed = [];
+            window.addEventListener("touchstart", event => { window.live = [...event.touches]; }, true);
+            for (const type of ["pointermove", "pointerup", "pointercancel", "lostpointercapture", "touchend", "touchcancel"]) {
+                window.addEventListener(type, event => {
+                    if (missed.includes(type)) event.stopImmediatePropagation();
+                }, true);
+            }
+        }
+        const enabled = await tab("Page.addScriptToEvaluateOnNewDocument", {source: "(" + interrupt + ")()"});
+        await openSave(book.replace("letters 5", "place 2154\\nsolo 1\\nrun-letters 5\\nletters 5"));
+        await tab("Page.removeScriptToEvaluateOnNewDocument", enabled);
+        const touch = (type, ...touchPoints) => tab("Input.dispatchTouchEvent", {type, touchPoints});
+        await touch("touchStart", {x: 350, y: 112});
+        await touch("touchEnd");
+        const joined = await until(seen => seen.state === 1, 5);
+        await resize(375, 667);
+        await until(seen => seen.draws > joined.draws + 12, 5);
+        const centres = () => evaluate(() => Object.fromEntries([...document.querySelectorAll("#touch button")].map(b => {
+            const rect = b.getBoundingClientRect();
+            return [b.dataset.action, {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}];
+        })));
+        const buttons = await centres();
+        const right = {...buttons.move, y: buttons.move.y + 20, id: 1};
+        const held = () => evaluate(() => {
+            const stick = document.querySelector("#touch [data-action=move] svg");
+            const shift = new DOMMatrix(getComputedStyle(stick).transform);
+            return [Math.sign(Math.round(shift.e)) || 0, Math.sign(Math.round(shift.f)) || 0,
+                ...[...document.querySelectorAll("#touch .held")].map(b => b.dataset.action)];
+        });
+        await evaluate(() => { missed = ["pointerup", "pointercancel", "lostpointercapture"]; });
+        await touch("touchStart", right, {...buttons.brace, id: 2});
+        assert.deepEqual(await held(), [1, 0, "brace"], "down in portrait moves right in the game");
+        // Only the thumb on the anchor remains. Touch identifiers and pointer ids differ.
+        await evaluate(() => window.dispatchEvent(new TouchEvent("touchend", {
+            touches: live.filter(t => t.target.dataset.action === "brace"),
+            changedTouches: live.filter(t => t.target.dataset.action === "move"),
+        })));
+        assert.deepEqual(await held(), [0, 0, "brace"], "release just the missing thumb");
+        await touch("touchEnd");
+        assert.deepEqual(await held(), [0, 0], "the last touch ended but the stick or anchor stayed down");
+        await evaluate(() => { missed.push("touchend", "touchcancel"); });
+        await touch("touchStart", right, {...buttons.jump, id: 2}, {...buttons.reel, id: 3});
+        assert.deepEqual(await held(), [1, 0, "jump", "reel"]);
+        await touch("touchCancel");
+        const lifted = await see();
+        await until(seen => seen.draws > lifted.draws + 2, 5);
+        assert.deepEqual(await held(), [0, 0], "the browser released capture without sending the end events");
+        await touch("touchStart", right);
+        await evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted: true})));
+        assert.deepEqual(await held(), [0, 0], "the stick stayed down on pagehide");
+        await touch("touchEnd");
+        await evaluate(() => { missed = ["pointermove"]; });
+        await touch("touchStart", right);
+        await touch("touchMove", {...right, y: right.y - 44});
+        assert.deepEqual(await held(), [-1, 0], "the stick must follow a touch that moved without a pointer event");
+        await evaluate(() => { missed = []; });
+        const turning = await see();
+        await resize(375, 810);
+        await until(seen => seen.draws > turning.draws + 8, 5);
+        await touch("touchMove", {...(await centres()).move, id: 1});
+        assert.deepEqual(await held(), [0, 0], "browser bars moved the centre under a finger");
+        await touch("touchEnd");
+        console.log("ok   " + interrupted);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
 });

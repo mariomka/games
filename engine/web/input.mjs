@@ -154,6 +154,7 @@ export function input(surface, memory, sound, signal, touch, layout) {
             wheel = 0;
         }
         const data = new DataView(memory(), at, Snapshot.bytes);
+        panel?.sync();
         pads.poll(data, document.hasFocus(), panel?.fingers);
         const held = keys | pressed;
         data.setBigUint64(Snapshot.keys, BigInt.asUintN(64, held), true);

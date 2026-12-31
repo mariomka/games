@@ -17,6 +17,8 @@ export class Fingers {
     pressed = 0;
 
     start(id, action) {
+        // A new press can reuse an id whose release the browser kept.
+        if (this.contacts.has(id)) this.end(id, true);
         if (action === "move") {
             for (const finger of this.contacts.values()) if (finger.action === "move") return false;
         }
@@ -67,7 +69,7 @@ export class Fingers {
 // Which of them show in each mode that the game may ask for. 0 hides them all.
 const usual = [[], actions.filter(action => action !== "call" && action !== "swap"), actions, ["pause"]];
 
-export function controls(sound, signal, {modes = usual, drawings = icons} = {}) {
+export function controls(sound, signal, {modes = usual, drawings = icons, trackTouches = false} = {}) {
     const fingers = new Fingers();
     const panel = document.createElement("div");
     panel.id = "touch";
@@ -90,7 +92,8 @@ export function controls(sound, signal, {modes = usual, drawings = icons} = {}) 
     signal.addEventListener("abort", () => { show(0); panel.remove(); }, {once: true});
 
     const knob = buttons.move.firstChild;
-    let mode = 0, stick;
+    const portrait = matchMedia("(orientation: portrait)");
+    let mode = 0;
     function paint() {
         const held = fingers.held;
         for (const action in bits) buttons[action]?.classList.toggle("held", !!(held & bits[action]));
@@ -110,14 +113,43 @@ export function controls(sound, signal, {modes = usual, drawings = icons} = {}) 
         document.body.classList.toggle("playing-touch", !!mode);
         return true;
     }
-    function move(event) {
-        const id = event.pointerId;
-        const action = fingers.contacts.get(id)?.action;
-        if (!action) return;
-        if (action === "move") {
-            const [x, y] = localPoint(stick.rect, event.clientX, event.clientY, stick.turned);
-            fingers.move(id, (x - stick.mid) / stick.r, (stick.mid - y) / stick.r);
-        } else if (action === "brace") {
+    // A browser sheet can take the end of a drag. Match each touch to its original
+    // button, then follow its identifier (which need not equal the pointer id).
+    // Between events the browser can still tell us that it dropped capture.
+    function sync(touches, type) {
+        if (!trackTouches || !fingers.contacts.size) return;
+        const live = touches && [...touches];
+        let changed = false;
+        for (const [id, finger] of fingers.contacts) {
+            if (!finger.button) continue;
+            if (live) {
+                const index = live.findIndex(t => finger.identifier === undefined
+                    ? finger.button.contains(t.target) : t.identifier === finger.identifier);
+                if (index >= 0) {
+                    const [touch] = live.splice(index, 1);
+                    finger.identifier = touch.identifier;
+                    const moved = touch.clientX !== finger.clientX || touch.clientY !== finger.clientY;
+                    if (type === "touchmove" && moved) move(touch, id);
+                    continue;
+                }
+            } else if (finger.button.hasPointerCapture(id)) continue;
+            fingers.end(id, type !== "touchend");
+            changed = true;
+        }
+        if (changed) paint();
+    }
+    function move(event, id = event.pointerId) {
+        const finger = fingers.contacts.get(id);
+        if (!finger) return;
+        finger.clientX = event.clientX;
+        finger.clientY = event.clientY;
+        if (finger.action === "move") {
+            // Browser bars can move and resize the stick under a stationary thumb.
+            const rect = buttons.move.getBoundingClientRect();
+            const [x, y] = localPoint(rect, event.clientX, event.clientY, portrait.matches);
+            const mid = rect.width / 2, r = Math.round(rect.width * 0.32);
+            fingers.move(id, (x - mid) / r, (mid - y) / r);
+        } else if (finger.action === "brace") {
             const over = document.elementFromPoint(event.clientX, event.clientY)?.dataset.action;
             fingers.move(id, 0, 0, over);
         }
@@ -128,6 +160,19 @@ export function controls(sound, signal, {modes = usual, drawings = icons} = {}) 
         fingers.end(event.pointerId, event.type !== "pointerup");
         paint();
     }
+    if (trackTouches) {
+        const early = {signal, capture: true};
+        const follow = event => sync(event.touches, event.type);
+        for (const name of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+            window.addEventListener(name, follow, {...early, passive: true});
+        }
+        // The first finger of a new gesture cannot belong to an old one.
+        window.addEventListener("pointerdown", event => {
+            if (event.pointerType === "touch" && event.isPrimary) sync([]);
+        }, early);
+        window.addEventListener("pagehide", clear, {signal});
+        document.addEventListener("freeze", clear, {signal});
+    }
     panel.addEventListener("pointerdown", event => {
         const button = event.target.closest("button");
         if (!button || event.button !== 0) return;
@@ -135,15 +180,21 @@ export function controls(sound, signal, {modes = usual, drawings = icons} = {}) 
         if (event.pointerType !== "touch") sound();
         const action = button.dataset.action;
         if (!fingers.start(event.pointerId, action)) return;
-        button.setPointerCapture(event.pointerId);
-        if (action === "move") {
-            const rect = button.getBoundingClientRect();
-            stick = {rect, turned: matchMedia("(orientation: portrait)").matches,
-                mid: rect.width / 2, r: Math.round(rect.width * 0.32)};
+        try {
+            button.setPointerCapture(event.pointerId);
+        } catch (error) {
+            if (error.name !== "NotFoundError") throw error;
+            fingers.end(event.pointerId, true);
+            paint();
+            return;
         }
+        if (trackTouches && event.pointerType === "touch") fingers.contacts.get(event.pointerId).button = button;
         move(event);
     }, {signal});
     panel.addEventListener("pointermove", move, {signal});
-    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) panel.addEventListener(name, end, {signal});
-    return {fingers, show, clear};
+    const source = trackTouches ? window : panel;
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+        source.addEventListener(name, end, {signal, capture: trackTouches});
+    }
+    return {fingers, show, clear, sync};
 }
