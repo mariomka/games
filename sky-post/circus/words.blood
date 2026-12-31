@@ -2,7 +2,7 @@
 namespace sky_post.circus.words
 
 @derive(Copy, Eq)
-pub enum Hint { Tubs, Turn, Knees, Elephant, Swing, Belay, Ring, Cannon, Fuse, Striker, Podiums, Friends, Twice, Fly, FlyBack, HighRope, Loft, Relay, Finale, Sign(u64), Bench(u64) }
+pub enum Hint { Tubs, Turn, Knees, Elephant, Swing, Belay, Ring, Cannon, Fuse, Striker, Podiums, Friends, Twice, Fly, FlyBack, HighRope, StepAside, Loft(u64), LoftBar(u64), Relay, Carry(u64), Finale, Sign(u64), Bench(u64) }
 
 /// What two people read. The names in braces are for `languages.fill`.
 pub fn Hint.pair(hint: Hint, say: sky_post.languages.Circus) -> view str {
@@ -21,10 +21,13 @@ pub fn Hint.pair(hint: Hint, say: sky_post.languages.Circus) -> view str {
         .Friends => say.friends
         .Twice => say.twice
         .Fly => say.fly.pair
-        .FlyBack => say.fly_back.pair
+        .FlyBack => say.fly_back
         .HighRope => say.high_rope.pair
-        .Loft => say.loft
+        .StepAside => say.step_aside
+        .Loft(_) => say.loft
+        .LoftBar(_) => say.swing
         .Relay => say.relay.pair
+        .Carry(_) => say.carry
         .Finale => say.finale.pair
         .Sign(n) => say.signs[n]
         .Bench(n) => say.benches[n]
@@ -33,7 +36,6 @@ pub fn Hint.pair(hint: Hint, say: sky_post.languages.Circus) -> view str {
 
 /// The same for one person. `has_hold` is what `Hint.has_hold` says.
 pub fn Hint.solo(hint: Hint, say: sky_post.languages.Circus, has_hold: bool) -> view str {
-    let _ = has_hold
     match hint {
         .Tubs => say.tubs.solo
         .Turn => say.turn.solo
@@ -42,33 +44,52 @@ pub fn Hint.solo(hint: Hint, say: sky_post.languages.Circus, has_hold: bool) -> 
         .Swing => say.swing
         .Belay => say.belay.solo
         .Ring => say.ring.solo
-        .Cannon => say.cannon.solo
+        .Cannon => if has_hold { say.cannon.solo } else { say.cannon.pair }
         .Fuse => say.fuse.solo
         .Striker => say.striker.solo
         .Podiums => say.podiums.solo
         .Friends => say.friends
         .Twice => say.twice
         .Fly => say.fly.solo
-        .FlyBack => say.fly_back.solo
-        .HighRope => say.high_rope.solo
-        .Loft => say.loft
+        .FlyBack => if has_hold { say.let_go } else { say.fly_back }
+        .HighRope => if has_hold { say.high_rope.solo } else { say.far_platform }
+        .StepAside => say.step_aside
+        .Loft(_) => if has_hold { say.wait_across } else { say.loft }
+        .LoftBar(_) => if has_hold { say.wait_across } else { say.swing }
         .Relay => say.relay.solo
+        .Carry(_) => if has_hold { say.wait_across } else { say.carry }
         .Finale => say.finale.solo
         .Sign(n) => say.signs[n]
         .Bench(n) => say.benches[n]
     }
 }
 
+priv fn Hint.rider(hint: Hint) -> Option<u64> {
+    match hint {
+        .Loft(i) | .LoftBar(i) | .Carry(i) => .Some(i)
+        _ => .None
+    }
+}
+
 /// Whether the person who plays alone is the one who holds, where the advice asks.
 pub fn Hint.has_hold(hint: Hint, world: sky_post.world.World, hero: u64) -> bool {
-    let _ = (hint, world.seconds, hero)
-    false
+    if hint.rider() is .Some(i) { return hero != i }
+    if hint == .Cannon {
+        let cannon = world.circus.cannon
+        return cannon.is_in[1 - hero] && (!cannon.is_in[hero] || cannon.last_in == hero)
+    }
+    let flies = world.circus.flies
+    // Once the partner is across, the first rope has done its job.
+    if hint == .FlyBack { return flies.any(|fly| fly.riders[0] == .Some(hero)) }
+    if hint != .HighRope { return false }
+    if flies[2].riders[0] is .Some(holder) { return hero == holder }
+    world.crew.bodies[hero].center.y > world.crew.bodies[1 - hero].center.y
 }
 
 /// Whose keys the advice names, for jump, climb and brace. Nobody means those of both.
 pub fn Hint.seats(hint: Hint) -> [Option<u64>; 3] {
-    let _ = hint
-    [.None, .None, .None]
+    if hint is .Carry(i) { return [.Some(i), .None, .Some(i)] }
+    [hint.rider(), .None, .None]
 }
 
 /// They may look around first.
@@ -83,6 +104,10 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     if world.machines.resting() is .Some(bench) { return .Circus(.Bench(bench)) }
     if state.act_at(last) is .Some(n) { return if n == 0 && world.seconds < LOOKS { .None } else { on_tubs(state.acts[n], last) } }
     if last < sky_post.circus.STREET && (first - sky_post.circus.STRIKER).abs() < 3.4 && state.struck > 90.0 { return .Circus(.Striker) }
+    if state.is_blocked_below { return .Circus(.StepAside) }
+    // The partner waits for the platform right beside the sign.
+    let mid_lift = last >= sky_post.circus.STAIR && last < sky_post.circus.UPSTAIRS && (first > sky_post.circus.UPSTAIRS || state.flies[1].up > 0.0 || state.flies[2].up > 0.0)
+    if mid_lift { return behind_scenes(world, first, last) }
     for n in 0..sky_post.circus.SIGNS.len() { for body in bodies { if body.grounded && body.center.distance(sky_post.circus.SIGNS[n].add(math.Vec3.new(0.0, 0.85, 1.2))) < SIGN_SEEN { return .Circus(.Sign(n)) } } }
     if last < sky_post.circus.TENT { return if first > sky_post.circus.STREET - 2.0 && last < sky_post.circus.STREET + 1.0 { .Circus(.Podiums) } else { .None } }
     if last < sky_post.circus.NETS[0].1 { return if first > sky_post.circus.TENT + 2.0 { .Circus(.Swing) } else { .None } }
@@ -96,16 +121,24 @@ pub fn hint(world: sky_post.world.World) -> sky_post.words.Hint {
     if state.open[2] == 0.0 { return if last > sky_post.circus.CURTAINS[1].0 { at_ring(world, sky_post.circus.REHEARSED, .Ring) } else { .None } }
     if last < sky_post.circus.ACROSS { return if first > 165.0 { behind_scenes(world, first, last) } else { .None } }
     let is_flying = state.shot[0] || state.shot[1]
-    let is_on_bar = state.bars[sky_post.circus.HIGH_BAR].rider.is_some()
-    if is_on_bar && state.hold is .Held(_) { return .Circus(.Relay) }
-    if is_flying || is_on_bar || last < sky_post.circus.CURTAINS[3].0 + 0.5 { return .None }
+    let high = state.bars[sky_post.circus.HIGH_BAR].rider
+    let next = state.bars[sky_post.circus.LAST_BAR].rider
+    if state.hold is .Held(_) {
+        // The catch starts the applause. Explain the handoff first, then how to let go if they wait.
+        if high is .Some(i) { return .Circus(if state.cheer < 2.0 { .Relay } else { .Carry(i) }) }
+        if next is .Some(i) { return .Circus(.Carry(i)) }
+    }
+    let is_passing = state.flown == 1 && state.catcher != state.cannon.last_in && is_flying
+    if is_passing && state.hold != .Lost { return .Circus(.Relay) }
+    if is_flying || high.is_some() || next.is_some() || last < sky_post.circus.CURTAINS[3].0 + 0.5 { return .None }
     if first < sky_post.circus.BRINK + 1.5 { return if state.cannon.is_loaded() { .Circus(.Fuse) } else { .Circus(.Cannon) } }
     if last > sky_post.circus.LAST && state.open[4] == 0.0 { at_ring(world, sky_post.circus.FINALE, .Finale) } else { .None }
 }
 
 priv fn at_ring(world: sky_post.world.World, n: u64, hint: Hint) -> sky_post.words.Hint {
     let are_in = world.crew.bodies.all(|body| sky_post.circus.is_in_ring(n, body.center))
-    if are_in || world.circus.rings[n].skips > 0 { .None } else { .Circus(hint) }
+    let ring = world.circus.rings[n]
+    if are_in || ring.is_going || ring.is_done { .None } else { .Circus(hint) }
 }
 
 /// The first animal shows how it goes. Whoever keeps tripping them is told what to look at.
@@ -126,8 +159,18 @@ priv fn behind_scenes(world: sky_post.world.World, first: f32, last: f32) -> sky
     if last < sky_post.circus.STAIR { return if first > sky_post.circus.STAIR { .Circus(.FlyBack) } else { .Circus(.Fly) } }
     if last < sky_post.circus.UPSTAIRS {
         if first > sky_post.circus.UPSTAIRS { return .Circus(.FlyBack) }
-        return if state.flies[1].up > 0.0 { .Circus(.HighRope) } else { .None }
+        if state.flies[2].up > 0.0 && state.flies[2].is_pulled() { return .None }
+        let can_change = state.flies[1].up == 1.0 || state.flies[2].riders[0].is_some()
+        return if can_change { .Circus(.HighRope) } else { .Circus(.Fly) }
+    }
+    if state.bars[sky_post.circus.LOFTY].rider is .Some(i) { return .Circus(.LoftBar(i)) }
+    // Both take the same jump. The platform can stay up empty after a miss.
+    let lift = state.flies[3]
+    if lift.up > 0.9 {
+        let platform = sky_post.circus.platform(3, lift.share())
+        for i in 0..2u64 { if sky_post.circus.stands_on(world.crew.bodies[i], platform) { return .Circus(.Loft(i)) } }
     }
     if first > sky_post.circus.ACROSS { return if last < sky_post.circus.BRIDGE { .Circus(.FlyBack) } else { .None } }
-    if state.flies[3].up > 0.9 { .Circus(.Loft) } else { .None }
+    if first > sky_post.circus.BRIDGE { return .None }
+    .Circus(.Fly)
 }

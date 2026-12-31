@@ -379,12 +379,12 @@ priv fn waning(left: f32, time: f32) -> (math.Vec3, bool) {
 }
 
 /// A hand of light round the sign over a drum: the lamps go out one by one, clockwise.
-priv fn Kit.dial(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, share: f32, color: math.Vec3, is_on: bool) {
+priv fn Kit.dial(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, share: f32, color: math.Vec3, is_on: bool, is_behind: bool) {
     for k in 0..CLOCK {
         let around = std.f32.HALF_PI - (k.to_f32() + 0.5) / CLOCK.to_f32() * std.f32.TAU
         // The first lamps go out first.
         let is_lit = is_on && (CLOCK - k).to_f32() - 1.0 < share * CLOCK.to_f32()
-        kit.light(mut scene, at.add(v(around.cos() * 0.74, around.sin() * 0.74, 0.0)), if is_lit { color } else { ASLEEP }, if is_lit { 0.8 } else { 0.0 }, 1.25)
+        kit.light(mut scene, at.add(v(around.cos() * 0.74, around.sin() * 0.74, 0.0)), if is_lit { color } else { ASLEEP }, if is_lit { 0.8 } else { 0.0 }, 1.25, is_behind)
     }
 }
 
@@ -399,8 +399,13 @@ priv fn Kit.fuse(kit: Kit, mut scene: engine.render.Scene, belt: sky_post.sortin
     }
 }
 
-fn Kit.light(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, color: math.Vec3, strength: f32, size: f32) {
-    scene.add_unshaded(kit.bulb, engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.splat(size), color, engine.render.NO_OUTLINE).glowing(strength))
+fn clear_if_behind(part: engine.render.Instance, is_behind: bool) -> engine.render.Instance {
+    if is_behind { part.clearing_players(sky_post.sorting.plant.HALF) } else { part }
+}
+
+fn Kit.light(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, color: math.Vec3, strength: f32, size: f32, is_behind: bool = false) {
+    let bulb = engine.render.Instance.at(at, math.Quat.IDENTITY, math.Vec3.splat(size), color, engine.render.NO_OUTLINE).glowing(strength)
+    scene.add_unshaded(kit.bulb, clear_if_behind(bulb, is_behind))
 }
 
 /// Drums with their lamps, and stamps on their gallows.
@@ -415,21 +420,21 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, session: sky_post
         let on_rails = drum.job is .Rail
         let is_sprung = drum.job is .Fling(_, _)
         let is_free = drum.job is .Lift(_) || at.x >= GALLERY_FROM
-        let is_behind = n > 1 && world.crew.bodies.any(|body| body.center.z < 0.0 && (body.center.x - at.x).abs() < 1.65)
+        let is_behind = world.crew.bodies.any(|body| body.center.z < 0.0 && (body.center.x - at.x).abs() < 1.65)
         let stand = thing(at, group)
         let axle = if on_rails { kit.short_stand } else if n == sky_post.sorting.plant.SPRING { kit.clockwork.key } else if is_free { kit.spindle } else { kit.drum_stand }
-        scene.add(axle, if is_behind { stand.clearing_players(sky_post.sorting.plant.HALF) } else { stand })
+        scene.add(axle, clear_if_behind(stand, is_behind))
         // While somebody winds it turns a little with the rope.
         let turn = math.Quat.from_rotation_y(plant.spins[n] + plant.winds[n] * 0.5)
         let spool = engine.render.Instance.at(at, turn, WHITE, WHITE, group + 1).made_of(engine.render.GLOSS, 0.0, 0.0)
-        scene.add(kit.drums[n], if is_behind { spool.clearing_players(sky_post.sorting.plant.HALF) } else { spool })
+        scene.add(kit.drums[n], clear_if_behind(spool, is_behind))
         let face = at.add(v(0.0, if on_rails { 2.56 } else { 3.55 }, 0.16))
         let cue = cue_at(session, n)
         let blank = cue is .Pull(_) && !on_rails
         let board = if blank { kit.blank[if is_sprung { 1 } else { 0 }] } else { kit.signs[n] }
-        let sign = thing(face, group + 2)
-        scene.add(board, if is_sprung { sign.glowing(0.15) } else { sign })
-        kit.show_cue(mut scene, world, n, cue, face, time)
+        let sign = thing(face, group + 2).glowing(if is_sprung { 0.15 } else { 0.0 })
+        scene.add(board, clear_if_behind(sign, is_behind))
+        kit.show_cue(mut scene, world, n, cue, face, time, is_behind)
         let lit = if on_rails && !plant.needs_winding(n) && !plant.is_whirling() { 0 } else { plant.lamps(n) }
         let lit_color = if plant.is_backwards(n) { STOPS } else if plant.is_loaded(n) { RUNS } else { COUNTS }
         if is_sprung {
@@ -437,7 +442,7 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, session: sky_post
             scene.add(kit.turntable, engine.render.Instance.at(at, coil, WHITE, WHITE, group + 3))
             for k in 0..3u64 {
                 let is_lit = k < lit
-                kit.light(mut scene, face.add(sky_post.sorting.models.indicator(k)), if is_lit { lit_color } else { ASLEEP }, if is_lit { 1.05 } else { 0.0 }, 1.55)
+                kit.light(mut scene, face.add(sky_post.sorting.models.indicator(k)), if is_lit { lit_color } else { ASLEEP }, if is_lit { 1.05 } else { 0.0 }, 1.55, is_behind)
             }
             group += 4
             continue
@@ -445,18 +450,18 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, session: sky_post
         let lamps = face.add(v(0.0, 0.0, 0.04))
         if drum.job is .Lift(l) {
             let raised = plant.lifts[l] / sky_post.sorting.plant.LIFTS[l].rise
-            kit.dial(mut scene, lamps, raised, COUNTS, true)
+            kit.dial(mut scene, lamps, raised, COUNTS, true, is_behind)
         } else if !on_rails {
             let left = plant.charges[n]
             let (color, is_on) = waning(left, time)
-            kit.dial(mut scene, lamps, left / drum.most, color, is_on)
+            kit.dial(mut scene, lamps, left / drum.most, color, is_on, is_behind)
         }
         let rail = at.add(v(0.0, if on_rails { 2.18 } else { 2.72 }, 0.24))
         let arm = thing(rail, group + 3)
-        scene.add(kit.lamp_rail, if is_behind { arm.clearing_players(sky_post.sorting.plant.HALF) } else { arm })
+        scene.add(kit.lamp_rail, clear_if_behind(arm, is_behind))
         for k in 0..5u64 {
             let is_lit = k < lit
-            kit.light(mut scene, rail.add(sky_post.sorting.models.lamp_place(k.to_f32())), if is_lit { lit_color } else { ASLEEP }, if is_lit { 0.6 } else { 0.0 }, 1.0)
+            kit.light(mut scene, rail.add(sky_post.sorting.models.lamp_place(k.to_f32())), if is_lit { lit_color } else { ASLEEP }, if is_lit { 0.6 } else { 0.0 }, 1.0, is_behind)
         }
         group += 4
     }
@@ -475,6 +480,13 @@ priv fn Kit.machines(kit: Kit, mut scene: engine.render.Scene, session: sky_post
         scene.add(kit.stamps[n], if stamp.base > 0.0 { hit.clearing_players(sky_post.sorting.plant.HALF) } else { hit })
         // Green while there is time to go under it.
         let is_safe = is_calm && (press.stage == .Resting && !is_due || press.stage == .Rising)
+        if stamp.over == .Rails && press.stage == .Resting && sky_post.sorting.is_driving(world) {
+            let reach = sky_post.sorting.plant.CAR_HALF.x + sky_post.sorting.plant.STAMP_LONG
+            let distance = (stamp.x - plant.car) * plant.car_left.signum()
+            let gap = distance - reach
+            let is_close = gap <= sky_post.sorting.machines.SIGNAL_REACH && gap <= plant.car_left.abs() && distance > -reach
+            if is_close { is_safe = is_safe && plant.can_pass(n, gap) }
+        }
         let belt = sky_post.sorting.plant.stamp_wide(n) - 0.25
         kit.light(mut scene, v(stamp.x, stamp.base, 0.0).add(sky_post.sorting.models.signal(belt)), if !is_safe { STOPS } else if is_ending { WANES } else { RUNS }, 0.55, 1.5)
         group += 2

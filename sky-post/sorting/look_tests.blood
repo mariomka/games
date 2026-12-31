@@ -1,0 +1,105 @@
+namespace sky_post.sorting.look
+
+priv fn signal_at(kit: Kit, session: sky_post.session.Session, n: u64) -> math.Vec3 {
+    let stamp = sky_post.sorting.plant.STAMPS[n]
+    let signal = v(stamp.x, stamp.base, 0.0).add(sky_post.sorting.models.signal(sky_post.sorting.plant.CAR_HALF.z))
+    let scene = engine.render.Scene.new()
+    let _ = kit.draw(mut scene, session, stamp.x, 1)
+    for part in scene.instances {
+        let at = std.simd.f32x4.to_array(part.placement)
+        if at[0] != signal.x || at[1] != signal.y || at[2] != signal.z { continue }
+        let color = std.simd.f32x4.to_array(part.color)
+        return v(color[0], color[1], color[2])
+    }
+    assert false
+    math.Vec3.ZERO
+}
+
+test "a rail signal stays red unless the whole car can pass before the stamp lands" {
+    let studio = std.sync.Mutex.new(sky_post.ghosts.Studio {})
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Sorting)
+    session.begin()
+    try {
+        provide { sky_post.ghosts.Recorder(studio) } {
+            let kit = load(sky_post.picture.load_paint()?)?
+            for way in [1.0f32, -1.0] {
+                for n in 2..4u64 {
+                    let stamp = sky_post.sorting.plant.STAMPS[n]
+                    let x = stamp.x - way * 7.8
+                    session.world.crew.bodies[0].center = v(x - way, stamp.base + 0.85, 1.0)
+                    session.world.sorting.plant.car = x
+                    session.world.sorting.plant.car_left = way * 18.0
+                    session.world.sorting.plant.car_speed = way * 7.5
+                    session.world.sorting.plant.presses[n].stage = .Resting
+                    session.world.sorting.plant.presses[n].height = sky_post.sorting.plant.RAISED
+                    session.world.sorting.plant.presses[n].left = 1.48
+                    assert signal_at(kit, session, n) == STOPS
+                    session.world.sorting.plant.presses[n].left = 1.95
+                    assert signal_at(kit, session, n) == RUNS
+                    // From a standstill the driver needs longer.
+                    session.world.sorting.plant.car_speed = 0.0
+                    assert signal_at(kit, session, n) == STOPS
+                    // Braking at the first warning leaves them further back, still waiting on the same stamp.
+                    session.world.sorting.plant.car = x - way * 1.1
+                    session.world.sorting.plant.presses[n].left = 1.1
+                    assert signal_at(kit, session, n) == STOPS
+                    session.world.sorting.plant.presses[n].stage = .Rising
+                    session.world.sorting.plant.presses[n].height = sky_post.sorting.plant.PRESSED
+                    assert signal_at(kit, session, n) == RUNS
+                }
+            }
+        }
+    } catch { e => { let _ = std.sync.Mutex.into_inner(move studio); fail e } }
+    let _ = std.sync.Mutex.into_inner(move studio)
+}
+
+test "drums and their signs let a carrier stay in sight behind them" {
+    let studio = std.sync.Mutex.new(sky_post.ghosts.Studio {})
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Sorting)
+    session.begin()
+    let scene = engine.render.Scene.new()
+    try {
+        provide { sky_post.ghosts.Recorder(studio) } {
+            let kit = load(sky_post.picture.load_paint()?)?
+            for n in 0..sky_post.sorting.plant.DRUMS.len() {
+                let at = session.world.sorting.plant.axle(n)
+                for z in [-1.4f32, 1.4] {
+                    session.world.crew.bodies[0].center = at.add(math.Vec3.new(0.0, 0.85, z))
+                    scene.clear()
+                    let _ = kit.draw(mut scene, session, at.x, 1)
+                    let seen = 0u64
+                    for draw in scene.draws {
+                        if draw.mesh != kit.drums[n] && draw.mesh != kit.signs[n] { continue }
+                        let part = scene.instances[draw.first.to_u64()]
+                        if std.simd.f32x4.to_array(part.placement)[0] != at.x { continue }
+                        let clears = std.simd.f32x4.to_array(part.scale)[3] > 1.0
+                        assert clears == (z < 0.0)
+                        seen += 1
+                    }
+                    assert seen == 2
+                }
+            }
+            let door = sky_post.sorting.plant.DOOR
+            let at = session.world.sorting.plant.axle(door)
+            session.world.crew.bodies[0].center = at.add(math.Vec3.new(0.0, 2.8, -1.4))
+            session.world.sorting.plant.winds[door] = 2.25
+            scene.clear()
+            let _ = kit.draw(mut scene, session, at.x, 1)
+            let seen = false
+            for draw in scene.draws {
+                let tug = draw.mesh == kit.tug[0] || draw.mesh == kit.tug[1]
+                if !tug && draw.mesh != kit.bulb { continue }
+                let part = scene.instances[draw.first.to_u64()]
+                let position = std.simd.f32x4.to_array(part.placement)
+                let on_drum = (position[0] - at.x).abs() < 1.0 && position[2] > at.z
+                if !on_drum { continue }
+                assert std.simd.f32x4.to_array(part.scale)[3] > 1.0
+                if tug { seen = true }
+            }
+            assert seen
+        }
+    } catch { e => { let _ = std.sync.Mutex.into_inner(move studio); fail e } }
+    let _ = std.sync.Mutex.into_inner(move studio)
+}
