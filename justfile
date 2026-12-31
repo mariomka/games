@@ -1,6 +1,6 @@
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 
-shim := "engine/mac/host.m"
+shim := "engine/mac/host.m engine/mac/haptics.m engine/mac/haptics.h engine/mac/haptics_tests.m"
 
 [group('Workspace')]
 default:
@@ -36,6 +36,13 @@ fmt:
 [group('Workspace')]
 test *target:
     blood test {{ target }}
+
+# Exercise the native controller adapter with fake devices, without opening a window or driving a motor.
+[group('Workspace')]
+test-mac-haptics:
+    mkdir -p build
+    xcrun clang -std=c23 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework GameController -framework CoreHaptics -framework QuartzCore engine/mac/haptics_tests.m -o build/test-mac-haptics
+    ./build/test-mac-haptics
 
 # Build all native games and the engine sandbox.
 [group('Workspace')]

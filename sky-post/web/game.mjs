@@ -5,6 +5,8 @@ import { saveSlots } from "./storage.mjs";
 import { page } from "./page.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
+import { haptics } from "./haptics.mjs";
+import { Pulse } from "./layout.mjs";
 import { isPhone } from "./display.mjs";
 
 const SAVE = "correo-del-cielo.v1";
@@ -41,7 +43,8 @@ export async function openGame(canvas, options) {
     // The GPU fills the screen. Only the paper and its hit targets scroll between the system bars.
     const paper = touch ? document.querySelector("#paper") : null;
     const view = paper?.parentElement;
-    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch);
+    const motors = phone || mode ? null : haptics(Pulse, memory, events.signal);
+    const keys = input(paper ?? canvas, memory, sound.unlock, events.signal, touch, undefined, motors);
     const paint = painter(phone);
     const art = pictures(paint);
     const listen = {signal: events.signal};
@@ -89,6 +92,7 @@ export async function openGame(canvas, options) {
         },
         sky_expect: (at, count) => art.expect(new Uint32Array(memory(), at, count)),
         engine_host_poll(at) { keys.poll(at, !sheet.isWaiting); },
+        engine_host_vibrate: motors?.vibrate ?? (() => {}),
         engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,
         engine_host_audio_room: sound.room, engine_host_write_audio: sound.write,
         engine_host_write: sheet.write,

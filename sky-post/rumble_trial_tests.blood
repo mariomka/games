@@ -1,0 +1,143 @@
+namespace sky_post.rumble_trial
+
+test "the pad check plays each live shape once and keeps listening without repeating" {
+    let trial = Trial {}
+    let snapshot = engine.input.Snapshot { pad_count: 2 }
+    snapshot.pads[0].id = 32
+    snapshot.pads[1] = engine.input.Pad { id: 8, can_vibrate: 1 }
+    let log: Vec<(u64, Sample)> = []
+    for tick in 0..1600u64 {
+        if trial.next(snapshot, 1.0 / 60.0) is .Some(sample) {
+            assert trial.screen.playing && trial.screen.slot == .Some(sample.slot)
+            log.push((tick, sample))
+        }
+    }
+    assert trial.played.len() == 1 && log.len() == 9
+    for i in 0..9u64 {
+        let (tick, sample) = log[i]
+        assert sample.pad == 8 && sample.slot == i
+        assert sample.hit().kind == ORDER[i % 3] && sample.level() == LEVELS[i / 3]
+        assert sample.hit() == log[i % 3].1.hit()
+        if i > 0 { assert tick - log[i - 1].0 >= 89 }
+    }
+    assert !trial.screen.playing && trial.screen.slot == .Some(8)
+}
+
+test "an unsupported USB pad does not end discovery before the joined Joy-Con motors arrive" {
+    let trial = Trial {}
+    let snapshot = engine.input.Snapshot { pad_count: 1, joy_con_count: 2 }
+    snapshot.pads[0].id = 32
+    snapshot.joy_cons[0] = engine.joy_con.JoyCon { product: engine.joy_con.RIGHT_PRODUCT, serial: 11 }
+    snapshot.joy_cons[1] = engine.joy_con.JoyCon { product: engine.joy_con.LEFT_PRODUCT, serial: 22 }
+    let rests = engine.joy_con.Rests {}
+    rests.join(mut snapshot, 0.016)
+    for _ in 0..150u64 { assert trial.next(snapshot, 0.1).is_none() }
+    let ids = sky_post.rumble.halves(snapshot)
+    assert ids == [snapshot.pads[1].id, snapshot.pads[2].id]
+    snapshot.pads[1].can_vibrate = 1
+    snapshot.pads[2].can_vibrate = 1
+    let log: Vec<Sample> = []
+    for _ in 0..2100u64 {
+        if trial.next(snapshot, 1.0 / 60.0) is .Some(sample) { log.push(sample) }
+    }
+    assert log.len() == 18 && trial.screen.can_switch
+    for i in 0..18u64 {
+        assert log[i].pad == ids[i / 9] && log[i].slot == i % 9
+    }
+    snapshot.keys[0] = 1u64 << TAB
+    assert trial.next(snapshot, 0.1).is_none() && trial.screen.pad == ids[0]
+    snapshot.keys[0] = 1u64 << KEYS[4]
+    assert trial.next(snapshot, 0.1) == .Some(Sample { pad: ids[0], slot: 4 })
+    for _ in 0..50u64 { assert trial.next(snapshot, 0.1).is_none() }
+    snapshot.keys[0] = 1u64 << TAB
+    assert trial.next(snapshot, 0.1).is_none() && trial.screen.pad == ids[1]
+    snapshot.keys[0] = 1u64 << engine.input.LEFT_HAND.jump
+    assert trial.next(snapshot, 0.1) == .Some(Sample { pad: ids[1], slot: 4 })
+    snapshot.pads[2].can_vibrate = 0
+    assert trial.next(snapshot, 0.1).is_none() && trial.screen.slot.is_none()
+    for _ in 0..20u64 { assert trial.next(snapshot, 0.1).is_none() }
+}
+
+test "the controller window must have focus and a different controller starts with its own pull" {
+    let trial = Trial {}
+    let snapshot = engine.input.Snapshot { pad_count: 1 }
+    snapshot.pads[0] = engine.input.Pad { id: 17, can_vibrate: 1 }
+    for _ in 0..100u64 { assert trial.next(snapshot, 0.1, false).is_none() }
+    for _ in 0..15u64 { let _ = trial.next(snapshot, 0.1) }
+    assert trial.n == 1
+    for _ in 0..100u64 { assert trial.next(snapshot, 0.1, false).is_none() }
+    assert trial.n == 1
+    snapshot.pads[0].id = 9
+    assert trial.next(snapshot, 0.1).is_none()
+    let next = for _ in 0..20u64 {
+        let command = trial.next(snapshot, 0.1)
+        if command.is_some() { break command }
+    } else { .None }
+    assert next == .Some(Sample { pad: 9, slot: 0 })
+}
+
+test "one repeat per press leaves the comparison intact and observes the same rest" {
+    let trial = Trial {}
+    let snapshot = engine.input.Snapshot { pad_count: 1 }
+    snapshot.pads[0] = engine.input.Pad { id: 8, can_vibrate: 1 }
+    for _ in 0..11u64 { let _ = trial.next(snapshot, 0.1) }
+    assert trial.n == 1
+    snapshot.keys[0] = 1u64 << engine.input.LEFT_HAND.jump
+    for _ in 0..6u64 { assert trial.next(snapshot, 0.1).is_none() }
+    assert trial.next(snapshot, 0.1) == .Some(Sample { pad: 8, slot: 0 })
+    assert trial.n == 1
+    for _ in 0..10u64 { assert trial.next(snapshot, 0.1).is_none() }
+    assert trial.next(snapshot, 0.1, true, .Some(8)) == .Some(Sample { pad: 8, slot: 8 })
+    assert trial.n == 1
+    let next = for _ in 0..20u64 {
+        if trial.next(snapshot, 0.1) is .Some(sample) { break sample.slot }
+    } else { 99u64 }
+    assert next == 1 && trial.n == 2
+}
+
+test "a pending number dies on blur or unplug and a held key cannot repeat" {
+    let trial = Trial {}
+    let snapshot = engine.input.Snapshot { pad_count: 1 }
+    snapshot.pads[0] = engine.input.Pad { id: 8, can_vibrate: 1 }
+    for _ in 0..11u64 { let _ = trial.next(snapshot, 0.1) }
+    snapshot.keys[0] = 1u64 << KEYS[6]
+    assert trial.next(snapshot, 0.1).is_none() && trial.repeat == .Some(6)
+    assert trial.next(snapshot, 0.1, false).is_none() && trial.repeat.is_none()
+    for _ in 0..10u64 { assert trial.next(snapshot, 0.1).is_none() }
+    snapshot.keys[0] = 1u64 << KEYS[5]
+    assert trial.next(snapshot, 0.1) == .Some(Sample { pad: 8, slot: 5 })
+    snapshot.keys[0] = 1u64 << KEYS[7]
+    assert trial.next(snapshot, 0.1).is_none() && trial.repeat == .Some(7)
+    snapshot.pad_count = 0
+    assert trial.next(snapshot, 0.1).is_none() && trial.repeat.is_none()
+    snapshot.pad_count = 1
+    snapshot.pads[0].id = 32
+    for _ in 0..9u64 { assert trial.next(snapshot, 0.1).is_none() }
+    assert trial.next(snapshot, 0.1).is_none()
+    assert trial.next(snapshot, 0.1) == .Some(Sample { pad: 32, slot: 0 })
+}
+
+test "each numbered key and its painted button select the same sample in both languages" {
+    let pointer = sky_post.pointer.Pointer {}
+    let snapshot = engine.input.Snapshot { pad_count: 1 }
+    snapshot.pads[0] = engine.input.Pad { id: 8, can_vibrate: 1 }
+    let trial = Trial {}
+    for _ in 0..160u64 { let _ = trial.next(snapshot, 0.1) }
+    let keys = [18u64, 19, 20, 21, 23, 22, 26, 28, 25]
+    for n in 0..sky_post.languages.ALL.len() {
+        let language = sky_post.languages.Language { n }
+        let words = sky_post.languages.ALL[n].vibration_trial
+        for i in 0..9u64 {
+            snapshot.keys[0] = 1u64 << keys[i]
+            assert trial.next(snapshot, 0.1) == .Some(Sample { pad: 8, slot: i })
+            let drawn = page(trial.screen, language, [1, 2, 3], 960.0, 640.0, mut pointer)
+            assert drawn.text.contains("${words.levels[i / 3]}  ·  ${words.effects[i % 3]}")
+            assert pointer.spots.len() == 9
+            let rect = pointer.spots[i].rect
+            assert pointer.at(rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5) == .Some(.Row(i))
+            for _ in 0..15u64 { assert trial.next(snapshot, 0.1).is_none() }
+        }
+        let waiting = page(Screen { ready: true }, language, [1, 2, 3], 640.0, 420.0, mut pointer)
+        assert waiting.text.contains(words.waiting) && pointer.spots.len() == 0
+    }
+}
