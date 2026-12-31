@@ -546,6 +546,22 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             const canvas = document.querySelector("canvas");
             return [canvas.width, canvas.height];
         }), [1280, 800], "a sideways tablet still draws in landscape");
+        // A phone can lose most of its height to browser bars while the game is open.
+        for (const height of [224, 204, 240, 320]) {
+            await tab("Emulation.setDeviceMetricsOverride", {width: 568, height, screenWidth: 568, screenHeight: 320,
+                deviceScaleFactor: 1, mobile: true});
+            const buttons = await evaluate(() => [...document.querySelectorAll("#touch button:not([hidden])")].map(b => {
+                const {x, y, width, height} = b.getBoundingClientRect();
+                return {name: b.dataset.action, x: x + width / 2, y: y + height / 2, r: width / 2};
+            }));
+            assert.equal(buttons.length, 8);
+            for (const a of buttons) for (const b of buttons) {
+                if (a.name >= b.name) continue;
+                assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r, `${a.name} covers ${b.name} at ${height}px`);
+            }
+            const stick = buttons.find(b => b.name === "move");
+            assert.ok(stick.y - stick.r > 114, "stick covers the letter and stamp counts");
+        }
         console.log("ok   " + tablet);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
