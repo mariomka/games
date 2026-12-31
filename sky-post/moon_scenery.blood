@@ -236,12 +236,17 @@ pub struct Kit {
     forge: u32
     fire: u32
     observatory: u32
+    observatory_trim: u32
     observatory_lights: u32
     drifting: Vec<Ledge>
     pebble: u32
     mark: u32
     sign: u32
     bench: u32
+    mugs: [u32; 2]
+    compass: u32
+    seams: Vec<(u64, Piece)>
+    petal_vein: u32
     gift: u32
     wood: u32
     rocket: u32
@@ -310,6 +315,15 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         let solid = stop.ground.box()
         litter.push(Piece { mesh: engine.Host.upload(sky_post.moon_models.litter(make_at(solid.center().x), math.Vec2.new(solid.extents().x, solid.extents().z), n))?, at: top_of(solid) })
     }
+    let seams: Vec<(u64, Piece)> = []
+    for n in 0..sky_post.moon.STOPS.len() {
+        let stop = sky_post.moon.STOPS[n]
+        let floor = stop.ground
+        let in_dark = floor.from >= sky_post.moon.X5 && floor.to <= sky_post.moon.X6
+        if !in_dark || stop.kind is .Flower(_) { continue }
+        let mesh = engine.Host.upload(sky_post.moon_models.veins(floor, n))?
+        seams.push((n, Piece { mesh, at: top_of(floor.box()) }))
+    }
     let quarry: Vec<Piece> = []
     for n in 0..sky_post.moon.STOPS.len() {
         let stop = sky_post.moon.STOPS[n]
@@ -356,11 +370,16 @@ pub fn load(paint: sky_post.picture.Paint) -> Kit needs { engine.Host } fails { 
         forge: engine.Host.upload(sky_post.moon_models.forge())?,
         fire: engine.Host.upload(sky_post.moon_models.fire())?,
         observatory: engine.Host.upload(sky_post.moon_models.observatory())?,
+        observatory_trim: engine.Host.upload(sky_post.moon_models.observatory_trim())?,
         observatory_lights: engine.Host.upload(sky_post.moon_models.observatory_lights())?,
         pebble: engine.Host.upload(sky_post.moon_models.pebble())?,
         mark: engine.Host.upload(sky_post.moon_models.mark())?,
         sign: engine.Host.upload(sky_post.moon_models.sign())?,
         bench: engine.Host.upload(sky_post.cast.mesh_of(sky_post.models.prop(.Bench), 0))?,
+        mugs: [engine.Host.upload(sky_post.moon_models.mug(true))?, engine.Host.upload(sky_post.moon_models.mug(false))?],
+        compass: engine.Host.upload(sky_post.moon_models.compass())?,
+        seams,
+        petal_vein: engine.Host.upload(sky_post.moon_models.petal_vein())?,
         gift: engine.Host.upload(sky_post.moon_models.gift())?,
         wood: paint.wood,
         rocket: engine.Host.upload(sky_post.moon_models.rocket())?,
@@ -448,10 +467,12 @@ pub fn Kit.draw(kit: Kit, mut scene: engine.render.Scene, session: sky_post.sess
     let at_home = !world.is_calm && (x - home().x).abs() < 32.0
     if at_home { welcome(kit, mut scene, world, time, group) }
     group += sky_post.cast.GROUPS + BUDS * 3
-    group = kit.garden(mut scene, world, time, group)
+    let light = vein_light(world.moon, x)
+    kit.veins(mut scene, world.moon, light)
+    group = kit.garden(mut scene, world, time, group, light)
     group = kit.works(mut scene, world, time, group)
     group = kit.storm(mut scene, session, time, group)
-    group = kit.furniture(mut scene, group)
+    group = kit.furniture(mut scene, group, time, x)
     for n in 0..kit.lamps.len() {
         let foot = kit.lamps[n]
         let nearby = (foot.x - x).abs() < SEEN
@@ -483,7 +504,10 @@ priv fn Kit.beyond(kit: Kit, mut scene: engine.render.Scene, session: sky_post.s
     let sets = ((x - sky_post.moon.X5 + 6.0) / 22.0).clamp(0.0, 1.0)
     let rises = ((x - sky_post.moon.X6 + 30.0) / 24.0).clamp(0.0, 1.0)
     let sunk = sets * (1.0 - rises * rises * (3.0 - 2.0 * rises))
-    let place = v(x + 74.0 - 60.0 * along, eye.y - 47.0 + 12.0 * along - 95.0 * sunk, eye.z - EARTH_AWAY)
+    // Keep Earth above the observatory bench as the camera tilts down to see both seats.
+    let at_bench = rises * (1.0 - sky_post.film.smooth(sky_post.moon.X6, sky_post.moon.X6 + 16.0, x))
+    let lower = (session.rig.pitch - sky_post.film.RIG.pitch).max(0.0) * EARTH_AWAY * at_bench
+    let place = v(x + 74.0 - 60.0 * along, eye.y - 47.0 + 12.0 * along - 95.0 * sunk - lower, eye.z - EARTH_AWAY)
     let turn = math.Quat.from_rotation_z(0.20).mul(math.Quat.from_rotation_y(session.clock_seconds * 0.006 + 0.6))
     scene.add_unshaded(kit.earth, engine.render.Instance.at(place, turn, math.Vec3.splat(EARTH_SIZE), WHITE, engine.render.NO_OUTLINE).made_of(engine.render.FAR, 0.0, 0.0).glowing(0.42))
     let facing = math.Quat.from_rotation_arc(math.Vec3.Z, eye.sub(place).normalize_or_zero())
@@ -562,8 +586,31 @@ fn petal_tilt(bodies: [engine.physics.Body; 2], at: math.Vec3, half: math.Vec3, 
     tilt
 }
 
+/// A real tug resets the same clock that lights the far side. A breaking crust
+/// loses its seam before its individual slabs can move apart.
+fn vein_light(state: sky_post.moon.State, x: f32) -> f32 {
+    let fading = state.since_pull >= FLASH_SECONDS
+    if fading || x < sky_post.moon.X5 || x > sky_post.moon.X6 { return 0.0 }
+    1.0 - sky_post.film.smooth(0.40, FLASH_SECONDS, state.since_pull)
+}
+
+priv fn shine(mut scene: engine.render.Scene, mesh: u32, at: math.Vec3, turn: math.Quat, size: math.Vec3, strength: f32) {
+    if strength <= 0.0 { return }
+    let cut = engine.render.Instance.at(at, turn, size, WHITE, engine.render.NO_OUTLINE)
+    let blue = cut.made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.04 + 0.32 * strength)
+    scene.add_unshaded(mesh, blue.fading(strength))
+}
+
+priv fn Kit.veins(kit: Kit, mut scene: engine.render.Scene, state: sky_post.moon.State, light: f32) {
+    if light == 0.0 { return }
+    for (n, piece) in kit.seams {
+        let firm = if sky_post.moon.STOPS[n].kind is .Crust(c) { sky_post.film.smooth(0.72, 0.96, state.crust_left(c)) } else { 1.0 }
+        shine(mut scene, piece.mesh, piece.at, math.Quat.IDENTITY, WHITE, light * firm)
+    }
+}
+
 /// The lanterns, dark until somebody touches them, and the flowers, closed until then.
-priv fn Kit.garden(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, time: f32, first: u64) -> u64 {
+priv fn Kit.garden(kit: Kit, mut scene: engine.render.Scene, world: sky_post.world.World, time: f32, first: u64, flash: f32) -> u64 {
     let group = first
     for n in 0..kit.lanterns.len() {
         let piece = kit.lanterns[n]
@@ -576,6 +623,7 @@ priv fn Kit.garden(kit: Kit, mut scene: engine.render.Scene, world: sky_post.wor
     }
     for n in 0..kit.stems.len() {
         let stem = kit.stems[n]
+        let in_dark = stem.at.x > sky_post.moon.X5 && stem.at.x < sky_post.moon.X6
         scene.add(stem.mesh, thing(stem.at, group))
         scene.add(kit.heart, thing(stem.at, group))
         group += 1
@@ -590,8 +638,10 @@ priv fn Kit.garden(kit: Kit, mut scene: engine.render.Scene, world: sky_post.wor
             let tilt = if moving { petal_tilt(world.crew.bodies, stem.at, half, angle, wanted) } else { wanted }
             let turn = math.Quat.from_rotation_y(-angle).mul(math.Quat.from_rotation_z(tilt))
             let level = v(0.0, -0.012 * (k % 4).to_f32(), 0.0)
-            let petal = engine.render.Instance.at(stem.at.add(level), turn, v(reach, 1.0, half.x.min(half.z) * 1.12), v(0.56, 0.58, 0.92).lerp(WHITE, open), group)
+            let size = v(reach, 1.0, half.x.min(half.z) * 1.12)
+            let petal = engine.render.Instance.at(stem.at.add(level), turn, size, v(0.56, 0.58, 0.92).lerp(WHITE, open), group)
             scene.add(kit.petal, petal.glowing(0.04 + 0.05 * open))
+            if in_dark && flash > 0.0 { shine(mut scene, kit.petal_vein, stem.at.add(level), turn, size, flash) }
             group += 1
         }
     }
@@ -631,6 +681,7 @@ priv fn Kit.storm(kit: Kit, mut scene: engine.render.Scene, session: sky_post.se
 
     let group = first
     scene.add(kit.observatory, thing(OBSERVATORY, group))
+    scene.add_unshaded(kit.observatory_trim, thing(OBSERVATORY, group).made_of(engine.render.FAR, 0.0, 0.0))
     scene.add_unshaded(kit.observatory_lights, thing(OBSERVATORY, engine.render.NO_OUTLINE).made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.55))
     group += 1
     for n in 0..kit.drifting.len() {
@@ -673,12 +724,53 @@ priv fn Kit.far_storm(kit: Kit, mut scene: engine.render.Scene, session: sky_pos
     }
 }
 
+/// The two sit looking away from us, with the loose rope hanging over the near edge.
+pub fn over_seat(ends: [math.Vec3; 2]) -> Vec<math.Vec3> {
+    let seat = sky_post.moon.BENCHES[sky_post.moon.EARTHRISE]
+    let line: Vec<math.Vec3> = [ends[0]]
+    let edge = seat.y + sky_post.models.SEAT_HEIGHT + 0.075
+    for n in 0..=20u64 {
+        let part = n.to_f32() * 0.05
+        let arc = std.f32.PI * part
+        let x = ends[0].x.lerp(ends[1].x, 0.5 - 0.5 * arc.cos())
+        line.push(v(x, edge - 0.56 * arc.sin(), seat.z + 0.43 + 0.18 * arc.sin()))
+    }
+    line.push(ends[1])
+    line
+}
+
+/// Leave both seats and the rope between them free.
+priv fn Kit.earthrise(kit: Kit, mut scene: engine.render.Scene, time: f32, group: u64) {
+    let seat = sky_post.moon.BENCHES[sky_post.moon.EARTHRISE]
+    let bench = thing(seat, group).painted(kit.wood)
+    scene.add(kit.bench, bench.clearing_players(sky_post.crew.TUNING.half_height()))
+    scene.add_unshaded(kit.compass, stone(seat.add(math.Vec3.Y.scale(0.014)), engine.render.NO_OUTLINE))
+    for n in 0..2u64 {
+        let side = n.to_f32() * 2.0 - 1.0
+        let tie = seat.add(v(side * 1.04, 0.86, -0.02))
+        let phase = time * 0.86 + side
+        let sway = phase.sin()
+        let at = tie.add(v(side * (0.32 + sway * 0.10), 0.76 + 0.06 * (phase * 1.41).cos(), -0.15))
+        let tilt = math.Quat.from_rotation_z(sway * 0.13).mul(math.Quat.from_rotation_y(0.24 * side))
+        let cup = engine.render.Instance.at(at, tilt, math.Vec3.splat(1.13), WHITE, group + 1 + n)
+        scene.add(kit.mugs[n], cup.clearing_players(sky_post.crew.TUNING.half_height()))
+        kit.tie(mut scene, tie, at, group + 3 + n)
+    }
+}
+
 /// Boards, benches and the last parcel on its stool.
-priv fn Kit.furniture(kit: Kit, mut scene: engine.render.Scene, first: u64) -> u64 {
+priv fn Kit.furniture(kit: Kit, mut scene: engine.render.Scene, first: u64, time: f32, x: f32) -> u64 {
     let group = first
-    for bench in sky_post.moon.BENCHES {
-        scene.add(kit.bench, thing(bench, group).painted(kit.wood))
-        group += 1
+    for n in 0..sky_post.moon.BENCHES.len() {
+        let bench = sky_post.moon.BENCHES[n]
+        if n == sky_post.moon.EARTHRISE {
+            let close = (x - bench.x).abs() < SEEN
+            if close { kit.earthrise(mut scene, time, group) }
+            group += 5
+        } else {
+            scene.add(kit.bench, thing(bench, group).painted(kit.wood))
+            group += 1
+        }
     }
     for sign in sky_post.moon.SIGNS {
         scene.add(kit.sign, thing(sign, group))
@@ -772,7 +864,8 @@ priv fn Kit.load(kit: Kit, mut scene: engine.render.Scene, session: sky_post.ses
     let shown = at.add(body.sub(world.crew.bodies[holder].center))
     let sway = if is_laden { 0.0 } else { (time * 2.1).sin() * 0.16 }
     let turn = math.Quat.from_rotation_y(world.crew.bodies[holder].yaw).mul(math.Quat.from_rotation_z(sway))
-    scene.add(kit.parcel, engine.render.Instance.at(shown, turn, math.Vec3.splat(1.05), WHITE, group))
+    let parcel = engine.render.Instance.at(shown, turn, math.Vec3.splat(1.05), WHITE, group)
+    scene.add(kit.parcel, if is_laden { parcel } else { parcel.clearing_players(sky_post.crew.TUNING.half_height()) })
     let strap = body.add(v(0.0, 0.25, 0.0))
     if shown.sub(strap).length() > 0.1 { kit.tie(mut scene, strap, shown, group + 1) }
     group + 2
