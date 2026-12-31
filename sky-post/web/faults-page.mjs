@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
-import { withChrome } from "../../engine/web/tools/chrome.mjs";
+import { ignoreGamepads, withChrome } from "../../engine/web/tools/chrome.mjs";
 
 const root = process.env.WEB_ROOT ?? "build/web";
 const [pictures, only] = process.argv.slice(2);
@@ -167,6 +167,7 @@ if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === aban
     "Choose one of: " + [...Object.keys(faults), abandoned, ...phones].join(", "));
 
 await withChrome(async ({tab, evaluate, open, events}) => {
+    await ignoreGamepads(tab);
     await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
     const userAgent = await evaluate(() => navigator.userAgent);
     let said, language;
@@ -531,7 +532,11 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         serve = () => {};
         await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 800, screenWidth: 1280, screenHeight: 800,
             deviceScaleFactor: 1, mobile: true});
+        // A controller connected to the machine running the test must not claim a seat on the emulated tablet.
+        const plugged = await tab("Page.addScriptToEvaluateOnNewDocument", {source:
+            "Navigator.prototype.getGamepads = () => [{connected:true, index:0, id:'USB Pad', mapping:'standard', axes:[0,0], buttons:[]}]"});
         await openSave(book.replace("letters 5", "place 800\\nsolo 1\\nletters 5"));
+        await tab("Page.removeScriptToEvaluateOnNewDocument", plugged);
         const tap = async (x, y) => {
             await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x, y}]});
             await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
