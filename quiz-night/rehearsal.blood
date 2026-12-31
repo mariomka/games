@@ -1,0 +1,143 @@
+/// Plays the real menus to a winner, through the Mac host, without a visible window or a save.
+namespace quiz_night
+
+struct Driver {
+    slot: u32
+    table: quiz_night.game.Table
+    controls: quiz_night.controls.Controls = quiz_night.controls.Controls {}
+    rests: engine.joy_con.Rests = engine.joy_con.Rests {}
+    keyboard: bool = false
+}
+
+priv fn Driver.poll(mut d: Driver, deck: quiz_night.deck.Deck) needs { engine.Host } {
+    let snapshot = engine.Host.poll()
+    d.rests.join(mut snapshot, 0.016)
+    // The Mac host places its in-memory controller first. Leave any physical ones alone.
+    snapshot.pad_count = 1
+    let _ = d.controls.read(snapshot, mut d.table, deck)
+}
+
+priv fn Driver.tap(mut d: Driver, deck: quiz_night.deck.Deck, key: quiz_night.game.Key) needs { engine.Host, engine.MacHost } {
+    let (code, x, y, button): (u32, f32, f32, u32) = match key {
+        .Accept => (36, 0.0, 0.0, engine.input.PAD_A)
+        .Back => (53, 0.0, 0.0, engine.input.PAD_B)
+        .Left => (123, -1.0, 0.0, 0)
+        .Right => (124, 1.0, 0.0, 0)
+        .Up => (126, 0.0, 1.0, 0)
+        .Down => (125, 0.0, -1.0, 0)
+        _ => return
+    }
+    if d.keyboard { engine.MacHost.type_key(code, 1, 0) }
+    else { engine.MacHost.move_fake_pad(d.slot, x, y, button) }
+    d.poll(deck)
+    if d.keyboard { engine.MacHost.type_key(code, 0, 0) }
+    else { engine.MacHost.move_fake_pad(d.slot, 0.0, 0.0, 0) }
+    d.poll(deck)
+}
+
+priv fn Driver.shot(d: Driver, options: Options, art: quiz_night.art.Art, name: str) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
+    if options.shots.is_empty() { return }
+    engine.Host.write(quiz_night.page.draw(d.table, options.size.width.to_f32(), options.size.height.to_f32(), d.controls.pad, art))
+    engine.Host.save_next("${options.shots}/$name.png")
+    let _ = engine.Host.draw(frame(options.size), engine.render.Scene.new())?
+}
+
+priv fn expect(ok: bool, message: str) fails { engine.HostError } {
+    if !ok { fail engine.HostError { message: "Partida de prueba: $message" } }
+}
+
+priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck, count: u64, goal: u64) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
+    d.poll(deck)
+    for _ in 0..8u64 {
+        if d.table.game.count == count { break }
+        d.tap(deck, .Right)
+    }
+    expect(d.table.game.count == count, "número de jugadores")?
+    d.shot(options, art, "start")?
+    d.tap(deck, .Accept)
+    for i in 0..count {
+        let child = if count == 1 { goal == 6 } else { i == count - 1 || (count == 8 && i == 4) }
+        if d.table.game.players[i].child != child {
+            d.tap(deck, .Up)
+            d.tap(deck, .Right)
+        }
+        if i == 0 { d.shot(options, art, "player")? }
+        d.tap(deck, .Accept)
+    }
+    if goal == 6 { d.tap(deck, .Right) }
+    expect(d.table.game.phase == .Length && d.table.game.goal == goal, "duración")?
+    d.shot(options, art, "length")?
+    d.tap(deck, .Accept)
+    d.shot(options, art, "turn")?
+    let turns: u64 = 0
+    let tried_final = false
+    while d.table.game.phase != .Winner && turns < 400 {
+        d.keyboard = turns % 3 == 1
+        expect(d.table.game.phase == .Pass && d.table.game.turn == turns % count, "turno")?
+        d.tap(deck, .Accept)
+        if d.table.game.phase == .Move {
+            d.tap(deck, .Right)
+            d.tap(deck, .Left)
+            if turns == 0 { d.shot(options, art, "move")? }
+            d.tap(deck, .Accept)
+            for _ in 0..6u64 {
+                if d.table.game.phase != .Walk { break }
+                let _ = d.table.tick(deck, 0.18)
+            }
+        }
+        if d.table.game.phase == .Category {
+            d.tap(deck, .Down)
+            if d.table.game.is_final { d.shot(options, art, "final")? }
+            d.tap(deck, .Accept)
+        }
+        expect(d.table.game.phase == .Question, "pregunta")?
+        d.tap(deck, .Accept)
+        expect(d.table.game.phase == .Question, "confirmación accidental")?
+        if turns == 0 { d.shot(options, art, "read")? }
+        if turns == 1 {
+            d.tap(deck, .Back)
+            expect(d.table.menu == .Pause, "pausa")?
+            d.shot(options, art, "pause")?
+            let saved = std.json.encode(d.table.game)
+            d.table = quiz_night.game.Table.open(quiz_night.save.decode(saved, 2))
+            expect(d.table.menu == .Resume && std.json.encode(d.table.game) == saved, "guardar y continuar")?
+            d.shot(options, art, "resume")?
+            d.tap(deck, .Accept)
+        }
+        let final = d.table.game.is_final
+        let miss = if final { !tried_final } else { turns % 7 == 1 }
+        if final { tried_final = true }
+        for _ in 0..4u64 {
+            d.tap(deck, .Down)
+            if d.table.game.correct() != miss { break }
+        }
+        if turns == 0 { d.shot(options, art, "question")? }
+        if turns == count - 1 && d.table.game.players[d.table.game.turn].child { d.shot(options, art, "child")? }
+        if turns == count + 1 { d.shot(options, art, "midgame")? }
+        d.tap(deck, .Accept)
+        expect(d.table.game.phase == .Reveal && d.table.game.correct() != miss, "respuesta")?
+        if turns == 0 { d.shot(options, art, "right")? }
+        if turns == 1 { d.shot(options, art, "wrong")? }
+        d.tap(deck, .Accept)
+        turns += 1
+    }
+    expect(tried_final && d.table.game.phase == .Winner, "final sin ganador")?
+    d.shot(options, art, "winner")?
+    let winner = d.table.game.turn + 1
+    let people = if count == 1 { "1 jugador" } else { "$count jugadores" }
+    std.sys.Stdio.eprintln("$people · $goal quesitos · $turns turnos · gana el jugador $winner")
+    d.tap(deck, .Accept)
+    expect(d.table.game.phase == .Pass && d.table.game.count == count, "otra partida")?
+}
+
+priv fn rehearse(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
+    engine.Host.fix_size(options.size)
+    let slot = engine.MacHost.plug_fake_pad()
+    for count in [1u64, 2, 5, 8] {
+        for goal in [3u64, 6] {
+            let driver = Driver { slot, table: quiz_night.game.Table.open(quiz_night.game.Game.new(23)) }
+            if !options.rehearse { return driver.play(options, art, deck, options.players, options.goal)? }
+            driver.play(options, art, deck, count, goal)?
+        }
+    }
+}

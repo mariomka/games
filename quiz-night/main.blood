@@ -5,6 +5,9 @@ const WINDOW: engine.WindowSize = engine.WindowSize { width: 1280, height: 720 }
 struct Options {
     home: str = ""
     shots: str = ""
+    players: u64 = 5
+    goal: u64 = 3
+    rehearse: bool = false
     size: engine.WindowSize = engine.WindowSize { width: 1920, height: 1080 }
 }
 
@@ -15,11 +18,25 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
     let options = Options {}
     let n: u64 = 0
     while n < args.len() {
+        if args[n] == "--long" {
+            options.goal = 6
+            n += 1
+            continue
+        }
+        if args[n] == "--rehearse" {
+            options.rehearse = true
+            n += 1
+            continue
+        }
         if n + 1 >= args.len() { fail Usage {} }
         let value = args[n + 1]
         match args[n] {
             "--keep" => options.home = value.clone()
             "--shots" => options.shots = value.clone()
+            "--players" => {
+                options.players = std.num.parse_u64(value) ?? 0
+                if options.players < 1 || options.players > 8 { fail Usage {} }
+            }
             "--size" => {
                 let dimensions = value.split("x")
                 if dimensions.len() != 2 { fail Usage {} }
@@ -43,50 +60,14 @@ priv fn frame(size: engine.WindowSize) -> engine.render.Frame {
     })
 }
 
-priv fn shot(options: Options, table: quiz_night.game.Table, name: str) needs { engine.Host } fails { engine.HostError } {
-    engine.Host.write(quiz_night.page.draw(table, options.size.width.to_f32(), options.size.height.to_f32(), 0))
-    engine.Host.save_next("${options.shots}/$name.png")
-    let _ = engine.Host.draw(frame(options.size), engine.render.Scene.new())?
-}
-
-priv fn pictures(options: Options, deck: quiz_night.deck.Deck) needs { engine.Host } fails { engine.HostError } {
-    engine.Host.fix_size(options.size)
-    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
-    shot(options, table, "start")?
-    table.press(.Accept, deck)
-    shot(options, table, "player")?
-    while table.game.phase == .Player { table.press(.Accept, deck) }
-    shot(options, table, "length")?
-    table.press(.Accept, deck)
-    shot(options, table, "turn")?
-    let turns: u64 = 0
-    while table.game.phase != .Winner && turns < 200 {
-        table.press(.Accept, deck)
-        if table.game.phase == .Move {
-            if turns == 0 { shot(options, table, "move")? }
-            table.press(.Accept, deck)
-            while table.game.phase == .Walk { let _ = table.tick(deck, 0.2) }
-        }
-        if table.game.phase == .Category {
-            if table.game.is_final { shot(options, table, "final")? }
-            table.press(.Accept, deck)
-        }
-        while !table.game.correct() { table.press(.Down, deck) }
-        if turns == 0 { shot(options, table, "question")? }
-        if turns == 4 { shot(options, table, "child")? }
-        table.press(.Accept, deck)
-        if turns == 0 { shot(options, table, "right")? }
-        table.press(.Accept, deck)
-        turns += 1
-    }
-    shot(options, table, "winner")?
-}
-
-priv fn run(options: Options, deck: quiz_night.deck.Deck) needs { engine.Host, engine.MacHost, std.sys.Fs, std.sys.Stdio } fails { engine.HostError } {
-    let scripted = !options.shots.is_empty()
+priv fn run(options: Options) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, quiz_night.typing.Mac, std.sys.Fs, std.sys.Stdio } fails { engine.HostError, quiz_night.deck.Error } {
+    let scripted = options.rehearse || !options.shots.is_empty()
     if scripted { engine.Host.stay_behind() }
+    quiz_night.typing.Mac.prepare()
+    let deck = quiz_night.deck.load()?
     engine.Host.open("¡Lo tengo!", WINDOW)?
-    if scripted { return pictures(options, deck)? }
+    let art = quiz_night.art.load()?
+    if scripted { return rehearse(options, art, deck)? }
     let table = quiz_night.game.Table.open(quiz_night.save.load(options.home, std.perf.now_ns()))
     let scene = engine.render.Scene.new()
     let rests = engine.joy_con.Rests {}
@@ -98,13 +79,16 @@ priv fn run(options: Options, deck: quiz_night.deck.Deck) needs { engine.Host, e
         let now = std.perf.now_ns()
         let seconds = (now - last).to_f64() / 1_000_000_000.0
         last = now
+        let editing = table.editing()
+        if editing { quiz_night.typing.Mac.edit_name() }
         let snapshot = engine.Host.poll()
         rests.join(mut snapshot, seconds)
         if snapshot.close_requested != 0 { break }
         engine.Host.stay_awake(wake.update(snapshot, seconds))
         engine.Host.show_pointer(false)
         if snapshot.is_commanded(engine.input.KEY_F) { engine.Host.toggle_fullscreen() }
-        let pressed = controls.read(snapshot, mut table, deck)
+        let typed = if editing { quiz_night.typing.take() } else { "" }
+        let pressed = controls.read(snapshot, mut table, deck, typed)
         let walked = table.tick(deck, seconds.to_f32())
         let drawn = engine.WindowSize { width: snapshot.width, height: snapshot.height }
         if pressed || walked {
@@ -112,22 +96,22 @@ priv fn run(options: Options, deck: quiz_night.deck.Deck) needs { engine.Host, e
         }
         if drawn != size || pressed || walked {
             size = drawn
-            engine.Host.write(quiz_night.page.draw(table, size.width.to_f32(), size.height.to_f32(), controls.pad))
+            engine.Host.write(quiz_night.page.draw(table, size.width.to_f32(), size.height.to_f32(), controls.pad, art))
         }
         let _ = engine.Host.draw(frame(size), scene)?
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { engine.MacHost, engine.Host.Mac } {
+    provide { engine.MacHost, engine.Host.Mac, quiz_night.letters.Mac, quiz_night.typing.Mac } {
         try {
             let options = parse(std.os.args())?
             if options.home.is_empty() { options.home = std.sys.Env.var("HOME") ?? "" }
-            run(options, quiz_night.deck.load()?)?
+            run(options)?
             0
         } catch {
             Usage {} => {
-                std.sys.Stdio.eprintln("Uso: just quiz-night [--keep DIR] [--shots DIR --size 1920x1080]")
+                std.sys.Stdio.eprintln("Uso: just quiz-night [--keep DIR] [--shots DIR --size 1920x1080 --players 5 --long] [--rehearse]")
                 2
             }
             engine.HostError { message } => {

@@ -1,0 +1,95 @@
+namespace quiz_night.save_tests
+
+test "reopening the file resumes every stage of a turn and preserves the exact card" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        let files = std.r#test.TempDir.new_in("/tmp", "quiz-save")?
+        defer std.r#test.TempDir.close(move files)?
+        let home = files.path()
+        let table = quiz_night.game.Table.open(quiz_night.save.load(home, 42))
+        assert table.game.phase == .Count && table.menu == .Closed
+        table.press(.Accept, deck)
+        assert table.edit("ñoño")
+        while table.game.phase != .Pass { table.press(.Accept, deck) }
+        let phases: Vec<quiz_night.game.Phase> = []
+        for _ in 0..15u64 {
+            let phase = table.game.phase
+            phases.push(phase)
+            let before = std.json.encode(table.game)
+            quiz_night.save.write(home, table.game)?
+            table = quiz_night.game.Table.open(quiz_night.save.load(home, 19))
+            assert table.menu == .Resume
+            assert std.json.encode(table.game) == before
+            assert table.game.players[0].name == "Ñoño"
+            table.press(.Accept, deck)
+            if phase == .Reveal { break }
+            if phase == .Walk {
+                assert table.tick(deck, 0.3)
+            } else {
+                if phase == .Question { table.press(.Down, deck) }
+                table.press(.Accept, deck)
+            }
+        }
+        assert phases.contains(.Pass) && phases.contains(.Move) && phases.contains(.Walk)
+        assert phases.contains(.Question) && phases.contains(.Reveal)
+        table.press(.Accept, deck)
+        assert table.game.turn == 1
+    }
+}
+
+test "a saved final can be declined or continued without giving another roll" {
+    provide { std.sys.Host } {
+        let deck = quiz_night.deck.load()?
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(42))
+        while table.game.phase != .Pass { table.press(.Accept, deck) }
+        table.game.players[0].earned = 7
+        table.press(.Accept, deck)
+        assert table.game.phase == .Category
+        table.press(.Left, deck)
+        let saved = std.json.encode(table.game)
+        table = quiz_night.game.Table.open(quiz_night.save.decode(saved, 41))
+        table.press(.Back, deck)
+        assert table.menu == .Quit
+        table.press(.Accept, deck)
+        assert table.menu == .Resume
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        assert table.menu == .New
+        table.press(.Back, deck)
+        assert std.json.encode(table.game) == saved
+        table.press(.Accept, deck)
+        assert table.game.cursor == 5 && table.game.is_final && table.menu == .Closed
+        table.press(.Accept, deck)
+        assert table.game.category == 5
+        let question = table.game.card.prompt.clone()
+        table.press(.Back, deck)
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        assert table.menu == .Restart
+        table.press(.Accept, deck)
+        assert table.game.card.prompt == question && table.menu == .Pause
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        table.press(.Down, deck)
+        table.press(.Accept, deck)
+        assert table.game.phase == .Pass && table.game.players[0].score() == 0
+        assert table.game.piles[5].used.contains(question)
+    }
+}
+
+test "corrupt data never offers a half-loaded game" {
+    assert quiz_night.save.decode("{", 1).phase == .Count
+    let game = quiz_night.game.Game.new(1)
+    game.phase = .Walk
+    game.step = 2
+    game.die = 1
+    assert quiz_night.save.decode(std.json.encode(game), 5).phase == .Count
+    game.phase = .Question
+    assert !quiz_night.save.valid(game)
+    game.phase = .Pass
+    game.players[1].piece = game.players[2].piece
+    assert !quiz_night.save.valid(game)
+    game.players[1].piece = 1
+    game.turn = 8
+    assert !quiz_night.save.valid(game)
+}

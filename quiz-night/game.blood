@@ -2,7 +2,7 @@
 namespace quiz_night.game
 
 pub const NAMES: [str; 15] = ["Abuela", "Abuelo", "Mamá", "Papá", "Peque", "Tía", "Tío", "Jugador 1", "Jugador 2", "Jugador 3", "Jugador 4", "Jugador 5", "Jugador 6", "Jugador 7", "Jugador 8"]
-pub const PIECES: [str; 8] = ["Oso", "Gato", "Conejo", "Zorro", "Pato", "Rana", "Ratón", "Búho"]
+pub const PIECES: [str; 8] = ["Oso", "Robot", "Oveja", "Dragón", "Pato", "Pingüino", "Ratón", "Pulpo"]
 pub const NONE: u64 = 4
 
 @derive(Copy, Eq, std.Json)
@@ -84,6 +84,7 @@ pub struct Table {
     pub game: Game
     pub menu: Menu = .Closed
     pub choice: u64 = 0
+    parent: Menu = .Closed
     pub closing: bool = false
     pub typing: bool = false
     pub elapsed: f32 = 0.0
@@ -120,11 +121,18 @@ priv fn Game.roll(mut game: Game) {
     game.die = 1 + quiz_night.deck.random(mut game.seed, 6)
     game.cursor = 0
     let paths = game.options()
-    for i in 0..paths.len() {
-        let category = quiz_night.board.category(paths[i].stops[game.die])
-        if !game.players[game.turn].has(category) {
+    // Start near a different spoke for each player. Prefer an unclaimed colour with room for a counter.
+    let first = paths.len() * game.turn / game.count
+    let best: u64 = 4
+    for offset in 0..paths.len() {
+        let i = (first + offset) % paths.len()
+        let end = paths[i].stops[game.die]
+        let owned = game.players[game.turn].has(quiz_night.board.category(end))
+        let occupied = for j in 0..game.count { if game.players[j].space == end { break true } } else { false }
+        let cost: u64 = (if owned { 2u64 } else { 0u64 }) + (if occupied { 1u64 } else { 0u64 })
+        if cost < best {
             game.cursor = i
-            break
+            best = cost
         }
     }
     game.phase = .Move
@@ -169,7 +177,9 @@ pub fn Table.tick(mut table: Table, deck: quiz_night.deck.Deck, seconds: f32) ->
     table.game.players[table.game.turn].space = end
     if end == quiz_night.board.CENTRE {
         table.game.phase = .Category
-        table.game.cursor = 0
+        table.game.cursor = for i in 0..6u64 {
+            if !table.game.players[table.game.turn].has(i) { break i }
+        } else { 0u64 }
     } else {
         table.game.ask(deck, quiz_night.board.category(end))
     }
@@ -209,6 +219,7 @@ priv fn Game.change(mut game: Game, forward: bool, vertical: bool) {
 }
 
 priv fn Table.open_menu(mut table: Table, menu: Menu) {
+    if menu == .Quit || menu == .Restart || menu == .New { table.parent = table.menu }
     table.choice = 0
     table.menu = menu
 }
@@ -218,9 +229,7 @@ pub fn Table.items(table: Table) -> u64 { if table.menu == .Pause { 3 } else { 2
 priv fn Table.menu_key(mut table: Table, key: Key) {
     if key == .Back {
         let parent: Menu = match table.menu {
-            .New => .Resume
-            .Restart => .Pause
-            .Quit => if table.game.started() { .Pause } else { .Closed }
+            .New | .Restart | .Quit => table.parent
             .Resume => .Quit
             _ => .Closed
         }
@@ -237,7 +246,8 @@ priv fn Table.menu_key(mut table: Table, key: Key) {
         .Pause => table.open_menu(if table.choice == 0 { .Closed } else if table.choice == 1 { .Restart } else { .Quit })
         .Restart | .New => {
             if table.choice == 0 {
-                table.open_menu(if table.menu == .New { .Resume } else { .Pause })
+                let back = table.parent
+                table.open_menu(back)
                 return
             }
             table.game.begin(if table.menu == .New { .Count } else { .Pass })
@@ -245,19 +255,48 @@ priv fn Table.menu_key(mut table: Table, key: Key) {
         }
         .Quit => {
             if table.choice == 1 { table.closing = true }
-            else { table.open_menu(if table.game.started() { .Pause } else { .Closed }) }
+            else {
+                let back = table.parent
+                table.open_menu(back)
+            }
         }
     }
 }
 
-pub fn Table.type_name(mut table: Table, letter: str) {
-    if table.menu != .Closed || table.game.phase != .Player || table.game.cursor != 0 { return }
+pub fn Table.editing(table: Table) -> bool {
+    table.menu == .Closed && table.game.phase == .Player && table.game.cursor == 0
+}
+
+priv fn Table.erase(mut table: Table) {
     let i = table.game.turn
-    if !table.typing {
-        table.game.players[i].name = ""
-        table.typing = true
+    let name = table.game.players[i].name.clone()
+    if !name.is_empty() { table.game.players[i].name = name[0..name.floor_char_boundary(name.len() - 1)].clone() }
+    table.typing = true
+}
+
+/// Consume all characters in order, even a tap released between two polls.
+pub fn Table.edit(mut table: Table, typed: str) -> bool {
+    if !table.editing() || typed.is_empty() { return false }
+    let i = table.game.turn
+    let changed = false
+    for c in typed.chars() {
+        if c == 8 || c == 127 {
+            table.erase()
+            changed = true
+            continue
+        }
+        let valid = std.text.is_alphanumeric(c) || c == '-' || c == ' ' || c == 39
+        if !valid { continue }
+        if !table.typing {
+            table.game.players[i].name = ""
+            table.typing = true
+        }
+        let length = quiz_night.deck.count(table.game.players[i].name)
+        if length >= 12 { continue }
+        std.text.push_char(mut table.game.players[i].name, if length == 0 { std.text.upper_char(c) } else { c })
+        changed = true
     }
-    if quiz_night.deck.count(table.game.players[i].name) < 12 { table.game.players[i].name.push(letter) }
+    changed
 }
 
 priv fn Table.settle_name(mut table: Table) {
@@ -269,15 +308,12 @@ priv fn Table.settle_name(mut table: Table) {
 
 pub fn Table.press(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
     if key == .Idle { return }
-    if table.menu != .Closed { return table.menu_key(key) }
+    if table.menu != .Closed {
+        if key != .Delete { table.menu_key(key) }
+        return
+    }
     if table.game.phase == .Player {
-        if key == .Delete && table.game.cursor == 0 {
-            let i = table.game.turn
-            let name = table.game.players[i].name.clone()
-            if !name.is_empty() { table.game.players[i].name = name[0..name.floor_char_boundary(name.len() - 1)].clone() }
-            table.typing = true
-            return
-        }
+        if key == .Delete && table.game.cursor == 0 { return table.erase() }
         table.settle_name()
     }
     if key == .Delete { return }
