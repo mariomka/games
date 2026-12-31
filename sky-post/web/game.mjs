@@ -97,7 +97,7 @@ export async function openGame(canvas, options) {
             card.gpu.show(land);
             art.begin(plan);
         },
-        sky_expect: (at, count) => art.expect(new Uint32Array(memory(), at, count)),
+        sky_expect: (at, count, maps) => art.expect(new Uint32Array(memory(), at, count), maps === 1),
         engine_host_poll(at) { keys.poll(at, !sheet.isWaiting); },
         engine_host_vibrate: motors?.vibrate ?? (() => {}),
         engine_host_toggle_fullscreen: keys.fullscreen, engine_host_show_pointer: keys.pointer,

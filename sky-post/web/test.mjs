@@ -427,7 +427,7 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
                 assert.ok(tap, "Missing touch target " + text);
                 step();
                 step();
-                if (text === "Mapas") assert.ok(game.sky_paper(handle) > 393);
+                if (text === "Mapas") assert.equal(game.sky_paper(handle), 320, "the postcards fit without scrolling at 320 px");
             }
             assert.doesNotMatch(page, /Quién juega/);
             for (let n = 0; n < 180 && step() !== 1; n++) {}
