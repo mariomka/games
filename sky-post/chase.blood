@@ -1,0 +1,67 @@
+/// A light running step while the threat is distant, a full one at contact.
+/// Zero leaves the local air alone.
+namespace sky_post.sounds
+
+const RUNNING: f32 = 0.2
+
+priv fn closing(gap: f32, room: f32) -> f32 {
+    RUNNING + (1.0 - RUNNING) * (1.0 - gap / room).clamp(0.0, 1.0)
+}
+
+/// Only the gully sends balls along the route. The others cross it.
+const GULLY_LANE: u64 = 5
+
+priv fn avalanche(world: sky_post.world.World) -> f32 {
+    let stopped = world.winter.peaks.caught[GULLY_LANE].is_some()
+    if stopped { return 0.0 }
+    let lane = sky_post.peaks.LANES[GULLY_LANE]
+    let entry = lane.path[lane.from]
+    let exit = lane.path[lane.to]
+    let width = lane.radius + 0.6
+    let danger: f32 = 0.0
+    for body in world.crew.bodies {
+        let here = body.center
+        let inside = here.x >= exit.x - lane.radius && here.x <= entry.x + lane.radius && here.y >= exit.y
+        if !inside { continue }
+        // A pair resting in a cove, including at a checkpoint, can stay there for ever.
+        // Keep the pulse as they dash through it, but let the passing ball go by quietly.
+        let in_cover = (here.z - exit.z).abs() > width && here.x < entry.x - width
+        let resting = body.grounded && body.velocity.length() < 0.5
+        if in_cover && resting { continue }
+        danger = danger.max(RUNNING)
+        if in_cover { continue }
+        for n in 0..sky_post.avalanche.BALLS {
+            let .Some(foot) = lane.ball(n, world.seconds) else { continue }
+            let passed = foot.x + lane.radius < here.x || foot.y < exit.y
+            if passed { continue }
+            let gap = here.distance(foot.add(math.Vec3.Y.scale(lane.radius))) - lane.radius
+            danger = danger.max(closing(gap, 2.8 * lane.speed))
+        }
+    }
+    danger
+}
+
+priv fn chase(session: sky_post.session.Session) -> f32 {
+    let world = session.world
+    let playing = session.stage == .Playing && !session.menu.is_open() && !world.delivered
+    if !playing { return 0.0 }
+    match world.route.map {
+        .Winter => avalanche(world)
+        .Sea => {
+            let squid = world.sea.squid
+            // Keep the last ledge while the boots change hands in mid-air.
+            let ledge = world.sea.on ?? (world.sea.landed ?? world.sea.furthest)
+            let pursuing = squid.is_awake && ledge < sky_post.sea.reef.COUNTER
+            if !pursuing { return 0.0 }
+            let retreating = squid.flinch > 0.0
+            if retreating { return RUNNING }
+            closing(ledge.to_f32() - squid.at, 2.2)
+        }
+        .Volcano => {
+            if !world.volcano.rising { return 0.0 }
+            let feet = world.crew.bodies[0].center.y.min(world.crew.bodies[1].center.y) - sky_post.volcano.HALF
+            closing(feet - world.volcano.lava, 8.5)
+        }
+        _ => 0.0
+    }
+}
