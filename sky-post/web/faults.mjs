@@ -194,6 +194,37 @@ await check("first downloads fail", {paint: {fails: true}, dropped: 6});
     console.log("Without any way out, it says so");
 }
 {
+    // The Maps page starts on paper. Fetch only this season's prints, then
+    // drop them when the same painting is needed at story size.
+    const files = new Set();
+    const page = pictures({
+        ask(name) { files.add(name); return {name, waited: 0}; },
+        drop(card) { files.delete(card.name); },
+    });
+    const plan = built(0).plan;
+    page.begin(plan);
+    const ids = new Map([...plan.pages].map(([id, name]) => [name, id]));
+    const story = ids.get("story-sack");
+    const scene = new Set([story]);
+    page.expect([], true);
+    assert.equal(files.size, 0);
+    assert.ok(page.prepare([story, ids.get("letter-mount"), ids.get("letter-winter-3"), ids.get("mark-islands"),
+        ids.get("icon-letters"), ids.get("icon-back")]));
+    assert.deepEqual([...files], ["maps/icon-letters", "icon-back", "maps/story-sack", "maps/letter-mount",
+        "maps/letter-winter-3", "maps/mark-islands"]);
+    assert.equal(page.missing, 6);
+    assert.equal(page.get(story), undefined);
+    page.expect(scene, true);
+    assert.ok(files.has("story-sack") && files.has("maps/story-sack"));
+    assert.ok(page.prepare([ids.get("story-forest")]));
+    assert.deepEqual(files, new Set(["story-sack", "maps/story-forest"]));
+    page.expect(scene);
+    assert.equal(page.prepare(scene), false);
+    assert.deepEqual(files, new Set(["story-sack"]));
+    page.close();
+    assert.equal(files.size, 0);
+}
+{
     // A page goes on the screen without a picture that never comes, and gets it if it does.
     const paint = (begin({hangs: true, paint: {late: 5}}), painter(false));
     const page = pictures(paint);

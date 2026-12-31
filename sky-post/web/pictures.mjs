@@ -22,6 +22,20 @@ export function phoneLayer(name) {
     return [side, side];
 }
 
+// One list for making and requesting the small prints used in map_cards.blood.
+const fronts = new Set(["sack", "ladder", "harbour", "attic", "loading", "forest", "sea", "moon", "circus",
+    "sorting", "mine", "volcano"].map(name => "story-" + name));
+const clues = new Set(["winter-3", "storm-5", "roofs-4-tram", "desert-2", "forest-1", "sea-3", "moon-3", "circus-3",
+    "sorting-4", "mine-2", "volcano-1"].map(name => "letter-" + name));
+
+export function mapPrintWidth(name) {
+    if (fronts.has(name)) return 384;
+    if (clues.has(name)) return 240;
+    if (name.startsWith("mark-")) return 128;
+    if (name === "letter-mount") return 320;
+    if (name === "icon-letters" || name === "icon-album") return 64;
+}
+
 // The last id before page pictures keeps the harbour at its original 3:1 aspect in memory.
 export const panoramaId = 511;
 
