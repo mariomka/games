@@ -174,6 +174,7 @@ check("lit spaces and stray fingers", "iphone", async ({tab, start, see, until, 
     await wait(settled);
     await choose(/^Seguir|^Continuar/);
     await until("the board", has("Ir aquí"));
+    await until("what to do", has("Toca una casilla iluminada"));
     await wait(1700);
     await look("lit");
     // Somebody else's thumb rests on the edge of the glass each time.
@@ -340,6 +341,9 @@ for (const screen of Object.keys(screens).filter(name => name !== "upright")) ch
         }
         const long = {...base, count: 8, players: base.players.map(player => ({...player, name: "WWWWWWWWWWWW", earned: 63})), goal: 6};
         for (const phase of ["Pass", "Move", "Walk", "Category", "Winner"]) await show({...long, phase});
+        for (let space = 0; space < 37; space++) for (let cursor = 0; cursor < 3; cursor++) {
+            await show({...long, phase: "Move", die: 2, cursor, players: long.players.map(player => ({...player, space, earned: space % 2 * 63}))});
+        }
         return {wrong: [...new Set(wrong)], count: shown, smallest};
     }, !!touch, turn());
     assert.ok(bad.count > 1000, "only " + bad.count);
