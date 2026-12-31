@@ -361,14 +361,14 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         assert.doesNotMatch(page, /Salir/);
         if (fingers) {
             assert.ok(game.sky_paper(handle) < 0);
-            for (const text of ["Mapas", "Con Pía", "Pía"]) {
+            for (const text of ["Mapas", "Con Pía"]) {
                 tap = targets.get(text);
                 assert.ok(tap, "Missing touch target " + text);
                 step();
                 step();
                 if (text === "Mapas") assert.ok(game.sky_paper(handle) > 393);
             }
-            assert.match(page, /Todo listo/);
+            assert.doesNotMatch(page, /Quién juega/);
             for (let n = 0; n < 180 && step() !== 1; n++) {}
             assert.equal(game.sky_touch(handle), 2);
             assert.equal(game.sky_paper(handle), 0);

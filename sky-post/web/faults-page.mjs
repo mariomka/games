@@ -486,8 +486,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             delayed++;
             await wait(2600);
         };
-        await openSave(book.replace("letters 5", "place 800\\nsolo 1\\nletters 5"));
-        // Continue and the solo carrier card share this point on the small screen.
+        await openSave(book.replace("letters 5", "place 800\\nsolo 0\\nletters 5"));
+        // Continue and Olmo's card share this point on the small screen.
         const tap = async () => {
             await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 350, y: 112}]});
             await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
@@ -496,6 +496,8 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         await until(seen => seen.playing && delayed, 5);
         await tap();
         await wait(3000);
+        await press("Space"); // Pía joins with the keyboard.
+        await wait(2300);
         assert.equal((await see()).state, 0, "a second tap on Continue picked an invisible seat");
         await tap();
         await until(seen => seen.state === 1, 5);
@@ -535,9 +537,6 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
         };
         await tap(800, 315); // Continue
-        const seats = await until(seen => seen.playing, 5);
-        await until(seen => seen.draws > seats.draws + 25, 5);
-        await tap(640, 160); // Pía
         const joined = await until(seen => seen.state === 1, 5);
         assert.ok(await evaluate(() => document.querySelector("#touch [data-action=jump]")?.offsetWidth >= 48));
         await tab("Emulation.setDeviceMetricsOverride", {width: 800, height: 1280, screenWidth: 800, screenHeight: 1280,

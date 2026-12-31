@@ -47,7 +47,7 @@ Hold each half sideways with SL and SR on top. macOS presents a pair as one cont
 
 ## On a phone
 
-Hold the phone sideways. If the screen stays in portrait, keep the top of the phone on your left. On Android, choose **Options → Full screen** to request full screen and landscape lock. Tap **Play solo**, then **As Pía** or **As Olmo**. At **Who’s playing?**, tap the carrier or **Screen** to join. For two players you can share with someone using a controller. Only one seat can own the screen.
+Hold the phone sideways. If the screen stays in portrait, keep the top of the phone on your left. On Android, choose **Options → Full screen** to request full screen and landscape lock. Tap **Play solo**, then **As Pía** or **As Olmo**. With no controller connected, that starts the game. If **Who’s playing?** appears, tap the carrier or **Screen** to join. For two players you can share with someone using a controller. Only one seat can own the screen.
 
 - Drag the left stick to move. The arrow jumps, the anchor braces and the coil reels. Keep one thumb on the stick. With the other, slide from the anchor to jump or reel without letting go. Separate fingers work too.
 - The loudspeaker calls the companion and the two arrows swap carriers. The small hand under pause makes a gesture. Tap pause to open the menu. Tap menu items and page arrows directly, including **Skip scene**. The first tap unlocks audio.
