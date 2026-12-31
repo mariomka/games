@@ -24,7 +24,7 @@ Code uses the first two names and players only see the third. The English name o
 | `just sandbox --pads` | Prints what each controller sends whenever it changes: the stick in tenths and what each button does |
 | `just types` | Regenerates `engine/mac/types.h` |
 | `just pages` | Build the public site, which has the published games, in `build/pages/` without deploying |
-| `just test-pages` | Check the home page of the site in every language |
+| `just test-pages` | Check the home page in every language and the resources on game pages |
 | `just serve-web` | Serve `build/web/` on loopback. Takes `--port`, `--address` and `--root` |
 
 Each game adds its own recipes in its `justfile`. `just --list` shows them all by game.

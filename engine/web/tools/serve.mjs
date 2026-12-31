@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { brotliDecompressSync } from "node:zlib";
 
 const {values: {root: folder, port: wanted, address, name: alias}} = parseArgs({options: {
     root: {type: "string", default: "build/web"}, port: {type: "string", default: "18996"},
@@ -16,9 +17,9 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("Choose a p
 const root = resolve(folder);
 const hosts = [address + ":" + port, "localhost:" + port];
 if (alias) hosts.push(alias);
-// Only the scripts that the bundle put into the page may run inline.
-async function inlineScripts() {
-    const html = await readFile(join(root, "index.html"), "utf8");
+// Each game and the home page have their own inline scripts.
+function inlineScripts(data, compressed) {
+    const html = (compressed ? brotliDecompressSync(data) : data).toString("utf8");
     return [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
         .map(([, code]) => `'sha256-${createHash("sha256").update(code).digest("base64")}'`).join(" ");
 }
@@ -47,7 +48,8 @@ createServer(async (req, res) => {
         res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
         res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
         res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-        res.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' ${await inlineScripts()}; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
+        const scripts = type === types[".html"] ? inlineScripts(data, compressed) : "";
+        res.setHeader("Content-Security-Policy", `default-src 'self'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval' ${scripts}; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
         const art = type === "image/webp" || type === "font/woff2";
         res.setHeader("Cache-Control", art ? "private, max-age=300" : "no-cache");
         res.setHeader("Vary", "Accept-Encoding");

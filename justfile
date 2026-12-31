@@ -62,10 +62,11 @@ types:
     blood run engine.gen.main > build/types.h
     mv build/types.h engine/mac/types.h
 
-# Check the home page of the site in every language.
+# Check the home page in every language and the resources on game pages.
 [group('Workspace')]
 test-pages:
     node tools/tests/home.test.mjs
+    node tools/tests/game.test.mjs
 
 # Produce the static site without changing the locally served game.
 [group('Workspace')]
