@@ -40,15 +40,30 @@ pub fn match_pads(mut snapshot: engine.input.Snapshot, report: bool) -> bool nee
 pub enum Kind { Pull, Catch, Land }
 
 @derive(Copy, Eq)
+pub enum Level { Soft, Medium, Strong }
+
+pub const GAME_LEVEL: Level = .Medium
+
+@derive(Copy, Eq)
 pub struct Hit {
     pub kind: Kind
-    /// Peak motor strength.
-    pub strength: f32
+    /// Weight of the hit from zero to one, independent of the chosen level.
+    pub force: f32
 }
 
-/// A rising pull, a grip followed by its weight, or a low thud that dies away.
-pub fn Hit.pattern(hit: Hit) -> [engine.Pulse; 2] {
-    let s = hit.strength
+priv fn Kind.soft_range(kind: Kind) -> (f32, f32) {
+    match kind { .Pull => (0.22, 0.30), .Catch => (0.24, 0.42), .Land => (0.25, 0.43) }
+}
+
+/// Match the original comparison samples and the moon's own impulse scale.
+fn Hit.from_soft(kind: Kind, peak: f32) -> Hit {
+    let (base, range) = kind.soft_range()
+    Hit { kind, force: ((peak - base) / range).clamp(0.0, 1.0) }
+}
+
+priv fn Hit.soft(hit: Hit) -> [engine.Pulse; 2] {
+    let (base, range) = hit.kind.soft_range()
+    let s = base + range * hit.force
     match hit.kind {
         .Pull => [
             engine.Pulse { at: 0, duration: 22, low: s * 0.44, high: s * 0.30 },
@@ -62,6 +77,30 @@ pub fn Hit.pattern(hit: Hit) -> [engine.Pulse; 2] {
             engine.Pulse { at: 0, duration: 39, low: s, high: s * 0.18 },
             engine.Pulse { at: 39, duration: 34, low: s * 0.35, high: 0.0 },
         ]
+    }
+}
+
+/// On a Mac the larger motor value sets intensity and their ratio sets sharpness.
+priv fn pulse(at: u32, duration: u32, peak: f32, sharpness: f32) -> engine.Pulse {
+    engine.Pulse { at, duration, low: peak, high: peak * sharpness }
+}
+
+/// A rising pull, a crisp grip followed by its weight, or a low thud that dies away.
+pub fn Hit.pattern(hit: Hit, level: Level = GAME_LEVEL) -> [engine.Pulse; 2] {
+    if level == .Soft { return hit.soft() }
+    if level == .Strong {
+        let s = 0.82 + 0.18 * hit.force
+        return match hit.kind {
+            .Pull => [pulse(0, 30, s * 0.78, 0.48), pulse(30, 90, s, 0.30)]
+            .Catch => [pulse(0, 80, s * 0.88, 0.72), pulse(135, 140, s, 0.28)]
+            .Land => [pulse(0, 110, s, 0.24), pulse(110, 65, s * 0.62, 0.12)]
+        }
+    }
+    let s = 0.60 + 0.40 * hit.force
+    match hit.kind {
+        .Pull => [pulse(0, 26, s * 0.68, 0.48), pulse(26, 62, s, 0.30)]
+        .Catch => [pulse(0, 60, s * 0.80, 0.72), pulse(108, 110, s, 0.28)]
+        .Land => [pulse(0, 82, s, 0.24), pulse(82, 50, s * 0.52, 0.12)]
     }
 }
 
@@ -126,7 +165,7 @@ priv fn State.both(mut state: State, hit: Hit) {
 
 priv fn State.catch_partner(mut state: State, speed: f32) {
     let force = (speed / sky_post.tuning.HARD_LANDING).clamp(0.0, 1.0)
-    state.both(Hit { kind: .Catch, strength: 0.24 + 0.42 * force })
+    state.both(Hit { kind: .Catch, force })
 }
 
 priv fn State.line(mut state: State, stretch: f32, pull: f32) {
@@ -144,7 +183,7 @@ priv fn State.line(mut state: State, stretch: f32, pull: f32) {
     state.loading -= 1
     if state.loading == 0 && state.peak >= MIN_PULL {
         let force = ((state.peak - MIN_PULL) / 100.0).min(1.0)
-        state.both(Hit { kind: .Pull, strength: 0.22 + 0.30 * force })
+        state.both(Hit { kind: .Pull, force })
     }
 }
 
@@ -174,7 +213,7 @@ pub fn State.listen(mut state: State, was: Before, world: sky_post.world.World) 
                     state.catch_partner(fall)
                 } else if fall > HARD {
                     let force = ((fall - HARD) / (sky_post.tuning.HARD_LANDING - HARD)).min(1.0)
-                    state.offer(i, Hit { kind: .Land, strength: 0.25 + 0.43 * force })
+                    state.offer(i, Hit { kind: .Land, force })
                 }
             }
             // The high trapeze has its own rope. Grabbing a bar alone is no catch.
@@ -186,7 +225,7 @@ pub fn State.listen(mut state: State, was: Before, world: sky_post.world.World) 
             // On the moon a deliberate tug gives an impulse even on paid-out rope.
             .Tugged(_) => {
                 let change = bodies[0].velocity.distance(was.velocity[0]).max(bodies[1].velocity.distance(was.velocity[1]))
-                if change > 3.0 { state.both(Hit { kind: .Pull, strength: 0.20 + 0.32 * (change / 16.0).min(1.0) }) }
+                if change > 3.0 { state.both(Hit.from_soft(.Pull, 0.20 + 0.32 * (change / 16.0).min(1.0))) }
             }
             _ => ()
         }

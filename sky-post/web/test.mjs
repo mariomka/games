@@ -408,8 +408,9 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
             for (let n = 0; n < 150 && !effects.length; n++) step();
             assert.deepEqual(effects.map(effect => effect.id), [9n, 17n]);
             for (const {shape} of effects) {
-                assert.deepEqual(shape.map(beat => beat.slice(0, 2)), [[0, 22], [22, 35]]);
-                assert.ok(shape[1][2] > shape[0][2] && shape[1][2] <= 0.53);
+                assert.deepEqual(shape.map(beat => beat.slice(0, 2)), [[0, 26], [26, 62]]);
+                assert.ok(shape[1][2] > shape[0][2] && shape[1][2] >= 0.6 && shape[1][2] <= 1);
+                assert.ok(Math.abs(shape[1][3] / shape[1][2] - 0.3) < 0.0001);
             }
             game.sky_suspend(handle);
             step();
