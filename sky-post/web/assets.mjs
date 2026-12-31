@@ -92,7 +92,7 @@ export function painter(phone) {
 
 // The pictures on the page, by what they are, so they outlive a change of map. Whatever is neither
 // on the page nor expected on the next one is closed.
-export function pictures(paint) {
+export function pictures(paint, spare) {
     const cards = new Map();
     let plan, visible = new Set(), expected = new Set();
     // A stamp of this map is also a layer of its landscape, at the size it has there.
@@ -118,6 +118,11 @@ export function pictures(paint) {
         request();
         return missing().every(name => cards.get(name).waited > LATE);
     }
+    // A small copy never counts as loaded. Refresh the page when the original arrives.
+    function get(id) {
+        const card = cards.get(key(id));
+        return card.image ?? spare?.(card.name);
+    }
     function expect(ids) {
         expected = new Set([...ids].map(key));
         request();
@@ -128,7 +133,7 @@ export function pictures(paint) {
         request();
     }
     return {
-        prepare, expect, close, begin: next => { plan = next; }, get: id => cards.get(key(id)).image,
+        prepare, expect, close, get, begin: next => { plan = next; },
         get missing() { return missing().length; },
     };
 }

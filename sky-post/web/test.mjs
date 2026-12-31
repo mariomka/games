@@ -238,7 +238,7 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
     const hands = [{id: 17n, buttons: 0, x: 0}, {id: 9n, buttons: 0, x: 0}], effects = [];
     const pads = controllers(Pad, Snapshot);
     const targets = new Map();
-    let tap, drift = 0, picture;
+    let tap, drift = 0, picture, phoneHeight = 393, commanded = 0n;
     let art, wanted, adopted, shown, expected = [];
     const wants = [];
     const read = (at, length) => decoder.decode(new Uint8Array(game.memory.buffer, at, length));
@@ -263,7 +263,7 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
             const view = new DataView(game.memory.buffer, at);
             view.setBigUint64(Snapshot.keys, keys, true);
             view.setUint32(Snapshot.width, fingers ? 852 : 1920, true);
-            view.setUint32(Snapshot.height, fingers ? 393 : 1080, true);
+            view.setUint32(Snapshot.height, fingers ? phoneHeight : 1080, true);
             if (run === "rumble") {
                 view.setUint32(Snapshot.pad_count, hands.length, true);
                 for (const [index, hand] of hands.entries()) {
@@ -275,6 +275,7 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
                 }
             }
             if (!fingers) return;
+            view.setBigUint64(Snapshot.commanded, commanded, true);
             pads.poll(view, true, fingers);
             if (drift) {
                 view.setUint32(Snapshot.pad_count, 2, true);
@@ -421,14 +422,14 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
         }
         if (fingers) {
             assert.ok(game.sky_paper(handle) < 0);
-            for (const text of ["Mapas", "Con Pía", "Pía"]) {
+            for (const text of ["Mapas", "Con Pía"]) {
                 tap = targets.get(text);
                 assert.ok(tap, "Missing touch target " + text);
                 step();
                 step();
                 if (text === "Mapas") assert.ok(game.sky_paper(handle) > 393);
             }
-            assert.match(page, /Todo listo/);
+            assert.doesNotMatch(page, /Quién juega/);
             for (let n = 0; n < 180 && step() !== 1; n++) {}
             assert.equal(game.sky_touch(handle), 2);
             assert.equal(game.sky_paper(handle), 0);
@@ -465,8 +466,29 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
             assert.doesNotMatch(page, /Seguir jugando/, "a closed menu still covers the landscape");
             step();
             assert.equal(game.sky_touch(handle), 2);
+            // With the browser bars open there is room above the stamp count, not under it.
+            phoneHeight = 224;
+            game.sky_pixels(handle, 1065, 280, 0, 0, 1065, 280);
+            commanded = 1n << 35n;
+            step();
+            commanded = 0n;
+            step();
+            const [, y, dot, shows] = picture.subarray(Frame.meter_place / 4);
+            assert.equal(shows, 1);
+            assert.ok(y >= 60 * 1.25 && y + 9 * dot < 83 * 1.25, "frame counter under the stick");
+            phoneHeight = 393;
+            game.sky_pixels(handle, 1278, 590, 0, 0, 1278, 590);
+            step();
             press(2);
-            assert.equal(game.sky_touch(handle), 0, "keyboard did not take over");
+            assert.equal(game.sky_touch(handle), 3, "the keyboard takes over but Pause stays on the screen");
+            fingers.start(1, "pause");
+            fingers.end(1);
+            assert.equal(step(), 0);
+            assert.match(page, /Pausa/);
+            assert.equal(game.sky_touch(handle), 0);
+            tap = targets.get("Seguir jugando");
+            assert.equal(step(), 1);
+            assert.equal(game.sky_touch(handle), 3);
             game.sky_close(handle);
             console.log("Touch seats, pause and keyboard handoff passed");
             continue;
@@ -567,6 +589,7 @@ for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1,
         assert.match(saved, /\nplace 4790\n/);
         assert.match(saved.split("|")[1], /\nrun-letters 1\n/);
         assert.match(saved.split("|")[3], /\nrun-letters 7\n/);
+        for (const index of [1, 3]) assert.match(saved.split("|")[index], /\nrebuilt 1\n/);
         assert.equal(savedStory, tale);
         // A failed change stays local until the next edit, without writing on every frame.
         other = new TextEncoder().encode(saved + "|" + savedStory);

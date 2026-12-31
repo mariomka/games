@@ -154,6 +154,7 @@ export function input(surface, memory, sound, signal, touch, layout, motors) {
             wheel = 0;
         }
         const data = new DataView(memory(), at, Snapshot.bytes);
+        panel?.sync();
         pads.poll(data, document.hasFocus(), panel?.fingers);
         const held = keys | pressed;
         data.setBigUint64(Snapshot.keys, BigInt.asUintN(64, held), true);
@@ -182,14 +183,12 @@ export function input(surface, memory, sound, signal, touch, layout, motors) {
         const target = document.documentElement;
         const action = document.fullscreenElement ? document.exitFullscreen()
             : target.requestFullscreen?.(touch ? {navigationUI: "hide"} : undefined);
-        if (!action || !touch) {
-            action?.catch(error => console.warn(error.message));
-            if (!action && touch) explainFullscreen();
-        } else action.catch(explainFullscreen);
+        const note = document.querySelector(touch ? "#fullscreen" : "#fullscreen[data-desktop]");
+        if (!note) action?.catch(error => console.warn(error.message));
+        else if (action) action.catch(() => explainFullscreen(note));
+        else explainFullscreen(note);
     }
-    function explainFullscreen() {
-        const note = document.querySelector("#fullscreen");
-        if (!note) return;
+    function explainFullscreen(note) {
         note.hidden = false;
         const dismiss = () => { note.hidden = true; };
         document.addEventListener("pointerdown", dismiss, {signal, once: true});

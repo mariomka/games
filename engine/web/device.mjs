@@ -15,11 +15,12 @@ export function within(promise, ms, what) {
 
 // The GPU of a game, and a new one whenever it gets lost. `code` is a promise of the shader and
 // `measure` hears the size of the canvas in pixels before it changes.
-export function graphics(canvas, {memory, code, phone, signal, measure = () => {}}) {
+export function graphics(canvas, {memory, code, phone, rotates = phone, signal, measure = () => {}}) {
     let device, gpu, lost = false, losses = [], connection = 0;
 
     function resize(force = false) {
-        const {width, height} = phone ? {width: canvas.clientWidth, height: canvas.clientHeight} : canvas.getBoundingClientRect();
+        // A tablet can turn the canvas sideways and still use desktop rendering quality.
+        const {width, height} = rotates ? {width: canvas.clientWidth, height: canvas.clientHeight} : canvas.getBoundingClientRect();
         const [wide, high] = drawingSize(width, height, devicePixelRatio, device.limits.maxTextureDimension2D, phone);
         measure(wide, high);
         if (!force && canvas.width === wide && canvas.height === high) return;

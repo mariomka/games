@@ -230,6 +230,22 @@ pub fn reconcile(handle: u64) -> u32 {
     }
 }
 
+/// Keep the counter outside the scrolling paper. During play the stick is below the
+/// stamps, so a short screen needs the gap above them, to the left of the letter.
+priv fn Game.place_meter(game: Game, mut frame: engine.render.Frame) {
+    if game.lens.width == 0 { return }
+    if !game.session.menu.settings.meter {
+        frame.meter_place = std.simd.f32x4.splat(0.0)
+        return
+    }
+    let scale = game.lens.wide / game.snapshot.width.to_f32().max(1.0)
+    let playing = game.session.stage == .Playing && !game.session.menu.is_open() && !game.session.world.delivered
+    let compact = playing && game.snapshot.height < 300
+    let top = if compact { 63.0 * scale } else if playing { 121.0 * scale } else { game.lens.high - 24.0 * scale }
+    let dot = if compact { (scale * 1.7).floor() } else { (scale * 2.0).round() }
+    frame.meter_place = std.simd.f32x4.from_array([game.lens.left + 10.0 * scale, game.lens.top + top, dot.max(1.0), 1.0])
+}
+
 /// The world they have left, still swaying, under the page of now. Only a change of map that nobody
 /// could foresee gets here, such as another one on the page of maps.
 priv fn Game.linger(mut game: Game, chapter: Chapter, seconds: f32) needs { engine.Host } fails { engine.HostError } {
@@ -241,6 +257,8 @@ priv fn Game.linger(mut game: Game, chapter: Chapter, seconds: f32) needs { engi
         let curtain = std.simd.f32x4.to_array(frame.curtain)
         frame.curtain = std.simd.f32x4.from_array([game.session.curtain.dim, game.session.curtain.text, curtain[2], 0.0])
     }
+    if game.session.menu.settings.meter { frame.meter = game.meter.lanes() }
+    game.place_meter(mut frame)
     game.last = .Some(frame)
     let _ = engine.Host.draw(frame, game.scene)?
 }
@@ -261,13 +279,7 @@ priv fn Game.present(mut game: Game, seconds: f32) needs { engine.Host } fails {
         let frame = sky_post.picture.frame(game.session, pixels, game.meter)
         game.session.shot = original
         if game.lens.width > 0 { extend_view(game.lens, mut frame) }
-        if game.lens.width > 0 && game.session.menu.settings.meter {
-            // The stick occupies the desktop counter's corner. Put it below the stamps during play.
-            let scale = game.lens.wide / game.snapshot.width.to_f32().max(1.0)
-            let playing = game.session.stage == .Playing && !game.session.menu.is_open() && !game.session.world.delivered
-            let top = if playing { 121.0 * scale } else { game.lens.high - 24.0 * scale }
-            frame.meter_place = std.simd.f32x4.from_array([game.lens.left + 10.0 * scale, game.lens.top + top, (scale * 2.0).round().max(1.0), 1.0])
-        }
+        game.place_meter(mut frame)
         game.last = .Some(frame)
         let _ = engine.Host.draw(frame, game.scene)?
     }
@@ -384,8 +396,16 @@ pub fn saved(handle: u64) -> u32 {
 pub fn paper(handle: u64) -> i32 {
     std.hot.with_box_mut<Game, i32>(handle) { game =>
         let place = game.session.menu.place
-        let height = sky_post.pages.phone_height(place)
+        let height = sky_post.pages.phone_height(place, game.snapshot.width.to_f32())
         if place == .Title { -height } else { height }
+    }
+}
+
+/// Space below a phone menu for the fixed counter and its border, in CSS pixels.
+@export("sky_meter_room")
+pub fn meter_room(handle: u64) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        if game.session.menu.settings.meter && game.session.menu.is_open() { 28 } else { 0 }
     }
 }
 
@@ -396,9 +416,15 @@ pub fn touch(handle: u64) -> u32 {
         let screen = engine.input.Source.Pad(engine.input.SCREEN)
         let playing = game.session.stage == .Playing && !game.session.menu.is_open() && !game.session.world.delivered
         if !playing { 0 } else {
+            // A keyboard can detach without a signal. Keep Pause within reach of a finger.
+            let on_keys: u32 = if game.lens.width > 0 { 3 } else { 0 }
             match game.session.party {
-                .Alone(source) => if source == screen { 2 } else { 0 }
-                .Pair(both) => if both[0] == screen || both[1] == screen { 1 } else { 0 }
+                .Alone(source) => if source == screen { 2 } else if source is .Pad(_) { 0 } else { on_keys }
+                .Pair(both) => {
+                    let has_screen = both[0] == screen || both[1] == screen
+                    let only_pads = both[0] is .Pad(_) && both[1] is .Pad(_)
+                    if has_screen { 1 } else if only_pads { 0 } else { on_keys }
+                }
                 .Unasked => 0
             }
         }

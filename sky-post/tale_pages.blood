@@ -16,6 +16,7 @@ struct Chart {
     clear: [f32; 3] = [0.29; 3]
     /// Nudge the longer phone names away from the dots, in heights of the map.
     names_aside: [f32; 4]
+    names_up: [f32; 4] = [0.0; 4]
     /// Centres of postmarks on the same paper as the places.
     marks: [math.Vec2; 4]
 }
@@ -43,14 +44,18 @@ const CHARTS: [Chart; 3] = [
         marks: [math.Vec2 { x: 0.100, y: 0.360 }, math.Vec2 { x: 0.625, y: 0.360 }, math.Vec2 { x: 0.400, y: 0.840 }, math.Vec2 { x: 0.915, y: 0.800 }],
     },
 ]
-const MARK_SIDE: f32 = 0.26
 const MARK_TILTS: [f32; 4] = [-14.0, 9.0, -7.0, 12.0]
 
 pub fn told(mut page: engine.text.Page, sheet: sky_post.session.Sheet, key: str, desk: Desk, mut spots: Vec<sky_post.pointer.Spot>) {
+    let beside: f32 = 0.0
     match sheet.over {
         .Nothing => ()
         .Card(n) => postcard(mut page, desk.art.postcards[n], if n % 2 == 0 { -1.8 } else { 1.6 }, desk)
-        .Journey(leg) => journey(mut page, leg, sheet.drawn, desk)
+        .Journey(leg) => {
+            let place = chart_place(desk)
+            journey(mut page, leg, sheet.drawn, desk, place)
+            if caption_beside(desk) { beside = place[0] + place[2] + 18.0 }
+        }
     }
     let height = desk.height
     let size = if desk.has_screen { 17.0 } else { height * 0.036 }
@@ -63,7 +68,14 @@ pub fn told(mut page: engine.text.Page, sheet: sky_post.session.Sheet, key: str,
     }
     let down = desk.full - (if desk.has_screen { 10.0 } else { height * 0.085 }) - tall
     let line = sky_post.tale.line(sheet.tale, desk.say, sheet.n)
-    if line.len() > 0 { page.write(line, engine.text.rgba(desk.width * 0.05, down, desk.width * 0.90, tall), style) }
+    if line.len() > 0 {
+        let rect = if beside > 0.0 {
+            // Up to five lines below the skip button.
+            let high = (desk.full - 90.0).max(54.0).min(110.0)
+            engine.text.rgba(beside, (desk.full + 62.0 - high) * 0.5, desk.width - beside - 10.0, high)
+        } else { engine.text.rgba(desk.width * 0.05, down, desk.width * 0.90, tall) }
+        page.write(line, rect, style)
+    }
     leave_sign(mut page, mut spots, sheet.held, key, desk)
 }
 
@@ -122,23 +134,70 @@ priv fn postcard(mut page: engine.text.Page, picture: u32, tilt: f32, desk: Desk
     page.show(picture, engine.text.rgba(place[0], place[1], place[2], place[3]), tilt)
 }
 
-/// The marks of every leg up to `leg`, the last of them just coming down, and then the way ahead.
-priv fn journey(mut page: engine.text.Page, finished: u64, drawn: u64, desk: Desk) {
-    let season = finished / 4
-    let leg = finished % 4
-    let chart = CHARTS[season]
+/// On a short screen the line below would cover the bottom row of postmarks.
+priv fn caption_beside(desk: Desk) -> bool { desk.has_screen && desk.full < 304.0 && desk.width >= 480.0 }
+
+priv fn chart_place(desk: Desk) -> [f32; 4] {
+    if caption_beside(desk) {
+        // The longest pair of names needs 284 px across, plus the border of the paper.
+        let tall = (desk.height * 0.93).min((desk.width - 210.0).max(284.0) / CARD_SHAPE)
+        let wide = tall * CARD_SHAPE
+        let left = ((desk.width - wide - 340.0) * 0.5).max(tall * 0.05)
+        return [left, (desk.full - tall) * 0.5, wide, tall]
+    }
     let place = laid(desk, 0.74)
     if desk.has_screen {
         // The last place has its name in the top right corner, under the button on small phones.
         let skip = touch_skip(desk)
         if place[1] < skip[1] + skip[3] {
-            let margin = place[3] * 0.05
+            let gap: f32 = if desk.width < 490.0 { 0.04 } else { 0.05 }
+            let tall = place[3].min(skip[0] / (CARD_SHAPE + 2.0 * gap))
+            place[1] += (place[3] - tall) * 0.5
+            place[2] = tall * CARD_SHAPE
+            place[3] = tall
+            let margin = place[3] * gap
             place[0] = place[0].min(skip[0] - place[2] - margin).max(margin)
         }
     }
+    place
+}
+
+/// At the phone's 16 px minimum the names take a bigger share of each painting.
+priv fn small_chart(season: u64) -> Chart {
+    let chart = CHARTS[season]
+    match season {
+        0 => {
+            chart.names_aside[2] = -0.061
+            chart.names_up[2] = 0.018
+            chart.bends = [-0.195, 0.16, 0.15]
+            chart.clear[1] = 0.34
+        }
+        1 => {
+            chart.names_aside = [0.0, -0.128, -0.103, 0.0]
+            chart.names_up[1] = 0.055
+            chart.clear[0] = 0.23
+        }
+        _ => {
+            chart.names_aside[0] = -0.048
+            chart.bends = [-0.16, 0.32, 0.32]
+            chart.clear = [0.31, 0.135, 0.13]
+            chart.marks[2].y = 0.88
+            chart.marks[3].y = 0.88
+        }
+    }
+    chart
+}
+
+/// The marks of every leg up to `leg`, the last of them just coming down, and then the way ahead.
+priv fn journey(mut page: engine.text.Page, finished: u64, drawn: u64, desk: Desk, place: [f32; 4]) {
+    let season = finished / 4
+    let leg = finished % 4
+    let tall = place[3]
+    let small = desk.has_screen && tall < 236.0
+    let chart = if small { small_chart(season) } else { CHARTS[season] }
+    let mark_side: f32 = if small { 0.18 } else { 0.26 }
     paper(mut page, place, 0.0)
     page.show(desk.art.journeys[season], engine.text.rgba(place[0], place[1], place[2], place[3]), 0.0)
-    let tall = place[3]
     for n in 0..leg { way(mut page, chart, n, sky_post.session.DOTS, place) }
     let dots = if drawn > sky_post.session.MARK_LANDS { drawn - sky_post.session.MARK_LANDS } else { 0 }
     let has_way = leg < chart.bends.len()
@@ -146,7 +205,7 @@ priv fn journey(mut page: engine.text.Page, finished: u64, drawn: u64, desk: Des
     for n in 0..(leg + 1) {
         let is_last = n == leg
         if is_last && drawn == 0 { continue }
-        let side = tall * MARK_SIDE * if is_last && drawn == sky_post.session.MARK_FALLS { 1.5 } else { 1.0 }
+        let side = tall * mark_side * if is_last && drawn == sky_post.session.MARK_FALLS { 1.5 } else { 1.0 }
         let x = place[0] + place[2] * chart.marks[n].x
         let y = place[1] + tall * chart.marks[n].y
         page.show(desk.art.marks[season * 4 + n], engine.text.rgba(x - side * 0.5, y - side * 0.5, side, side), MARK_TILTS[n])
@@ -162,7 +221,14 @@ priv fn journey(mut page: engine.text.Page, finished: u64, drawn: u64, desk: Des
         let wide = if desk.has_screen { (tall * 0.50).max(sky_post.words.reach(name) * 16.0) } else { tall * 0.50 }
         let aside = if desk.has_screen { chart.names_aside[n] } else { 0.0 }
         let x = place[0] + place[2] * chart.places[n].x + tall * aside
-        let y = place[1] + tall * (chart.places[n].y - 0.170)
+        // The two names sharing the top row must also fit once the last leg is drawn.
+        if small && season != 1 && (n == 1 || n == 3) {
+            let other = sky_post.maps.texts(chart.maps[4 - n], desk.say).title
+            let apart = sky_post.words.reach(other) * 16.0 * 0.5 + 2.0
+            let middle = place[0] + place[2] * 0.5
+            x = if n == 1 { x.min(middle - apart) } else { x.max(middle + apart) }
+        }
+        let y = place[1] + tall * (chart.places[n].y - 0.170 - chart.names_up[n])
         page.write(name, engine.text.rgba(x - wide * 0.5, y, wide, tall * 0.05), words)
     }
 }
