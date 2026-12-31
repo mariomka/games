@@ -15,6 +15,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
+#include "haptics.h"
 #include "types.h"
 
 enum {
@@ -173,6 +174,7 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
     }
     if ([name isEqual:NSWorkspaceScreensDidWakeNotification]) atomic_fetch_and(&suspended, ~SCREENS_ASLEEP);
     if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) atomic_fetch_and(&suspended, ~SESSION_AWAY);
+    if (atomic_load(&suspended)) keepControllerHaptics(NULL);
 }
 - (void)displayChanged:(NSNotification *)note {
     logDisplay(note);
@@ -191,11 +193,13 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     closeRequested = YES;
+    keepControllerHaptics(NULL);
     return NO;
 }
 // Key-up events go to whichever app has focus, so held keys would stick.
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
+    keepControllerHaptics(NULL);
     keysDown[0] = keysDown[1] = 0;
     mouseIsDown = NO;
 }
@@ -767,6 +771,35 @@ void engine_host_poll(Snapshot *out) {
         out->width = (uint32_t)size.width;
         out->height = (uint32_t)size.height;
         if (window) out->mouse = readMouse(size);
+    }
+}
+
+// The terminal-only inventory never owns a window. Both frameworks deliver devices asynchronously.
+void engine_host_discover_controllers(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        [NSApp finishLaunching];
+        listenToJoyCons();
+        (void)GCController.controllers;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3]];
+    }
+}
+
+uint32_t engine_host_check_vibration(Snapshot *out, uint64_t left, uint64_t right, uint32_t report) {
+    @autoreleasepool {
+        BOOL active = NSApp.isActive && !staysBehind && !atomic_load(&suspended) && !closeRequested;
+        BOOL ready = active && window.isKeyWindow;
+        if (report && window) {
+            static NSString *last;
+            NSString *reason = !active  ? @"The controller check is inactive. Bring it to the front."
+                               : !ready ? @"Click the controller window to give it focus."
+                                        : nil;
+            if (reason && reason != last) fprintf(stderr, "%s\n", reason.UTF8String);
+            last = reason;
+        }
+        matchControllerHaptics(out, left, right, ready, report != 0);
+        return ready;
     }
 }
 

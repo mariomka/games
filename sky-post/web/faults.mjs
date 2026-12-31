@@ -194,18 +194,55 @@ await check("first downloads fail", {paint: {fails: true}, dropped: 6});
     console.log("Without any way out, it says so");
 }
 {
+    // The Maps page starts on paper. Fetch only this season's prints, then
+    // drop them when the same painting is needed at story size.
+    const files = new Set();
+    const page = pictures({
+        ask(name) { files.add(name); return {name, waited: 0}; },
+        drop(card) { files.delete(card.name); },
+    });
+    const plan = built(0).plan;
+    page.begin(plan);
+    const ids = new Map([...plan.pages].map(([id, name]) => [name, id]));
+    const story = ids.get("story-sack");
+    const scene = new Set([story]);
+    page.expect([], true);
+    assert.equal(files.size, 0);
+    assert.ok(page.prepare([story, ids.get("letter-mount"), ids.get("letter-winter-3"), ids.get("mark-islands"),
+        ids.get("icon-letters"), ids.get("icon-back")]));
+    assert.deepEqual([...files], ["maps/icon-letters", "icon-back", "maps/story-sack", "maps/letter-mount",
+        "maps/letter-winter-3", "maps/mark-islands"]);
+    assert.equal(page.missing, 6);
+    assert.equal(page.get(story), undefined);
+    page.expect(scene, true);
+    assert.ok(files.has("story-sack") && files.has("maps/story-sack"));
+    assert.ok(page.prepare([ids.get("postcard-desert"), ids.get("story-forest")]));
+    assert.deepEqual(files, new Set(["story-sack", "maps/postcard-desert", "maps/story-forest"]));
+    page.expect(scene);
+    assert.equal(page.prepare(scene), false);
+    assert.deepEqual(files, new Set(["story-sack"]));
+    page.close();
+    assert.equal(files.size, 0);
+}
+{
     // A page goes on the screen without a picture that never comes, and gets it if it does.
     const paint = (begin({hangs: true, paint: {late: 5}}), painter(false));
-    const page = pictures(paint);
-    page.begin(built(1).plan);
-    const [id] = built(1).plan.pages.keys();
+    const spares = new Map(["letter", "album-page", "device-keys-left", "device-keys-right-en", "device-pad"].map(name => [name, {}]));
+    const page = pictures(paint, name => spares.get(name));
+    const {plan} = built(1);
+    page.begin(plan);
+    const id = name => [...plan.pages].find(([, file]) => file === name)[0];
+    const photo = id("letter-1");
+    const visible = new Set([photo, ...[...spares.keys()].map(id)]);
     let seconds = 0;
-    while (!page.prepare(new Set([id]))) { seconds += FRAME; paint.tend(FRAME); assert.ok(seconds < 3, "the page never came"); }
-    assert.equal(page.get(id), undefined);
-    assert.equal(page.missing, 1);
+    while (!page.prepare(visible)) { seconds += FRAME; paint.tend(FRAME); assert.ok(seconds < 3, "the page never came"); }
+    for (const [name, spare] of spares) assert.equal(page.get(id(name)), spare, name + " must still be legible offline");
+    assert.equal(page.get(photo), undefined);
+    assert.equal(page.missing, visible.size);
     for (const {reply} of held.splice(0)) reply();
     await settle();
     assert.equal(page.missing, 0);
+    for (const [name, spare] of spares) assert.ok(page.get(id(name)) && page.get(id(name)) !== spare);
     page.close();
     paint.close();
     assert.equal(open.size, 0);

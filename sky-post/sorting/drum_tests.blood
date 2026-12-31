@@ -143,7 +143,7 @@ test "after winding backwards and stopping, bracing lets the companion undo it a
     assert docked(session)
 }
 
-test "the companion can pass a holder both in the narrow lane of the car and by its corner" {
+priv fn by_gate() -> sky_post.session.Session {
     let session = wound(.Some(1))
     press(mut session, 19, [OLMO.brace, OLMO.jump])
     press(mut session, 100, [])
@@ -151,6 +151,11 @@ test "the companion can pass a holder both in the narrow lane of the car and by 
     press(mut session, 31, [OLMO.right])
     press(mut session, 133, [])
     assert docked(session)
+    session
+}
+
+test "the companion can pass a holder both in the narrow lane of the car and by its corner" {
+    let session = by_gate()
     let aboard = sky_post.sorting.plant.ABOARD
     for corner in [false, true] {
         let ride = session.clone()
@@ -169,6 +174,153 @@ test "the companion can pass a holder both in the narrow lane of the car and by 
         assert ride.world.sorting.plant.starts[aboard] == 1
         assert ride.world.sorting.plant.car > sky_post.sorting.plant.CAR_FROM + 1.0 && ride.world.falls == 0
     }
+}
+
+priv fn between_stamps() -> sky_post.session.Session {
+    let session = by_gate()
+    press(mut session, 42, [OLMO.right])
+    press(mut session, 37, [])
+    press(mut session, 640, [OLMO.brace])
+    let aboard = sky_post.sorting.plant.ABOARD
+    assert session.world.sorting.plant.wants_tug(aboard) && session.world.sorting.plant.starts[aboard] == 0
+    // The first stamp is rising as the car approaches it.
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 420, [])
+    session
+}
+
+test "waiting to pull a full drum at the station leaves the car between the two stamps" {
+    let session = between_stamps()
+    let plant = session.world.sorting.plant
+    let reach = sky_post.sorting.plant.CAR_HALF.x + sky_post.sorting.plant.STAMP_LONG
+    assert plant.car_left == 0.0 && plant.car > sky_post.sorting.plant.STAMPS[2].x + reach
+    assert plant.car < sky_post.sorting.plant.STAMPS[3].x - reach
+    press(mut session, 180, [])
+    assert session.world.sorting.plant.car == plant.car && session.world.falls == 0
+}
+
+test "winding the car back towards the station keeps the approaching signal in view in time to brake" {
+    let session = between_stamps()
+    for _ in 0..2u64 {
+        for key in [OLMO.up, OLMO.right, OLMO.down, OLMO.left] { press(mut session, 20, [key]) }
+    }
+    press(mut session, 110, [])
+    assert session.world.sorting.plant.is_backwards(sky_post.sorting.plant.ABOARD)
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    let half = sky_post.sorting.plant.CAR_HALF
+    let stamp = sky_post.sorting.plant.STAMPS[2]
+    let edge = stamp.x + sky_post.sorting.plant.STAMP_LONG + half.x
+    let light = math.Vec3.new(stamp.x, stamp.base, 0.0).add(sky_post.sorting.models.signal(half.z))
+    for _ in 0..180u64 {
+        press(mut session, 1, [])
+        if session.world.sorting.plant.car - edge <= sky_post.sorting.plant.BRAKING_ROOM { break }
+    }
+    let car = session.world.sorting.plant.car
+    assert car > edge && car - edge <= sky_post.sorting.plant.BRAKING_ROOM
+    let view = session.rig.view_projection(session.shown_shot(), 1280.0 / 720.0)
+    let signal = view.mul_vec4(light.extend(1.0))
+    let nose = view.mul_vec4(math.Vec3.new(car - half.x, stamp.base, half.z).extend(1.0))
+    assert signal.x.abs() < signal.w && nose.x.abs() < nose.w
+    // Missing this signal knocks the car back for less than the usual pause between hints.
+    let hit = session.clone()
+    press(mut hit, 33, [])
+    assert hit.world.sorting.plant.is_knocked && hit.tip == .None
+    press(mut session, 60, [OLMO.brace])
+    assert session.world.sorting.plant.car > edge && !session.world.sorting.plant.is_knocked
+    assert session.world.sorting.plant.presses[2].stage == .Rising
+    press(mut session, 290, [])
+    assert session.world.sorting.plant.car < stamp.x - half.x - sky_post.sorting.plant.STAMP_LONG
+}
+
+test "after a stamp hits the car nobody is told to brake the recoil" {
+    let session = by_gate()
+    press(mut session, 42, [OLMO.right])
+    press(mut session, 37, [])
+    press(mut session, 480, [OLMO.brace])
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 231, [])
+    assert session.tip == .Sorting(.Brake)
+    press(mut session, 20, [])
+    assert session.world.sorting.plant.is_knocked && session.tip == .None
+    press(mut session, 30, [])
+    press(mut session, 35, [OLMO.brace])
+    assert session.world.sorting.plant.car_left < 0.0 && session.tip == .None
+    press(mut session, 130, [])
+    assert session.tip == .Sorting(.Rail)
+}
+
+test "the sandwich letter leaves both carriers visible as a stamp knocks the car back" {
+    let session = by_gate()
+    press(mut session, 29, [OLMO.right])
+    press(mut session, 37, [])
+    press(mut session, 501, [OLMO.brace])
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 240, [])
+    let aspect = 1280.0f32 / 720.0
+    let edge = sky_post.words.letter_edge(aspect)
+    let seen = false
+    for _ in 0..130u64 {
+        press(mut session, 1, [])
+        if !session.world.sorting.plant.is_knocked || sky_post.words.open_letter(session.world) != .Some(2) { continue }
+        let view = session.rig.view_projection(session.shown_shot(), aspect)
+        for center in session.shown_centers() {
+            let hat = view.mul_vec4(center.add(math.Vec3.Y.scale(sky_post.sorting.plant.HALF)).extend(1.0))
+            assert 0.5 + 0.5 * hat.x / hat.w > edge
+        }
+        seen = true
+    }
+    assert seen
+}
+
+test "going overboard takes the brake and winding instructions away until both are safe" {
+    let session = by_gate()
+    press(mut session, 56, [OLMO.right])
+    press(mut session, 19, [OLMO.up])
+    press(mut session, 37, [])
+    press(mut session, 640, [OLMO.brace])
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 235, [])
+    assert session.tip == .Sorting(.Brake)
+    press(mut session, 15, [OLMO.left, OLMO.jump])
+    press(mut session, 26, [OLMO.left])
+    let has_hung = false
+    for _ in 0..231u64 {
+        press(mut session, 1, [])
+        if session.world.crew.carriers[1].hanging { has_hung = true }
+        assert session.tip != .Sorting(.Brake) && session.tip != .Sorting(.Rail)
+    }
+    assert has_hung
+    assert session.world.crew.bodies[1].center.y < sky_post.sorting.plant.LINE
+    assert sky_post.sorting.look.cue_at(session, sky_post.sorting.plant.ABOARD) == .Quiet
+    press(mut session, 240, [])
+    assert session.world.falls == 1 && session.tip == .Sorting(.Rail)
+    assert sky_post.sorting.look.cue_at(session, CALL) == .Wind(1)
+}
+
+test "the companion steps off a holder who stops just inside the car" {
+    let session = by_gate()
+    press(mut session, 17, [OLMO.right])
+    press(mut session, 5, [OLMO.up])
+    press(mut session, 54, [])
+    press(mut session, 540, [OLMO.brace])
+    let aboard = sky_post.sorting.plant.ABOARD
+    assert session.world.sorting.plant.wants_tug(aboard)
+    assert session.world.sorting.plant.starts[aboard] == 0
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 180, [])
+    assert session.world.sorting.plant.car > sky_post.sorting.plant.CAR_FROM + 1.0 && session.world.falls == 0
+}
+
+test "getting past a holder at the gate never sends the companion over the rail" {
+    let session = by_gate()
+    press(mut session, 24, [OLMO.right])
+    press(mut session, 5, [OLMO.up])
+    for _ in 0..180u64 {
+        press(mut session, 1, [OLMO.brace])
+        assert session.world.crew.bodies[0].center.y >= sky_post.sorting.plant.LINE
+    }
+    press(mut session, 360, [OLMO.brace])
+    assert session.world.sorting.plant.wants_tug(sky_post.sorting.plant.ABOARD)
 }
 
 test "two can follow the arrows back off a wrong coil without letting go or restarting" {
@@ -199,6 +351,22 @@ test "two can follow the arrows back off a wrong coil without letting go or rest
     assert docked(session)
 }
 
+test "each tug that comes up short on the double drum creaks just once" {
+    let near = sky_post.sorting.plant.PAIR
+    let session = platform(.Some(0), near)
+    press(mut session, 30, [PIA.right])
+    press(mut session, 230, [])
+    press(mut session, 22, [PIA.right])
+    press(mut session, 21, [PIA.down])
+    for _ in 0..2u64 {
+        press(mut session, 120, [PIA.brace, PIA.jump])
+        let creaks = 0u64
+        for moment in session.take_moments() { if moment is .Sorting(.Refused(_)) { creaks += 1 } }
+        assert creaks == 1 && session.world.sorting.plant.starts[near] == 0
+        press(mut session, 20, [])
+    }
+}
+
 test "at the double drum the first full coil waits, then one human tug runs both" {
     let near = sky_post.sorting.plant.PAIR
     let other = near + 1
@@ -226,6 +394,221 @@ test "at the double drum the first full coil waits, then one human tug runs both
         press(mut session, 170, [])
         assert session.world.sorting.plant.charges[near] > 0.0 && session.world.sorting.plant.charges[other] > 0.0
     }
+}
+
+test "all three throwing drums send the winder even when the holder stands closer" {
+    for approach in [(10u64, 31u64), (11, 40), (sky_post.sorting.plant.LAUNCH, 34)] {
+        let n = approach.0
+        let session = platform(.Some(0), n)
+        press(mut session, approach.1, [PIA.right])
+        press(mut session, 35, [])
+        press(mut session, 375, [PIA.brace])
+        let plant = session.world.sorting.plant
+        assert plant.winder == .Some(1) && plant.lamps(n) == 3
+        press(mut session, 25, [PIA.brace, PIA.jump])
+        assert session.world.sorting.plant.whirls[1].is_some()
+        press(mut session, 135, [])
+        let .Fling(x, _) = sky_post.sorting.plant.DRUMS[n].job else { assert false; return }
+        assert session.world.crew.bodies[1].center.x > x - 2.0 && session.world.falls == 0
+    }
+}
+
+priv fn first_throw(hero: u64) -> sky_post.session.Session {
+    let session = platform(.Some(hero), 10)
+    let keys = if hero == 0 { PIA } else { OLMO }
+    press(mut session, if hero == 0 { 48 } else { 55 }, [keys.right])
+    press(mut session, 35, [])
+    press(mut session, 220, [keys.brace])
+    assert session.world.sorting.plant.lamps(10) == 3
+    press(mut session, 19, [keys.brace, keys.jump])
+    session
+}
+
+test "a full throw across the first gap takes either winder through the eighth stamp" {
+    for hero in 0..2u64 {
+        let session = first_throw(hero)
+        assert !session.world.stamps[7]
+        press(mut session, 90, [])
+        assert session.world.stamps[7]
+    }
+}
+
+test "when the great clock stops neither the arrows nor the companion ask for another throw" {
+    let launch = sky_post.sorting.plant.LAUNCH
+    let session = platform(.Some(0), launch)
+    assert sky_post.sorting.look.cue_at(session, launch) == .Wind(0)
+    press(mut session, 2500, [])
+    press(mut session, 34, [PIA.right])
+    press(mut session, 35, [])
+    assert session.tip == .Sorting(.Clock)
+    assert sky_post.sorting.look.cue_at(session, launch) == .Quiet
+    press(mut session, 370, [PIA.brace])
+    assert session.world.sorting.plant.winds[launch].abs() < sky_post.sorting.machines.FEWEST
+}
+
+test "a companion brought back to the edge of the loft steps down ahead of a returning player" {
+    let launch = sky_post.sorting.plant.LAUNCH
+    let session = platform(.Some(0), launch)
+    press(mut session, 34, [PIA.right])
+    press(mut session, 35, [])
+    press(mut session, 2380, [PIA.brace])
+    press(mut session, 300, [])
+    assert session.tip == .Sorting(.Clock)
+    press(mut session, 25, [PIA.brace, PIA.jump])
+    press(mut session, 190, [])
+    assert session.world.falls == 1
+    press(mut session, 254, [PIA.left])
+    assert session.world.crew.bodies.all(|body| body.center.x < sky_post.sorting.plant.LIFTS[2].x)
+}
+
+test "after going back to wind the clock both the shaft and the haul still get their hints" {
+    let session = platform(.Some(0), sky_post.sorting.plant.LAUNCH)
+    press(mut session, 2490, [])
+    press(mut session, 209, [PIA.left])
+    press(mut session, 30, [])
+    press(mut session, 360, [PIA.brace])
+    press(mut session, 19, [PIA.brace, PIA.jump])
+    press(mut session, 115, [])
+    assert session.world.sorting.plant.starts[sky_post.sorting.plant.SPRING] == 2
+    press(mut session, 115, [PIA.right])
+    press(mut session, 12, [PIA.down])
+    press(mut session, 55, [PIA.right])
+    press(mut session, 20, [])
+    press(mut session, 120, [PIA.brace])
+    assert session.world.sorting.plant.lifts[2] > 1.0
+    assert session.tip == .Sorting(.Shaft)
+    press(mut session, 350, [PIA.brace])
+    assert session.tip == .None
+    press(mut session, 37, [PIA.right])
+    press(mut session, 140, [])
+    assert session.tip == .Sorting(.Haul(0))
+    press(mut session, 240, [PIA.brace, PIA.jump])
+    assert session.tip == .None && session.world.falls == 0
+}
+
+test "a player winding below the second lift has to let go after the tug" {
+    let session = platform(.Some(0), 3)
+    press(mut session, 62, [PIA.right])
+    press(mut session, 11, [PIA.right, PIA.down])
+    press(mut session, 30, [PIA.right])
+    press(mut session, 12, [])
+    press(mut session, 425, [PIA.brace])
+    press(mut session, 34, [PIA.right])
+    press(mut session, 160, [])
+    let .Sorting(tip) = session.tip else { assert false; return }
+    let .Some(above) = sky_post.words.shown(session).voice else { assert false; return }
+    assert above.hero == 0 && above.has_hold
+    press(mut session, 3, [engine.input.KEY_Q])
+    press(mut session, 180, [])
+    let .Some(below) = sky_post.words.shown(session).voice else { assert false; return }
+    assert below.hero == 1 && !below.has_hold
+    for say in sky_post.languages.ALL {
+        let release = if say.tag == "es" { "suelta  {brace}" } else { "release  {brace}" }
+        assert tip.solo(say.sorting, below.has_hold).contains(release)
+        assert !tip.solo(say.sorting, above.has_hold).contains(release)
+    }
+    assert tip.seats()[1] == .Some(0) && tip.seats()[2] == .Some(0)
+    press(mut session, 235, [PIA.brace, PIA.jump])
+    assert session.world.crew.carriers[1].bracing && session.world.checkpoint == 3
+    press(mut session, 240, [])
+    assert session.world.checkpoint == 4 && session.world.falls == 0
+}
+
+test "three lamps carry either winder across even if the rope comes off behind the drum" {
+    for hero in 0..2u64 {
+        let session = first_throw(hero)
+        assert session.world.sorting.plant.whirls[1 - hero].is_some()
+        press(mut session, 152, [])
+        let winder = session.world.crew.bodies[1 - hero]
+        assert winder.grounded && winder.center.x > 193.8 && session.world.falls == 0
+    }
+}
+
+test "at the gap only the carrier on the far side gets the brace key even after a swap" {
+    for hero in 0..2u64 {
+        let session = first_throw(hero)
+        press(mut session, 200, [])
+        let .Sorting(tip) = session.tip else { assert false; return }
+        let .Some(near) = sky_post.words.shown(session).voice else { assert false; return }
+        press(mut session, 3, [engine.input.KEY_Q])
+        press(mut session, 120, [])
+        let .Some(far) = sky_post.words.shown(session).voice else { assert false; return }
+        assert !near.has_hold && far.has_hold
+        let seats = tip.seats()
+        assert seats[0] == .Some(hero) && seats[1] == .Some(hero) && seats[2] == .Some(1 - hero)
+        for say in sky_post.languages.ALL {
+            let leap = tip.solo(say.sorting, near.has_hold)
+            let hold = tip.solo(say.sorting, far.has_hold)
+            assert leap.contains("{climb}") && !leap.contains("{brace}")
+            assert hold.contains("{brace}") && !hold.contains("{climb}")
+        }
+    }
+}
+
+test "after a throw the second jumper climbs towards the partner instead of winding back onto the drum" {
+    let session = platform(.Some(1), 11)
+    press(mut session, 31, [OLMO.right])
+    press(mut session, 35, [])
+    press(mut session, 220, [OLMO.brace])
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 140, [])
+    assert session.world.crew.bodies[0].center.x > 209.5 && session.world.crew.carriers[0].bracing
+    press(mut session, 65, [OLMO.right])
+    assert session.world.crew.bodies[1].center.x > 203.5 && session.world.crew.bodies[1].grounded
+    press(mut session, 10, [OLMO.right, OLMO.jump])
+    press(mut session, 220, [OLMO.jump])
+    assert session.world.sorting.plant.winds[11] == 0.0
+    assert session.world.sorting.plant.starts[11] == 1
+    assert session.world.falls == 0 && session.world.checkpoint == 9
+}
+
+test "the belt can carry a holder away from the tube drum without the companion pulling it" {
+    let tube = sky_post.sorting.plant.TUBE
+    let session = platform(.Some(0), tube)
+    press(mut session, 38, [PIA.right, PIA.down])
+    press(mut session, 91, [PIA.right])
+    press(mut session, 50, [])
+    press(mut session, 340, [PIA.brace])
+    assert session.world.sorting.plant.starts[tube] == 0
+    assert session.world.sorting.plant.wants_tug(tube)
+    // The stamp has her flat. Keep pulling until she gets up, then run to the mouth.
+    press(mut session, 170, [PIA.brace, PIA.jump])
+    assert session.world.sorting.plant.starts[tube] == 1
+    press(mut session, 140, [PIA.right])
+    press(mut session, 65, [PIA.right, PIA.up])
+    assert session.world.checkpoint == 10 && session.world.falls == 0
+}
+
+test "pulling the player back onto the belt leaves the tube wound for the player" {
+    let tube = sky_post.sorting.plant.TUBE
+    let session = platform(.Some(0), tube)
+    press(mut session, 25, [PIA.down])
+    press(mut session, 95, [PIA.right])
+    press(mut session, 30, [])
+    press(mut session, 440, [PIA.brace])
+    press(mut session, 90, [])
+    assert session.world.crew.carriers[0].hanging
+    press(mut session, 120, [])
+    assert session.world.sorting.plant.starts[tube] == 0
+    assert session.world.crew.bodies[0].grounded && session.world.sorting.plant.wants_tug(tube)
+    press(mut session, 162, [PIA.brace, PIA.jump])
+    assert session.world.sorting.plant.starts[tube] == 1
+    press(mut session, 120, [PIA.right])
+    press(mut session, 52, [PIA.right, PIA.up])
+    press(mut session, 120, [])
+    assert session.world.checkpoint == 10 && session.world.falls == 0
+}
+
+test "a companion keeps winding for Olmo as the belt carries him back" {
+    let tube = sky_post.sorting.plant.TUBE
+    let session = platform(.Some(1), tube)
+    press(mut session, 97, [OLMO.right])
+    press(mut session, 360, [OLMO.brace])
+    assert session.world.sorting.plant.starts[tube] == 0
+    assert session.world.sorting.plant.wants_tug(tube)
+    press(mut session, 19, [OLMO.brace, OLMO.jump])
+    press(mut session, 220, [OLMO.right])
+    assert session.world.checkpoint == 10 && session.world.falls == 0
 }
 
 test "the companion gets round the running belt drum without being put back" {

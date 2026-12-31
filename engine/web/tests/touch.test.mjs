@@ -61,6 +61,19 @@ fingers.clear();
 assert.equal(fingers.read(), 0);
 assert.equal(fingers.contacts.size, 0);
 
+// A browser can recycle a pointer id whose release never reached the page.
+fingers.start(4, "move");
+fingers.move(4, 0.8, 0.3);
+assert.equal(fingers.start(4, "move"), true);
+assert.deepEqual([fingers.x, fingers.y], [0, 0]);
+fingers.move(4, -0.5, 0);
+fingers.start(4, "jump");
+assert.deepEqual([fingers.x, fingers.y, fingers.read()], [0, 0, 1]);
+fingers.start(4, "brace");
+fingers.start(4, "reel");
+assert.equal(fingers.read(), 8);
+fingers.clear();
+
 const devices = Array.from({length: 4}, (_, index) => ({
     id: "Xbox", index, connected: true, mapping: "standard",
     axes: [0, 0], buttons: [{pressed: true}],

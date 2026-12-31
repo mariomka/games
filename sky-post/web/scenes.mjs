@@ -2,7 +2,7 @@
 // WEB_PORT=18990 node sky-post/web/scenes.mjs OUTPUT.json [--phone] [--trace] [--memory] [--pictures DIR] [--rounds 2] [--only winter|pages]
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { withChrome } from "../../engine/web/tools/chrome.mjs";
+import { ignoreGamepads, withChrome } from "../../engine/web/tools/chrome.mjs";
 import { emulate, injected, line, sample, summarise, trace, watch } from "../../engine/web/tools/probe.mjs";
 
 const output = process.argv[2];
@@ -55,6 +55,7 @@ function watchMaps(maps) {
 
 try { await withChrome(async ({send, tab, evaluate, open, events}) => {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    await ignoreGamepads(tab);
     await emulate(tab, phone);
     const finishTrace = traced ? await trace(send, events) : undefined;
     await tab("Page.addScriptToEvaluateOnNewDocument", {source: injected(watch, traced, "sky") + injected(watchMaps, maps)});

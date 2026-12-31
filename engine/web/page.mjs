@@ -244,17 +244,28 @@ function label(ctx, data, words, pictures, button, phone) {
 export function page(canvas, memory, pictures, upload, button, view) {
     const sheet = new OffscreenCanvas(1, 1);
     const ctx = sheet.getContext("2d");
-    // The page to put on the screen, and one that went there without all its pictures.
-    let waiting, unfinished;
+    // Keep the last page while it lacks pictures or shows buttons that can change with the pad.
+    let waiting, painted, missing = 0;
+    const buttons = new Map();
+    function symbolFor(name) {
+        const symbol = button(name);
+        buttons.set(name, symbol);
+        return symbol;
+    }
+    function needsPaint() {
+        if (pictures.missing < missing) return true;
+        for (const [name, symbol] of buttons) if (button(name) !== symbol) return true;
+        return false;
+    }
     // A page stays off the screen until its pictures are decoded. The last one stays and the game goes on.
     function refresh() {
-        const hasMore = unfinished && pictures.missing < unfinished.missing;
-        const next = waiting ?? (hasMore ? unfinished : undefined);
+        const next = waiting ?? (painted && needsPaint() ? painted : undefined);
         if (!next) return;
         const {labels, words, count, visible} = next;
         if (!pictures.prepare(visible)) return;
         waiting = undefined;
-        unfinished = pictures.missing ? {...next, missing: pictures.missing} : undefined;
+        missing = pictures.missing;
+        buttons.clear();
         if (sheet.width !== canvas.width || sheet.height !== canvas.height) {
             sheet.width = canvas.width;
             sheet.height = canvas.height;
@@ -272,10 +283,11 @@ export function page(canvas, memory, pictures, upload, button, view) {
         }
         for (let n = 0; n < count; n++) {
             ctx.save();
-            label(ctx, new DataView(labels, n * Label.bytes, Label.bytes), words, pictures, button, !!view);
+            label(ctx, new DataView(labels, n * Label.bytes, Label.bytes), words, pictures, symbolFor, !!view);
             ctx.restore();
         }
         if (view) ctx.restore();
+        painted = missing || buttons.size ? next : undefined;
         upload(sheet);
     }
     function write(at, count, text, length) {

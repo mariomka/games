@@ -1,0 +1,146 @@
+namespace sky_post.sounds
+
+priv fn at_chase(map: sky_post.maps.Map, x: f32) -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(map)
+    session.visit(x)
+    session
+}
+
+test "a hazard left on another map cannot follow the carriers" {
+    let session = sky_post.session.Session.new(false)
+    for map in sky_post.maps.ALL {
+        if map is .Winter | .Sea | .Volcano { continue }
+        session.go_to(map)
+        session.visit(0.0)
+        session.world.volcano.rising = true
+        session.world.sea.squid.is_awake = true
+        session.world.crew.bodies[0].center = math.Vec3.new(450.4, sky_post.peaks.TOP, 1.6)
+        assert chase(session) == 0.0
+    }
+}
+
+test "only a live ball in the gully urges them on, and either carrier can be exposed" {
+    let session = at_chase(.Winter, 361.0)
+    let lane = sky_post.peaks.LANES[GULLY_LANE]
+    let path = math.Vec3.new(450.4, sky_post.peaks.UP + 2.85, lane.path[lane.to].z)
+    session.world.crew.place(0, math.Vec3.new(361.0, sky_post.winter.FAR + 0.85, 0.0))
+    assert chase(session) == 0.0
+    session.visit(444.0)
+    for _ in 0..12u64 { session.world.step([engine.input.Intent {}; 2]) }
+    assert chase(session) == 0.0
+    for seat in 0..2u64 {
+        let safe = session.world.crew.bodies[seat].center
+        session.world.crew.place(seat, path)
+        session.world.seconds = 3.4
+        let far = chase(session)
+        session.world.seconds = 4.8
+        let near = chase(session)
+        session.world.seconds = 5.7
+        let past = chase(session)
+        assert past > 0.0 && past < far && far < near && near <= 1.0
+        session.world.winter.peaks.caught[GULLY_LANE] = .Some(sky_post.avalanche.Caught { at: path, since: 5.7 })
+        assert chase(session) == 0.0
+        session.world.winter.peaks.caught[GULLY_LANE] = .None
+        session.world.crew.place(seat, safe)
+        session.world.crew.bodies[seat].grounded = true
+    }
+    session.visit(476.0)
+    assert chase(session) == 0.0
+}
+
+test "the squid closes on the boots, loses ground to a blow and stays behind at the counter" {
+    let session = at_chase(.Sea, 382.0)
+    let ledge = sky_post.sea.squid.WAKES
+    session.world.sea.on = .Some(ledge)
+    assert chase(session) == 0.0
+    let woke = session.world.sea.squid.step(.Some(ledge), true, false, sky_post.world.DT)
+    assert woke == .Woke
+    let far = chase(session)
+    session.world.sea.squid.at = ledge.to_f32() - 0.5
+    let near = chase(session)
+    assert far > 0.0 && near > far
+    session.world.sea.on = .None
+    session.world.sea.landed = .None
+    session.world.sea.furthest = ledge
+    assert chase(session) == near
+    let arm = sky_post.sea.squid.ARMS[0]
+    session.world.sea.on = .Some(arm)
+    session.world.sea.squid.at = arm.to_f32() - 0.5
+    let hit = session.world.sea.squid.step(.Some(arm), true, true, sky_post.world.DT)
+    assert hit == .Hurt(arm) && chase(session) < far
+    session.world.sea.on = .Some(sky_post.sea.reef.COUNTER)
+    assert session.world.sea.squid.is_awake && chase(session) == 0.0
+}
+
+test "a catch ends the climb and a second attempt starts from the new gap" {
+    let session = at_chase(.Sea, 382.0)
+    let perch = sky_post.sea.reef.PERCHES[sky_post.sea.squid.WAKES]
+    let boots = session.world.sea.gear.lead
+    for turn in 0..2u64 {
+        session.world.crew.place(boots, math.Vec3.new(perch.land, perch.top + sky_post.sea.reef.HALF + 0.02, 0.0))
+        session.world.crew.place(1 - boots, math.Vec3.new(perch.land, perch.top + 4.0, 0.0))
+        for _ in 0..60u64 { session.world.step([engine.input.Intent {}; 2]) }
+        let start = chase(session)
+        assert start > 0.0 && start < 0.6
+        for _ in 0..1200u64 {
+            session.world.step([engine.input.Intent {}; 2])
+            if session.world.falls > turn { break }
+        }
+        assert session.world.sea.squid.caught == turn + 1 && chase(session) == 0.0
+    }
+}
+
+priv fn at_chimney() -> sky_post.session.Session {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(.Volcano)
+    session.start_at(sky_post.volcano.CHIMNEY)
+    session
+}
+
+test "the rising pool follows the lower boots until a fall drains the chimney" {
+    let session = at_chimney()
+    let rock = sky_post.volcano.ROCKS[sky_post.volcano.BANKS[sky_post.volcano.CHIMNEY]]
+    for _ in 0..8u64 { session.world.step([engine.input.Intent {}; 2]) }
+    assert chase(session) == 0.0
+    for seat in 0..2u64 {
+        let z: f32 = if seat == 0 { 1.8 } else { -1.8 }
+        session.world.crew.place(seat, math.Vec3.new(rock.to - 2.9, rock.top + sky_post.volcano.HALF + 0.01, z))
+    }
+    session.world.step([engine.input.Intent {}; 2])
+    let far = chase(session)
+    for _ in 0..sky_post.volcano.PERIOD { session.world.step([engine.input.Intent {}; 2]) }
+    let near = chase(session)
+    assert far > 0.0 && near > far
+    session.world.crew.bodies[0].center.y += 3.0
+    assert chase(session) == near
+    session.world.crew.bodies[0].center.y -= 3.0
+    for _ in 0..sky_post.volcano.PERIOD { session.world.step([engine.input.Intent {}; 2]) }
+    assert session.world.falls == 1 && chase(session) == 0.0
+}
+
+test "pause, scenes, a fixed reel tune and delivery give the band back its ordinary air" {
+    let sounds = load()
+    let session = at_chimney()
+    session.world.volcano.rising = true
+    sounds.update(session, [], 0.016)
+    let running = sounds.score.wanted.chase
+    assert running > 0.0
+    session.menu.open(.Pause)
+    sounds.update(session, [], 0.016)
+    assert sounds.score.wanted.chase == 0.0
+    session.menu.place = .Closed
+    sounds.update(session, [], 0.016)
+    assert sounds.score.wanted.chase == running
+    sounds.tune = .Some(.Winter)
+    sounds.update(session, [], 0.016)
+    assert sounds.score.wanted.chase == 0.0
+    sounds.tune = .None
+    session.world.delivered = true
+    sounds.update(session, [], 0.016)
+    assert sounds.score.wanted.chase == 0.0
+    session.tell(.ToVolcano, .GoOn)
+    session.world.volcano.rising = true
+    sounds.update(session, [], 0.016)
+    assert sounds.score.wanted.chase == 0.0
+}

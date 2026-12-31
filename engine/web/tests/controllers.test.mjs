@@ -29,10 +29,12 @@ try {
     assert.equal(data.getUint32(Snapshot.pad_count, true), 2);
     assert.deepEqual(read(0), {id: 1n, x: -1, y: 0.75, buttons: 511});
     assert.deepEqual(read(1), {id: 2n, x: 0.5, y: -0.75, buttons: 0});
-    assert.equal(pads.symbol("@a"), "cross");
+    assert.equal(pads.symbol("@a"), "south");
+    assert.equal(pads.symbol("@lb"), "L1");
     devices[1] = null;
     pads.poll(data, true);
     assert.equal(read(0).id, 2n);
+    assert.equal(pads.symbol("@a"), "cross");
     devices[1] = first;
     pads.poll(data, false);
     assert.deepEqual(read(0), {id: 1n, x: 0, y: 0, buttons: 0});
@@ -45,6 +47,15 @@ try {
     devices[1] = pad(1, "Switch Pro", [13, 15]);
     pads.poll(data, true);
     assert.deepEqual(read(0), {id: 3n, x: 1, y: -1, buttons: 0});
+    assert.equal(pads.symbol("@a"), "B");
+    // Both coloured jump prompts share a glyph. Either pad can be the last one used.
+    for (const active of [0, 1]) {
+        devices = [pad(0, "Switch Pro", active === 0 ? [0] : []), pad(1, "Xbox", active === 1 ? [0] : [])];
+        pads.poll(data, true);
+        assert.deepEqual(["@a", "@b", "@x", "@y"].map(pads.symbol), ["south", "east", "west", "north"]);
+    }
+    devices[1] = pad(1, "Switch Pro", [0]);
+    pads.poll(data, true);
     assert.equal(pads.symbol("@a"), "B");
     devices = Array.from({length: 6}, (_, i) => pad(i, "Xbox"));
     pads.poll(data, true);

@@ -17,9 +17,9 @@ On desktop the canvas follows the window and display scale up to five million pi
 
 Browser saves use the local storage key `correo-del-cielo.v1` for twelve progress records and the story. A record from before the third season has eight, and keeps them all.
 
-## Phones
+## Phones and tablets
 
-The [phone controls](../README.md#on-a-phone) support one touch player alongside a controller. Touch targets are at least 48 CSS pixels. Body text starts at 16 CSS pixels. The phone camera follows both carriers more closely and pulls back when the rope stretches or a launch sends one ahead.
+The [phone controls](../README.md#on-a-phone) support one touch player alongside a controller. Tablets with touch as their main pointer get the same controls and keep desktop rendering quality. Touch targets are at least 48 CSS pixels. Body text starts at 16 CSS pixels. The phone camera follows both carriers more closely and pulls back when the rope stretches or a launch sends one ahead.
 
 [Safari 26](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) added WebGPU. [Chrome 121](https://developer.chrome.com/blog/new-in-webgpu-121) enabled it on Android 12 and later with supported Qualcomm and Arm GPUs. The browser still has to return an adapter. Phones with a touch screen and a short side of at most 600 CSS pixels use up to 1.5× density and 900,000 pixels, one sample, a 1024² shadow map, 512² and 256² WebP layers and a 1536-pixel harbour. Geometry keeps all triangles. With `Float16Array`, each vertex takes 24 bytes. Indices use 16 bits when every mesh fits.
 
@@ -46,7 +46,7 @@ See the [site build and release steps](../../engine/web/README.md#games-site). `
 
 ## Controller layouts
 
-Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) after a button press with the tab focused. Face symbols follow the active controller family. Reconnecting the same model in the same browser slot restores the seat. If the slot changes, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
+Chrome exposes [standard gamepads](https://www.w3.org/TR/gamepad/#remapping) after a button press with the tab focused. Face symbols follow the active controller family. When two pads label the same face button differently, the game shows its position. Reconnecting the same model in the same browser slot restores the seat. If the slot changes, press jump to rejoin. Identical models have no hardware serial in the Gamepad API.
 
 On the Microntek USB Joystick (`0079:0006`), bottom, right, top and left correspond to indices `2 1 0 3`. Chromium's [Mac mapper](https://github.com/chromium/chromium/blob/159.0.8154.113/device/gamepad/gamepad_standard_mappings_mac.mm#L333-L342) converts the hat and sticks but leaves the [clockwise face buttons](https://github.com/libretro/retroarch-joypad-autoconfig/blob/master/udev/Microntek%20%20%20%20%20%20%20%20%20%20%20%20%20%20USB%20Joystick%20%20%20%20%20%20%20%20%20%20.cfg) in device order despite `mapping: "standard"`. The host draws the positions and corrects this product name and ID with 16 buttons and four axes, or the raw 12-button, ten-axis HID layout with its hat on axis 9. [Other devices share this ID](https://github.com/mdqinc/SDL_GameControllerDB/issues/202). Unknown raw layouts cannot claim a seat.
 

@@ -6,6 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Chrome can read a live controller even in a headless tab with a disposable profile.
+export async function ignoreGamepads(tab) {
+    await tab("Page.addScriptToEvaluateOnNewDocument", {source:
+        "Object.defineProperty(navigator, 'getGamepads', {configurable: true, value: () => []})"});
+}
+
 export async function withChrome(run) {
     const executable = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
     const profile = mkdtempSync(join(tmpdir(), "games-"));

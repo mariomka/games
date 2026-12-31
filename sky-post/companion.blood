@@ -97,6 +97,8 @@ const WELL_LAMP: u64 = 3
 pub struct Companion {
     /// The carrier it moves.
     pub seat: u64
+    /// Just given back by a person, possibly in the middle of a jump.
+    pub is_taking_over: bool = false
     /// Time left of a call.
     pub called: f32 = 0.0
     /// How often it had to be put back beside the person.
@@ -158,6 +160,11 @@ pub fn Companion.play(mut companion: Companion, mut world: sky_post.world.World,
     let lets_go = companion.has_given_up && (world.route.map == .Forest || world.route.map == .Roofs)
     let is_too_deep = world.route.map == .Forest && companion.holds_too_deep(world)
     if lets_go || is_too_deep { return engine.input.Intent {} }
+    if companion.is_taking_over {
+        let waits = world.route.map == .Moon && companion.called == 0.0 && sky_post.moon_hands.waits_after_switch(world, human)
+        companion.is_taking_over = waits || companion.finishes_hop(world)
+        if companion.is_taking_over { return engine.input.Intent {} }
+    }
     if world.route.map is .Mine | .Volcano {
         if companion.on_bank(world, human) is .Some(intent) { return intent }
     }
@@ -207,6 +214,15 @@ priv fn Companion.on_bank(mut companion: Companion, world: sky_post.world.World,
     if called { .Some(companion.come(world, SNUG)) } else { .None }
 }
 
+/// Let a straight jump land where it started. Neither the origin nor the next rock was its aim.
+priv fn Companion.finishes_hop(companion: Companion, world: sky_post.world.World) -> bool {
+    let me = world.crew.bodies[companion.seat]
+    let is_free = !me.grounded && !world.crew.carriers[companion.seat].hanging
+    let is_hop = is_free && flat(me.velocity).length() < sky_post.tuning.STILL_SPEED
+    let keeps_jump = world.route.map is .Islands | .Winter | .Storm | .Roofs | .Forest | .Moon
+    is_hop && keeps_jump && ground_ahead_below(world, me, math.Vec2.ZERO)
+}
+
 priv fn Companion.watch(mut companion: Companion, world: sky_post.world.World, human: engine.input.Intent) {
     let dt = sky_post.world.DT
     let i = companion.seat
@@ -219,7 +235,7 @@ priv fn Companion.watch(mut companion: Companion, world: sky_post.world.World, h
     let is_loose = !world.crew.bodies[i].grounded && !world.crew.carriers[1 - i].bracing && !sky_post.maps.is_theirs_to_save(world, i)
     companion.adrift = if is_loose { companion.adrift + dt } else { 0.0 }
     companion.called = (companion.called - dt).max(0.0)
-    if you.grounded {
+    if you.grounded || world.crew.is_carried {
         companion.has_let_go = false
         companion.has_given_up = false
     }
@@ -229,7 +245,8 @@ priv fn Companion.watch(mut companion: Companion, world: sky_post.world.World, h
 /// Lets go of someone it cannot pull up, so that they come back beside it.
 priv fn Companion.tire(mut companion: Companion, world: sky_post.world.World) {
     let i = companion.seat
-    let is_pulling = world.crew.carriers[i].bracing && world.crew.carriers[i].holds_reel() && !world.crew.bodies[1 - i].grounded
+    // On a hoist the wheel takes their weight. Holding both keys there is not a failed rescue.
+    let is_pulling = !world.crew.is_carried && world.crew.carriers[i].bracing && world.crew.carriers[i].holds_reel() && !world.crew.bodies[1 - i].grounded
     let is_gaining = world.crew.rope.length < companion.shortest - 0.1
     if !is_pulling || is_gaining {
         companion.shortest = if is_pulling { world.crew.rope.length } else { 100.0 }
@@ -242,12 +259,13 @@ priv fn Companion.tire(mut companion: Companion, world: sky_post.world.World) {
 
 /// Whether it cannot get on by itself. Falls are none of its business: they follow the rule for people. Where
 /// help takes both back it leaves the person a good while to pull it over first.
-priv fn Companion.needs_help(companion: Companion, world: sky_post.world.World) -> bool {
+/// The camera may look a little ahead. Play always waits the full time.
+pub fn Companion.needs_help(companion: Companion, world: sky_post.world.World, ahead: f32 = 0.0) -> bool {
     let i = companion.seat
     if sky_post.maps.falls_together(world.route.map) { return sky_post.maps.is_waiting(companion, world) }
     if sky_post.maps.is_theirs_to_save(world, i) || !world.crew.bodies[1 - i].grounded { return false }
     let patience: f32 = if world.is_parted(i) { PATIENT } else { 1.0 }
-    companion.stuck > STUCK_SECONDS * patience || companion.left_behind > LEFT_SECONDS * patience || companion.adrift > ADRIFT_SECONDS * patience
+    companion.stuck + ahead > STUCK_SECONDS * patience || companion.left_behind + ahead > LEFT_SECONDS * patience || companion.adrift + ahead > ADRIFT_SECONDS * patience
 }
 
 /// Whether the person swings so low on the rope that they are about to count as fallen. Held until then they
@@ -284,12 +302,12 @@ priv fn Companion.fly(mut companion: Companion, world: sky_post.world.World) -> 
         companion.aim = you.center
         companion.aim_on = .None
     }
-    // At a fresh start the rolling deck can lift a boot on landing. With no jump in
-    // progress or landing spot to aim for, don't launch back towards the origin.
-    let is_lifted = is_rising && !world.crew.carriers[i].holds_jump() && companion.aim == math.Vec3.ZERO
-    if world.route.map == .Storm && is_lifted {
+    // The rolling deck can drop away or lift a boot at the start. Let it settle
+    // under the companion before steering for a landing it never chose.
+    let has_no_aim = !world.crew.carriers[i].holds_jump() && companion.aim == math.Vec3.ZERO
+    if world.route.map == .Storm && has_no_aim {
         let start = world.route.checkpoints[world.checkpoint].places[i]
-        if me.center.distance(start) < 1.0 { return engine.input.Intent {} }
+        if flat(me.center.sub(start)).length() < 1.0 { return engine.input.Intent {} }
     }
     // Keep up on the short shore before the first barge. Turning back to the original
     // landing spot leaves no time to board if the other carrier runs straight on.
@@ -472,6 +490,9 @@ priv fn Companion.at_swing(mut companion: Companion, world: sky_post.world.World
         companion.is_going_down = wants_swing
         return if wants_swing { .Some(.At(swing.edge - 0.8, 0.5)) } else { .None }
     }
+    // The ledge by the lift is longer than the rope. Wait above a reader until they set off.
+    let waits_below = n == BARGE_SWING && you.grounded && you.center.x < swing.edge - 5.0
+    if am_up && waits_below { return .Some(.At(you.center.x + 0.6, -1.2)) }
     if am_up { return .Some(companion.anchor(world, human, swing)) }
     let is_going_up = !are_up && feet(you) > swing.floor + 0.9
     if are_up || is_going_up {

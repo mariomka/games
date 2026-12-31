@@ -1,0 +1,30 @@
+# ¡Lo tengo!
+
+A local quiz for one to eight people, in Spanish, on a Mac. Start from the repository root with `just quiz-night`. Pass a single controller to the next player when their face appears.
+
+For a double-click launch, run `just quiz-night-app` once and open `build/¡Lo tengo!.app`. The app contains the questions, artwork and game. You can move it away from the checkout.
+
+- Use the stick or D-pad to move, the bottom face button to confirm and the right one to go back. On the keyboard use the arrows, Return and Escape. Command-F switches to full screen.
+- Pick the player count. Confirm each person's name, piece and deck in order. Back moves one field left. Use left and right to change the value, or type the name and press Return. Peque suggests the children's deck until you choose a deck yourself. Each piece belongs to one player, so choosing someone else's swaps the two.
+- Collect three colours in a short game or all six in a long one. Roll once and pick a lit space. On the star you pick the subject too. Move to select an answer, then confirm. The next player goes after each question.
+- Confirm during the roll to settle the die immediately, or during a hop to finish the walk. Neither press selects an answer. The front of each stand shows the colours collected.
+- Once you have enough colours, the others choose the subject of your final question on your next turn. A miss means another try next turn.
+- Pause with the back button or Escape for full screen, sound, restart and quit. On the sound row, switch between music and effects, effects alone and silence. The setting is remembered.
+
+The game remembers the players, the current turn, the shuffled answers and each age and subject's discard pile. You can quit during a question. Use `--keep DIR` to play with a separate save.
+
+## Checks
+
+Run `just test-quiz-night` for the board, input, game, questions, fonts and saving. Run `just quiz-night --rehearse` for complete games with one, two, five and eight players, both lengths, through a virtual controller and Mac key events. Both leave your own save alone.
+
+For off-screen PNGs create a folder, then run `just quiz-night --shots DIR --players 8 --long --size 1920x1080`. The defaults are five players and a short game. Try `--size 640x400` for the smallest window, or `--keyboard` to play the script entirely with key events.
+
+Run `just quiz-night --frames 300 --players 8 --size 1920x1080` for fixed-resolution Metal frame times on the full board. Add `--rehearse` to measure all four scenes at the adaptive resolution used in play. Under sustained GPU load the game can reduce the pixel count from 1080p to 720p, keeping the same proportions and text layout.
+
+Use `just quiz-night --film build/walk.bgra --size 800x450` to append two sample turns and a win to a raw BGRA movie at 30 frames per second. During play the renderer limits larger displays to the pixel count of a full HD television.
+
+## Art and questions
+
+The pieces use the articulated models from Juguetes de noche. The small portraits are renders of those same toys. The table uses the wood painting from Correo del cielo. Rebuild the PNGs with `just quiz-night-art` on a Mac with Node and `rsvg-convert`. Neither tool is needed to play.
+
+Each UTF-8 TSV row has a category, the question (up to 110 characters), the right answer, then three wrong answers for adults or two for children. Answers have up to 34 characters. No header. The six keys are `geography`, `history`, `science`, `arts`, `screen` and `sports`.

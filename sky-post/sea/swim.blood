@@ -33,6 +33,7 @@ const REGROW_SPEED: f32 = 4.0
 /// How near the bubble may be to the boots before it drifts aside, and how hard.
 const ELBOW_ROOM: f32 = 0.85
 const ELBOW: f32 = 16.0
+const SIDE_SPEED: f32 = 16.0
 /// Both have to hold on this long before they change.
 const AGREE_SECONDS: f32 = 0.07
 
@@ -108,7 +109,7 @@ pub fn step(mut crew: sky_post.crew.Crew, mut gear: Gear, intents: [engine.input
     for body in mut crew.bodies { if !body.grounded { body.velocity = sky_post.sea.tide.swept(body.center, body.velocity, seconds, dt) } }
     reel(mut crew, low, intents, dt)
     let is_walking = crew.bodies[low].grounded && crew.bodies[low].velocity.y <= 0.0
-    crew.rope.pull(mut crew.bodies, dt)
+    crew.pull = crew.rope.pull(mut crew.bodies, dt)
     // A bubble may drag the boots along, but it never lifts them.
     if is_walking { crew.bodies[low].velocity = math.Vec3 { y: crew.bodies[low].velocity.y.min(0.0), ..crew.bodies[low].velocity } }
     let falling: [f32; 2] = [-crew.bodies[0].velocity.y, -crew.bodies[1].velocity.y]
@@ -211,6 +212,44 @@ priv fn in_the_lane(body: engine.physics.Body) -> engine.physics.Body {
     engine.physics.Body { center, velocity, ..body }
 }
 
+/// A bubble grazing a wall can still move along it.
+priv fn can_slide(at: math.Vec3, solids: [math.Aabb]) -> bool {
+    for solid in solids {
+        if engine.physics.capsule_box(at, sky_post.crew.TUNING, solid) is .Some(hit) && hit.depth > 0.0001 { return false }
+    }
+    true
+}
+
+/// Move across the lane first so a short rope still lets the bubble
+/// swim past the boots under a low ceiling.
+priv fn beside(boots: math.Vec3, bubble: math.Vec3, distance: f32, solids: [math.Aabb], props: [math.Aabb], dt: f32) -> math.Vec3 {
+    let size = sky_post.crew.TUNING
+    let width = 2.0 * size.radius
+    let off = bubble.sub(boots)
+    // A tangent to the round ends starts the slide before they touch.
+    let room = (2.0 * size.half_segment + width * (2.0f32).sqrt() - off.y.abs()).clamp(0.0, width)
+    if distance >= room { return bubble }
+    let across = (room * room - off.x * off.x).sqrt() * off.z.signum()
+    let along = (room * room - off.z * off.z).sqrt() * off.x.signum()
+    let side = math.Vec3 { z: boots.z + across, ..bubble }
+    let end = math.Vec3 { x: boots.x + along, ..bubble }
+    let other_side = math.Vec3.new(boots.x, bubble.y, boots.z - room * bubble.z.signum())
+    let other_end = math.Vec3 { x: boots.x - along, ..bubble }
+    // A column can already have pushed the bubble to the edge of the lane.
+    let limit = sky_post.sea.reef.LANE.max(bubble.z.abs())
+    // At a corner go around on the shorter axis, towards the middle of the lane.
+    let around = if off.z.abs() < off.x.abs() { other_side } else { other_end }
+    for at in [side, end, around] {
+        let within = at.x >= sky_post.sea.reef.WEST && at.z.abs() <= limit
+        if !within || !can_slide(at, solids) || !can_slide(at, props) { continue }
+        let space = engine.physics.Body { center: at }
+        if sky_post.bulk.meet(mut space, .Sea) && space.center.distance(at) > 0.001 { continue }
+        let next = bubble.lerp(at, (SIDE_SPEED * dt / bubble.distance(at).max(0.001)).min(1.0))
+        if can_slide(next, solids) && can_slide(next, props) { return next }
+    }
+    bubble
+}
+
 /// Nobody stands on anybody under water, or two people could climb each other's heads to the surface.
 /// Each meets the walls alone, and the bubble gives way to the one in boots.
 priv fn apart(mut bodies: [engine.physics.Body; 2], before: [engine.physics.Body; 2], solids: [math.Aabb], props: [math.Aabb], high: u64, dt: f32) {
@@ -225,9 +264,15 @@ priv fn apart(mut bodies: [engine.physics.Body; 2], before: [engine.physics.Body
     }
     let off = out[high].center.sub(out[1 - high].center)
     let flat = math.Vec2.new(off.x, off.z)
-    let is_crowded = off.y.abs() < 1.6 && flat.length() < ELBOW_ROOM
+    let distance = flat.length()
+    if distance < ELBOW_ROOM {
+        let boots = out[1 - high].center
+        let bubble = out[high].center
+        out[high].center = beside(boots, bubble, distance, solids, props, dt)
+    }
+    let is_crowded = off.y.abs() < 1.6 && distance < ELBOW_ROOM
     if is_crowded {
-        let way = if flat.length() < 0.05 { math.Vec2.new(0.0, -1.0) } else { flat.normalize_or_zero() }
+        let way = if distance < 0.05 { math.Vec2.new(0.0, -1.0) } else { flat.normalize_or_zero() }
         out[high].velocity = out[high].velocity.add(math.Vec3.new(way.x, 0.0, way.y).scale(ELBOW * dt))
     }
     bodies = out

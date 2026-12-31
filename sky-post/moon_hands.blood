@@ -106,7 +106,9 @@ priv fn flying(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine
     // Straight up on their own rock, or back down on it.
     let is_hop = me.center.x < here.to - if sky_post.moon.STOPS[from].way == .Step { 1.0 } else { SECOND_SPOT + 2.0 }
     let is_aiming = mounting(world, i, from)
-    let goal = if is_aiming is .Some(x) { x } else if is_hop { me.center.x } else { there.from + if is_first(i, hero) { 2.0 } else { 3.8 } }
+    // On the way down to a lower rock the far landing takes more rope than they have.
+    let drops = sky_post.moon.STOPS[from].way == .Relay && there.top < here.top
+    let goal = if is_aiming is .Some(x) { x } else if is_hop { me.center.x } else { there.from + if is_first(i, hero) || drops { 2.0 } else { 3.8 } }
     let gravity = world.crew.legs[i].gravity
     let floor = if is_hop { here.top } else { there.top }
     let drop = sky_post.moon.feet(me) - floor
@@ -374,13 +376,35 @@ priv fn in_crater(world: sky_post.world.World, i: u64, hero: Option<u64>, m: u64
 /// What the bot presses for both. Alone, `bot.seat` is the person.
 pub fn play(bot: sky_post.bot.Bot, world: sky_post.world.World) -> [engine.input.Intent; 2] { [able(world, 0, bot.seat), able(world, 1, bot.seat)] }
 
+/// The companion can already be in the run-up when the person takes its place.
+/// Wait for them to move or plant before treating that position as the signal to jump.
+pub fn waits_after_switch(world: sky_post.world.World, human: engine.input.Intent) -> bool {
+    let n = world.moon.stood[0]
+    let together = n == world.moon.stood[1] && world.crew.bodies[0].grounded && world.crew.bodies[1].grounded
+    let stop = sky_post.moon.STOPS[n]
+    let can_wait = stop.is_firm() && stop.way is .Relay | .Whip | .Sling
+    together && can_wait && human == engine.input.Intent {}
+}
+
 /// Everything the companion does here.
 pub fn press(world: sky_post.world.World, seat: u64, human: engine.input.Intent) -> Option<engine.input.Intent> {
     let intent = able(world, seat, .Some(1 - seat))
     let me = world.crew.bodies[seat]
     let you = world.crew.bodies[1 - seat]
+    // When the person climbs back out, follow them up the steps instead of running to the far wall.
+    let rim = sky_post.moon.CRATER.from
+    let back = you.center.x < rim && human.run.x <= 0.0 && (you.grounded || human.run.x < 0.0)
+    let steps = sky_post.moon.STEPS
+    let near_steps = me.center.x < steps[steps.len() - 1].to + 0.8
+    let going_up = !me.grounded && near_steps && me.center.x > rim - 1.6
+    if back && world.moon.stood[seat] == 0 && (sky_post.moon.is_in_crater(me) || going_up) {
+        let leaps = near_steps && (me.grounded || me.velocity.y > 0.0)
+        return .Some(engine.input.Intent { run: sky_post.bot.steer(me, rim - 1.6, lane(seat)), jump_held: leaps, only_jumps: leaps })
+    }
     let is_hanging = world.crew.carriers[seat].hanging
-    // The pull is never its own. Up a rope it hangs from it may climb.
+    // Holding a jump on the way up must not become a fresh pull after a bounce.
+    intent.only_jumps = intent.jump_held
+    // Up a rope it hangs from it may climb.
     intent.reel_held = intent.reel_held && is_hanging && world.moon.is_spent[seat]
     if !me.grounded { return .Some(intent) }
     let n = world.moon.stood[seat]

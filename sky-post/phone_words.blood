@@ -2,6 +2,53 @@
 namespace sky_post.words
 
 const PHONE_LETTERS: f32 = 17.0
+/// The paper, a three-line strip and a clear lane for the carriers.
+pub const LETTER_ROOM: u32 = 260
+
+/// On a short screen a letter and a strip can leave less than a carrier's height between them.
+/// Give the letter its normal minimum reading time, then make way for the next instruction.
+pub fn for_screen(session: sky_post.session.Session, height: u32) -> Shown {
+    let hud = shown(session)
+    if !hud.has_screen || height >= LETTER_ROOM || !(hud.main is .Letter(_)) { return hud }
+    let age = session.world.seconds - session.world.letter_seconds
+    let urgent = sky_post.session.must_show_now(hud.advice)
+    // A strip that has already gone must not bring the letter back for a few frames.
+    let was_replaced = age - session.tip_seconds >= LETTER_LEAST
+    if age < LETTER_LEAST && !urgent {
+        hud.advice = .None
+    } else if hud.advice != .None || was_replaced {
+        hud.main = .Playing
+        hud.banner = .None
+    }
+    hud
+}
+
+/// The lens has already aimed for the new paper. Give it time to glide out of the way
+/// before writing over a carrier, without hiding a line once it can be read.
+pub fn for_page(session: sky_post.session.Session, screen: engine.input.Snapshot, previous: Option<(Shown, u32, u32)>) -> Shown {
+    let hud = for_screen(session, screen.height)
+    if !hud.has_screen || screen.height >= LETTER_ROOM || session.world.reading.is_none() { return hud }
+    if previous is .Some(old) && old.0.main == hud.main && old.0.advice == hud.advice { return hud }
+    let age = session.world.seconds - session.world.letter_seconds
+    let letter = hud.main is .Letter(_) && age < 0.6
+    let strip = hud.main == .Playing && hud.advice != .None && age < LETTER_LEAST + 1.5 && !sky_post.session.must_show_now(hud.advice)
+    if !letter && !strip { return hud }
+    let width = screen.width.to_f32().max(1.0)
+    let height = screen.height.to_f32().max(1.0)
+    let left = phone_strip_left(width, hud.has_buttons())
+    let bottom = if strip { phone_strip_height(phone_rows(hud.advice_text(), width - 2.0 * left)) + 7.0 } else { 0.0 }
+    let view = session.rig.view_projection(session.shot, width / height)
+    for center in session.shown_centers() {
+        let at = view.mul_vec4(center.extend(1.0))
+        let y = height * 0.5 * (1.0 - at.y / at.w)
+        if letter && y < 130.0 || strip && y > height - bottom - 4.0 {
+            hud.main = .Playing
+            hud.advice = .None
+            hud.banner = .None
+        }
+    }
+    hud
+}
 
 /// `reach` is on the safe side, so two rows bear more than twice what one does. Measured in the browser with every advice.
 const REAL_REACH: f32 = 0.87
@@ -16,11 +63,34 @@ fn phone_rows(advice: str, wide: f32) -> u64 {
 /// rule, or closer to the edges when nobody plays with the screen.
 fn phone_strip_left(width: f32, has_buttons: bool) -> f32 { if has_buttons { (width * 0.17).max(120.0).min(136.0) + 16.0 } else { 64.0 } }
 
+priv fn Shown.has_buttons(shown: Shown) -> bool {
+    let screen = engine.input.Source.Pad(engine.input.SCREEN)
+    if shown.voice is .Some(voice) { voice.device == screen } else { shown.devices[0] == screen || shown.devices[1] == screen }
+}
+
+fn phone_strip_height(rows: u64) -> f32 { 19.0 + 20.0 * rows.to_f32() }
+
+/// The notice imported with an older save can run to three rows even for one player.
+pub fn Shown.phone_notice_space(shown: Shown, width: f32) -> f32 {
+    let line = sky_post.languages.ALL[shown.menu.language().n].islands.rebuilt
+    let wide = width - 2.0 * phone_strip_left(width, shown.has_buttons())
+    phone_strip_height(phone_rows(line, wide)) + 7.0
+}
+
 const AREA_LINE_LETTERS: f32 = 16.0
+const AREA_LINE_TOP: f32 = 31.0
+const AREA_SIDES: f32 = 256.0
 
 /// How tall the box for the line under the name of an area is. The words are centred in it, so a second row needs
 /// room below or the first one climbs onto the name.
 fn phone_line_height(line: str, wide: f32) -> f32 { if reach(line) * AREA_LINE_LETTERS <= wide { 30.0 } else { 30.0 + 1.2 * AREA_LINE_LETTERS } }
+
+/// Keep a floating carrier below the last line even when it wraps.
+pub fn Shown.phone_title_bottom(shown: Shown, width: f32, area: u64) -> f32 {
+    let say = sky_post.languages.ALL[shown.menu.language().n]
+    let line = sky_post.maps.texts(shown.map, say).lines[area]
+    (AREA_LINE_TOP + phone_line_height(line, width - AREA_SIDES)).max(64.0)
+}
 
 priv fn phone_strip(mut page: engine.text.Page, text: str, rect: simd<f32, 4>) {
     let paper = engine.text.Style {
@@ -30,18 +100,25 @@ priv fn phone_strip(mut page: engine.text.Page, text: str, rect: simd<f32, 4>) {
     page.write(text, rect, paper)
 }
 
-priv fn phone_finds(mut page: engine.text.Page, shown: Shown, art: sky_post.pages.Art) {
+priv fn phone_finds(mut page: engine.text.Page, shown: Shown, art: sky_post.pages.Art, compact: bool) {
     if shown.letters_total + shown.stamps_total == 0 { return }
     let style = engine.text.Style {
         size: 16.0, color: ink(1.0), panel: cream(0.95), border: ink(0.95),
         shape: engine.text.rgba(11.0, 1.5, 2.0, 0.0),
     }
     let number = engine.text.Style { face: engine.text.HEAVY, ..engine.text.plain(16.0, ink(1.0)) }
-    page.write(" ", engine.text.rgba(10.0, 83.0, 130.0, 31.0), style)
-    page.show(art.icon(.Letters), engine.text.rgba(13.0, 86.0, 24.0, 24.0), 0.0)
-    page.write("${shown.letters}/${shown.letters_total}", engine.text.rgba(36.0, 85.0, 33.0, 26.0), number)
-    page.show(art.icon(.Album), engine.text.rgba(70.0, 86.0, 24.0, 24.0), 0.0)
-    page.write("${shown.stamps}/${shown.stamps_total}", engine.text.rgba(95.0, 85.0, 43.0, 26.0), number)
+    let left: f32 = if compact { 5.0 } else { 10.0 }
+    let icon: f32 = if compact { 18.0 } else { 24.0 }
+    let top = 98.0 - 0.5 * icon
+    let letters = left + icon + 2.0
+    let wide: f32 = if compact { 26.0 } else { 33.0 }
+    let album = letters + wide + 1.0
+    let stamps = album + icon + 1.0
+    page.write(" ", engine.text.rgba(left, 83.0, stamps + 45.0 - left, 31.0), style)
+    page.show(art.icon(.Letters), engine.text.rgba(left + 3.0, top, icon, icon), 0.0)
+    page.write("${shown.letters}/${shown.letters_total}", engine.text.rgba(letters, 85.0, wide, 26.0), number)
+    page.show(art.icon(.Album), engine.text.rgba(album, top, icon, icon), 0.0)
+    page.write("${shown.stamps}/${shown.stamps_total}", engine.text.rgba(stamps, 85.0, 43.0, 26.0), number)
 }
 
 /// The lines of a letter run on, but who a delivery note is for and what it brings stay in a row of their own.
@@ -61,9 +138,10 @@ fn phone_letter_text(text: str, contents: str, is_narrow: bool) -> str {
 }
 
 /// Reflow the narrow lines of the handwritten original across the top of the landscape view.
-priv fn phone_note(mut page: engine.text.Page, card: Card, text: str, desk: sky_post.pages.Desk) {
-    let x = if card.cups > 0 { 14.0 } else { 156.0 }
-    let wide = desk.width - x - 89.0
+priv fn phone_note(mut page: engine.text.Page, card: Card, text: str, desk: sky_post.pages.Desk, shift: f32 = 0.0) {
+    let left = if card.cups > 0 { 14.0 } else { 156.0 }
+    let x = left - shift
+    let wide = desk.width - left - 89.0
     let back = engine.text.Style {
         size: 16.0, color: ink(1.0), panel: cream(0.97), border: ink(1.0),
         shape: engine.text.rgba(12.0, 2.0, 3.0, 0.0),
@@ -93,9 +171,14 @@ priv fn phone_play(mut page: engine.text.Page, shown: Shown, desk: sky_post.page
     let texts = sky_post.maps.texts(shown.map, say)
     let stamps = art.stamps[sky_post.maps.chapter(shown.map)]
     let ending = shown.main == .Ending
+    let has_buttons = shown.has_buttons()
+    // On a short screen the coil or the greeting can reach the writing. Shift the whole
+    // sheet between the two banks of buttons without losing a line on a narrow phone.
+    let compact = has_buttons && desk.full < 300.0
+    let shift: f32 = if compact { 31.0 } else { 0.0 }
     if shown.main is .Letter(n) {
         let card = Card { letter: art.letter, stamp: stamps[sky_post.prints.corner(shown.map, n)], note: opened(shown, n, say) }
-        phone_note(mut page, card, texts.letters[n], desk)
+        phone_note(mut page, card, texts.letters[n], desk, shift)
     } else if ending {
         let card = Card { letter: art.letter, stamp: stamps[sky_post.prints.last_corner(shown.map)], cups: if shown.map == .Islands { art.cups } else { 0 }, note: tallied(shown, say) }
         phone_note(mut page, card, sky_post.maps.ending(shown.map, say, shown.stamps == shown.stamps_total, shown.is_spoilt), desk)
@@ -105,22 +188,20 @@ priv fn phone_play(mut page: engine.text.Page, shown: Shown, desk: sky_post.page
     } else if shown.banner is .Some(title) {
         let big = engine.text.Style { border: ink(1.0), shape: engine.text.rgba(0.0, 2.4, 2.0, 0.0), face: engine.text.HEAVY, ..engine.text.plain(26.0, cream(1.0)) }
         let small = engine.text.Style { size: AREA_LINE_LETTERS, color: engine.text.rgba(1.0, 0.84, 0.42, 1.0), ..big }
-        page.write(texts.names[title.area], engine.text.rgba(155.0, 1.0, desk.width - 256.0, 35.0), big)
+        let wide = desk.width - AREA_SIDES
+        page.write(texts.names[title.area], engine.text.rgba(155.0 - shift, 1.0, wide, 35.0), big)
         let line = texts.lines[title.area]
-        let wide = desk.width - 256.0
-        page.write(line, engine.text.rgba(155.0, 31.0, wide, phone_line_height(line, wide)), small)
+        page.write(line, engine.text.rgba(155.0 - shift, AREA_LINE_TOP, wide, phone_line_height(line, wide)), small)
     }
     if ending { return }
-    phone_finds(mut page, shown, art)
+    phone_finds(mut page, shown, art, compact)
     let advice = shown.advice_text()
     if advice.len() > 0 {
-        let screen = engine.input.Source.Pad(engine.input.SCREEN)
-        let has_buttons = if shown.voice is .Some(voice) { voice.device == screen } else { shown.devices[0] == screen || shown.devices[1] == screen }
         let left = phone_strip_left(desk.width, has_buttons)
         let wide = desk.width - 2.0 * left
         let rows = phone_rows(advice, wide)
         let is_single = rows == 1
-        let high = 19.0 + 20.0 * rows.to_f32()
+        let high = phone_strip_height(rows)
         let message = if is_single { advice } else { in_two(advice, wide / PHONE_LETTERS - MARGINS) }
         phone_strip(mut page, message, engine.text.rgba(left, desk.full - high - 7.0, wide, high))
     }
