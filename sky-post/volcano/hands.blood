@@ -157,9 +157,11 @@ priv fn leap_back(me: engine.physics.Body, z: f32) -> engine.input.Intent {
     engine.input.Intent { run: math.Vec2.new(-1.0, (z - me.center.z).clamp(-0.4, 0.4)), jump_held: true }
 }
 
-/// Ride a raft to the end of its run. A companion only boards it and waits for the person
-/// to open the throttle. When the person leaves, follow them off the front.
-priv fn by_water(world: sky_post.world.World, i: u64, n: u64, mate: bool) -> engine.input.Intent {
+/// Only a person drives. On the last crossing one lands first and the other
+/// feels the deck rise underfoot before taking the second jump.
+priv fn by_water(world: sky_post.world.World, i: u64, n: u64, hero: Option<u64>) -> engine.input.Intent {
+    let mate = hero == .Some(1 - i)
+    let pilot = hero == .Some(i) || hero.is_none() && i == 0
     let me = world.crew.bodies[i]
     let you = world.crew.bodies[1 - i]
     let rock = sky_post.volcano.ROCKS[n]
@@ -168,12 +170,18 @@ priv fn by_water(world: sky_post.world.World, i: u64, n: u64, mate: bool) -> eng
     let aboard = last_ground(world, 1 - i) >= n
     let leaving = run >= rock.travel - 0.2 || you.center.x > edge + 0.1
     if leaving {
-        if mate && me.grounded && you.center.x < edge - 1.4 { return go(me, edge - 1.95, lane(i)) }
+        let last = n == sky_post.volcano.LAST_BOAT
+        let waiting = last && !pilot && !world.volcano.boats[1].raised
+        if me.grounded && (waiting || mate && you.center.x < edge - 1.4) {
+            let at = edge - 2.05
+            if waiting && (me.center.x - at).abs() < 0.48 && last_ground(world, 1 - i) > n { return BRACE }
+            return go(me, at, lane(i))
+        }
         return leap(me, edge, lane(i))
     }
-    let place = edge - if mate { 2.45 } else { 3.35 }
+    let place = edge - if pilot { 4.35 } else { 2.45 }
     if !aboard || mate || !me.grounded || (me.center.x - place).abs() > 0.8 { return go(me, place, lane(i)) }
-    BRACE
+    if n == sky_post.volcano.FIRST_BOAT && pilot { HAUL } else { BRACE }
 }
 
 /// Pick a separate pad. A companion waits for the person to take either one.
@@ -203,8 +211,10 @@ priv fn onward(world: sky_post.world.World, i: u64, hero: Option<u64>) -> engine
     let mate = hero == .Some(1 - i)
     let finished = world.checkpoint + 1 == sky_post.volcano.BANKS.len() || from + 1 == sky_post.volcano.ROCKS.len()
     if finished { return send_mail(world, i, mate) }
-    if rock.travel > 0.0 { return by_water(world, i, from, mate) }
+    if rock.travel > 0.0 { return by_water(world, i, from, hero) }
     if from >= sky_post.volcano.BANKS[world.checkpoint + 1] {
+        let last = from == sky_post.volcano.LAST_BOAT + 1 && last_ground(world, 1 - i) == sky_post.volcano.LAST_BOAT
+        if last && !mate && me.grounded { return hold(world, i, false) }
         // The raft drifts home after the jump. Keep the rope anchored through the climb.
         let off_raft = !you.grounded && sky_post.volcano.ROCKS[last_ground(world, 1 - i)].travel > 0.0
         let needs_rope = me.center.y > you.center.y + sky_post.volcano.HAUL_GAP || world.crew.carriers[i].bracing

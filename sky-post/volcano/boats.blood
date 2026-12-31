@@ -1,0 +1,77 @@
+/// Two boats, one lesson. A taut rope tips the bow of the first and lets a
+/// carrier on the far bank pump water under the whole of the second.
+namespace sky_post.volcano
+
+pub const FIRST_BOAT: u64 = 17
+pub const LAST_BOAT: u64 = 20
+pub const ABOARD: f32 = 0.46
+
+@derive(Copy)
+pub struct Boat {
+    pub driving: bool = false
+    pub launched: bool = false
+    pub bow: f32 = 0.0
+    pub lift: f32 = 0.0
+    pub pumping: bool = false
+    pub raised: bool = false
+}
+
+pub fn boat_index(n: u64) -> u64 { if n == FIRST_BOAT { 0 } else { 1 } }
+
+/// The bow and every half-slice of its collision surface share this slope.
+/// The stern height is measured at the middle of the first half-slice.
+pub fn incline(world: sky_post.world.World, n: u64) -> f32 {
+    if n != FIRST_BOAT { return 0.0 }
+    world.volcano.boats[0].bow / (ROCKS[n].to - ROCKS[n].from)
+}
+
+pub fn surface(world: sky_post.world.World, n: u64, x: f32) -> f32 {
+    let level = lid(world, n)
+    if n != FIRST_BOAT { return level }
+    let stern = world.solids[world.volcano.first[n]]
+    level + (x - (stern.min.x + stern.max.x) * 0.5) * incline(world, n)
+}
+
+fn afloat(mut world: sky_post.world.World, n: u64, stood: [Option<u64>; 2], intents: [engine.input.Intent; 2], load: f32) -> (f32, f32) {
+    let rock = ROCKS[n]
+    let which = boat_index(n)
+    let boat = world.volcano.boats[which]
+    let along = sailed(world, n)
+    let travel = along
+    let empty = load == 0.0
+    let together = stood == [.Some(n); 2]
+    let taut = world.crew.rope.stretch(world.crew.bodies[0].center, world.crew.bodies[1].center) >= -0.035
+    let drives = false
+    let pulls = false
+    for i in 0..2u64 {
+        if world.volcano.helper == .Some(i) || !intents[i].brace_held { continue }
+        if stood[i] == .Some(n) { drives = true }
+        let ashore = stood[i] == .Some(n + 1) && stood[1 - i] == .Some(n)
+        if ashore && intents[i].reels() && taut { pulls = true }
+    }
+    if empty { boat.launched = false }
+    if drives && together && !boat.launched {
+        boat.launched = true
+        world.tell(.Volcano(.Driven(v(rock.from + along, lid(world, n), 0.0))))
+    }
+    boat.driving = drives && boat.launched && along < rock.travel - 0.001
+    if boat.driving { travel = (along + 4.8 * DT).min(rock.travel) }
+    else if empty { travel = (along - 5.4 * DT).max(0.0) }
+
+    let depth = rock.top - lid(world, n) + boat.lift
+    let sinking = if empty { (depth - 1.45 * DT).max(0.0) } else { (depth + load * 0.34 * DT).min(12.0) }
+    if n == FIRST_BOAT {
+        let strain = boat.launched && taut && (drives || pulls)
+        let tip: f32 = if strain { 0.32 } else { 0.0 }
+        boat.bow += (tip - boat.bow).clamp(-1.2 * DT, 1.8 * DT)
+    } else {
+        // Taking in the slack does nothing until the line really bears a load.
+        boat.pumping = pulls
+        let lift = if pulls { (sinking + 0.29).min(1.95) } else { 0.0 }
+        boat.lift += (lift - boat.lift).clamp(-1.7 * DT, 3.65 * DT)
+        if boat.lift >= ABOARD { boat.raised = true }
+        if empty || boat.lift < 0.065 { boat.raised = false }
+    }
+    world.volcano.boats[which] = boat
+    (travel, sinking - boat.lift)
+}
