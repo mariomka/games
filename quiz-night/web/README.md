@@ -31,7 +31,7 @@ The keyboard and controllers work [as on the Mac](../README.md). A finger or a m
 - A tap on a name writes another one. A phone gets a text field that stays upright above its keyboard.
 - The hints show the control somebody used last: keys, the buttons of that controller, or buttons to press.
 
-Phones have a page of their own in [`phone.blood`](../phone.blood), with letters of 16 px or more. Tablets and computers have the one of the Mac. The game lies on its side. Held upright, a phone gets the whole picture turned.
+Phones have a page of their own in [`phone.blood`](../phone.blood), with letters of 17 px or more, or 14 px on a screen as low as an old iPhone with its bars open. Tablets and computers have the one of the Mac. The game lies on its side. Held upright, a phone gets the whole picture turned.
 
 Nothing closes a page from inside, so there is no button for it. Back in the browser of a phone pauses, and leaves from the start screen. **Pantalla completa** is missing where the browser cannot do it, as on an iPhone.
 
@@ -45,7 +45,7 @@ node quiz-night/web/page-test.mjs --pictures DIR "taps"   # only the checks with
 just quiz-night-cover                                     # home card, link previews and icons again
 ```
 
-The page plays whole games with taps, keys and a controller, reloads in the middle of a question, loses its GPU, its files and its storage, and measures every question of both decks at four screen sizes.
+The page plays whole games with taps, keys and a controller, reloads in the middle of a question, loses its GPU, its files and its storage, and measures every question of both decks at five screen sizes.
 
 ## How it works
 

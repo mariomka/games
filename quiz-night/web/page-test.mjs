@@ -168,6 +168,8 @@ check("a whole game with a controller", "desktop", async player => {
 
 check("lit spaces and stray fingers", "iphone", async ({tab, start, see, until, choose, finger, look, evaluate, width, height}) => {
     await keep(tab, turn({phase: "Move", cursor: 0, players: turn().players.map((player, n) => ({...player, space: n ? 36 : 0}))}));
+    // The page keeps clear of the notch, and the board under it does not move.
+    await tab("Emulation.setSafeAreaInsetsOverride", {insets: {top: 0, left: 47, right: 47, bottom: 21}});
     await start();
     await wait(settled);
     await choose(/^Seguir|^Continuar/);
@@ -343,7 +345,7 @@ for (const screen of Object.keys(screens).filter(name => name !== "upright")) ch
     assert.ok(bad.count > 1000, "only " + bad.count);
     assert.deepEqual(bad.wrong.slice(0, 12), [], bad.wrong.length + " do not fit");
     console.log("  " + screen + ": " + bad.count + " pages, smallest letters " + bad.smallest.size.toFixed(1) + " px: " + bad.smallest.words);
-    if (touch) assert.ok(bad.smallest.size >= (screen === "tablet" ? 12 : 16), "too small");
+    if (touch) assert.ok(bad.smallest.size >= ({tablet: 12, low: 14}[screen] ?? 16), "too small");
 });
 
 assert.ok(checks.length, "no check has those words");

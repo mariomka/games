@@ -63,6 +63,8 @@ export const screens = {
     desktop: {width: 1280, height: 720, density: 1},
     iphone: {width: 844, height: 390, density: 3, touch: true},
     android: {width: 915, height: 412, density: 2.625, touch: true},
+    // An old iPhone with the bars of its browser open.
+    low: {width: 667, height: 325, density: 2, touch: true},
     upright: {width: 390, height: 844, density: 3, touch: true},
     tablet: {width: 1180, height: 820, density: 2, touch: true},
 };
