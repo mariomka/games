@@ -1,0 +1,182 @@
+/// The playing pieces are the articulated models themselves. Only the small portraits use pictures.
+namespace quiz_night.scene
+
+pub struct World {
+    pub brush: night_toys.looks.brush.Brush
+    kit: quiz_night.models.Kit
+}
+
+pub fn load() -> World needs { engine.Host } fails { engine.HostError } {
+    let brush = night_toys.looks.brush.load()?
+    let kit = quiz_night.models.load()?
+    World { brush, kit }
+}
+
+const TOYS: [night_toys.stage.Kind; 6] = [.Lamb, .Dragon, .Duck, .Bath(.Penguin), .Mouse, .Bath(.Octopus)]
+const SIZE: [f32; 8] = [1.12, 0.96, 1.18, 0.79, 1.27, 1.07, 1.85, 1.12]
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn rgb(color: u32) -> math.Vec3 { quiz_night.models.rgb(color) }
+
+priv fn cast(at: math.Vec3, size: math.Vec3, color: math.Vec3, group: u64, gloss: f32 = 0.76) -> engine.render.Instance {
+    engine.render.Instance.at(at, math.Quat.IDENTITY, size, color, group).made_of(engine.render.VINYL, 1.0 - gloss, 0.0)
+}
+
+priv fn decal(at: math.Vec3, size: math.Vec3, image: u32, light: f32) -> engine.render.Instance {
+    engine.render.Instance.at(at, math.Quat.IDENTITY, size, math.Vec3.splat(light), engine.render.NO_OUTLINE)
+        .made_of(engine.render.CARD, 0.0, 0.0).painted(image)
+}
+
+priv fn World.board(mut world: World, g: quiz_night.game.Game, layout: quiz_night.placement.Layout, art: quiz_night.art.Art) {
+    let kit: view quiz_night.models.Kit = world.kit
+    let choosing = g.phase == .Move
+    world.brush.scene.add_unshaded(kit.flat, decal(v(0.0, quiz_night.models.DESK, 0.0), v(34.0, 1.0, 31.0), art.wood, 0.72))
+    world.brush.scene.add(kit.board, cast(math.Vec3.ZERO, math.Vec3.ONE, math.Vec3.ONE, 4, 0.26))
+    for space in 0..quiz_night.board.SPACES {
+        let r = quiz_night.placement.radius(space)
+        world.brush.scene.add(kit.socket, cast(quiz_night.placement.point(space), v(r, 1.0, r), math.Vec3.ONE, 5))
+    }
+    for space in 0..quiz_night.board.SPACES {
+        let r = quiz_night.placement.radius(space)
+        let category = quiz_night.board.category(space)
+        let dim = choosing && !layout.lit[space]
+        let tint = rgb(quiz_night.art.COLOURS[category].to_u32()).scale(if dim { 0.48 } else { 1.0 })
+        let glow: f32 = if layout.lit[space] { 0.10 } else { 0.02 }
+        let size = v(r, 1.0 + layout.floor[space] / quiz_night.models.TOP, r)
+        world.brush.scene.add(kit.tile, cast(quiz_night.placement.point(space), size, tint, 6 + space).glowing(glow))
+    }
+    for space in 0..quiz_night.board.SPACES {
+        let r = quiz_night.placement.radius(space) * 0.75
+        let image = art.symbols[quiz_night.board.category(space)]
+        let at = quiz_night.placement.point(space).add(math.Vec3.Y.scale(quiz_night.models.TOP + layout.floor[space] + 0.014))
+        let tone: f32 = if choosing && !layout.lit[space] { 0.52 } else { 1.0 }
+        world.brush.scene.add_unshaded(kit.flat, decal(at, v(r, 1.0, r), image, tone))
+    }
+    for space in 0..quiz_night.board.SPACES {
+        if !layout.lit[space] && layout.selected != space { continue }
+        let scale = quiz_night.placement.radius(space)
+        let at = quiz_night.placement.point(space).add(math.Vec3.Y.scale(quiz_night.models.TOP + layout.floor[space] - 0.06))
+        let selected = layout.selected == space
+        let tint = if selected { rgb(0xff9918) } else { rgb(0xfff9d6) }
+        world.brush.scene.add(kit.halo, cast(at, v(scale, 1.0, scale), tint, 47).glowing(if selected { 0.76 } else { 0.22 }))
+    }
+}
+
+priv fn World.route(mut world: World, layout: quiz_night.placement.Layout, g: quiz_night.game.Game) {
+    if g.phase != .Move && g.phase != .Walk { return }
+    world.brush.stand(math.Vec3.ZERO)
+    world.brush.light(0.75)
+    if g.phase == .Move {
+        let centre = quiz_night.placement.point(layout.selected)
+        let r = quiz_night.placement.radius(layout.selected)
+        let y = layout.floor[layout.selected] + quiz_night.models.TOP + 0.05
+        for i in 0..10u64 {
+            let a = i.to_f32() * std.f32.TAU * 0.1 + world.brush.seconds * 0.5
+            let at = centre.add(v(a.sin() * r * 1.1, y, a.cos() * r * 1.1))
+            world.brush.ball(0xffd669, at, math.Vec3.splat(0.115))
+        }
+    }
+    for i in 0..g.die {
+        let from = quiz_night.placement.point(layout.path[i])
+        let to = quiz_night.placement.point(layout.path[i + 1])
+        let at = from.lerp(to, 0.5).add(v(0.0, 0.54, 0.0))
+        world.brush.ball(0xffce42, at, math.Vec3.splat(0.14))
+    }
+    world.brush.matter()
+}
+
+priv fn World.piece(mut world: World, piece: u64, seat: quiz_night.placement.Seat, active: bool, phase: quiz_night.game.Phase) {
+    let display = quiz_night.placement.is_setup(phase)
+    let color = rgb(quiz_night.art.TOKENS[piece].to_u32())
+    let base = seat.at
+    let size = seat.size
+    let seconds = world.brush.seconds
+    if active {
+        let rim = cast(base, v(0.83, 1.0, 0.83).scale(size), rgb(0xffc84c), 60 + piece)
+        world.brush.scene.add(world.kit.halo, rim.glowing(0.42))
+    }
+    world.brush.scene.add(world.kit.stand, cast(base, v(size, size + seat.riser / 0.21, size), color, 70 + piece))
+    let origin = base.add(v(0.0, 0.19 * size + seat.riser, 0.0))
+    let sway = (seconds * 1.61 + piece.to_f32() * 1.3).sin()
+    let yaw = seat.yaw + sway * 0.055
+    let walking = seat.flight > 0.005
+    world.brush.origin = origin
+    world.brush.scale = size * SIZE[piece]
+    world.brush.seconds = seconds + piece.to_f32() * 0.43
+    world.brush.glow = if active || display { 0.09 } else { 0.035 }
+    if piece < 2 {
+        let hero = night_toys.stage.Hero {
+            yaw, stride: seconds * 15.0, velocity: v(4.0 * seat.flight, 0.0, 0.0),
+            landed: 1.0,
+        }
+        night_toys.looks.figures.hero(mut world.brush, piece, hero, math.Vec3.ZERO)
+    } else {
+        let kind = TOYS[piece - 2]
+        let toy = night_toys.stage.Toy {
+            kind, at: math.Vec3.ZERO, yaw, is_mended: kind != .Bath(.Penguin),
+            mood: if display { .Waving } else { .Still }, mood_seconds: seconds,
+            is_walking: walking, stride: seconds * 15.0,
+        }
+        night_toys.looks.figures.toy(mut world.brush, toy)
+    }
+    world.brush.seconds = seconds
+    world.brush.origin = math.Vec3.ZERO
+    world.brush.scale = 1.0
+    world.brush.glow = 0.0
+    if active && (phase == .Move || phase == .Walk) {
+        let at = origin.add(v(0.0, (2.94 + sway * 0.10) * size, 0.0))
+        world.brush.scene.add_unshaded(world.kit.pointer, cast(at, math.Vec3.splat(size), rgb(0xffac20), 80).glowing(0.36))
+    }
+}
+
+priv fn World.picture(mut world: World, g: quiz_night.game.Game, layout: quiz_night.placement.Layout, aspect: f32) {
+    let display = quiz_night.placement.is_setup(g.phase)
+    let selected = layout.seats[g.turn]
+    let together = selected.size < 1.05 && g.players[g.turn].space == quiz_night.board.CENTRE
+    let narrow = (1.62 / aspect).max(1.0)
+    let (pitch, target, distance): (f32, math.Vec3, f32) = if display {
+        (0.36, v(0.0, 2.00, 1.4), 19.8)
+    } else if g.phase == .Pass {
+        if together { (0.60, v(0.0, 1.59, 0.30), 17.6) }
+        else { (0.45, selected.at.add(v(0.0, 1.19 * selected.size, 0.0)), 11.6 * selected.size.max(0.95)) }
+    } else {
+        (0.735, v(0.0, 0.25, 3.26), 42.6)
+    }
+    world.brush.aspect = aspect
+    world.brush.rig = engine.camera.Rig { pitch, fov_y: 0.45 }
+    world.brush.shot = engine.camera.Shot { target, distance: distance * narrow }
+    world.brush.look()
+}
+
+pub fn World.paint(mut world: World, table: quiz_night.game.Table, art: quiz_night.art.Art, size: engine.WindowSize, seconds: f32) -> engine.render.Frame {
+    world.brush.clear()
+    world.brush.without_lamps = 0.87
+    world.brush.seconds = seconds
+    let width = size.width.to_f32()
+    let height = size.height.to_f32()
+    let g: view quiz_night.game.Game = table.game
+    let layout = quiz_night.placement.arrange(table, seconds)
+    world.picture(g, layout, width / height)
+    world.board(g, layout, art)
+    world.route(layout, g)
+    let display = quiz_night.placement.is_setup(g.phase)
+    if display {
+        let w = if g.phase == .Player { 2.8 } else { quiz_night.placement.setup_spacing(g.count) * g.count.to_f32() * 0.65 }
+        world.brush.scene.add(world.kit.stand, cast(v(0.0, 0.0, 0.84), v(w, 4.0, 3.52), rgb(0x9b2b3b), 49))
+    }
+    for i in 0..g.count {
+        if g.phase == .Player && i != g.turn { continue }
+        world.piece(g.players[i].piece, layout.seats[i], i == g.turn && !display, g.phase)
+    }
+    let covered = table.menu != .Closed || g.phase is .Category | .Question | .Reveal | .Winner
+    let look = engine.look.Look {
+        light: v(-0.49, 0.91, 0.41), sun: v(1.02, 0.91, 0.76), shade: v(0.62, 0.56, 0.68),
+        bounce: v(0.56, 0.46, 0.51), rim: v(0.66, 0.51, 0.45), contact: 0.98,
+        ink_strength: 0.19, ink: v(0.65, 0.29, 0.49), corners: 0.30,
+        bloom: 0.23, bloom_from: 1.02, ..night_toys.looks.light.look(.Lamp)
+    }
+    look.frame(engine.look.View {
+        rig: world.brush.rig, shot: world.brush.shot, width, height, seconds, feet: world.brush.feet,
+        curtain: engine.look.Curtain { dim: if covered { 0.64 } else { 0.0 } },
+    })
+}

@@ -18,8 +18,10 @@ Run `just test-quiz-night` for the board, input, game, questions, fonts and savi
 
 For off-screen PNGs create a folder, then run `just quiz-night --shots DIR --players 8 --long --size 1920x1080`. The defaults are five players and a short game. Try `--size 640x400` for the smallest window.
 
+Run `just quiz-night --frames 300 --players 8 --size 1920x1080` for off-screen Metal frame times on the full board.
+
 ## Art and questions
 
-The pieces are portraits rendered from the models in Juguetes de noche. The table uses the wood painting from Correo del cielo. Rebuild the PNGs with `just quiz-night-art` on a Mac with Node and `rsvg-convert`. Neither tool is needed to play.
+The pieces use the articulated models from Juguetes de noche. The small portraits are renders of those same toys. The table uses the wood painting from Correo del cielo. Rebuild the PNGs with `just quiz-night-art` on a Mac with Node and `rsvg-convert`. Neither tool is needed to play.
 
 Each UTF-8 TSV row has a category, the question (up to 110 characters), the right answer, then three wrong answers for adults or two for children. Answers have up to 34 characters. No header. The six keys are `geography`, `history`, `science`, `arts`, `screen` and `sports`.

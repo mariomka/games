@@ -2,6 +2,7 @@
 namespace quiz_night
 
 struct Driver {
+    world: quiz_night.scene.World
     slot: u32
     table: quiz_night.game.Table
     controls: quiz_night.controls.Controls = quiz_night.controls.Controls {}
@@ -35,11 +36,12 @@ priv fn Driver.tap(mut d: Driver, deck: quiz_night.deck.Deck, key: quiz_night.ga
     d.poll(deck)
 }
 
-priv fn Driver.shot(d: Driver, options: Options, art: quiz_night.art.Art, name: str) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
+priv fn Driver.shot(mut d: Driver, options: Options, art: quiz_night.art.Art, name: str) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
     if options.shots.is_empty() { return }
     engine.Host.write(quiz_night.page.draw(d.table, options.size.width.to_f32(), options.size.height.to_f32(), d.controls.pad, art))
     engine.Host.save_next("${options.shots}/$name.png")
-    let _ = engine.Host.draw(frame(options.size), engine.render.Scene.new())?
+    let frame = d.world.paint(d.table, art, options.size, 0.53)
+    let _ = engine.Host.draw(frame, d.world.brush.scene)?
 }
 
 priv fn expect(ok: bool, message: str) fails { engine.HostError } {
@@ -74,11 +76,13 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
     while d.table.game.phase != .Winner && turns < 400 {
         d.keyboard = turns % 3 == 1
         expect(d.table.game.phase == .Pass && d.table.game.turn == turns % count, "turno")?
+        if turns == count { d.shot(options, art, "next")? }
         d.tap(deck, .Accept)
         if d.table.game.phase == .Move {
             d.tap(deck, .Right)
             d.tap(deck, .Left)
             if turns == 0 { d.shot(options, art, "move")? }
+            if turns == count + 1 { d.shot(options, art, "crossing")? }
             d.tap(deck, .Accept)
             if turns == 0 {
                 expect(!d.table.tick(deck, quiz_night.game.STEP_SECONDS * 0.5), "primer paso")?
@@ -136,12 +140,40 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
 
 priv fn rehearse(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
     engine.Host.fix_size(options.size)
+    if options.frames > 0 { return measure(options, art, deck)? }
     let slot = engine.MacHost.plug_fake_pad()
+    let driver = Driver { world: quiz_night.scene.load()?, slot, table: quiz_night.game.Table.open(quiz_night.game.Game.new(23)) }
     for count in [1u64, 2, 5, 8] {
         for goal in [3u64, 6] {
-            let driver = Driver { slot, table: quiz_night.game.Table.open(quiz_night.game.Game.new(23)) }
+            driver.table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+            driver.keyboard = false
             if !options.rehearse { return driver.play(options, art, deck, options.players, options.goal)? }
             driver.play(options, art, deck, count, goal)?
         }
     }
+}
+
+/// A real Metal pass with the selected player count and a moving selection, independent of display sync.
+priv fn measure(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
+    let world = quiz_night.scene.load()?
+    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+    table.game.count = options.players
+    table.game.phase = .Pass
+    for i in 1..options.players { table.game.players[i].space = i * 3 }
+    table.press(.Accept, deck)
+    let report = engine.report.Report.new()
+    let last = std.perf.now_ns()
+    for i in 0..options.frames {
+        let start = std.perf.now_ns()
+        if i % 36 == 0 {
+            table.press(.Right, deck)
+            engine.Host.write(quiz_night.page.draw(table, options.size.width.to_f32(), options.size.height.to_f32(), 0, art))
+        }
+        let frame = world.paint(table, art, options.size, 0.53 + i.to_f32() / 60.0)
+        let game_ns = std.perf.now_ns() - start
+        let timing = engine.Host.draw(frame, world.brush.scene)?
+        report.add((start - last).to_f64() / 1_000_000_000.0, game_ns, std.perf.now_ns() - start, timing)
+        last = start
+    }
+    std.sys.Stdio.eprintln(report.summary())
 }

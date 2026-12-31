@@ -1,0 +1,116 @@
+/// World-space stops, shared stands and the arc of each hop. All distances are in table units.
+namespace quiz_night.placement
+
+@derive(Copy)
+pub struct Seat {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub size: f32 = 1.0
+    pub yaw: f32 = 0.0
+    pub flight: f32 = 0.0
+    pub riser: f32 = 0.0
+}
+
+pub struct Layout {
+    pub floor: [f32; 37] = [0.0; 37]
+    pub lit: [bool; 37] = [false; 37]
+    pub path: [u64; 7] = [0; 7]
+    pub seats: [Seat; 8] = [Seat {}; 8]
+    pub selected: u64 = quiz_night.board.SPACES
+}
+
+pub fn point(space: u64) -> math.Vec3 {
+    if space == quiz_night.board.CENTRE { return math.Vec3.ZERO }
+    let n = if space < 24 { space } else { (space - 24) / 2 * 4 }
+    let angle = n.to_f32() * std.f32.TAU / 24.0
+    let r: f32 = if space < 24 { quiz_night.models.TRACK } else if space % 2 == 0 { 6.22 } else { 3.53 }
+    math.Vec3.new(angle.sin() * r, 0.0, -angle.cos() * r)
+}
+
+pub fn radius(space: u64) -> f32 { if space == quiz_night.board.CENTRE { 1.96 } else { 1.0 } }
+
+/// The last row is centred independently so no two faces have to sit on top of one another.
+priv fn seat(places: [u64], player: u64, turn: u64, floor: f32) -> Seat {
+    let space = places[player]
+    let count: u64 = 0
+    let index: u64 = 0
+    for i in 0..places.len() {
+        if places[i] == space {
+            count += 1
+            if i < player && i != turn { index += 1 }
+        }
+    }
+    if player == turn { index = count - 1 }
+    let cols: u64 = if count >= 5 { 3 } else if count > 1 { 2 } else { 1 }
+    let rows = (count + cols - 1) / cols
+    let row = index / cols
+    let across = std.num.min(cols, count - row * cols)
+    let size: f32 = if count == 1 { 1.04 } else if count == 2 { 0.64 } else if count <= 4 { 0.56 } else { 0.38 }
+    size = (size * radius(space)).min(1.38)
+    let x = ((index % cols).to_f32() - 0.5 * (across - 1).to_f32()) * size * 1.65
+    let z = (row.to_f32() - 0.5 * (rows - 1).to_f32()) * size * 1.64
+    let at = point(space).add(math.Vec3.new(x, quiz_night.models.TOP + floor, z))
+    let riser = (rows - row - 1).to_f32() * size * 0.51
+    Seat { at, size, yaw: -at.x * 0.035, riser }
+}
+
+pub fn is_setup(phase: quiz_night.game.Phase) -> bool { phase is .Count | .Player | .Length }
+
+pub fn setup_spacing(count: u64) -> f32 { (15.0f32 / count.to_f32()).min(2.68) }
+
+priv fn display(game: quiz_night.game.Game, i: u64) -> Seat {
+    if game.phase == .Player {
+        return Seat { at: math.Vec3.new(0.0, 0.84, 1.15), size: 1.70, yaw: 0.12 }
+    }
+    let spacing = setup_spacing(game.count)
+    let x = (i.to_f32() - 0.5 * (game.count - 1).to_f32()) * spacing
+    let at = math.Vec3.new(x, 0.84, 1.36 - x * x * 0.027)
+    Seat { at, size: spacing * 0.57, yaw: -x * 0.073 }
+}
+
+pub fn arrange(table: quiz_night.game.Table, seconds: f32) -> Layout {
+    let g: view quiz_night.game.Game = table.game
+    let layout = Layout {}
+    let walking = g.phase == .Walk
+    let choosing = g.phase == .Move
+    layout.floor[quiz_night.board.CENTRE] = 0.14
+    if walking || choosing {
+        let options = g.options()
+        layout.path = options[g.cursor].stops
+        layout.selected = layout.path[g.die]
+        if choosing {
+            for path in options {
+                let space = path.stops[g.die]
+                layout.lit[space] = true
+                layout.floor[space] += if space == layout.selected { 0.52 + (seconds * 4.5).sin() * 0.065 } else { 0.22 }
+            }
+        }
+    }
+    let before = [0u64; 8]
+    for i in 0..g.count { before[i] = g.players[i].space }
+    let after = before
+    if walking {
+        before[g.turn] = layout.path[g.step]
+        after[g.turn] = layout.path[g.step + 1]
+    }
+    let t = (table.elapsed / quiz_night.game.STEP_SECONDS).clamp(0.0, 1.0)
+    let blend = t * t * (3.0 - 2.0 * t)
+    for i in 0..g.count {
+        if is_setup(g.phase) {
+            layout.seats[i] = display(g, i)
+            continue
+        }
+        let here = seat(before[0..g.count], i, g.turn, layout.floor[before[i]])
+        if !walking {
+            layout.seats[i] = here
+            continue
+        }
+        let there = seat(after[0..g.count], i, g.turn, layout.floor[after[i]])
+        let flight = if i == g.turn { 4.0 * t * (1.0 - t) } else { 0.0 }
+        let delta = there.at.sub(here.at)
+        let yaw = here.yaw.lerp(there.yaw, blend) + flight * delta.x.atan2(delta.z.abs().max(0.2)) * 0.72
+        let at = here.at.lerp(there.at, blend).add(math.Vec3.Y.scale(flight * 1.09))
+        let size = here.size.lerp(there.size, blend)
+        layout.seats[i] = Seat { at, size, yaw, flight, riser: here.riser.lerp(there.riser, blend) }
+    }
+    layout
+}
