@@ -1,0 +1,124 @@
+/// A single stone can have dozens of narrow faces. When a fall unwinds
+/// several at once the string can still cut across a row of them after
+/// the usual edge solver has finished. Take the nearest clear way around
+/// the row, then let the individual edges catch the string next step.
+namespace sky_post.volcano
+
+priv fn blocked(from: math.Vec3, to: math.Vec3, solids: [math.Aabb]) -> bool {
+    let bounds = math.Aabb.EMPTY.expand(from).expand(to)
+    solids.any(|box| bounds.intersects(box) && engine.physics.crosses(from, to, box))
+}
+
+/// Slide a turn in from above the carrier until it rests against the rim.
+priv fn tight(from: math.Vec3, corner: math.Vec3, other: math.Vec3, solids: [math.Aabb]) -> math.Vec3 {
+    if corner == from { return from }
+    let skin = math.Vec3.splat(sky_post.tuning.BEND_TOUCH)
+    let near = corner
+    let far = other
+    for _ in 0..8u64 {
+        let middle = near.lerp(far, 0.5)
+        let buried = solids.any(|box| engine.physics.crosses(from, middle, math.Aabb.new(box.min.sub(skin), box.max.add(skin))))
+        if buried { far = middle } else { near = middle }
+    }
+    near
+}
+
+priv fn round_row(from: math.Vec3, to: math.Vec3, solids: [math.Aabb]) -> Option<[math.Vec3; 2]> {
+    let best: Option<[math.Vec3; 2]> = .None
+    let shortest = std.f32.INFINITY
+    for axis in [math.Vec3.Y, math.Vec3.Z, math.Vec3.X] {
+        for sign in [1.0f32, -1.0] {
+            let normal = axis.scale(sign)
+            let a = from
+            let b = to
+            // A taller neighbour can hide the first face. Each pass goes
+            // at least one column further out until the whole span clears.
+            for _ in 0..solids.len() {
+                let edge = std.f32.NEG_INFINITY
+                for box in solids {
+                    if !engine.physics.crosses(a, b, box) { continue }
+                    let face = if sign > 0.0 { box.max } else { box.min }
+                    edge = edge.max(face.dot(normal) + sky_post.tuning.BEND_SKIN)
+                }
+                if !edge.is_finite() {
+                    a = tight(from, a, b, solids)
+                    b = tight(to, b, a, solids)
+                    let cost = from.distance(a) + a.distance(b) + b.distance(to)
+                    if cost < shortest {
+                        shortest = cost
+                        best = .Some([a, b])
+                    }
+                    break
+                }
+                a = from.add(normal.scale((edge - from.dot(normal)).max(0.0)))
+                b = to.add(normal.scale((edge - to.dot(normal)).max(0.0)))
+                if blocked(from, a, solids) || blocked(b, to, solids) { break }
+            }
+        }
+    }
+    best
+}
+
+pub fn check_line(mut rope: sky_post.rope.Rope, bodies: [engine.physics.Body; 2], solids: [math.Aabb]) {
+    let a = bodies[0].center
+    let b = bodies[1].center
+    let start = a
+    for i in 0..(rope.bends.len() + 1) {
+        let end = if i == rope.bends.len() { b } else { rope.bends[i].point }
+        if blocked(start, end, solids) {
+            let .Some(pair) = round_row(a, b, solids) else { return }
+            rope.bends.clear()
+            for point in pair {
+                if point != a && point != b { rope.bends.push(sky_post.bends.in_the_air(point)) }
+            }
+            rope.give(a, b)
+            return
+        }
+        start = end
+    }
+}
+
+/// A slack loop can roll off one slice and enter the side of the next. Check
+/// the actual spans, including the knot on the belt of somebody against a wall.
+pub fn over_basalt(move points: Vec<math.Vec3>, centers: [math.Vec3; 2], solids: [math.Aabb]) -> Vec<math.Vec3> {
+    if !buried(points, solids) { return points }
+    let end = points.len() - 1
+    let a = sky_post.bends.slid(centers[0], points[0].sub(centers[0]), solids)
+    let b = sky_post.bends.slid(centers[1], points[end].sub(centers[1]), solids)
+    points[0] = a
+    points[end] = b
+    let line = sky_post.bends.cleared(move points, solids)
+    if !buried(line, solids) { return line }
+    if round_row(a, b, solids) is .Some(pair) { return [a, pair[0], pair[1], b] }
+    line
+}
+
+priv fn buried(points: [math.Vec3], solids: [math.Aabb]) -> bool {
+    let bounds = math.Aabb.EMPTY
+    for point in points { bounds = bounds.expand(point) }
+    for box in solids {
+        if !bounds.intersects(box) { continue }
+        for i in 1..points.len() {
+            if engine.physics.crosses(points[i - 1], points[i], box) { return true }
+        }
+    }
+    false
+}
+
+/// Separating someone from their partner can press a boot back into a
+/// narrow seam. Settle that contact against the same group of slices.
+pub fn free_boots(mut bodies: [engine.physics.Body; 2], solids: [math.Aabb]) {
+    let size = sky_post.crew.TUNING
+    for _ in 0..5u64 {
+        let pressed = for box in solids {
+            let hit = for body in bodies {
+                let p = body.center
+                if p.x < box.min.x - size.radius || p.x > box.max.x + size.radius || p.y >= box.max.y + HALF - 0.0005 { continue }
+                if engine.physics.capsule_box(p, size, box) is .Some(contact) && contact.depth > 0.0005 { break true }
+            } else { false }
+            if hit { break true }
+        } else { false }
+        if !pressed { break }
+        engine.physics.collide(mut bodies, solids, size)
+    }
+}
