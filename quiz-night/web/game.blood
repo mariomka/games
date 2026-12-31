@@ -1,0 +1,93 @@
+/// One call per display frame. The browser supplies the engine_host_* and quiz_* imports.
+namespace quiz_web
+
+pub extern service Browser {
+    fn error(message: [u8]) = "quiz_error"
+    /// The turn, and how loud it is. 0 when the browser refuses to remember it.
+    fn save(game: [u8], volume: [u8]) -> u32 = "quiz_save"
+    /// The name that somebody may write now and its box on the page, or a box without room.
+    fn name(text: [u8], x: f32, y: f32, width: f32, height: f32) = "quiz_name"
+}
+
+struct Game {
+    session: quiz_night.session.Session
+    /// The surface of the GPU. Phones write their pages in larger pixels.
+    view: engine.WindowSize = engine.WindowSize { width: 1, height: 1 }
+}
+
+/// Every model on its way to the GPU, in an instance of its own. The game counts the same ids.
+@export("quiz_meshes")
+pub fn meshes() {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        try { let _ = quiz_night.scene.load()? } catch { engine.HostError { message } => Browser.error(message) }
+    }
+}
+
+priv fn words(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+@export("quiz_start")
+pub fn start(saved: [u8], volume: [u8], adults: [u8], children: [u8], seed: u64, touch: u32, can_fill: u32) -> u64 {
+    provide { Browser, engine.MacHost, engine.Host.Mac } {
+        try {
+            let deck = quiz_night.deck.parse(words(adults), words(children))?
+            let table = quiz_night.game.Table.open(quiz_night.save.decode(words(saved), seed))
+            table.volume = quiz_night.save.decode_volume(words(volume))
+            return std.hot.box_new(Game { session: quiz_night.session.Session.new(move table, move deck)? })
+        } catch {
+            engine.HostError { message } => Browser.error(message)
+            quiz_night.deck.Error { problem } => Browser.error(problem)
+        }
+        0
+    }
+}
+
+@export("quiz_pixels")
+pub fn pixels(handle: u64, width: u32, height: u32) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.view = engine.WindowSize { width, height }
+        0
+    }
+}
+
+/// What somebody has written so far. The browser puts accents together and moves the caret.
+@export("quiz_rename")
+pub fn rename(handle: u64, name: [u8]) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.session.rename(words(name))
+        0
+    }
+}
+
+/// The page has to be written again on a new surface.
+@export("quiz_refresh")
+pub fn refresh(handle: u64) -> u32 {
+    std.hot.with_box_mut<Game, u32>(handle) { game =>
+        game.session.stale = true
+        0
+    }
+}
+
+priv fn Game.frame(mut game: Game, seconds: f64) needs { engine.Host, Browser, quiz_night.letters.Mac } fails { engine.HostError } {
+    let snapshot = engine.Host.poll()
+    if game.session.turn(snapshot, "", seconds.to_f32()) {
+        let table: view quiz_night.game.Table = game.session.table
+        let kept = Browser.save(std.json.encode(table.game), std.json.encode(table.volume)) == 1
+        game.session.table.save_failed = !kept
+    }
+    game.session.write(engine.WindowSize { width: snapshot.width, height: snapshot.height })
+    let _ = game.session.draw(game.view)?
+}
+
+/// Always 1: there is no page without a game behind it.
+@export("quiz_tick")
+pub fn tick(handle: u64, seconds: f64) -> u32 {
+    provide { Browser, quiz_night.letters.Mac, engine.MacHost, engine.Host.Mac } {
+        std.hot.with_box_mut<Game, u32>(handle) { game =>
+            game.frame(seconds) catch { engine.HostError { message } => Browser.error(message) }
+            1
+        }
+    }
+}
+
+@export("quiz_close")
+pub fn close(handle: u64) { std.hot.box_drop<Game>(handle) }
