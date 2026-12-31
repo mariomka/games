@@ -2,10 +2,13 @@
 
 A local quiz for one to eight people, in Spanish, on a Mac. Start from the repository root with `just quiz-night`. Pass a single controller to the next player when their face appears.
 
+For a double-click launch, run `just quiz-night-app` once and open `build/¡Lo tengo!.app`. The app contains the questions, artwork and game. You can move it away from the checkout.
+
 - Use the stick or D-pad to move, the bottom face button to confirm and the right one to go back. On the keyboard use the arrows, Return and Escape. Command-F switches to full screen.
 - Pick the player count. For each person, move up or down between name, piece and age. Left and right change a field. You can also type a name. Confirm once to move to the next person. Each piece belongs to one player, so choosing someone else's swaps the two.
 - Collect three colours in a short game or all six in a long one. Roll once and pick a lit space. On the star you pick the subject too. Move to select an answer, then confirm. The next player goes after each question.
 - Once you have enough colours, the others choose the subject of your final question on your next turn. A miss means another try next turn.
+- Pause with the back button or Escape for full screen, sound, restart and quit. On the sound row, switch between music and effects, effects alone and silence. The setting is remembered.
 
 The game remembers the players, the current turn, the shuffled answers and each age and subject's discard pile. You can quit during a question. Use `--keep DIR` to play with a separate save.
 

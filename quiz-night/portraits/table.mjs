@@ -139,7 +139,7 @@ function title() {
         [748, 12, 8, 'M0 0V64M0 97V98'],
     ]
     const outline = (stroke, width, offset) => `<g fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 ${offset})">
-        ${letters.map(([x, y, angle, d]) => place(x, y, rotate(angle, `<path d="${d}"/>`))).join('')}</g>`
+        ${letters.map(([x, y, angle, d]) => place(x + (x < 300 ? -12 : 12), y, rotate(angle, `<path d="${d}"/>`))).join('')}</g>`
     return `<defs>${brass}</defs>
         <g transform="translate(64 20)">
             ${outline('#712438', 51, 8)}
@@ -148,8 +148,8 @@ function title() {
             ${outline('#ffdf72', 28, 0)}
             ${outline('#fff7ca', 23, -2)}
         </g>
-        ${star(30, 66, 23, '#eb8d40', 8)}${star(44, 25, 13, '#d24840', -6)}
-        ${star(853, 104, 24, '#f4ab35', 7)}${star(877, 53, 14, '#d04845', 20)}
+        ${star(23, 66, 22, '#eb8d40', 8)}${star(40, 25, 13, '#d24840', -6)}
+        ${star(860, 104, 22, '#f4ab35', 7)}${star(877, 53, 14, '#d04845', 20)}
         <path d="M288 16L300 28M314 7L319 24M342 6L339 18" stroke="#eb8d40" stroke-width="7" stroke-linecap="round"/>
         <path d="M116 170Q286 146 490 170Q322 158 145 185Z" fill="#d4503d"/>`
 }
@@ -173,6 +173,28 @@ function enamel() {
         <path d="M22 30A54 54 0 0 1 77 12" fill="none" stroke="#fffae5" stroke-width="5" stroke-linecap="round" opacity=".8"/>`
 }
 
+function icon() {
+    const corners = [[-104,-104],[104,-104],[-104,104],[104,104]]
+    const pips = corners.map(([x,y])=>place(x, y, `<circle r="40" fill="#6a2436"/>
+        <circle cy="-3" r="34" fill="#3c182d"/><path d="M-23 13 Q0 44 24 11" fill="#803f45"/>`)).join('')
+    return `<defs>${brass}
+        <radialGradient id="red" cx=".40" cy=".29" r=".72"><stop stop-color="#df5b39"/><stop offset="1" stop-color="#6b1b31"/></radialGradient>
+        <linearGradient id="cream" x2="0" y2="1"><stop stop-color="#fffef0"/><stop offset="1" stop-color="#ffe2a8"/></linearGradient>
+    </defs>
+    <rect x="96" y="107" width="832" height="832" rx="191" fill="#451425"/>
+    <rect x="96" y="89" width="832" height="832" rx="191" fill="url(#brass)"/>
+    <rect x="115" y="108" width="794" height="794" rx="177" fill="url(#red)" stroke="#681b30" stroke-width="8"/>
+    <rect x="137" y="130" width="750" height="750" rx="158" fill="none" stroke="#fdd773" stroke-width="6" stroke-dasharray="14 12"/>
+    ${place(511, 489, rotate(-14, `
+        <rect x="-233" y="-188" width="466" height="466" rx="99" fill="#d78a42" stroke="#43162f" stroke-width="22"/>
+        <rect x="-233" y="-233" width="466" height="466" rx="99" fill="url(#cream)" stroke="#43162f" stroke-width="22"/>
+        ${pips}
+        <path d="M0 -87L25 -28L88 -25L40 17L55 79L0 45L-55 79L-40 17L-88 -25L-25 -28Z" fill="url(#brass)" stroke="#712238" stroke-width="14" stroke-linejoin="round"/>
+    `))}
+    ${star(238, 290, 78, '#ffdb66', -8)}${star(329, 216, 39, '#ffffad', 7)}
+    ${star(789, 706, 91, '#ffdb66', 6)}${star(696, 797, 39, '#ffffad', -8)}`
+}
+
 export function bakeTable(draw) {
     draw('wheel', 850, 850, wheel(), 1020)
     draw('party', 1920, 1080, table(), 1920)
@@ -180,4 +202,5 @@ export function bakeTable(draw) {
     draw('title', 900, 210, title(), 1350)
     draw('fireworks', 840, 270, celebration(), 840)
     draw('enamel', 128, 128, enamel(), 128)
+    draw('icon', 1024, 1024, icon(), 1024)
 }

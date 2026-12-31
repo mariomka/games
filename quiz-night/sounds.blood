@@ -1,0 +1,94 @@
+/// The same synthesiser and mixer as the other games. Everything fits in memory at launch.
+namespace quiz_night.sounds
+
+pub struct Sounds {
+    mixer: engine.mixer.Mixer
+    roll: u64
+    right: u64
+    wrong: u64
+    win: u64
+}
+
+priv fn pluck(key: u32, delay: f32, seconds: f32, volume: f32) -> engine.sound.Note {
+    let pitch = engine.sound.pitch(key)
+    engine.sound.Note { wave: .Pluck, from_hz: pitch, to_hz: pitch, seconds, volume, delay }
+}
+
+/// A wooden die taps the table three times. The last impact is softer and shorter.
+priv fn die() -> Vec<f32> {
+    let notes: Vec<engine.sound.Note> = []
+    for (delay, pitch, volume) in [(0.0f32, 675.0f32, 0.39f32), (0.092, 480.0, 0.34), (0.151, 790.0, 0.23)] {
+        notes.push(engine.sound.Note { wave: .Noise, from_hz: 0.0, to_hz: 0.0, seconds: 0.019, volume: volume * 0.55, delay, attack: 0.0004 })
+        notes.push(engine.sound.Note { wave: .Sine, from_hz: pitch, to_hz: pitch * 0.58, seconds: volume * 0.19, volume, delay, attack: 0.0008 })
+    }
+    engine.sound.render(notes)
+}
+
+/// An original, sparse accompaniment. Let the last notes ring across the seam.
+priv fn music() -> Vec<f32> {
+    let notes: Vec<engine.sound.Note> = []
+    let bars: [[u32; 4]; 8] = [
+        [43, 62, 69, 71], [47, 62, 66, 69], [48, 64, 67, 74], [50, 60, 67, 69],
+        [40, 59, 67, 74], [45, 60, 64, 71], [48, 59, 64, 67], [38, 60, 66, 69],
+    ]
+    for i in 0..bars.len() {
+        let start = i.to_f32() * 3.2
+        let chord = bars[i]
+        let bass = engine.sound.pitch(chord[0])
+        notes.push(engine.sound.Note { wave: .Sine, from_hz: bass, to_hz: bass, seconds: 3.25, delay: start, attack: 0.09, volume: 0.31 })
+        notes.push(pluck(chord[1], start + 0.08, 2.4, 0.22))
+        notes.push(pluck(chord[2], start + (if i % 2 == 0 { 0.81 } else { 1.19 }), 2.2, 0.17))
+        notes.push(pluck(chord[3], start + 1.6, 2.05, 0.15))
+        if i % 3 == 0 { notes.push(pluck(chord[2], start + 2.72, 1.7, 0.12)) }
+    }
+    engine.sound.repeating(notes, bars.len().to_f32() * 3.2)
+}
+
+pub fn Sounds.new() -> Sounds {
+    let mixer = engine.mixer.Mixer.new()
+    let roll = mixer.add(die())
+    let right = mixer.add(engine.sound.render([pluck(76, 0.0, 0.24, 0.36), pluck(83, 0.095, 0.32, 0.28)]))
+    let wrong = mixer.add(engine.sound.render([pluck(57, 0.0, 0.17, 0.35), pluck(52, 0.11, 0.24, 0.29)]))
+    let win = mixer.add(engine.sound.render([
+        pluck(62, 0.0, 0.36, 0.30), pluck(71, 0.105, 0.35, 0.30), pluck(74, 0.21, 0.37, 0.28),
+        pluck(79, 0.38, 0.87, 0.28), pluck(71, 0.38, 0.78, 0.16), pluck(55, 0.38, 0.82, 0.24),
+    ]))
+    let song = mixer.add(music())
+    mixer.loop_sound(song, engine.mixer.Play { bus: .Music, gain: 1.0 })
+    Sounds { mixer, roll, right, wrong, win }
+}
+
+pub fn Sounds.cue(mut sounds: Sounds, before: quiz_night.game.Phase, game: quiz_night.game.Game) {
+    if before == game.phase { return }
+    let id = match game.phase {
+        .Move => sounds.roll
+        .Reveal => if game.correct() { sounds.right } else { sounds.wrong }
+        .Winner => sounds.win
+        _ => return
+    }
+    sounds.mixer.duck_for(0.45)
+    sounds.mixer.play(id, engine.mixer.Play { gain: 0.85 })
+}
+
+pub fn Sounds.render(mut sounds: Sounds, volume: quiz_night.game.Volume, mut samples: [f32]) {
+    let master: f32 = if volume == .Silent { 0.0 } else { 1.0 }
+    let music: f32 = if volume == .All { 0.12 } else { 0.0 }
+    sounds.mixer.render(engine.mixer.Levels { music, master }, mut samples)
+}
+
+pub fn Sounds.flush(mut sounds: Sounds, volume: quiz_night.game.Volume) needs { engine.Host } {
+    let room = match engine.Host.audio_room() {
+        .None => {
+            sounds.mixer.disconnected()
+            return
+        }
+        .Some(frames) => frames * 2
+    }
+    let buffer = [0.0f32; 2048]
+    while room > 0 {
+        let count = std.num.min(room, buffer.len())
+        sounds.render(volume, mut buffer[0..count])
+        engine.Host.write_audio(buffer[0..count])
+        room -= count
+    }
+}
