@@ -1,98 +1,135 @@
-/// Seven little mouths of steam spread the shape between the carriers' hands
-/// across the back wall. The same shape returns at the cradle.
+/// The echo traces the rope in the air as the two carriers pull.
 namespace sky_post.volcano.look
 
-/// Sample by distance along the visible rope, including its slack and bends.
-fn contour(rope: [math.Vec3]) -> [f32; 7] {
+/// Start at the left hand and space the breaths by distance along the strand.
+/// The cradle also samples the rope, but its pipes stay in fixed positions.
+fn sample_rope(rope: [math.Vec3], mut samples: [math.Vec3]) -> f32 {
     let length: f32 = 0.0
     for i in 1..rope.len() { length += rope[i].distance(rope[i - 1]) }
-    let right = rope[0].x > rope[rope.len() - 1].x
-    let low = rope[0].y
-    let high = low
-    let outline = [low; 7]
+    let reverse = rope[0].x > rope[rope.len() - 1].x
+    let end = samples.len() - 1
     let k: u64 = 1
     let at: f32 = 0.0
-    for i in 0..7u64 {
-        let goal = length * i.to_f32() / 6.0
+    for i in 0..samples.len() {
+        let goal = length * i.to_f32() / end.to_f32()
         while k < rope.len() {
             let from = rope[k - 1]
             let span = from.distance(rope[k])
             if at + span >= goal || k + 1 == rope.len() {
                 let t = ((goal - at) / span.max(0.0001)).clamp(0.0, 1.0)
-                let y = from.y.lerp(rope[k].y, t)
-                outline[if right { 6 - i } else { i }] = y
-                high = high.max(y)
-                low = low.min(y)
+                samples[if reverse { end - i } else { i }] = from.lerp(rope[k], t)
                 break
             }
             at += span
             k += 1
         }
     }
-    for y in mut outline { y = (y - low) / (high - low).max(1.2) }
-    outline
+    length
 }
 
-fn Kit.puff(kit: Kit, mut scene: engine.render.Scene, foot: math.Vec3, size: f32, time: f32, tint: math.Vec3) {
-    let sway = 0.13 * (time * 3.9 + foot.x).sin()
-    let height = 0.24 + 0.9 * size + 0.035 * (time * 5.2 + foot.x).sin()
-    let top = foot.add(v(sway, height, 0.0))
-    let rot = math.Quat.from_rotation_arc(UP, top.sub(foot).normalize_or_zero())
-    let wisp = v(size * 0.16, height * 0.53, size * 0.16)
-    let stem = engine.render.Instance.at(foot.lerp(top, 0.5), rot, wisp, tint, engine.render.NO_OUTLINE)
-    scene.add_unshaded(kit.drop, stem.made_of(engine.render.GLOW, 0.0, 0.0))
-    for side in [-1.0f32, 1.0, 0.0] {
-        let center = side == 0.0
-        let cloud = top.add(v(side * 0.68, if center { 0.44 } else { 0.0 }, if center { 0.13 } else { 0.0 }).scale(size))
-        let scale = if center { 0.77f32 } else { 0.62 }
-        let edge = if center { tint } else { tint.lerp(SHEEN, 0.23) }
-        scene.add_unshaded(kit.drop, shine(cloud, WHITE.scale(scale * size), edge, 0.04))
+/// Seven breaths with three thinner wisps between each pair.
+const STRIDE: u64 = 4
+
+struct Steam {
+    points: [math.Vec3; 25]
+    spacing: f32
+    back: math.Vec3
+}
+
+/// Project the visible strand onto a plane just behind the carriers. One scale
+/// for both axes keeps the sag, even on a vertical pull or a bend over a lip.
+fn echo_row(move rope: Vec<math.Vec3>, rig: engine.camera.Rig, shot: engine.camera.Shot, fork: bool) -> Steam {
+    let eye = rig.eye(shot)
+    let back = eye.sub(shot.target).normalize_or_zero()
+    let right = UP.cross(back).normalize_or_zero()
+    let up = back.cross(right)
+    let depth = shot.distance + 2.3
+    let extent = depth * (rig.fov_y * 0.5).tan()
+    let bounds = math.Aabb.EMPTY
+    for point in mut rope {
+        let ray = point.sub(eye)
+        point = v(ray.dot(right), ray.dot(up), 0.0).scale(depth / -ray.dot(back))
+        bounds = bounds.expand(point)
+    }
+    let points = [math.Vec3.ZERO; 25]
+    let length = sample_rope(rope, mut points)
+    let goal = extent * if fork { 0.54 } else { 0.67 }
+    let scale = goal / length.max(0.05)
+    let span = bounds.max.sub(bounds.min).scale(scale)
+    let middle = bounds.min.lerp(bounds.max, 0.5)
+    // Keep the air above the quiet mouth clear for the charge. On the two
+    // slants the echo hangs to the left, out of the way of hats and landings.
+    let x = if fork { middle.x + 0.08 * extent } else { bounds.min.x - 0.25 * extent - span.x * 0.35 }
+    let y = if fork { bounds.max.y + 0.45 * extent + span.y * 0.5 } else { bounds.max.y + 0.35 * extent }
+    let side = x.max(-1.48 * extent + 0.5 * span.x)
+    let high = y.min(0.81 * extent - 0.5 * span.y)
+    let center = eye.sub(back.scale(depth)).add(right.scale(side)).add(up.scale(high))
+    for point in mut points {
+        let offset = point.sub(middle).scale(scale)
+        point = center.add(right.scale(offset.x)).add(up.scale(offset.y))
+    }
+    Steam { points, spacing: goal / 6.0, back }
+}
+
+/// A pale centre with a slightly uneven edge. An even normal keeps specular
+/// highlights off the steam as it curls.
+fn vapor() -> engine.mesh.Mesh {
+    let pen = engine.shape.Pen.new()
+    let normal = math.Vec3.Z
+    let center = pen.vertex(v(0.0, 0.0, 0.18), normal)
+    for i in 0..33u32 {
+        let t = i.to_f32() * TAU / 32.0
+        let radius = 1.0 + 0.045 * (5.0 * t).sin() + 0.036 * (3.0 * t + 0.45).cos()
+        let rim = v(t.cos(), t.sin(), 0.0).scale(radius)
+        pen.paint(WHITE.scale(0.68 + 0.06 * t.sin()))
+        let p = pen.vertex(rim, normal)
+        if i > 0 { pen.link(center, p - 1, p) }
+    }
+    pen.mesh
+}
+
+/// Layer the same wisp at decreasing sample coverage towards the outside.
+/// All layers share a mesh and a draw, including the little curls that lift off.
+priv fn Kit.billow(kit: Kit, mut scene: engine.render.Scene, at: math.Vec3, size: f32, back: math.Vec3, tint: math.Vec3, phase: f32) {
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Z, back).mul(math.Quat.from_rotation_z(phase))
+    for k in 0..4u64 {
+        let alpha = 1.0 - k.to_f32() * 0.25
+        let radius = size * (0.61 + k.to_f32() * 0.228)
+        let color = tint.lerp(WHITE, alpha * 0.18).scale(0.72 + alpha * 0.35)
+        let center = at.add(back.scale(0.46 * alpha * size))
+        let layer = engine.render.Instance.at(center, turn, WHITE.scale(radius), color, engine.render.NO_OUTLINE)
+        scene.add_unshaded(kit.vapor, layer.made_of(engine.render.GLOW, 0.0, 0.0).glowing(0.01).fading(alpha))
     }
 }
 
-/// Rise with the rider, halfway between the strand and the vault. On the
-/// fork the puffs have to be visible before the dormant jet begins to rise.
-fn echo_row(world: sky_post.world.World, centers: [math.Vec3; 2], levels: [f32; 7]) -> [math.Vec3; 7] {
-    let point = world.checkpoint
-    let fork = point == sky_post.volcano.FORK
-    let jet = sky_post.volcano.VENTS[8 + point - sky_post.volcano.CAVE]
-    let x = if fork { jet.x } else { jet.x + jet.drift + 0.75 }
-    // The first and last rows hang between the basalt pipes and the back of the lane.
-    let clear = point == sky_post.volcano.CAVE || fork
-    let depth: f32 = if clear { -2.96 } else { -6.7 }
-    let spacing: f32 = if clear { 1.8 } else { 2.05 }
-    let crest = jet.at(world).y + jet.lift
-    let flight = (centers[0].y.max(centers[1].y) - crest).clamp(-1.6, 3.2)
-    let base = crest + if fork { 0.5 } else { 0.92 + flight * 0.50 }
-    let span: f32 = if fork { 2.0 } else { 1.55 }
-    let row = [math.Vec3.ZERO; 7]
-    for i in 0..7u64 { row[i] = v(x + (i.to_f32() - 3.0) * spacing, base + span * levels[i], depth) }
-    row
-}
-
 fn Kit.echoes(kit: Kit, mut scene: engine.render.Scene, session: sky_post.session.Session, centers: [math.Vec3; 2], time: f32) {
-    let world = session.world
-    let point = world.checkpoint
+    let point = session.world.checkpoint
     if point < sky_post.volcano.CAVE || point > sky_post.volcano.FORK { return }
-    let echo = world.volcano.echo
-    let focus = (centers[0].x + centers[1].x) * 0.5
-    let silent = echo.ticks == 0 || echo.ticks >= sky_post.volcano.DISSOLVE
-    if silent && (point != sky_post.volcano.FORK || focus > sky_post.volcano.VENTS[sky_post.volcano.ECHO_JET].x + 3.5) { return }
-    let row = echo_row(world, centers, contour(sky_post.picture.led(session, centers)))
-    let last = sky_post.volcano.DISSOLVE.to_f32()
-    let linger = ((last - echo.ticks.to_f32()) / 42.0).clamp(0.0, 1.0)
-    for i in 0..7u64 {
-        let foot = row[i]
-        let age = echo.ticks.to_f32() / sky_post.volcano.BETWEEN.to_f32() - i.to_f32()
-        let charge = age.clamp(0.0, 1.0) * linger
-        let end = i == 6
-        let bright = if echo.ready && end { GOLD } else { v(0.22, 0.96, 1.0) }
-        let rim = SHEEN.lerp(bright, 0.36 + charge * 0.64)
-        let width: f32 = if end { 0.31 } else { 0.23 }
-        scene.add_unshaded(kit.drop, shine(foot.sub(UP.scale(0.035)), v(width, 0.054, width), NIGHT_GLASS, 0.0))
-        scene.add_unshaded(kit.ring, shine(foot, v(width, 1.24, width), rim, charge * 0.21))
-        if charge < 0.04 { continue }
-        let size = (if end { 0.43 } else { 0.19 + i.to_f32() * 0.024 }) * charge
-        kit.puff(mut scene, foot, size, time, bright.lerp(FOAM, 0.73))
+    let echo = session.world.volcano.echo
+    if echo.ticks == 0 || echo.ticks >= sky_post.volcano.DISSOLVE { return }
+    let strand = sky_post.picture.led(session, centers)
+    let steam = echo_row(move strand, session.rig, session.shown_shot(), point == sky_post.volcano.FORK)
+    let beats = echo.ticks.to_f32() / sky_post.volcano.BETWEEN.to_f32()
+    let linger = ((sky_post.volcano.DISSOLVE.to_f32() - echo.ticks.to_f32()) / 42.0).clamp(0.0, 1.0)
+    for i in 0..steam.points.len() {
+        let count = i.to_f32() / STRIDE.to_f32()
+        let strength = (beats - count).clamp(0.0, 1.0) * linger
+        if strength <= 0.02 { continue }
+        let breath = i % STRIDE == 0
+        let gold = echo.ready && i + 1 == steam.points.len()
+        let tint = if gold { v(1.34, 0.72, 0.035) } else { v(0.65, 0.92, 0.97) }
+        let breadth: f32 = if gold { 0.55 } else if breath { 0.46 } else { 0.24 }
+        let wave = time * 3.2 + 2.67 * count
+        let size = steam.spacing * breadth * strength * (1.0 + 0.065 * wave.sin())
+        let spot = steam.points[i]
+        let phase = count * 2.4 + (time * 1.7 + count).sin() * 0.38
+        kit.billow(mut scene, spot, size, steam.back, tint, phase)
+        if !breath { continue }
+        let curl = v(wave.sin() * 0.66, (wave * 1.2).cos() * 0.21 + 0.57, 0.0)
+        kit.billow(mut scene, spot.add(curl.scale(size)), size * 0.67, steam.back, tint, phase + 1.2)
+        let t = (time * 0.95 + count * 0.55).fract()
+        let trail = v(0.55 * (phase + t * 5.0).cos(), 0.84 + t * 1.21, 0.0)
+        let drift = (t * std.f32.PI).sin() * size * 0.32
+        if drift > 0.01 { kit.billow(mut scene, spot.add(trail.scale(size)), drift, steam.back, tint, phase - 0.9) }
     }
 }
