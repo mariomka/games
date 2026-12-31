@@ -42,12 +42,52 @@ priv fn Driver.shot(mut d: Driver, options: Options, art: quiz_night.art.Art, na
     d.world.camera = quiz_night.camera.Camera {}
     engine.Host.write(quiz_night.page.draw(d.table, options.size.width.to_f32(), options.size.height.to_f32(), d.controls.pad, art))
     engine.Host.save_next("${options.shots}/$name.png")
-    let frame = d.world.paint(d.table, art, options.size, d.clock)
+    let frame = d.world.paint(d.table, art, options.size, d.clock, true)
     let _ = engine.Host.draw(frame, d.world.brush.scene)?
 }
 
 priv fn expect(ok: bool, message: str) fails { engine.HostError } {
     if !ok { fail engine.HostError { message: "Partida de prueba: $message" } }
+}
+
+/// Render the real extremes of the files, including the widest supported typed name.
+priv fn Driver.examples(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, quiz_night.letters.Mac } fails { engine.HostError } {
+    if options.shots.is_empty() { return }
+    d.table.game.players[0].name = "WWWWWWWWWWWW"
+    d.table.game.players[0].space = 0
+    d.shot(options, art, "long-name")?
+    d.table.game.phase = .Question
+    d.table.game.cursor = quiz_night.game.NONE
+    for child in [false, true] {
+        let longest: u64 = 0
+        let widest: u64 = 0
+        let letters: u64 = 0
+        let answer_letters: u64 = 0
+        for i in 0..deck.cards.len() {
+            if (deck.category[i] >= 6) != child { continue }
+            let n = quiz_night.deck.count(deck.cards[i].prompt)
+            if n > letters {
+                longest = i
+                letters = n
+            }
+            for answer in deck.cards[i].answers {
+                let length = quiz_night.deck.count(answer)
+                if length > answer_letters {
+                    widest = i
+                    answer_letters = length
+                }
+            }
+        }
+        for prompt in [false, true] {
+            let i = if prompt { longest } else { widest }
+            d.table.game.category = deck.category[i] % 6
+            d.table.game.players[0].child = child
+            d.table.game.card = quiz_night.deck.Card { prompt: deck.cards[i].prompt.clone(), answers: deck.cards[i].answers.clone() }
+            let part = if prompt { "question" } else { "answer" }
+            let age = if child { "child" } else { "adult" }
+            d.shot(options, art, "long-$age-$part")?
+        }
+    }
 }
 
 priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck, count: u64, goal: u64) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
@@ -144,6 +184,7 @@ priv fn Driver.play(mut d: Driver, options: Options, art: quiz_night.art.Art, de
     std.sys.Stdio.eprintln("$people · $goal quesitos · $turns turnos · gana el jugador $winner")
     d.tap(deck, .Accept)
     expect(d.table.game.phase == .Pass && d.table.game.count == count, "otra partida")?
+    d.examples(options, art, deck)?
 }
 
 priv fn rehearse(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, engine.MacHost, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
@@ -162,20 +203,19 @@ priv fn rehearse(options: Options, art: quiz_night.art.Art, deck: quiz_night.dec
     }
 }
 
-/// A real Metal pass with the selected player count and a moving selection, independent of display sync.
-priv fn measure(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
-    let world = quiz_night.scene.load()?
-    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
-    table.game.count = options.players
-    table.game.phase = .Pass
-    for i in 1..options.players { table.game.players[i].space = i * 3 }
-    table.press(.Accept, deck)
+/// Profile the real Metal passes without the wait for display sync, including menu changes.
+priv fn profile(label: str, options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck, mut world: quiz_night.scene.World, mut table: quiz_night.game.Table) needs { engine.Host, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
+    world.camera = quiz_night.camera.Camera {}
     let report = engine.report.Report.new()
     let last = std.perf.now_ns()
     for i in 0..options.frames {
         let start = std.perf.now_ns()
-        if i % 36 == 0 {
+        if table.game.phase == .Winner { table.shown = (i % 240).to_f32() / 60.0 }
+        let selecting = table.game.phase == .Move || table.game.phase == .Question
+        if selecting && i % 36 == 0 {
             table.press(.Right, deck)
+        }
+        if i == 0 || selecting && i % 36 == 0 {
             engine.Host.write(quiz_night.page.draw(table, options.size.width.to_f32(), options.size.height.to_f32(), 0, art))
         }
         let frame = world.paint(table, art, options.size, 0.53 + i.to_f32() / 60.0)
@@ -184,7 +224,32 @@ priv fn measure(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck
         report.add((start - last).to_f64() / 1_000_000_000.0, game_ns, std.perf.now_ns() - start, timing)
         last = start
     }
-    std.sys.Stdio.eprintln(report.summary())
+    std.sys.Stdio.eprintln("$label\n${report.summary()}")
+}
+
+priv fn measure(options: Options, art: quiz_night.art.Art, deck: quiz_night.deck.Deck) needs { engine.Host, quiz_night.letters.Mac, std.sys.Stdio } fails { engine.HostError } {
+    let world = quiz_night.scene.load()?
+    let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+    table.game.count = options.players
+    table.game.goal = 6
+    if options.rehearse { profile("Preparación", options, art, deck, mut world, mut table)? }
+    table.game.phase = .Pass
+    for i in 1..options.players {
+        table.game.players[i].space = i * 3
+        table.game.players[i].earned = 62
+    }
+    table.press(.Accept, deck)
+    profile("Tablero", options, art, deck, mut world, mut table)?
+    if !options.rehearse { return }
+    table.press(.Accept, deck)
+    table.press(.Hurry, deck)
+    if table.game.phase == .Category { table.press(.Accept, deck) }
+    table.shown = 1.0
+    profile("Pregunta", options, art, deck, mut world, mut table)?
+    table.game.phase = .Winner
+    table.game.cursor = 0
+    for p in mut table.game.players { p.earned = 63 }
+    profile("Victoria", options, art, deck, mut world, mut table)?
 }
 
 /// Record at 30 Hz through the same renderer, including everything between button presses.
