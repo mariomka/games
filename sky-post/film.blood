@@ -69,7 +69,7 @@ const EDGE_CLEARANCE: f32 = 1.4
 /// In a view it hurries only for who is about to leave the picture.
 const VIEW_EDGE_CLEARANCE: f32 = 1.0
 /// Goals make room for this many seconds of everyone's motion.
-const FORESIGHT: f32 = 0.24
+pub const FORESIGHT: f32 = 0.24
 /// A look over each new area, without taking the controls away.
 const VISTA_SECONDS: f32 = 4.2
 /// The ending pulls back this long.
@@ -153,7 +153,7 @@ pub struct Film {
     pub view: Option<View> = .None
     hold: f32 = 0.0
     /// How fast each part of the shot moves now. Springs move it, so its speed never jumps.
-    speed: math.Vec3 = math.Vec3.ZERO
+    pub speed: math.Vec3 = math.Vec3.ZERO
     /// Follow the part of a pull that is still being drawn separately. The sound
     /// listener stays with the original shot, even after the carriers catch up.
     pub offset: math.Vec3 = math.Vec3.ZERO
@@ -162,6 +162,9 @@ pub struct Film {
     yaw_speed: f32 = 0.0
     /// Whether someone came back at a checkpoint since the last shot.
     pub has_respawn: bool = false
+    /// Where they might come back, and when to go at full speed again after a return.
+    back_to: Option<[math.Vec3; 2]> = .None
+    pub calm_until: f32 = 0.0
     pitch_speed: f32 = 0.0
     /// Their speed together, smoothed.
     drift: math.Vec3 = math.Vec3.ZERO
@@ -205,6 +208,8 @@ pub struct Take {
 
 /// Starts over at the best shot, without travelling there.
 pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
+    film.back_to = .None
+    film.calm_until = 0.0
     film.drift = math.Vec3.ZERO
     film.paces = [world.crew.bodies[0].velocity.x, world.crew.bodies[1].velocity.x]
     film.speed = math.Vec3.ZERO
@@ -252,19 +257,46 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     // It never hurries off to another picture.
     if is_other(before, film.view) { film.urgency = 0.0 }
     film.hold = held_after(film.hold, is_held, take.dt)
-    film.turn(mut rig, shot, world, take)
     let middle = take.centers[0].lerp(take.centers[1], 0.5)
+    let expects_return = sky_post.maps.season_of(world.route.map) < 2
+    let was_near = film.back_to.is_some()
+    film.back_to = if expects_return { world.may_return() } else { .None }
+    // A long way back will take a new shot anyway. Keep a little slack on the way out.
+    if film.back_to is .Some(places) {
+        let far = (places[0].x - middle.x).abs().max((places[1].x - middle.x).abs())
+        let too_late = !was_near && places[0].y - middle.y > CUT_BACK
+        let fade = smooth(RIG.min_distance - 2.0, RIG.min_distance, far)
+        if too_late || fade == 1.0 {
+            film.back_to = .None
+        } else if fade > 0.0 {
+            film.back_to = .Some([places[0].lerp(middle, fade), places[1].lerp(middle, fade)])
+        }
+    }
+    film.turn(mut rig, shot, world, take)
     let farthest: f32 = 0.0
     for sight in film.sights(world, take) { farthest = farthest.max(sight.distance(middle)) }
     film.reach = farthest.min(film.reach + REACHES * take.dt)
     film.ahead = film.ahead.lerp(film.sight_ahead(world, take).min(film.reach * SIGHT_SHARE), 1.0 - (-NOTICES * take.dt).exp())
 
     let goal = film.goal(rig, world, take)
+    let lifted = film.above(goal.target)
+    if lifted.y > goal.target.y {
+        let reaching = soon(world, take)
+        goal.target = lifted
+        goal = rig.holding(goal, reaching[0], reaching[1], take.aspect)
+    }
     let last = engine.camera.Rig { clearance: LAST_CLEARANCE, ..rig }
     // A view shows the checkpoint before it too, so it glides back there with them. A long one may not.
     let is_out = film.has_respawn && last.holding(shot, take.centers[0], take.centers[1], take.aspect).distance > shot.distance * CUT_AWAY
     let is_far = is_out || shot.target.distance(goal.target) > if film.has_respawn && !is_held { CUT_BACK } else { CUT }
-    if film.has_respawn { film.clear_offset() }
+    if film.has_respawn {
+        film.clear_offset()
+        // The fall is over. Don't hurry off to the bank with the speed of the dive.
+        if expects_return {
+            film.urgency = 0.0
+            film.calm_until = world.seconds + 0.25
+        }
+    }
     film.has_respawn = false
     if is_far { return film.cut(mut rig, world, take) }
     let is_airborne = !bodies[0].grounded || !bodies[1].grounded
@@ -285,6 +317,8 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     film.follow_offset(take, along, lift)
     let room = slackened(film.room, goal.distance, SLACK_ROOM)
     film.room = film.room.lerp(room, 1.0 - (-(if room > film.room { BACKS } else { NEARS }) * take.dt).exp())
+    let extra = film.room_to_return(rig, engine.camera.Shot { target: goal.target, distance: film.room }, take.aspect)
+    film.room = extra.min(film.room + RETURN_SPEED * take.dt)
     film.aim = math.Vec3.new(slackened(film.aim.x, goal.target.x, SLACK), slackened(film.aim.y, goal.target.y, SLACK), goal.target.z)
     let next = engine.camera.Shot {
         target: math.Vec3.new(
@@ -298,6 +332,27 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     // Pushed back by who is about to leave, it goes on from there at that speed.
     if kept.distance > next.distance { film.zoom = film.zoom.max((kept.distance - shot.distance) / take.dt.max(0.001)) }
     kept
+}
+
+/// How far and how quickly to pull back for the bank, in metres and metres per second.
+const RETURN_ROOM: f32 = 9.0
+const RETURN_SPEED: f32 = 80.0
+/// How far below the bank to aim and how much to lift the aim at most.
+const RETURN_DROP: f32 = 4.0
+const RETURN_LIFT: f32 = 4.0
+
+/// Even when both fall together, don't follow them all the way down.
+pub fn Film.above(film: Film, target: math.Vec3) -> math.Vec3 {
+    let .Some(places) = film.back_to else { return target }
+    math.Vec3 { y: target.y.max(places[0].y - RETURN_DROP).min(target.y + RETURN_LIFT), ..target }
+}
+
+/// Leave room for the bank they came from, with a little to spare while the camera catches up.
+pub fn Film.room_to_return(film: Film, rig: engine.camera.Rig, shot: engine.camera.Shot, aspect: f32) -> f32 {
+    let .Some(places) = film.back_to else { return shot.distance }
+    let padding = engine.camera.Rig { clearance: rig.clearance + LAST_CLEARANCE, ..rig }
+    let need = padding.holding(shot, places[0], places[1], aspect).distance
+    need.min(shot.distance + RETURN_ROOM)
 }
 
 priv fn Film.clear_offset(mut film: Film) {
@@ -557,7 +612,7 @@ priv fn Film.facing(mut film: Film, shot: engine.camera.Shot, world: sky_post.wo
         yaw = yaw.lerp(yaw.min(angle), smooth(radius, radius * 2.0, apart.z.abs()))
     }
     let pitch = RIG.pitch + hidden * 0.10 - vista(take.vista) * 0.03 - farewell * (if sky_post.maps.parting(world).is_some() { 0.03 } else { 0.13 })
-    let slightly = slightly(world, take.centers)
+    let slightly = film.slightly(world, take.centers)
     if slightly == 0.0 { film.side = .None } else if film.side.is_none() { film.side = .Some(film.lean) }
     if film.side is .Some(side) { yaw = yaw.lerp(side * SLIGHT, slightly) }
     // Without the turn, only looking down shows the one behind.
@@ -587,9 +642,13 @@ priv fn short_run(map: sky_post.maps.Map) -> bool { map is .Winter | .Storm | .R
 
 /// How far it gives up its turns, from 0 to 1. The controls do not turn with it, so where they need
 /// care right has to be right and away has to be up.
-priv fn slightly(world: sky_post.world.World, centers: [math.Vec3; 2]) -> f32 {
+priv fn Film.slightly(film: Film, world: sky_post.world.World, centers: [math.Vec3; 2]) -> f32 {
     let most = by_ball(world, centers)
-    for stretch in sky_post.maps.stretches(world) { most = most.max(stretch.share(centers)) }
+    if film.back_to is .Some(places) { most = most.max(by_ball(world, places)) }
+    for stretch in sky_post.maps.stretches(world) {
+        most = most.max(stretch.share(centers))
+        if film.back_to is .Some(places) { most = most.max(stretch.share(places)) }
+    }
     // Aim straight halfway in so that the spring can settle before they get there.
     if short_run(world.route.map) { (most * 2.0).min(1.0) } else { most }
 }
@@ -597,7 +656,7 @@ priv fn slightly(world: sky_post.world.World, centers: [math.Vec3; 2]) -> f32 {
 priv fn Film.turn(mut film: Film, mut rig: engine.camera.Rig, shot: engine.camera.Shot, world: sky_post.world.World, take: Take) {
     let (yaw, pitch) = film.facing(shot, world, take)
     let calm = if film.view.is_some() { 1.0 } else { film.held() }
-    let slightly = slightly(world, take.centers)
+    let slightly = film.slightly(world, take.centers)
     let is_easing = yaw.abs() < film.heading.abs()
     let stiffness = (if is_easing { TURNS_BACK.lerp(TURN, slightly) } else { TURN }).lerp(SETTLES_TURN, calm)
     film.heading = slackened(film.heading, yaw, SLACK_TURN * (1.0 - slightly))
