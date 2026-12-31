@@ -15,6 +15,8 @@ pub struct Lens {
     zoom: f32 = 0.0
     /// Distance required to keep both carriers on screen in the previous frame.
     edge_distance: f32 = 0.0
+    /// Space for a letter or delivery card through a long lunar jump.
+    note: f32 = 0.0
     /// How often the film had started over by then.
     cuts: u64 = 0
     /// How far it has let go of the carriers for a view, from 0 to 1.
@@ -57,9 +59,20 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let short = height <= 320.0
     let naming = hud.banner.is_some() || short && session.title.may_return() && hud.advice != .LetGo
     let introducing = short && !reading && session.tip == .None && session.may_introduce()
+    let dt = (session.clock_seconds - lens.last).clamp(0.0, 0.1)
+    lens.last = session.clock_seconds
     let top = if reading { 130.0 } else if naming { hud.phone_title_bottom(width, session.area) } else { 14.0 }
     let announcing = short && (hud.advice == .Rebuilt || !reading && session.notice_seconds > 0.0)
     let bottom = if announcing { hud.phone_notice_space(width).max(66.0) } else if session.world.delivered || hud.advice != .None || introducing { 66.0 } else { 15.0 }
+    // The compact phone_note can use six rows. Keep its bottom edge and the
+    // top of the strip clear of hats and boots, even in a seesaw launch.
+    let card: f32 = if width < 775.0 { 146.0 } else { 125.0 }
+    if session.world.route.map == .Moon && height >= 300.0 {
+        let near = if reading { 1.0f32 } else { sky_post.moon.by_letter(session.world) }
+        lens.note = if is_new { near } else { near.max(lens.note - dt * 2.5) }
+        top = top.max((card + 5.0) * lens.note)
+        bottom = bottom.max(70.0 * lens.note)
+    } else { lens.note = 0.0 }
     let tan = (rig.fov_y * 0.5).tan()
     let across = tan * (width - 2.0 * edge).max(width * 0.44) / height
     let above = tan * (1.0 - 2.0 * top / height)
@@ -131,10 +144,10 @@ pub fn Lens.closer(mut lens: Lens, session: sky_post.session.Session, screen: en
     let lower = high - goal * above
     let upper = goal * below - low
     let lift = ((aim.dot(up) * 0.33).clamp(-0.4, 0.53) + (top - bottom) / height * preferred * tan).clamp(lower, upper.max(lower))
-    let dt = (session.clock_seconds - lens.last).clamp(0.0, 0.1)
-    lens.last = session.clock_seconds
     let narrow = hud.has_screen && screen.height < sky_post.words.LETTER_ROOM && (hud.main is .Letter(_) || announcing)
-    let paper: Option<[f32; 2]> = if narrow { .Some([above, below]) } else { .None }
+    let paper: Option<[f32; 2]> = if lens.note > 0.0 {
+        .Some([tan * (1.0 - 2.0 * card * lens.note / height), tan * (1.0 - 2.0 * 66.0 * lens.note / height)])
+    } else if narrow { .Some([above, below]) } else { .None }
     lens.glide(session, beside, goal, lift, screen, paper, if is_new { ARRIVES } else { dt })
     lens.framed(source, up)
 }
@@ -166,11 +179,17 @@ priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: ma
     let wide = tan * screen.width.to_f32().max(1.0) / height
     let centers = session.shown_centers()
     let view: Option<sky_post.film.View> = if session.film.view is .Some(any) && !any.is_wide { .Some(any) } else { .None }
+    let offset = math.Vec3.ZERO
+    if session.world.route.map == .Moon && view.is_none() {
+        let x = (centers[0].x + centers[1].x) * 0.5
+        view = sky_post.moon.seam_view(x, lens.hold > 0.0)
+    }
     lens.hold = sky_post.film.held_after(lens.hold, view.is_some(), dt)
     let held = sky_post.film.smooth(0.0, 1.0, lens.hold)
     if view is .Some(view) {
         let shown = view.around(centers)
         let middle = shown.middle()
+        if session.film.view.is_none() { offset = middle.sub(session.shot.target) }
         // The volcano view already leaves room for a jump above a full jet.
         // On this map only, reserve the rest of the screen for the next lip.
         let volcano = session.world.route.map == .Volcano
@@ -202,7 +221,7 @@ priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: ma
         }
     }
     let stiffness = FOLLOWS.lerp(SETTLES, held)
-    let away = beside.scale(1.0 - held)
+    let away = beside.scale(1.0 - held).add(offset.scale(held))
     lens.beside = math.Vec3.new(
         sky_post.film.spring(lens.beside.x, away.x, mut lens.speed.x, stiffness, dt),
         sky_post.film.spring(lens.beside.y, away.y, mut lens.speed.y, stiffness, dt),
@@ -224,24 +243,25 @@ priv fn Lens.glide(mut lens: Lens, session: sky_post.session.Session, beside: ma
     let free = lens.distance
     let needed: f32 = 0.0
     // Nobody leaves the picture, however fast they go.
-    // At the top of a jet the cap is closer to the tilted lens than the belt.
-    let hat = if session.world.route.map == .Volcano { 1.25f32 } else { 1.0 }
+    // At the top of a jet or seesaw launch the cap is closer to the tilted lens than the belt.
+    let hat = if session.world.route.map is .Volcano | .Moon { 1.25f32 } else { 1.0 }
+    let clear = if lens.note > 0.0 { paper ?? [tan, tan] } else { [tan, tan] }
     let high: f32 = 0.0
     let low: f32 = 0.0
     for center in centers {
         let at = center.sub(session.shot.target.add(lens.beside))
         let z = at.dot(back)
         needed = needed.max(z + (at.dot(right).abs() + 0.6) / wide)
-        high = high.max(at.dot(up) + hat + z * tan)
-        low = low.max(1.0 - at.dot(up) + z * tan)
+        high = high.max(at.dot(up) + hat + z * clear[0])
+        low = low.max(1.0 - at.dot(up) + z * clear[1])
     }
-    needed = needed.max((high + low) / (2.0 * tan))
-    let anticipates = session.world.route.map is .Roofs | .Desert
+    needed = needed.max((high + low) / (clear[0] + clear[1]).max(0.10))
+    let anticipates = session.world.route.map is .Roofs | .Desert || lens.note > 0.0
     lens.distance = if anticipates { sky_post.film.with_room(free, before, needed, mut lens.edge_distance, dt) } else { free.max(needed) }
     // Pushed back by who is about to leave, it goes on from there at that speed.
     let is_pushed = lens.distance > free
     if is_pushed { lens.zoom = lens.zoom.max((lens.distance - before) / dt.max(0.001)) }
-    let lower = high - lens.distance * tan
-    let upper = lens.distance * tan - low
+    let lower = high - lens.distance * clear[0]
+    let upper = lens.distance * clear[1] - low
     lens.lift = lens.lift.clamp(lower, upper.max(lower))
 }

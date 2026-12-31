@@ -16,6 +16,164 @@ test "a climber shows through the wall without cutting a hole under the other ca
     for draw in scene.draws { assert draw.holes == 0 }
 }
 
+test "two full trails of boot treads fit in one draw and none past the landing" {
+    let print = sky_post.moon_models.footprint()
+    assert print.indices.len() <= 96
+    let trails = [sky_post.moon.Trail {}, sky_post.moon.Trail {}]
+    for trail in mut trails { trail.count = trail.marks.len() }
+    let scene = engine.render.Scene.new()
+    dust(mut scene, 7, trails, 0.0)
+    assert scene.draws.len() == 1 && scene.draws[0].count == 48
+    assert scene.instances.len() == 48
+    scene.clear()
+    dust(mut scene, 7, trails, 30.0)
+    assert scene.draws.is_empty() && scene.instances.is_empty()
+}
+
+test "the little flowers open in a wave then count down the last light one at a time" {
+    let full = sky_post.moon.BURN_SECONDS
+    let step = sky_post.moon.WANING_SECONDS / BUDS.to_f32()
+    for n in 0..BUDS {
+        assert bloom(0.0, full, n) == 0.0
+        assert bloom(1.0, full, n) == 1.0
+        let now = n.to_f32() * 0.18 + 0.12
+        if n > 0 { assert bloom(now, full, n) < bloom(now, full, n - 1) }
+        let left = step * (n.to_f32() + 0.5)
+        for k in 0..BUDS {
+            let open = bloom(full - left, left, k)
+            if k < n { assert open == 1.0 } else if k > n { assert open == 0.0 } else { assert (open - 0.5).abs() < 0.001 }
+        }
+        assert bloom(full, 0.0, n) == 0.0
+    }
+}
+
+test "the rear flower bed bows below a low rope but stays upright during a lamp jump" {
+    let foot = garden_foot()
+    let a = foot.add(v(0.80, 0.90, 0.15))
+    let b = foot.add(v(5.10, 0.90, -0.15))
+    let brush = brushed(foot, [a, b])
+    let up = bow(brush).mul_vec3(math.Vec3.Y)
+    assert up.z < -0.95
+    assert (ROOT_DEPTH + 0.48) * up.y - ROOT_DEPTH < 0.0
+    let boots = foot.add(step_back(brush))
+    assert boots.z < b.z && boots.x > b.x + 1.0
+    assert step_back(0.5).y > 0.2 && boots.y == foot.y
+    for away in [v(0.0, 0.0, 2.0), v(0.0, 3.0, 0.0), v(-8.0, 0.0, 0.0), v(8.0, 0.0, 0.0)] {
+        assert brushed(foot, [b.add(away), a.add(away)]) == 0.0
+    }
+}
+
+test "the first lamp and the flowers stay in the picture as the rope lights the glass" {
+    let light = sky_post.moon.LANTERNS[0].at
+    let session = sky_post.session.Session.new(true)
+    session.go_to(.Moon)
+    session.join(light.x - 12.0)
+    let desk = engine.input.Snapshot { width: 1280, height: 720 }
+    let phone = engine.input.Snapshot { width: 844, height: 390 }
+    let lens = sky_post.lens.Lens {}
+    let frames: u64 = 0
+    for _ in 0..480u64 {
+        session.advance(desk, 1.0 / 60.0)
+        let small = lens.closer(session, phone)
+        let lit = session.world.moon.lit[0]
+        if lit == 0.0 { continue }
+        if lit > 0.9 { break }
+        frames += 1
+        for (shot, aspect) in [(session.shot, 1280.0f32 / 720.0), (small, 844.0 / 390.0)] {
+            let view = session.rig.view_projection(shot, aspect)
+            for point in [light.add(math.Vec3.Y), garden_foot().add(step_back(0.0))] {
+                let shown = view.mul_vec4(point.extend(1.0))
+                assert shown.x.abs() < shown.w * 0.72
+                assert shown.y.abs() < shown.w * 0.75
+            }
+        }
+    }
+    assert frames > 50
+}
+
+test "the cloth is at her nose before the sneeze and goes down after it" {
+    let start = at_door(0.0, 0.0)
+    let lifted = at_door(0.0, sky_post.moon.BREATHES_AT)
+    let ready = at_door(0.0, sky_post.moon.SNEEZES_AT - 0.01)
+    let after = at_door(0.0, sky_post.moon.SNEEZES_AT + 2.0)
+    let down = sky_post.models.grip(start.parts, 1)
+    assert sky_post.models.grip(lifted.parts, 1).y > down.y + 0.35
+    assert sky_post.models.grip(ready.parts, 1).y > down.y + 0.35
+    assert sky_post.models.grip(after.parts, 1).distance(down) < 0.01
+}
+
+test "blue veins show on each tug on the far side and fade before the next jump" {
+    let state = sky_post.moon.State {}
+    let dark = sky_post.moon.X5 + 15.0
+    assert vein_light(state, dark) == 0.0
+    for _ in 0..2u64 {
+        state.since_pull = 0.0
+        assert vein_light(state, dark) == 1.0
+        assert vein_light(state, sky_post.moon.X5 - 1.0) == 0.0
+        assert vein_light(state, sky_post.moon.X6 + 1.0) == 0.0
+        state.since_pull = 0.90
+        let fading = vein_light(state, dark)
+        assert fading > 0.0 && fading < 1.0
+        state.since_pull = FLASH_SECONDS
+        assert vein_light(state, dark) == 0.0
+    }
+}
+
+test "either courier sets the anvil outside their own seat and picks it up on leaving" {
+    let seat = sky_post.moon.BENCHES[sky_post.moon.EARTHRISE]
+    let idle = [engine.input.Intent {}; 2]
+    for holder in 0..2u64 { for side in [-1.0f32, 1.0] {
+        let world = sky_post.world.World.on(.Moon)
+        world.crew.place(holder, seat.add(v(0.52 * side, 0.87, 0.90)))
+        world.crew.place(1 - holder, seat.add(v(-0.52 * side, 0.87, 0.90)))
+        world.moon.holder = .Some(holder)
+        sky_post.moon.arrive(mut world)
+        let actor = sky_post.actor.Actor {}
+        for _ in 0..205u64 {
+            world.step(idle)
+            actor.update(holder, world, world.crew.bodies[holder].center, world.crew.bodies[1 - holder].center, sky_post.world.DT)
+        }
+        assert world.machines.resting() == .Some(sky_post.moon.EARTHRISE)
+        assert actor.anvil_side == side
+        let (at, turn) = beside_seat(actor.anvil_side)
+        assert (at.x - seat.x) * side > 1.65 && turn.mul_vec3(math.Vec3.X).x * side > 0.90
+        assert world.moon.parcel.distance(world.crew.bodies[holder].center) < 0.6
+        world.crew.place(1 - holder, seat.add(v(0.0, 0.87, 2.0)))
+        for _ in 0..36u64 {
+            world.step(idle)
+            actor.update(holder, world, world.crew.bodies[holder].center, world.crew.bodies[1 - holder].center, sky_post.world.DT)
+        }
+        assert actor.anvil_side == 0.0 && world.moon.holder == .Some(holder)
+    } }
+}
+
+test "the last flash points between the phone controls to both mugs without moving the shared camera" {
+    let seat = sky_post.moon.BENCHES[sky_post.moon.EARTHRISE]
+    let session = sky_post.session.Session.new(true)
+    session.go_to(.Moon)
+    session.join(seat.x - 42.0)
+    let lens = sky_post.lens.Lens {}
+    let phone = engine.input.Snapshot { width: 915, height: 412 }
+    let frames: u64 = 0
+    for _ in 0..600u64 {
+        session.advance(phone, 1.0 / 60.0)
+        let shot = lens.closer(session, phone)
+        let center = session.shown_centers()
+        let x = (center[0].x + center[1].x) * 0.5
+        let age = session.world.moon.since_pull
+        if x < seat.x - 24.0 || age < 0.4 || age > 0.83 { continue }
+        assert session.film.view.is_none()
+        let view = session.rig.view_projection(shot, 915.0 / 412.0)
+        for point in [seat.add(v(-1.5, 1.8, 0.0)), seat.add(v(1.5, 1.8, 0.0)), seat.add(v(-9.0, 0.0, 4.0))] {
+            let at = view.mul_vec4(point.extend(1.0))
+            assert at.x.abs() < at.w * 0.70
+            assert at.y.abs() < at.w * 0.80
+        }
+        frames += 1
+    }
+    assert frames >= 20
+}
+
 test "a relit lantern opens only the flower that can bear someone" {
     let light = sky_post.moon.LANTERNS[2]
     let rock = sky_post.moon.flower(light.first)
@@ -60,6 +218,22 @@ test "a jumper lands on the iron shelf beside the chimney and on its rim above i
         let jumper = world.crew.bodies[0]
         assert jumper.grounded && world.falls == 0
         assert (jumper.center.y - half - foot.y - height).abs() < 0.02
+    }
+}
+
+test "the pits in a storm ledge leave the whole warning shadow clear" {
+    for shower in sky_post.moon.SHOWERS {
+        let n = sky_post.moon.stop_at(shower.at.x)
+        let floor = sky_post.moon.STOPS[n].ground.box()
+        let rim = sky_post.moon_models.pillar(math.Vec2.new(floor.extents().x, floor.extents().z), TALL, n, .Eaten, false)
+        let raised: u64 = 0
+        for vertex in rim.floor.vertices {
+            let at = std.simd.f32x4.to_array(vertex.position)
+            if at[1] <= 0.0 { continue }
+            assert at[2].abs() > 2.0
+            raised += 1
+        }
+        assert raised > 0
     }
 }
 
