@@ -1,0 +1,62 @@
+/// One game in progress, as every host runs it. Hosts keep the clock, the save and the size of the picture.
+namespace quiz_night.session
+
+pub struct Session {
+    pub table: quiz_night.game.Table
+    pub controls: quiz_night.controls.Controls = quiz_night.controls.Controls {}
+    deck: quiz_night.deck.Deck
+    art: quiz_night.art.Art
+    world: quiz_night.scene.World
+    sounds: quiz_night.sounds.Sounds
+    wake: engine.wake.Wake = engine.wake.Wake {}
+    played: f32 = 1.45
+    sheet: engine.WindowSize = engine.WindowSize { width: 0, height: 0 }
+    pub stale: bool = true
+    renamed: bool = false
+}
+
+pub fn Session.new(move table: quiz_night.game.Table, move deck: quiz_night.deck.Deck) -> Session needs { engine.Host } fails { engine.HostError } {
+    let art = quiz_night.art.load()?
+    let world = quiz_night.scene.load()?
+    Session { table: move table, deck: move deck, art: move art, world: move world, sounds: quiz_night.sounds.Sounds.new() }
+}
+
+/// Reads the players and moves the game on. True when there is something to save.
+pub fn Session.turn(mut session: Session, snapshot: engine.input.Snapshot, typed: str, seconds: f32) -> bool needs { engine.Host } {
+    engine.Host.stay_awake(session.wake.update(snapshot, seconds.to_f64()))
+    let before = session.table.game.phase
+    let shown = session.table.shown
+    let pressed = session.controls.read(snapshot, mut session.table, session.deck, typed, seconds)
+    if snapshot.is_commanded(engine.input.KEY_F) || session.table.toggle_screen {
+        session.table.toggle_screen = false
+        engine.Host.toggle_fullscreen()
+    }
+    let walked = session.table.tick(session.deck, seconds)
+    let animated = session.table.animate(seconds)
+    session.sounds.cue(before, session.table.game, walked)
+    if session.table.game.phase == .Move { session.sounds.bounce(if before == .Move { shown } else { 0.0 }, session.table.shown) }
+    session.sounds.flush(session.table.volume)
+    let changed = pressed || walked || session.renamed
+    session.renamed = false
+    session.stale = session.stale || changed || animated
+    if session.table.menu == .Closed { session.played += seconds.min(0.05) }
+    changed
+}
+
+/// Writes the page again only if somebody would see a difference.
+pub fn Session.write(mut session: Session, sheet: engine.WindowSize) needs { engine.Host, quiz_night.letters.Mac } {
+    if !session.stale && sheet == session.sheet { return }
+    session.stale = false
+    session.sheet = sheet
+    engine.Host.write(quiz_night.page.draw(session.table, sheet.width.to_f32(), sheet.height.to_f32(), session.controls.pad, session.art))
+}
+
+pub fn Session.draw(mut session: Session, view: engine.WindowSize) -> engine.render.Timing needs { engine.Host } fails { engine.HostError } {
+    let frame = session.world.paint(session.table, session.art, view, session.played)
+    engine.Host.draw(frame, session.world.brush.scene)?
+}
+
+/// A host with text fields of its own hands over the whole name after each letter.
+pub fn Session.rename(mut session: Session, name: str) {
+    session.renamed = session.table.rename(name) || session.renamed
+}
