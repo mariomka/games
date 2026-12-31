@@ -738,12 +738,12 @@ pub fn in_picture(view: math.Mat4, center: math.Vec3, aspect: f32) -> sky_post.t
     sky_post.title.Box { left: x - half, right: x + half, top: y - half, bottom: y + half }
 }
 
-/// Keep the landing instruction where it can stay for the full leap and the step out of the lane.
-priv fn clear_of_lane(view: math.Mat4, shown: [math.Vec3; 2], aspect: f32, top: f32) -> bool {
+/// Is there room on the right, clear of the leap or swing?
+priv fn clear_on_right(view: math.Mat4, shown: [math.Vec3; 2], aspect: f32, top: f32, width: f32 = sky_post.words.BANK_WIDTH) -> bool {
     let scale = sky_post.title.scale(aspect)
     let label = sky_post.title.Box {
-        left: aspect * (0.97 - sky_post.words.BANK_WIDTH), right: aspect * 0.97,
-        top: top * scale, bottom: (top + STRIP_TALL) * scale,
+        left: aspect * (0.97 - width), right: aspect * 0.97,
+        top, bottom: top + STRIP_TALL * scale,
     }
     for center in shown { if in_picture(view, center, aspect).meets(label, 0.0) { return false } }
     true
@@ -798,11 +798,16 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
     let across: f32 = 0.0
     let strip = sky_post.words.raised_top(session)
     let at_sea = session.world.route.map == .Sea
+    let just_shown = session.tip_seconds == 0.0
+    let has_tip = !at_sea && session.tip != .None
+    let fresh = has_tip && just_shown
     let kite = session.world.desert.kite
     let has_kite = session.world.route.map == .Desert && kite.spread > 0.02
     for i in 0..2u64 {
         let center = shown[i]
-        let feet = view.mul_vec4(center.sub(math.Vec3.new(0.0, 1.0, 0.0)).extend(1.0))
+        // On the first frame allow for the next step of a fall before placing the paper.
+        let drop = if fresh { -session.world.crew.bodies[i].velocity.y.min(0.0) * sky_post.world.DT } else { 0.0 }
+        let feet = view.mul_vec4(center.sub(math.Vec3.Y.scale(1.0 + drop)).extend(1.0))
         let sole = 0.5 - 0.5 * feet.y / feet.w
         lowest = lowest.max(sole)
         if at_sea { continue }
@@ -827,33 +832,41 @@ priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f
         }
     }
     let has_letter = sky_post.words.open_letter(session.world).is_some()
-    let aside: Dodge = if at_sea {
+    let scale = sky_post.title.scale(aspect)
+    let boots = 1.0 - sky_post.words.LOW_STRIP * scale
+    // At sea only one carrier needs room for a bubble. The other stands on the deck in boots.
+    let bank = sky_post.words.bank_width(session.tip)
+    let clear_floor = bank.is_some() && lowest < boots && (!at_sea || in_picture(view, shown[1 - session.world.sea.gear.lead], aspect).bottom < boots)
+    let by_bank = clear_floor || bank is .Some(width) && clear_on_right(view, shown, aspect, boots, width)
+    let aside: Dodge = if by_bank {
+        .Right
+    } else if at_sea {
         let people = [in_picture(view, shown[0], aspect), in_picture(view, shown[1], aspect)]
         let side = if has_letter { Dodge.Right } else { session.dodge }
         sky_post.sea.words.beside(people, aspect, strip, side, session.tip)
-    } else if session.tip is .Winter(.Bank(_)) && clear_of_lane(view, shown, aspect, strip) {
+    } else if session.tip is .Winter(.Bank(_)) && clear_on_right(view, shown, aspect, strip * scale) {
         .Right
     } else if !is_blocked { .Center } else if across > STRIP_ASIDE { .Left } else if across < -STRIP_ASIDE { .Right } else { .Hidden }
-    let scale = sky_post.title.scale(aspect)
     let fixed = session.tip == .Well || session.tip == .LetGo
     let can_move = aside == .Center && !fixed && sky_post.maps.season_of(session.world.route.map) == 0
     let finds = if can_move { behind_advice(session.world, view, strip, scale) } else { UnderAdvice {} }
     let over_find = finds.above.is_some() && !finds.below
     // Once an instruction is down, a landing only moves it if the boots will actually
     // reach the paper. At sea the whole bubble needs room.
-    let just_shown = session.tip_seconds <= dt
-    let same = !at_sea && session.tip != .None && !just_shown
-    let boots = 1.0 - sky_post.words.LOW_STRIP * scale
-    let rise = if same { boots } else if over_find { LAST_CLEAR } else { TOO_LOW }
+    let same = has_tip && !just_shown
+    // Keep the high jump and the area name clear. A new hint need not inherit the last one's sidestep.
+    let overhead = session.tip == .Moon(.Sling) || session.tip == .Roofs(.Wall)
+    let start_below = fresh && (overhead || session.title.place.is_some() || session.dodge != .Center)
+    let rise = if same || start_below { boots } else if over_find { LAST_CLEAR } else { TOO_LOW }
     let clear = if same && aside == .Hidden { boots } else if over_find { TOO_LOW } else { HIGH_ENOUGH }
-    let is_low = lowest > if session.is_someone_low { clear } else { rise }
+    let is_low = !by_bank && lowest > if session.is_someone_low && !start_below { clear } else { rise }
     // Both carriers take precedence. Only lift for a find when the top is free.
     let drop_early = over_find && (just_shown || session.raised_seconds < RAISED_SECONDS - SETTLE_SECONDS)
     let in_the_way = (aside != .Center || drop_early) && !is_low
     // Both floor plates and the stamp between them enter at the bottom of the picture.
     let on_floor = session.tip == .Plates && session.title.is_over
     let lift = is_low || on_floor || finds.below && finds.above.is_none()
-    session.raised_seconds = if in_the_way { 0.0 } else if lift { RAISED_SECONDS } else { (session.raised_seconds - dt).max(0.0) }
+    session.raised_seconds = if in_the_way { 0.0 } else if lift { RAISED_SECONDS } else if start_below { 0.0 } else { (session.raised_seconds - dt).max(0.0) }
     let rising = lift && !session.is_someone_low
     let was_unseen = session.dodge == .Hidden && session.is_someone_low
     let stays_up = same && session.is_someone_low && !was_unseen && !in_the_way
