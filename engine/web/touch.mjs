@@ -65,7 +65,7 @@ export class Fingers {
 }
 
 // Which of them show in each mode that the game may ask for. 0 hides them all.
-const usual = [[], actions.filter(action => action !== "call" && action !== "swap"), actions];
+const usual = [[], actions.filter(action => action !== "call" && action !== "swap"), actions, ["pause"]];
 
 export function controls(sound, signal, {modes = usual, drawings = icons} = {}) {
     const fingers = new Fingers();

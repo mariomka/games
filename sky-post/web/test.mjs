@@ -406,7 +406,15 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             step();
             assert.equal(game.sky_touch(handle), 2);
             press(2);
-            assert.equal(game.sky_touch(handle), 0, "keyboard did not take over");
+            assert.equal(game.sky_touch(handle), 3, "the keyboard takes over but Pause stays on the screen");
+            fingers.start(1, "pause");
+            fingers.end(1);
+            assert.equal(step(), 0);
+            assert.match(page, /Pausa/);
+            assert.equal(game.sky_touch(handle), 0);
+            tap = targets.get("Seguir jugando");
+            assert.equal(step(), 1);
+            assert.equal(game.sky_touch(handle), 3);
             game.sky_close(handle);
             console.log("Touch seats, pause and keyboard handoff passed");
             continue;

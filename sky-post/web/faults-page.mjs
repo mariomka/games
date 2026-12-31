@@ -583,6 +583,18 @@ await withChrome(async ({tab, evaluate, open, events}) => {
             const stick = buttons.find(b => b.name === "move");
             assert.ok(stick.y - stick.r > 114, "stick covers the letter and stamp counts");
         }
+        // A detachable keyboard can disappear without a disconnect event.
+        const turned = await see();
+        await until(seen => seen.state === 1 && seen.draws > turned.draws + 12, 5);
+        await press("KeyD", 180);
+        const remaining = await evaluate(() => [...document.querySelectorAll("#touch button")].filter(b => b.offsetWidth).map(b => {
+            const rect = b.getBoundingClientRect();
+            return {name: b.dataset.action, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+        }));
+        assert.deepEqual(remaining.map(button => button.name), ["pause"], "no way back to touch after removing the keyboard");
+        const [pause] = remaining;
+        await tap(pause.x, pause.y);
+        await until(seen => seen.state === 0, 5);
         console.log("ok   " + tablet);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
