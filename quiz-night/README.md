@@ -19,7 +19,7 @@ Run `just test-quiz-night` for the board, input, game, questions, fonts and savi
 
 For off-screen PNGs create a folder, then run `just quiz-night --shots DIR --players 8 --long --size 1920x1080`. The defaults are five players and a short game. Try `--size 640x400` for the smallest window, or `--keyboard` to play the script entirely with key events.
 
-Run `just quiz-night --frames 300 --players 8 --size 1920x1080` for off-screen Metal frame times on the full board. Add `--rehearse` to measure the opening, question and win too.
+Run `just quiz-night --frames 300 --players 8 --size 1920x1080` for fixed-resolution Metal frame times on the full board. Add `--rehearse` to measure all four scenes at the adaptive resolution used in play. Under sustained GPU load the game can reduce the pixel count from 1080p to 720p, keeping the same proportions and text layout.
 
 Use `just quiz-night --film build/walk.bgra --size 800x450` to append two sample turns and a win to a raw BGRA movie at 30 frames per second. During play the renderer limits larger displays to the pixel count of a full HD television.
 

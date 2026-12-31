@@ -18,14 +18,46 @@ pub struct Camera {
 
 priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
-/// Keep the same pixel budget when moving the window from a laptop to a 4K television.
-pub fn viewport(width: u32, height: u32) -> engine.WindowSize {
+/// Spend at most a full HD picture on a 4K TV. Back off under sustained GPU pressure,
+/// always keeping the same framing and physical text size. Small windows are left alone.
+const PIXELS: [f32; 4] = [2_073_600.0, 1_557_504.0, 1_218_816.0, 921_600.0]
+
+@derive(Copy)
+pub struct Resolution {
+    step: u64 = 0
+    frames: u64 = 0
+    slow: u64 = 0
+    fast: u64 = 0
+    clear: u64 = 0
+}
+
+pub fn Resolution.viewport(resolution: Resolution, width: u32, height: u32) -> engine.WindowSize {
     let pixels = width.to_f32() * height.to_f32()
-    let scale = (2_073_600.0f32 / pixels.max(1.0)).sqrt().min(1.0)
+    let scale = (PIXELS[resolution.step] / pixels.max(1.0)).sqrt().min(1.0)
     engine.WindowSize {
         width: (width.to_f32() * scale).round().max(1.0).to_u32(),
         height: (height.to_f32() * scale).round().max(1.0).to_u32(),
     }
+}
+
+/// Ignore time spent waiting for the TV, e.g. on a 50 Hz display. Use only reported GPU time.
+pub fn Resolution.note(mut resolution: Resolution, gpu_ns: u64) {
+    if gpu_ns == 0 { return }
+    resolution.frames += 1
+    if gpu_ns > 14_000_000 { resolution.slow += 1 }
+    if gpu_ns < 9_000_000 { resolution.fast += 1 }
+    if resolution.frames < 48 { return }
+    let headroom = resolution.fast >= 41 && resolution.slow <= 2
+    resolution.clear = if headroom && resolution.step > 0 { resolution.clear + 1 } else { 0 }
+    if resolution.slow >= 8 && resolution.step + 1 < PIXELS.len() {
+        resolution.step += 1
+    } else if resolution.clear >= 8 {
+        resolution.step -= 1
+        resolution.clear = 0
+    }
+    resolution.frames = 0
+    resolution.slow = 0
+    resolution.fast = 0
 }
 
 pub fn framing(g: quiz_night.game.Game, layout: quiz_night.placement.Layout) -> Pose {
