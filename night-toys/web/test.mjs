@@ -48,6 +48,7 @@ registerHooks({resolve(name, context, next) {
 const {make} = await import("./maker.mjs");
 const {recordings} = await import("./sound.mjs");
 const module = new WebAssembly.Module(readFileSync("build/toys.wasm"));
+console.log("Loaded the night toys module");
 
 // What the workers make.
 const fine = make({module, what: "meshes", phone: false}), thrifty = make({module, what: "meshes", phone: true});
@@ -63,6 +64,7 @@ const sounds = make({module, what: "sounds"});
 const songs = Array.from({length: 7}, (_, tune) => make({module, what: "song", tune}));
 assert.ok(sounds.length > 20 && sounds.every(samples => samples.length > 0));
 for (const song of songs) assert.deepEqual(song.map(layer => layer.length), Array(4).fill(song[0].length), "layers drift apart");
+console.log("Made", models, "models,", sounds.length, "sounds and", songs.length, "songs");
 
 const decoder = new TextDecoder();
 const WIDTH = 1600, HEIGHT = 900;
@@ -316,6 +318,7 @@ for (const canFill of [1, 0]) {
     one.close();
     three.close();
 }
+console.log("Checked the night toys menus, saves and sound settings");
 const tunesHeard = new Set();
 for (let level = 0; level < 6; level++) {
     // Two scripted toys in every level, with its own tune. They never save.
