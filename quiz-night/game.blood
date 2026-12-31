@@ -1,0 +1,326 @@
+/// All decisions are independent of the window, including those made by a scripted player.
+namespace quiz_night.game
+
+pub const NAMES: [str; 15] = ["Abuela", "Abuelo", "Mamá", "Papá", "Peque", "Tía", "Tío", "Jugador 1", "Jugador 2", "Jugador 3", "Jugador 4", "Jugador 5", "Jugador 6", "Jugador 7", "Jugador 8"]
+pub const PIECES: [str; 8] = ["Oso", "Gato", "Conejo", "Zorro", "Pato", "Rana", "Ratón", "Búho"]
+pub const NONE: u64 = 4
+
+@derive(Copy, Eq, std.Json)
+pub enum Phase { Count, Player, Length, Pass, Move, Walk, Category, Question, Reveal, Winner }
+
+@derive(Copy, Eq)
+pub enum Menu { Closed, Resume, Pause, Restart, New, Quit }
+
+@derive(Copy, Eq)
+pub enum Key { Idle, Left, Right, Up, Down, Accept, Back, Delete }
+
+@derive(std.Json)
+pub struct Player {
+    pub name: str
+    pub piece: u64
+    pub child: bool
+    pub space: u64 = quiz_night.board.CENTRE
+    pub earned: u64 = 0
+}
+
+pub fn Player.has(p: Player, category: u64) -> bool { (p.earned & (1 << category)) != 0 }
+
+pub fn Player.score(p: Player) -> u64 {
+    let n: u64 = 0
+    for i in 0..6u64 { if p.has(i) { n += 1 } }
+    n
+}
+
+@derive(std.Json)
+pub struct Game {
+    pub phase: Phase = .Count
+    pub players: Vec<Player> = []
+    pub count: u64 = 5
+    pub goal: u64 = 3
+    pub turn: u64 = 0
+    pub cursor: u64 = 0
+    pub die: u64 = 1
+    pub step: u64 = 0
+    pub category: u64 = 0
+    pub card: quiz_night.deck.Card = quiz_night.deck.Card {}
+    pub is_final: bool = false
+    pub awarded: bool = false
+    pub seed: u64
+    pub piles: Vec<quiz_night.deck.History> = []
+}
+
+pub fn Game.new(seed: u64) -> Game {
+    let game = Game { seed }
+    for i in 0..8u64 {
+        let name = if i == 7 { "Jugador 8" } else { NAMES[i].clone() }
+        game.players.push(Player { name: move name, piece: i, child: i == 4 })
+    }
+    for _ in 0..12u64 { game.piles.push(quiz_night.deck.History {}) }
+    game
+}
+
+pub fn Game.started(game: Game) -> bool {
+    match game.phase {
+        .Count | .Player | .Length | .Winner => false
+        _ => true
+    }
+}
+
+pub fn Game.options(game: Game) -> Vec<quiz_night.board.Path> { quiz_night.board.routes(game.players[game.turn].space, game.die) }
+
+pub fn Game.correct(game: Game) -> bool { game.card.right == game.cursor }
+
+pub fn Game.standings(game: Game) -> Vec<u64> {
+    let order: Vec<u64> = [game.turn]
+    for score in 0..game.goal + 1 {
+        for i in 0..game.count {
+            if i != game.turn && game.players[i].score() == game.goal - score { order.push(i) }
+        }
+    }
+    order
+}
+
+pub struct Table {
+    pub game: Game
+    pub menu: Menu = .Closed
+    pub choice: u64 = 0
+    pub closing: bool = false
+    pub typing: bool = false
+    pub elapsed: f32 = 0.0
+}
+
+pub fn Table.open(move game: Game) -> Table {
+    let menu: Menu = if game.started() { .Resume } else { .Closed }
+    Table { game: move game, menu }
+}
+
+pub fn cycle(index: u64, total: u64, forward: bool) -> u64 {
+    if forward { (index + 1) % total } else { (index + total - 1) % total }
+}
+
+priv fn Game.begin(mut game: Game, phase: Phase) {
+    for player in mut game.players {
+        player.space = quiz_night.board.CENTRE
+        player.earned = 0
+    }
+    game.phase = phase
+    game.turn = 0
+    game.cursor = 0
+    game.is_final = false
+    game.card = quiz_night.deck.Card {}
+}
+
+priv fn Game.roll(mut game: Game) {
+    if game.players[game.turn].score() >= game.goal {
+        game.is_final = true
+        game.phase = .Category
+        game.cursor = 0
+        return
+    }
+    game.die = 1 + quiz_night.deck.random(mut game.seed, 6)
+    game.cursor = 0
+    let paths = game.options()
+    for i in 0..paths.len() {
+        let category = quiz_night.board.category(paths[i].stops[game.die])
+        if !game.players[game.turn].has(category) {
+            game.cursor = i
+            break
+        }
+    }
+    game.phase = .Move
+}
+
+priv fn Game.ask(mut game: Game, deck: quiz_night.deck.Deck, category: u64) {
+    game.category = category
+    let pile = category + if game.players[game.turn].child { 6u64 } else { 0u64 }
+    game.card = deck.deal(pile, mut game.piles[pile], mut game.seed)
+    game.cursor = NONE
+    game.phase = .Question
+}
+
+priv fn Game.answer(mut game: Game) {
+    if game.cursor == NONE { return }
+    game.awarded = game.correct() && !game.is_final && !game.players[game.turn].has(game.category)
+    if game.awarded { game.players[game.turn].earned |= 1 << game.category }
+    game.phase = .Reveal
+}
+
+priv fn Game.next(mut game: Game) {
+    if game.is_final && game.correct() {
+        game.phase = .Winner
+        game.cursor = 0
+        return
+    }
+    game.is_final = false
+    game.turn = (game.turn + 1) % game.count
+    game.cursor = 0
+    game.phase = .Pass
+}
+
+pub fn Table.tick(mut table: Table, deck: quiz_night.deck.Deck, seconds: f32) -> bool {
+    if table.menu != .Closed || table.game.phase != .Walk { return false }
+    table.elapsed += seconds
+    if table.elapsed < 0.15 { return false }
+    table.elapsed = 0.0
+    table.game.step += 1
+    if table.game.step < table.game.die { return true }
+    let path = table.game.options()[table.game.cursor]
+    let end = path.stops[table.game.die]
+    table.game.players[table.game.turn].space = end
+    if end == quiz_night.board.CENTRE {
+        table.game.phase = .Category
+        table.game.cursor = 0
+    } else {
+        table.game.ask(deck, quiz_night.board.category(end))
+    }
+    true
+}
+
+priv fn Game.change(mut game: Game, forward: bool, vertical: bool) {
+    match game.phase {
+        .Count => game.count = 1 + cycle(game.count - 1, 8, forward)
+        .Player => {
+            if vertical {
+                game.cursor = cycle(game.cursor, 3, forward)
+            } else if game.cursor == 0 {
+                let current: u64 = 0
+                for i in 0..NAMES.len() { if game.players[game.turn].name == NAMES[i] { current = i } }
+                game.players[game.turn].name = NAMES[cycle(current, NAMES.len(), forward)].clone()
+            } else if game.cursor == 1 {
+                let old = game.players[game.turn].piece
+                let piece = cycle(old, 8, forward)
+                for i in 0..8u64 { if game.players[i].piece == piece { game.players[i].piece = old } }
+                game.players[game.turn].piece = piece
+            } else {
+                game.players[game.turn].child = !game.players[game.turn].child
+            }
+        }
+        .Length => game.goal = if game.goal == 3 { 6 } else { 3 }
+        .Move => game.cursor = cycle(game.cursor, game.options().len(), forward)
+        .Category => game.cursor = cycle(game.cursor, 6, forward)
+        .Question => {
+            let count = game.card.answers.len()
+            if game.cursor == NONE { game.cursor = if forward { 0 } else { count - 1 } }
+            else { game.cursor = cycle(game.cursor, count, forward) }
+        }
+        .Winner => game.cursor = cycle(game.cursor, 2, forward)
+        _ => ()
+    }
+}
+
+priv fn Table.open_menu(mut table: Table, menu: Menu) {
+    table.choice = 0
+    table.menu = menu
+}
+
+pub fn Table.items(table: Table) -> u64 { if table.menu == .Pause { 3 } else { 2 } }
+
+priv fn Table.menu_key(mut table: Table, key: Key) {
+    if key == .Back {
+        let parent: Menu = match table.menu {
+            .New => .Resume
+            .Restart => .Pause
+            .Quit => if table.game.started() { .Pause } else { .Closed }
+            .Resume => .Quit
+            _ => .Closed
+        }
+        table.open_menu(parent)
+        return
+    }
+    if key != .Accept {
+        table.choice = cycle(table.choice, table.items(), key == .Down || key == .Right)
+        return
+    }
+    match table.menu {
+        .Closed => ()
+        .Resume => table.open_menu(if table.choice == 0 { .Closed } else { .New })
+        .Pause => table.open_menu(if table.choice == 0 { .Closed } else if table.choice == 1 { .Restart } else { .Quit })
+        .Restart | .New => {
+            if table.choice == 0 {
+                table.open_menu(if table.menu == .New { .Resume } else { .Pause })
+                return
+            }
+            table.game.begin(if table.menu == .New { .Count } else { .Pass })
+            table.open_menu(.Closed)
+        }
+        .Quit => {
+            if table.choice == 1 { table.closing = true }
+            else { table.open_menu(if table.game.started() { .Pause } else { .Closed }) }
+        }
+    }
+}
+
+pub fn Table.type_name(mut table: Table, letter: str) {
+    if table.menu != .Closed || table.game.phase != .Player || table.game.cursor != 0 { return }
+    let i = table.game.turn
+    if !table.typing {
+        table.game.players[i].name = ""
+        table.typing = true
+    }
+    if quiz_night.deck.count(table.game.players[i].name) < 12 { table.game.players[i].name.push(letter) }
+}
+
+priv fn Table.settle_name(mut table: Table) {
+    table.typing = false
+    let i = table.game.turn
+    let name = table.game.players[i].name.trim()
+    table.game.players[i].name = if name.is_empty() { "Jugador ${i + 1}" } else { move name }
+}
+
+pub fn Table.press(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
+    if key == .Idle { return }
+    if table.menu != .Closed { return table.menu_key(key) }
+    if table.game.phase == .Player {
+        if key == .Delete && table.game.cursor == 0 {
+            let i = table.game.turn
+            let name = table.game.players[i].name.clone()
+            if !name.is_empty() { table.game.players[i].name = name[0..name.floor_char_boundary(name.len() - 1)].clone() }
+            table.typing = true
+            return
+        }
+        table.settle_name()
+    }
+    if key == .Delete { return }
+    if key == .Back {
+        match table.game.phase {
+            .Count | .Winner => table.open_menu(.Quit)
+            .Player => {
+                if table.game.turn == 0 { table.game.phase = .Count } else { table.game.turn -= 1 }
+                table.game.cursor = 0
+            }
+            .Length => table.game.phase = .Player
+            _ => table.open_menu(.Pause)
+        }
+        return
+    }
+    if key != .Accept {
+        table.game.change(key == .Down || key == .Right, key == .Down || key == .Up)
+        return
+    }
+    match table.game.phase {
+        .Count => {
+            table.game.phase = .Player
+            table.game.turn = 0
+        }
+        .Player => {
+            table.game.cursor = 0
+            if table.game.turn + 1 == table.game.count { table.game.phase = .Length }
+            else { table.game.turn += 1 }
+        }
+        .Length => table.game.begin(.Pass)
+        .Pass => table.game.roll()
+        .Move => {
+            table.elapsed = 0.0
+            table.game.step = 0
+            table.game.phase = .Walk
+        }
+        .Walk => ()
+        .Category => {
+            let chosen = table.game.cursor
+            table.game.ask(deck, chosen)
+        }
+        .Question => table.game.answer()
+        .Reveal => table.game.next()
+        .Winner => table.game.begin(if table.game.cursor == 0 { .Pass } else { .Count })
+    }
+}

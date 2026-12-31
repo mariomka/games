@@ -9,6 +9,7 @@ default:
 # Each game keeps its own recipes. All recipes run from the workspace root.
 import 'sky-post/justfile'
 import 'night-toys/justfile'
+import 'quiz-night/justfile'
 
 # Install the pinned Blood compiler into ~/.blood
 [group('Workspace')]

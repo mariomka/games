@@ -1,0 +1,289 @@
+/// A fixed 16:9 sheet, scaled as a whole even when a window is resized.
+namespace quiz_night.page
+
+const NIGHT: u64 = 0x182744
+const INK: u64 = 0x202c49
+const PAPER: u64 = 0xfff5dc
+const WHITE: u64 = 0xfffefa
+const HONEY: u64 = 0xffcd53
+const MUTED: u64 = 0x536681
+const SLATE: u64 = 0x334c70
+const COLOURS: [u64; 7] = [0x58bdff, 0xffcc48, 0x68d49b, 0xf596bc, 0xbb9afa, 0xff885c, 0xfff5dc]
+const TOKENS: [u64; 8] = [0xff8e89, 0x6dcffa, 0xffd251, 0x98dfa3, 0xde9afb, 0xffaa52, 0x59e4dd, 0xfcf1d8]
+const LETTERS: [str; 7] = ["G", "H", "C", "A", "T", "D", "?"]
+
+struct Sheet {
+    page: engine.text.Page
+    scale: f32
+    dx: f32
+    dy: f32
+    pad: u64
+}
+
+priv fn colour(rgb: u64) -> simd<f32, 4> {
+    engine.text.rgba((rgb >> 16).to_f32() / 255.0, ((rgb >> 8) & 255).to_f32() / 255.0, (rgb & 255).to_f32() / 255.0, 1.0)
+}
+
+priv fn Sheet.box(s: Sheet, x: f32, y: f32, w: f32, h: f32) -> simd<f32, 4> {
+    engine.text.rgba(s.dx + x * s.scale, s.dy + y * s.scale, w * s.scale, h * s.scale)
+}
+
+priv fn Sheet.panel(mut s: Sheet, x: f32, y: f32, w: f32, h: f32, fill: u64, radius: f32, border: u64 = INK, line: f32 = 0.0, depth: f32 = 0.0, tilt: f32 = 0.0) {
+    let box = s.box(x, y, w, h)
+    let style = engine.text.Style {
+        size: 1.0, color: colour(INK), panel: colour(fill), border: colour(border),
+        shape: engine.text.rgba(radius * s.scale, line * s.scale, depth * s.scale, tilt),
+    }
+    s.page.write("", box, style)
+}
+
+priv fn Sheet.text(mut s: Sheet, words: str, x: f32, y: f32, w: f32, h: f32, size: f32, rgb: u64 = INK, heavy: bool = true, left: bool = false) {
+    let box = s.box(x, y, w, h)
+    let style = engine.text.plain(size * s.scale, colour(rgb))
+    if heavy { style.face = engine.text.HEAVY }
+    if left { style.align = engine.text.LEFT }
+    s.page.write(words, box, style)
+}
+
+priv fn Sheet.dot(mut s: Sheet, x: f32, y: f32, d: f32, fill: u64, border: u64 = INK, line: f32 = 0.0) {
+    s.panel(x - d * 0.5, y - d * 0.5, d, d, fill, d * 0.5, border, line)
+}
+
+priv fn Sheet.token(mut s: Sheet, piece: u64, x: f32, y: f32, d: f32, active: bool) {
+    if active { s.dot(x, y, d + 8.0, WHITE, INK, 2.0) }
+    s.dot(x, y, d, TOKENS[piece], INK, 2.0)
+    s.text("${piece + 1}", x - d * 0.5, y - d * 0.5, d, d, d * 0.65)
+}
+
+priv fn Sheet.key(s: Sheet, name: str, keyboard: str) -> str {
+    if s.pad == 0 { return "[2:$keyboard]" }
+    "[2:${engine.joy_con.button(s.pad, name)}]"
+}
+
+priv fn Sheet.hint(mut s: Sheet, action: str, guide: str = "Pausa") {
+    let accept = s.key("@a", "Intro")
+    let back = s.key("@b", "Esc")
+    s.text("$accept  $action       $back  $guide", 928.0, 743.0, 900.0, 70.0, 30.0, INK, false)
+}
+
+priv fn Sheet.option(mut s: Sheet, text: str, top: f32, selected: bool, height: f32 = 84.0) {
+    s.panel(985.0, top, 790.0, height, if selected { HONEY } else { WHITE }, 29.0, if selected { INK } else { 0xd7cfba }, if selected { 5.0 } else { 2.0 }, 5.0)
+    s.text(text, 1000.0, top, 760.0, height, 40.0)
+}
+
+priv fn centre(space: u64) -> (f32, f32) {
+    let n = if space < 24 { space } else { (space - 24) / 2 * 4 }
+    let angle = n.to_f32() * 0.261799388
+    let r: f32 = if space < 24 { 345.0 } else if space == 36 { 0.0 } else if space % 2 == 0 { 231.0 } else { 117.0 }
+    (451.0 + angle.sin() * r, 438.0 - angle.cos() * r)
+}
+
+priv fn Sheet.board(mut s: Sheet, g: quiz_night.game.Game) {
+    s.dot(451.0, 438.0, 805.0, SLATE, 0x607a9c, 5.0)
+    s.dot(451.0, 438.0, 705.0, NIGHT, 0x8196af, 10.0)
+    for i in 0..3u64 {
+        s.panel(442.0, 95.0, 18.0, 686.0, 0x8196af, 9.0, INK, 0.0, 0.0, i.to_f32() * 60.0)
+    }
+    let moving = g.phase == .Move || g.phase == .Walk
+    let paths = if moving { g.options() } else { Vec.new<quiz_night.board.Path>() }
+    let choices = [false; 37]
+    for path in paths { choices[path.stops[g.die]] = true }
+    let locations = [0u64; 8]
+    for i in 0..g.count { locations[i] = g.players[i].space }
+    if g.phase == .Walk { locations[g.turn] = paths[g.cursor].stops[g.step] }
+    for space in 0..quiz_night.board.SPACES {
+        let (x, y) = centre(space)
+        let category = quiz_night.board.category(space)
+        let selected = moving && paths[g.cursor].stops[g.die] == space
+        let diam: f32 = if space == 36 { 107.0 } else { 66.0 }
+        if selected { s.dot(x, y, diam + 23.0, HONEY, WHITE, 3.0) }
+        s.dot(x, y, diam, COLOURS[category], if choices[space] { WHITE } else { INK }, if choices[space] { 6.0 } else { 3.0 })
+        let guests: Vec<u64> = [i for i in 0..g.count if locations[i] == space]
+        if guests.is_empty() {
+            s.text(LETTERS[category], x - 30.0, y - 27.0, 60.0, 54.0, if selected { 42.0 } else { 29.0 })
+            continue
+        }
+        let count = guests.len()
+        let cols: u64 = if count > 4 { 3 } else if count > 1 { 2 } else { 1 }
+        let rows = (count + cols - 1) / cols
+        let d: f32 = if count == 1 { 46.0 } else if count <= 4 { 28.0 } else { 20.0 }
+        let pitch = d + 5.0
+        for n in 0..count {
+            let i = guests[n]
+            let px = x + ((n % cols).to_f32() - (cols - 1).to_f32() * 0.5) * pitch
+            let py = y + ((n / cols).to_f32() - (rows - 1).to_f32() * 0.5) * pitch
+            s.token(g.players[i].piece, px, py, d, i == g.turn)
+        }
+    }
+}
+
+priv fn Sheet.scores(mut s: Sheet, g: quiz_night.game.Game) {
+    let cols = std.num.min(g.count, 4)
+    for i in 0..g.count {
+        let p: view quiz_night.game.Player = g.players[i]
+        let active = i == g.turn && g.phase != .Count && g.phase != .Length
+        let x = 960.0 - cols.to_f32() * 230.0 + (i % 4).to_f32() * 460.0
+        let y = if g.count <= 4 { 910.0f32 } else { 865.0 + (i / 4).to_f32() * 97.0 }
+        s.panel(x + 7.0, y, 440.0, 82.0, if active { PAPER } else { SLATE }, 25.0, if active { HONEY } else { SLATE }, if active { 5.0 } else { 1.0 })
+        s.token(p.piece, x + 53.0, y + 41.0, 52.0, false)
+        let ink = if active { INK } else { WHITE }
+        s.text(p.name, x + 98.0, y + 1.0, 275.0, 43.0, if quiz_night.deck.count(p.name) > 9 { 26.0 } else { 32.0 }, ink, true, true)
+        s.text("${p.score()}/${g.goal}", x + 350.0, y, 88.0, 82.0, 31.0, ink)
+        for c in 0..6u64 {
+            let x0 = x + 111.0 + c.to_f32() * 39.0
+            s.dot(x0, y + 60.0, 21.0, if p.has(c) { COLOURS[c] } else if active { 0xe7ddc9 } else { NIGHT }, if p.has(c) { ink } else { 0x8194ad }, 1.5)
+        }
+    }
+}
+
+priv fn age(child: bool) -> str { if child { "Niño" } else { "Adulto" } }
+
+priv fn Sheet.setup(mut s: Sheet, g: quiz_night.game.Game) {
+    s.text("¡Lo tengo!", 929.0, 67.0, 900.0, 141.0, 106.0)
+    match g.phase {
+        .Count => {
+            s.text("¿Cuántos vais a jugar?", 930.0, 247.0, 900.0, 102.0, 56.0)
+            s.panel(1128.0, 374.0, 495.0, 188.0, HONEY, 57.0, INK, 6.0, 9.0)
+            s.text("‹    ${g.count}    ›", 1128.0, 374.0, 495.0, 188.0, 106.0)
+            s.text("De 1 a 8 jugadores con un solo mando", 936.0, 588.0, 880.0, 90.0, 36.0, MUTED, false)
+            s.hint("Siguiente", "Salir")
+        }
+        .Player => {
+            let p: view quiz_night.game.Player = g.players[g.turn]
+            s.text("Jugador ${g.turn + 1} de ${g.count}", 930.0, 209.0, 900.0, 85.0, 46.0)
+            s.option("‹     ${p.name}     ›", 325.0, g.cursor == 0)
+            s.option("‹     ${quiz_night.game.PIECES[p.piece]}     ›", 438.0, g.cursor == 1)
+            s.token(p.piece, 1070.0, 480.0, 55.0, false)
+            s.option("‹     ${age(p.child)}     ›", 551.0, g.cursor == 2)
+            s.text("↑ ↓  Campo     ← →  Cambiar o escribe el nombre", 928.0, 660.0, 900.0, 58.0, 30.0, MUTED, false)
+            s.hint("Siguiente", "Atrás")
+        }
+        .Length => {
+            s.text("¿Cuánto jugamos?", 925.0, 221.0, 910.0, 100.0, 54.0)
+            s.option("Corta  ·  3 quesitos", 375.0, g.goal == 3)
+            s.option("Larga  ·  6 quesitos", 490.0, g.goal == 6)
+            s.text("Reúne los colores y acierta la final", 930.0, 608.0, 900.0, 83.0, 37.0, MUTED, false)
+            s.hint("Empezar", "Atrás")
+        }
+        _ => ()
+    }
+}
+
+priv fn Sheet.question(mut s: Sheet, g: quiz_night.game.Game) {
+    let reveal = g.phase == .Reveal
+    let p: view quiz_night.game.Player = g.players[g.turn]
+    let name = quiz_night.board.NAMES[g.category]
+    let prefix = if g.is_final { "Final  ·  " } else { "" }
+    s.panel(957.0, 75.0, 845.0, 64.0, COLOURS[g.category], 28.0)
+    s.text("$prefix$name  ·  ${age(p.child)}", 963.0, 75.0, 834.0, 64.0, 37.0)
+    let size: f32 = if quiz_night.deck.count(g.card.prompt) > 78 { 40.0 } else { 47.0 }
+    s.text(g.card.prompt, 951.0, 153.0, 857.0, 203.0, size)
+    for i in 0..g.card.answers.len() {
+        let y = if p.child { 377.0f32 + i.to_f32() * 114.0 } else { 364.0 + i.to_f32() * 92.0 }
+        let chosen = g.cursor == i
+        let correct = reveal && g.card.right == i
+        let bg = if correct { 0x86e5ae } else if reveal && chosen { 0xff9a91 } else if chosen { HONEY } else { WHITE }
+        let h: f32 = if p.child { 96.0 } else { 77.0 }
+        s.panel(956.0, y, 848.0, h, bg, 24.0, if chosen || correct { INK } else { 0xdad1ba }, if chosen || correct { 4.0 } else { 2.0 }, 3.0)
+        let mark = if correct { "✓" } else if chosen && reveal { "×" } else if chosen { "›" } else { "${i + 1}" }
+        s.text(mark, 966.0, y, 63.0, h, 40.0)
+        let text_size: f32 = if quiz_night.deck.count(g.card.answers[i]) > 27 { 33.0 } else { 39.0 }
+        s.text(g.card.answers[i], 1040.0, y, 740.0, h, text_size, INK, false, true)
+    }
+    if reveal {
+        let result = if !g.correct() { "Fallaste" } else if g.is_final { "¡Has ganado!" } else if g.awarded { "¡Quesito!" } else { "¡Correcto!" }
+        s.text("$result     ${s.key("@a", "Intro")}  Continuar", 930.0, 740.0, 900.0, 79.0, 39.0, if g.correct() { 0x176544 } else { 0xa52931 })
+    } else {
+        s.hint("Confirmar", "Pausa")
+    }
+}
+
+priv fn Sheet.play(mut s: Sheet, g: quiz_night.game.Game) {
+    let player: view quiz_night.game.Player = g.players[g.turn]
+    match g.phase {
+        .Pass => {
+            s.text("Le toca a", 932.0, 114.0, 896.0, 112.0, 58.0, MUTED)
+            s.token(player.piece, 1380.0, 335.0, 155.0, true)
+            s.text(player.name, 935.0, 453.0, 890.0, 134.0, 86.0)
+            let final = player.score() == g.goal
+            let note = if final { "¡Vas a la final!" } else { "${age(player.child)}  ·  ${player.score()} de ${g.goal} quesitos" }
+            s.text(note, 925.0, 592.0, 910.0, 84.0, 42.0, MUTED, false)
+            s.hint(if final { "Ir a la final" } else { "Tirar el dado" })
+        }
+        .Move | .Walk => {
+            let space = g.options()[g.cursor].stops[g.die]
+            let category = quiz_night.board.category(space)
+            let name = if category == 6 { "Elige categoría" } else { quiz_night.board.NAMES[category].clone() }
+            s.text(player.name, 930.0, 88.0, 900.0, 105.0, 60.0)
+            s.panel(1272.0, 218.0, 216.0, 216.0, WHITE, 44.0, INK, 7.0, 10.0)
+            s.text("${g.die}", 1272.0, 218.0, 216.0, 216.0, 118.0)
+            s.panel(985.0, 493.0, 790.0, 95.0, COLOURS[category], 35.0, INK, 4.0)
+            s.text("‹   $name   ›", 985.0, 493.0, 790.0, 95.0, 46.0)
+            let note = if g.phase == .Walk { "En camino…" } else if player.has(category) { "Ya tienes este color" } else { "Elige una casilla iluminada" }
+            s.text(note, 930.0, 616.0, 900.0, 85.0, 39.0, MUTED, false)
+            s.hint("Ir a la casilla")
+        }
+        .Category => {
+            let final = g.is_final
+            s.text(if final { "¡Pregunta final!" } else { "¡En el centro!" }, 922.0, 67.0, 916.0, 105.0, 66.0)
+            s.text(if final && g.count > 1 { "Los demás eligen la categoría" } else { "Elige categoría" }, 925.0, 171.0, 910.0, 73.0, 40.0, MUTED, false)
+            for i in 0..6u64 {
+                let top = 260.0 + i.to_f32() * 78.0
+                s.option(quiz_night.board.NAMES[i], top, g.cursor == i, 62.0)
+                s.dot(1054.0, top + 31.0, 38.0, COLOURS[i], INK, 3.0)
+            }
+            s.hint("Elegir")
+        }
+        .Winner => {
+            s.text("¡Gana ${player.name}!", 925.0, 68.0, 910.0, 114.0, 64.0)
+            let order = g.standings()
+            for rank in 0..order.len() {
+                let p: view quiz_night.game.Player = g.players[order[rank]]
+                let y = 201.0 + rank.to_f32() * 49.0
+                s.token(p.piece, 1085.0, y + 24.0, 36.0, false)
+                s.text("${rank + 1}.    ${p.name}", 1136.0, y, 468.0, 48.0, 34.0, INK, true, true)
+                s.text("${p.score()}/${g.goal}", 1604.0, y, 115.0, 48.0, 34.0)
+            }
+            s.option("Otra partida", 618.0, g.cursor == 0, 66.0)
+            s.option("Cambiar jugadores", 703.0, g.cursor == 1, 66.0)
+        }
+        _ => ()
+    }
+}
+
+priv fn Sheet.menu(mut s: Sheet, table: quiz_night.game.Table) {
+    let (title, first, second) = match table.menu {
+        .Resume => ("Partida guardada", "Continuar", "Nueva partida")
+        .Pause => ("Pausa", "Continuar", "Reiniciar")
+        .Restart => ("¿Reiniciar la partida?", "Volver", "Sí, reiniciar")
+        .New => ("¿Borrar la partida?", "Volver", "Sí, empezar de cero")
+        .Quit => ("¿Salir del juego?", "Volver", "Sí, salir")
+        .Closed => return
+    }
+    s.text(title, 930.0, 114.0, 900.0, 128.0, 63.0)
+    if table.menu == .Quit && table.game.started() { s.text("Podrás continuar la partida", 930.0, 236.0, 900.0, 64.0, 35.0, MUTED, false) }
+    s.option(first, 339.0, table.choice == 0)
+    s.option(second, 449.0, table.choice == 1)
+    if table.menu == .Pause { s.option("Salir", 559.0, table.choice == 2) }
+    s.hint("Aceptar", "Atrás")
+}
+
+pub fn draw(table: quiz_night.game.Table, width: f32, height: f32, pad: u64) -> engine.text.Page {
+    let scale = (width / 1920.0).min(height / 1080.0)
+    let dx = (width - 1920.0 * scale) * 0.5
+    let dy = (height - 1080.0 * scale) * 0.5
+    let s = Sheet { page: engine.text.Page.new(), scale, dx, dy, pad }
+    s.panel(-dx / scale, -dy / scale, width / scale, height / scale, NIGHT, 0.0)
+    s.board(table.game)
+    s.scores(table.game)
+    s.panel(903.0, 42.0, 955.0, 790.0, PAPER, 57.0, INK, 6.0, 13.0)
+    if table.menu != .Closed { s.menu(table) }
+    else {
+        match table.game.phase {
+            .Count | .Player | .Length => s.setup(table.game)
+            .Question | .Reveal => s.question(table.game)
+            _ => s.play(table.game)
+        }
+    }
+    s.page
+}
