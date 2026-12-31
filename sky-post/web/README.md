@@ -17,9 +17,9 @@ On desktop the canvas follows the window and display scale up to five million pi
 
 Browser saves use the local storage key `correo-del-cielo.v1` for twelve progress records and the story. A record from before the third season has eight, and keeps them all.
 
-## Phones
+## Phones and tablets
 
-The [phone controls](../README.md#on-a-phone) support one touch player alongside a controller. Touch targets are at least 48 CSS pixels. Body text starts at 16 CSS pixels. The phone camera follows both carriers more closely and pulls back when the rope stretches or a launch sends one ahead.
+The [phone controls](../README.md#on-a-phone) support one touch player alongside a controller. Tablets with touch as their main pointer get the same controls and keep desktop rendering quality. Touch targets are at least 48 CSS pixels. Body text starts at 16 CSS pixels. The phone camera follows both carriers more closely and pulls back when the rope stretches or a launch sends one ahead.
 
 [Safari 26](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) added WebGPU. [Chrome 121](https://developer.chrome.com/blog/new-in-webgpu-121) enabled it on Android 12 and later with supported Qualcomm and Arm GPUs. The browser still has to return an adapter. Phones with a touch screen and a short side of at most 600 CSS pixels use up to 1.5× density and 900,000 pixels, one sample, a 1024² shadow map, 512² and 256² WebP layers and a 1536-pixel harbour. Geometry keeps all triangles. With `Float16Array`, each vertex takes 24 bytes. Indices use 16 bits when every mesh fits.
 

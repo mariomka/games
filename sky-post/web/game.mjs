@@ -5,7 +5,7 @@ import { saveSlots } from "./storage.mjs";
 import { page } from "./page.mjs";
 import { audio } from "./audio.mjs";
 import { input } from "./input.mjs";
-import { isPhone } from "./display.mjs";
+import { isHandheld, isPhone } from "./display.mjs";
 
 const SAVE = "correo-del-cielo.v1";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -31,7 +31,8 @@ export async function openGame(canvas, options) {
     if (!navigator.gpu) throw Error("This browser has no WebGPU");
     const events = options.lifetime ?? new AbortController();
     const phone = isPhone(navigator.maxTouchPoints, screen.width, screen.height);
-    const touch = mode === 0 && phone;
+    const handheld = isHandheld();
+    const touch = mode === 0 && handheld;
     const portrait = matchMedia("(orientation: portrait)");
     let game, wasm, shot, coming, sizeChanged = false;
     const memory = () => wasm.memory.buffer;
@@ -62,7 +63,7 @@ export async function openGame(canvas, options) {
             view.clientWidth * x, view.clientHeight * y);
     }
 
-    const card = graphics(canvas, {memory, code, phone, signal: events.signal,
+    const card = graphics(canvas, {memory, code, phone, rotates: handheld, signal: events.signal,
         measure: (wide, high) => { if (game && touch) measurePaper(wide, high); }});
     function resize() {
         sizeChanged = false;

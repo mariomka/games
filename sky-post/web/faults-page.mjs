@@ -161,7 +161,8 @@ const styles = "Phone stylesheet missing";
 const release = "Finger lifted after leaving controls";
 const doubleTap = "Double tap while the seat picker loads";
 const waitingMenu = "Menu over a slow map";
-const phones = [back, styles, release, doubleTap, waitingMenu];
+const tablet = "Play by touch on a tablet";
+const phones = [back, styles, release, doubleTap, waitingMenu, tablet];
 if (only) assert.ok(faults[only] || only.startsWith("six maps") || only === abandoned || phones.includes(only),
     "Choose one of: " + [...Object.keys(faults), abandoned, ...phones].join(", "));
 
@@ -523,6 +524,30 @@ await withChrome(async ({tab, evaluate, open, events}) => {
         } finally { resume(); }
         await until(seen => seen.state === 1 && seen.shown === 1 && !seen.notice, 25);
         console.log("ok   " + waitingMenu);
+    }
+    if (!only || only === tablet) {
+        serve = () => {};
+        await tab("Emulation.setDeviceMetricsOverride", {width: 1280, height: 800, screenWidth: 1280, screenHeight: 800,
+            deviceScaleFactor: 1, mobile: true});
+        await openSave(book.replace("letters 5", "place 800\\nsolo 1\\nletters 5"));
+        const tap = async (x, y) => {
+            await tab("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x, y}]});
+            await tab("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        };
+        await tap(800, 315); // Continue
+        const seats = await until(seen => seen.playing, 5);
+        await until(seen => seen.draws > seats.draws + 25, 5);
+        await tap(640, 160); // Pía
+        const joined = await until(seen => seen.state === 1, 5);
+        assert.ok(await evaluate(() => document.querySelector("#touch [data-action=jump]")?.offsetWidth >= 48));
+        await tab("Emulation.setDeviceMetricsOverride", {width: 800, height: 1280, screenWidth: 800, screenHeight: 1280,
+            deviceScaleFactor: 1, mobile: true});
+        await until(seen => seen.draws > joined.draws + 10, 5);
+        assert.deepEqual(await evaluate(() => {
+            const canvas = document.querySelector("canvas");
+            return [canvas.width, canvas.height];
+        }), [1280, 800], "a sideways tablet still draws in landscape");
+        console.log("ok   " + tablet);
     }
     if (failures) throw Error(failures + " faults leave the game stuck");
 });
