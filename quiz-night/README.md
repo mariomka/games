@@ -5,17 +5,19 @@ A local quiz for one to eight people, in Spanish, on a Mac. Start from the repos
 For a double-click launch, run `just quiz-night-app` once and open `build/¡Lo tengo!.app`. The app contains the questions, artwork and game. You can move it away from the checkout.
 
 - Use the stick or D-pad to move, the bottom face button to confirm and the right one to go back. On the keyboard use the arrows, Return and Escape. Command-F switches to full screen.
+- The game opens on its start screen. **Continuar** appears when there is an unfinished game. **Partida nueva** asks who is playing the first time. After that it keeps the same people and offers **Corta**, **Larga** and **Cambiar jugadores**. Replacing an unfinished game asks once.
 - Pick the player count. Confirm each person's name, piece and deck in order. Back moves one field left. Use left and right to change the value, or type the name and press Return. Peque suggests the children's deck until you choose a deck yourself. Each piece belongs to one player, so choosing someone else's swaps the two.
 - Collect three colours in a short game or all six in a long one. Roll once and pick a lit space. On the star you pick the subject too. Move to select an answer, then confirm. The next player goes after each question.
 - Confirm during the roll to settle the die immediately, or during a hop to finish the walk. Neither press selects an answer. The front of each stand shows the colours collected.
 - Once you have enough colours, the others choose the subject of your final question on your next turn. A miss means another try next turn.
-- Pause with the back button or Escape for full screen, sound, restart and quit. On the sound row, switch between music and effects, effects alone and silence. The setting is remembered.
+- Pause with the back button or Escape for a new game, sound, full screen and the way back to the start screen. On the sound row, switch between music and effects, effects alone and silence. The setting is remembered.
+- Back never closes the game. Close the window, press Command-Q or choose **Cerrar el juego** on the start screen.
 
-The game remembers the players, the current turn, the shuffled answers and each age and subject's discard pile. You can quit during a question. Use `--keep DIR` to play with a separate save.
+The game remembers the players, the current turn, the shuffled answers and each age and subject's discard pile. You can go back to the start screen or close the game during a question. Saves from earlier versions still open. Use `--keep DIR` to play with a separate save.
 
 ## Checks
 
-Run `just test-quiz-night` for the board, input, game, questions, fonts and saving. Run `just quiz-night --rehearse` for complete games with one, two, five and eight players, both lengths, through a virtual controller and Mac key events. Both leave your own save alone.
+Run `just test-quiz-night` for the board, input, game, menus, questions, fonts and saving. Run `just quiz-night --rehearse` for complete games with one, two, five and eight players, both lengths, through a virtual controller and Mac key events. Both leave your own save alone.
 
 For off-screen PNGs create a folder, then run `just quiz-night --shots DIR --players 8 --long --size 1920x1080`. The defaults are five players and a short game. Try `--size 640x400` for the smallest window, or `--keyboard` to play the script entirely with key events.
 
