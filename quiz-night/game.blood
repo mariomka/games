@@ -31,8 +31,26 @@ pub struct Player {
     pub name: str
     pub piece: u64
     pub child: bool
+    pub deck_chosen: bool = false
     pub space: u64 = quiz_night.board.CENTRE
     pub earned: u64 = 0
+}
+
+priv fn child_name(name: str) -> bool { std.text.eq_fold(name, "Peque") }
+
+/// A suggestion supplies a default only until somebody has set this person's deck.
+priv fn Player.suggest(mut p: Player) {
+    if p.deck_chosen { return }
+    if child_name(p.name) {
+        p.child = true
+        return
+    }
+    for name in NAMES {
+        if p.name == name {
+            p.child = false
+            return
+        }
+    }
 }
 
 pub fn Player.has(p: Player, category: u64) -> bool { (p.earned & (1 << category)) != 0 }
@@ -65,7 +83,8 @@ pub fn Game.new(seed: u64) -> Game {
     let game = Game { seed }
     for i in 0..8u64 {
         let name = if i == 7 { "Jugador 8" } else { NAMES[i].clone() }
-        game.players.push(Player { name: move name, piece: i, child: i == 4 })
+        let child = child_name(name)
+        game.players.push(Player { name: move name, piece: i, child })
     }
     for _ in 0..12u64 { game.piles.push(quiz_night.deck.History {}) }
     game
@@ -216,16 +235,15 @@ pub fn Table.animate(mut table: Table, seconds: f32) -> bool {
     rolling && !table.rolling()
 }
 
-priv fn Game.change(mut game: Game, forward: bool, vertical: bool) {
+priv fn Game.change(mut game: Game, forward: bool) {
     match game.phase {
         .Count => game.count = 1 + cycle(game.count - 1, 8, forward)
         .Player => {
-            if vertical {
-                game.cursor = cycle(game.cursor, 3, forward)
-            } else if game.cursor == 0 {
+            if game.cursor == 0 {
                 let current: u64 = 0
                 for i in 0..NAMES.len() { if game.players[game.turn].name == NAMES[i] { current = i } }
                 game.players[game.turn].name = NAMES[cycle(current, NAMES.len(), forward)].clone()
+                game.players[game.turn].suggest()
             } else if game.cursor == 1 {
                 let old = game.players[game.turn].piece
                 let piece = cycle(old, 8, forward)
@@ -233,6 +251,7 @@ priv fn Game.change(mut game: Game, forward: bool, vertical: bool) {
                 game.players[game.turn].piece = piece
             } else {
                 game.players[game.turn].child = !game.players[game.turn].child
+                game.players[game.turn].deck_chosen = true
             }
         }
         .Length => game.goal = if game.goal == 3 { 6 } else { 3 }
@@ -338,10 +357,19 @@ pub fn Table.edit(mut table: Table, typed: str) -> bool {
 }
 
 priv fn Table.settle_name(mut table: Table) {
+    let typed = table.typing
     table.typing = false
     let i = table.game.turn
     let name = table.game.players[i].name.trim()
     table.game.players[i].name = if name.is_empty() { "Jugador ${i + 1}" } else { move name }
+    if typed { table.game.players[i].suggest() }
+}
+
+priv fn Game.edit_player(mut game: Game, player: u64, field: u64) {
+    game.phase = .Player
+    game.turn = player
+    game.cursor = field
+    if child_name(game.players[player].name) { game.players[player].suggest() }
 }
 
 pub fn Table.press(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
@@ -373,35 +401,37 @@ priv fn Table.apply(mut table: Table, key: Key, deck: quiz_night.deck.Deck) {
         return
     }
     if table.game.phase == .Player {
+        if key == .Up || key == .Down { return }
         if key == .Delete && table.game.cursor == 0 { return table.erase() }
-        table.settle_name()
+        if table.game.cursor == 0 { table.settle_name() }
     }
     if key == .Delete { return }
     if key == .Back {
         match table.game.phase {
             .Count | .Winner => table.open_menu(.Quit)
             .Player => {
-                if table.game.turn == 0 { table.game.phase = .Count } else { table.game.turn -= 1 }
-                table.game.cursor = 0
+                if table.game.cursor > 0 { table.game.cursor -= 1 }
+                else if table.game.turn > 0 { table.game.edit_player(table.game.turn - 1, 2) }
+                else { table.game.phase = .Count }
             }
-            .Length => table.game.phase = .Player
+            .Length => table.game.edit_player(table.game.count - 1, 2)
             _ => table.open_menu(.Pause)
         }
         return
     }
     if key != .Accept {
-        table.game.change(key == .Down || key == .Right, key == .Down || key == .Up)
+        table.game.change(key == .Down || key == .Right)
         return
     }
     match table.game.phase {
-        .Count => {
-            table.game.phase = .Player
-            table.game.turn = 0
-        }
+        .Count => table.game.edit_player(0, 0)
         .Player => {
-            table.game.cursor = 0
-            if table.game.turn + 1 == table.game.count { table.game.phase = .Length }
-            else { table.game.turn += 1 }
+            if table.game.cursor < 2 { table.game.cursor += 1 }
+            else if table.game.turn + 1 < table.game.count { table.game.edit_player(table.game.turn + 1, 0) }
+            else {
+                table.game.cursor = 0
+                table.game.phase = .Length
+            }
         }
         .Length => table.game.begin(.Pass)
         .Pass => table.game.roll()

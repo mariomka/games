@@ -15,7 +15,9 @@ static NSMutableString *typed;
     NSEvent *event = [super nextEventMatchingMask:mask untilDate:until inMode:mode dequeue:dequeue];
     if (typed && dequeue && event.type == NSEventTypeKeyDown &&
         !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
-        if (event.keyCode == 51)
+        if (event.keyCode == 36 || event.keyCode == 76) {
+            if (!event.isARepeat) [typed appendString:@"\r"];
+        } else if (event.keyCode == 51)
             [typed appendString:@"\b"];
         else if (event.characters.length)
             [typed appendString:event.characters];

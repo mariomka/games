@@ -1,11 +1,15 @@
 /// Each device has its own edge detection. Passing a held button cannot advance two screens.
 namespace quiz_night.controls
 
+/// Switch chatter can briefly look like a release. A new press needs a short quiet gap.
+const RELEASE: f32 = 0.045
+
 @derive(Copy)
 struct Grip {
     id: u64 = 0
     buttons: u32 = 0
     way: quiz_night.game.Key = .Idle
+    released: f32 = RELEASE
 }
 
 pub struct Controls {
@@ -13,6 +17,7 @@ pub struct Controls {
     keys: [u64; 2] = [0; 2]
     pub pad: u64 = 0
     started: bool = false
+    enter_released: f32 = RELEASE
 }
 
 /// A stick near the threshold must come back to rest before choosing again.
@@ -40,7 +45,7 @@ priv fn command(now: Grip, old: Grip) -> quiz_night.game.Key {
 
 const KEYS: [(u64, quiz_night.game.Key); 8] = [(53, .Back), (36, .Accept), (76, .Accept), (123, .Left), (124, .Right), (126, .Up), (125, .Down), (51, .Delete)]
 
-priv fn Controls.pad_key(mut controls: Controls, snapshot: engine.input.Snapshot) -> quiz_night.game.Key {
+priv fn Controls.pad_key(mut controls: Controls, snapshot: engine.input.Snapshot, seconds: f32, setup: bool) -> quiz_night.game.Key {
     let next = [Grip {}; 4]
     let key: quiz_night.game.Key = .Idle
     let found = false
@@ -48,8 +53,11 @@ priv fn Controls.pad_key(mut controls: Controls, snapshot: engine.input.Snapshot
         let pad = snapshot.pads[i]
         let previous = for old in controls.previous { if old.id == pad.id { break old } } else { Grip {} }
         if pad.id == controls.pad { found = true }
-        next[i] = Grip { id: pad.id, buttons: pad.buttons, way: direction(pad, previous.way) }
+        let held = pad.buttons & engine.input.PAD_A != 0
+        let released = if held { 0.0f32 } else { (previous.released + seconds).min(RELEASE) }
+        next[i] = Grip { id: pad.id, buttons: pad.buttons, way: direction(pad, previous.way), released }
         let pressed = command(next[i], previous)
+        if setup && pressed == .Accept && previous.released < RELEASE { continue }
         if key == .Idle && pressed != .Idle {
             controls.pad = pad.id
             key = pressed
@@ -62,11 +70,12 @@ priv fn Controls.pad_key(mut controls: Controls, snapshot: engine.input.Snapshot
     key
 }
 
-pub fn Controls.read(mut controls: Controls, snapshot: engine.input.Snapshot, mut table: quiz_night.game.Table, deck: quiz_night.deck.Deck, typed: str = "") -> bool {
+pub fn Controls.read(mut controls: Controls, snapshot: engine.input.Snapshot, mut table: quiz_night.game.Table, deck: quiz_night.deck.Deck, typed: str = "", seconds: f32 = 0.10) -> bool {
     let before = engine.input.Snapshot { keys: controls.keys }
     controls.keys = snapshot.keys
     let last = controls.pad
-    let key = controls.pad_key(snapshot)
+    let setup = table.menu == .Closed && quiz_night.placement.is_setup(table.game.phase)
+    let key = controls.pad_key(snapshot, seconds, setup)
     for (code, action) in KEYS {
         if snapshot.is_down(code) && !before.is_down(code) {
             key = action
@@ -74,6 +83,15 @@ pub fn Controls.read(mut controls: Controls, snapshot: engine.input.Snapshot, mu
             break
         }
     }
+    // AppKit may have delivered the last character, Return and its release in the same poll.
+    let submitted = table.editing() && (typed.contains("\r") || typed.contains("\n"))
+    if submitted && key == .Idle && !before.is_down(36) && !before.is_down(76) {
+        key = .Accept
+        controls.pad = 0
+    }
+    if setup && key == .Accept && controls.pad == 0 && controls.enter_released < RELEASE { key = .Idle }
+    let held = snapshot.is_down(36) || snapshot.is_down(76) || submitted
+    controls.enter_released = if held { 0.0 } else { (controls.enter_released + seconds).min(RELEASE) }
     let changed = table.edit(typed)
     if changed {
         controls.pad = 0

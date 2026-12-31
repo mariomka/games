@@ -26,14 +26,14 @@ test "held controls, stick wobble, swapping controllers and reconnecting cause n
     assert table.game.phase == .Player && table.game.turn == 0
     pair.pads[0].buttons = engine.input.PAD_A
     assert controls.read(pair, mut table, deck)
-    assert controls.pad == 222 && table.game.turn == 1
+    assert controls.pad == 222 && table.game.turn == 0 && table.game.cursor == 1
     let _ = controls.read(engine.input.Snapshot {}, mut table, deck)
     assert controls.pad == 0
     let _ = controls.read(pad(222, 0.0, 0.0, 1), mut table, deck)
-    assert table.game.turn == 1
+    assert table.game.turn == 0 && table.game.cursor == 1
     let keyboard = engine.input.Snapshot { keys: [1 << 36, 0] }
     assert controls.read(keyboard, mut table, deck)
-    assert table.game.turn == 2
+    assert table.game.turn == 0 && table.game.cursor == 2
 }
 
 test "answers need a direction then a fresh confirm, even while passing the pad" {
@@ -72,15 +72,142 @@ test "typing, backspace, a quick preset and swapping tokens keep a usable name a
     assert quiz_night.deck.count(table.game.players[0].name) == 12
     table.press(.Right, deck)
     assert table.game.players[0].name == "Abuelo"
-    table.press(.Down, deck)
+    table.press(.Accept, deck)
     table.press(.Right, deck)
     assert table.game.players[0].piece == 1 && table.game.players[1].piece == 0
     assert quiz_night.save.valid(table.game)
-    table.press(.Down, deck)
+    table.press(.Accept, deck)
     table.press(.Right, deck)
     assert table.game.players[0].child
     table.press(.Accept, deck)
     assert table.edit("   ")
     table.press(.Accept, deck)
     assert table.game.players[1].name == "Jugador 2"
+}
+
+priv fn input(controller: bool, key: quiz_night.game.Key) -> engine.input.Snapshot {
+    let (code, x, y, button): (u64, f32, f32, u32) = match key {
+        .Accept => (36, 0.0, 0.0, engine.input.PAD_A)
+        .Back => (53, 0.0, 0.0, engine.input.PAD_B)
+        .Left => (123, -1.0, 0.0, 0)
+        .Right => (124, 1.0, 0.0, 0)
+        .Up => (126, 0.0, 1.0, 0)
+        .Down => (125, 0.0, -1.0, 0)
+        _ => (0, 0.0, 0.0, 0)
+    }
+    if controller { return pad(107, x, y, button) }
+    let snapshot = engine.input.Snapshot {}
+    if code != 0 { snapshot.keys[code / 64] = 1 << (code % 64) }
+    snapshot
+}
+
+priv fn tap(mut controls: quiz_night.controls.Controls, mut table: quiz_night.game.Table, controller: bool, key: quiz_night.game.Key) {
+    let deck = quiz_night.deck.Deck {}
+    let _ = controls.read(input(controller, key), mut table, deck)
+    let _ = controls.read(input(controller, .Idle), mut table, deck)
+}
+
+test "Return or A advances one field, Escape or B reverses it across people and screens" {
+    for controller in [false, true] {
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+        table.game.count = 2
+        let controls = quiz_night.controls.Controls {}
+        tap(mut controls, mut table, controller, .Idle)
+        for i in 0..6u64 {
+            tap(mut controls, mut table, controller, .Accept)
+            tap(mut controls, mut table, controller, .Down)
+            tap(mut controls, mut table, controller, .Up)
+            assert table.game.phase == .Player && table.game.turn == i / 3 && table.game.cursor == i % 3
+        }
+        tap(mut controls, mut table, controller, .Accept)
+        assert table.game.phase == .Length
+        for i in 0..6u64 {
+            tap(mut controls, mut table, controller, .Back)
+            assert table.game.phase == .Player && table.game.turn == (5 - i) / 3 && table.game.cursor == (5 - i) % 3
+        }
+        tap(mut controls, mut table, controller, .Back)
+        assert table.game.phase == .Count && table.game.turn == 0
+    }
+}
+
+test "a long press and brief contact bounce cannot skip a player field or the length screen" {
+    let deck = quiz_night.deck.Deck {}
+    for controller in [false, true] {
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(17))
+        table.game.count = 1
+        let controls = quiz_night.controls.Controls {}
+        let down = input(controller, .Accept)
+        let up = input(controller, .Idle)
+        let _ = controls.read(up, mut table, deck)
+        for field in 0..4u64 {
+            assert controls.read(down, mut table, deck)
+            for _ in 0..15u64 { assert !controls.read(down, mut table, deck, "", 0.016) }
+            for _ in 0..3u64 {
+                let _ = controls.read(up, mut table, deck, "", 0.008)
+                assert !controls.read(down, mut table, deck, "", 0.008)
+            }
+            if field == 3 { assert table.game.phase == .Length }
+            else { assert table.game.phase == .Player && table.game.cursor == field }
+            let _ = controls.read(up, mut table, deck, "", 0.12)
+        }
+    }
+}
+
+test "Peque defaults to child until an explicit deck choice, including after relaunch" {
+    for controller in [false, true] {
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+        table.game.players[0].name = "Papá"
+        let controls = quiz_night.controls.Controls {}
+        tap(mut controls, mut table, controller, .Idle)
+        tap(mut controls, mut table, controller, .Accept)
+        for manual in [false, true] {
+            tap(mut controls, mut table, controller, .Right)
+            assert table.game.players[0].name == "Peque"
+            assert table.game.players[0].child != manual
+            tap(mut controls, mut table, controller, .Left)
+            assert table.game.players[0].name == "Papá" && !table.game.players[0].child
+            tap(mut controls, mut table, controller, .Right)
+            if manual { break }
+            tap(mut controls, mut table, controller, .Accept)
+            tap(mut controls, mut table, controller, .Right)
+            assert table.game.players[0].piece == 1 && table.game.players[0].child
+            tap(mut controls, mut table, controller, .Accept)
+            tap(mut controls, mut table, controller, .Left)
+            assert table.game.players[0].deck_chosen && !table.game.players[0].child
+            tap(mut controls, mut table, controller, .Back)
+            tap(mut controls, mut table, controller, .Back)
+            tap(mut controls, mut table, controller, .Left)
+        }
+        let saved = std.json.encode(table.game)
+        table = quiz_night.game.Table.open(quiz_night.save.decode(saved, 8))
+        tap(mut controls, mut table, controller, .Accept)
+        assert table.game.players[0].name == "Peque" && !table.game.players[0].child
+        tap(mut controls, mut table, controller, .Accept)
+        tap(mut controls, mut table, controller, .Accept)
+        tap(mut controls, mut table, controller, .Right)
+        tap(mut controls, mut table, controller, .Back)
+        tap(mut controls, mut table, controller, .Back)
+        tap(mut controls, mut table, controller, .Left)
+        assert table.game.players[0].name == "Papá" && table.game.players[0].child
+    }
+}
+
+test "typing and confirming in one poll preserves the last letter and selects the piece" {
+    let deck = quiz_night.deck.Deck {}
+    for controller in [false, true] {
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(23))
+        let controls = quiz_night.controls.Controls {}
+        tap(mut controls, mut table, controller, .Idle)
+        tap(mut controls, mut table, controller, .Accept)
+        assert controls.read(input(controller, .Idle), mut table, deck, "pe")
+        tap(mut controls, mut table, controller, .Up)
+        assert table.editing() && table.typing
+        let rest = if controller { "que" } else { "que\r" }
+        assert controls.read(input(controller, .Accept), mut table, deck, rest)
+        assert table.game.players[0].name == "Peque" && table.game.players[0].child
+        assert table.game.cursor == 1 && !table.editing()
+        tap(mut controls, mut table, controller, .Back)
+        assert controls.read(input(controller, .Idle), mut table, deck, "muñeco\r")
+        assert table.game.cursor == 1 && table.game.players[0].name == "Muñeco"
+    }
 }
