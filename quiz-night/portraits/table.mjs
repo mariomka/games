@@ -87,7 +87,8 @@ function celebration() {
     return side + `<g transform="translate(840 0) scale(-1 1)">${side}</g>`
 }
 
-function icon() {
+// A phone and a web app cut the square to their own shape. Only the Mac icon brings a frame.
+export function icon(isSquare = false) {
     const corners = [[-104,-104],[104,-104],[-104,104],[104,104]]
     const pips = corners.map(([x,y])=>place(x, y, `<circle r="40" fill="#6a2436"/>
         <circle cy="-3" r="34" fill="#3c182d"/><path d="M-23 13 Q0 44 24 11" fill="#803f45"/>`)).join('')
@@ -95,10 +96,10 @@ function icon() {
         <radialGradient id="red" cx=".40" cy=".29" r=".72"><stop stop-color="#df5b39"/><stop offset="1" stop-color="#6b1b31"/></radialGradient>
         <linearGradient id="cream" x2="0" y2="1"><stop stop-color="#fffef0"/><stop offset="1" stop-color="#ffe2a8"/></linearGradient>
     </defs>
-    <rect x="96" y="107" width="832" height="832" rx="191" fill="#451425"/>
+    ${isSquare ? '<rect width="1024" height="1024" fill="url(#red)"/>' : `<rect x="96" y="107" width="832" height="832" rx="191" fill="#451425"/>
     <rect x="96" y="89" width="832" height="832" rx="191" fill="url(#brass)"/>
     <rect x="115" y="108" width="794" height="794" rx="177" fill="url(#red)" stroke="#681b30" stroke-width="8"/>
-    <rect x="137" y="130" width="750" height="750" rx="158" fill="none" stroke="#fdd773" stroke-width="6" stroke-dasharray="14 12"/>
+    <rect x="137" y="130" width="750" height="750" rx="158" fill="none" stroke="#fdd773" stroke-width="6" stroke-dasharray="14 12"/>`}
     ${place(511, 489, rotate(-14, `
         <rect x="-233" y="-188" width="466" height="466" rx="99" fill="#d78a42" stroke="#43162f" stroke-width="22"/>
         <rect x="-233" y="-233" width="466" height="466" rx="99" fill="url(#cream)" stroke="#43162f" stroke-width="22"/>

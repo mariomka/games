@@ -1,6 +1,6 @@
 # ¡Lo tengo!
 
-A local quiz for one to eight people, in Spanish, on a Mac. Start from the repository root with `just quiz-night`. Pass a single controller to the next player when their face appears.
+A local quiz for one to eight people, in Spanish, on a Mac or [in a browser](web/README.md). Start from the repository root with `just quiz-night`. Pass a single controller to the next player when their face appears.
 
 For a double-click launch, run `just quiz-night-app` once and open `build/¡Lo tengo!.app`. The app contains the questions, artwork and game. You can move it away from the checkout.
 

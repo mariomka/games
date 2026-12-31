@@ -35,9 +35,21 @@ function watch() {
     };
     const start = window.AudioBufferSourceNode?.prototype.start;
     if (start) AudioBufferSourceNode.prototype.start = function (...args) { probe.sounds = (probe.sounds ?? 0) + 1; return start.apply(this, args); };
+    // The words on the page with their boxes. Tests press what somebody would read there.
+    function keep(memory, at, count, text, length) {
+        const data = new DataView(memory, at, count * 112), words = new Uint8Array(memory, text, length);
+        probe.labels = Array.from({length: count}, (_, n) => {
+            const at = n * 112, start = data.getUint32(at + 84, true), box = [0, 4, 8, 12].map(byte => data.getFloat32(at + byte, true));
+            return {words: new TextDecoder().decode(words.slice(start, start + data.getUint32(at + 88, true))), box,
+                size: data.getFloat32(at + 80, true), face: data.getUint32(at + 96, true)};
+        }).filter(({words}) => words);
+    }
     WebAssembly.Instance = new Proxy(WebAssembly.Instance, {construct(Real, [module, {env}]) {
-        const {engine_host_draw: draw} = env;
-        const instance = new Real(module, {env: {...env, engine_host_draw(...args) { probe.draws++; return draw(...args); }}});
+        const {engine_host_draw: draw, engine_host_write: write} = env;
+        const instance = new Real(module, {env: {...env,
+            engine_host_draw(...args) { probe.draws++; return draw(...args); },
+            engine_host_write(...args) { keep(instance.exports.memory.buffer, ...args); return write(...args); },
+        }});
         const exports = {...instance.exports};
         exports.quiz_start = (...args) => {
             probe.game = instance.exports;
@@ -71,9 +83,9 @@ export async function playing(address, screen, run, {pictures, slow = 1} = {}) {
         // The game as it was last saved, and what the page around it shows.
         const see = () => evaluate(() => {
             const text = localStorage.getItem("lo-tengo.partida.v1");
-            const {log, draws, devices, sounds = 0} = window.probe ?? {log: [], draws: 0, devices: []};
+            const {log, draws, devices, labels = [], sounds = 0} = window.probe ?? {log: [], draws: 0, devices: []};
             return {
-                game: text ? JSON.parse(text) : undefined, log, draws, sounds, devices: devices.length,
+                game: text ? JSON.parse(text) : undefined, log, draws, sounds, labels, devices: devices.length,
                 isCovered: !document.querySelector("main").hidden, words: document.querySelector("main").innerText,
                 isWriting: document.querySelector("#writing").open,
             };
@@ -83,8 +95,8 @@ export async function playing(address, screen, run, {pictures, slow = 1} = {}) {
                 const seen = await see();
                 if (test(seen)) return seen;
             }
-            const {game, ...rest} = await see();
-            throw Error(what + " never happened: " + JSON.stringify({...rest, phase: game?.phase, turn: game?.turn, cursor: game?.cursor}));
+            const {game, labels, ...rest} = await see();
+            throw Error(what + " never happened: " + JSON.stringify({...rest, labels: labels.map(({words}) => words), phase: game?.phase, turn: game?.turn, cursor: game?.cursor}));
         }
         async function finger(type, ...points) {
             await tab("Input.dispatchTouchEvent", {type, touchPoints: points.map(([x, y, id = 0]) => ({x, y, id}))});
@@ -99,12 +111,23 @@ export async function playing(address, screen, run, {pictures, slow = 1} = {}) {
             }
             await wait(60);
         }
+        // The page lies on its side when the phone stands up.
+        const place = (x, y) => width < height && touch ? [width - y, x] : touch ? [x, y] : [x / density, y / density];
+        const touching = (x, y) => tap(...place(x, y));
+        const match = (label, words) => words instanceof RegExp ? words.test(label.words) : label.words === words;
+        // Presses the middle of some words once they are there. A value has its arrows inside the same words on a big screen.
+        async function choose(words, {nth = 0, part = 0.5} = {}) {
+            const {labels} = await until("the words " + words, seen => seen.labels.filter(label => match(label, words)).length > nth);
+            const [x, y, w, h] = labels.filter(label => match(label, words))[nth].box;
+            await touching(x + w * part, y + h / 2);
+        }
         const codes = {Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Backspace: 8, Space: 32};
         async function press(code) {
             await tab("Input.dispatchKeyEvent", {type: code === "Enter" ? "keyDown" : "rawKeyDown", code, key: code, windowsVirtualKeyCode: codes[code], ...(code === "Enter" ? {text: "\r"} : {})});
             await wait(35);
             await tab("Input.dispatchKeyEvent", {type: "keyUp", code, key: code, windowsVirtualKeyCode: codes[code]});
-            await wait(35);
+            // The game takes a quicker second press for a switch that chatters.
+            await wait(75);
         }
         const write = text => tab("Input.insertText", {text});
         // A button of an Xbox controller, or its stick.
@@ -127,6 +150,6 @@ export async function playing(address, screen, run, {pictures, slow = 1} = {}) {
             await open(address + path);
             await until("the first picture", seen => !seen.isCovered, 30);
         }
-        return run({...chrome, resize, see, until, finger, tap, press, write, push, look, start, width, height, touch});
+        return run({...chrome, resize, see, until, finger, tap, touching, choose, press, write, push, look, start, width, height, touch});
     });
 }

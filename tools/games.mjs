@@ -59,6 +59,26 @@ export const games = [{
             controls: "Keyboard, controller or touch",
         },
     },
+}, {
+    folder: "quiz-night",
+    isPublished: false,
+    tests: ["quiz-night/web/test.mjs"],
+    recipe: "quiz-night-web",
+    cover: "cover",
+    texts: {
+        es: {
+            title: "¡Lo tengo!",
+            line: "Tirad el dado, elegid una casilla y acertad: preguntas para mayores y para niños en la misma mesa.",
+            players: "De 1 a 8 jugadores, en español",
+            controls: "Teclado, mando o pantalla táctil",
+        },
+        en: {
+            title: "¡Lo tengo!",
+            line: "Roll the die, pick a space and get it right: a family quiz with questions for adults and for children.",
+            players: "1 to 8 players, in Spanish",
+            controls: "Keyboard, controller or touch",
+        },
+    },
 }];
 
 export const published = games.filter(game => game.isPublished);
@@ -66,5 +86,6 @@ export const published = games.filter(game => game.isPublished);
 // Each home preview in tools/share is named for exactly the games it shows, in folder order.
 export const previews = {
     "sky-post": "En Correo del cielo, Pía tiende la mano a Olmo desde la escalera de un dirigible.",
+    "night-toys+quiz-night+sky-post": "Pía y Olmo bajo la aurora en Correo del cielo. El oso y el robot en el dormitorio de Juguetes de noche. Los muñecos sobre el tablero de ¡Lo tengo!",
     "night-toys+sky-post": "Pía y Olmo bajo la aurora en Correo del cielo. El oso y el robot en el dormitorio de Juguetes de noche.",
 };

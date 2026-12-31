@@ -6,6 +6,7 @@ A Blood workspace. Each game gets its own top-level folder and depends on `engin
 |---|---|---|---|---|
 | `sky-post` | `sky_post` | **Correo del cielo** | Mac and browser | [sky-post/AGENTS.md](sky-post/AGENTS.md) |
 | `night-toys` | `night_toys` | **Juguetes de noche** | Mac and browser | [night-toys/AGENTS.md](night-toys/AGENTS.md) |
+| `quiz-night` | `quiz_night` | **¡Lo tengo!** | Mac and browser | [quiz-night/README.md](quiz-night/README.md) |
 
 Code uses the first two names and players only see the third. The English name of `sky-post` may appear once beside its title in its English README.
 
@@ -17,7 +18,7 @@ Code uses the first two names and players only see the third. The English name o
 | `just lint` | Blood lint, plus clang-format on the shim |
 | `just fmt` | Whitespace only for `.blood`: Blood has no formatter yet |
 | `just test engine/physics_tests.blood` | One test file. No argument runs all |
-| `just build` | Build both games and the sandbox in `build/` |
+| `just build` | Build the games and the sandbox in `build/` |
 | `just sandbox --demo` | Engine test: scripted play: red through GameController, blue through key events |
 | `just sandbox --shots DIR` | Demo that saves five PNGs to `DIR` and quits. `DIR` must exist |
 | `just sandbox --frames 300` | Quits after 300 frames and prints frame times. Add `--crowd 10000` for load |
@@ -33,7 +34,7 @@ Each game adds its own recipes in its `justfile`. `just --list` shows them all b
 
 - Work directly on `main` and push after each green commit. No branches, no PRs, never force-push.
 - `engine/mac/host.m` supplies the native host. `engine/web/` supplies browser rendering, input, sound and storage. Hosts open the display, draw buffers and read devices. Game decisions belong in Blood.
-- `engine` serves both games. After changing it, check that neither looks or plays differently by accident.
+- `engine` serves every game. After changing it, check that none looks or plays differently by accident.
 - C and Metal struct layouts come from the Blood structs. After changing one that crosses over, run `just types`; a test fails if you forget.
 - `physics`, `camera`, `input`, `clock`, `mesh` and a game's world are pure, so test them without a window.
 - `engine/joy_con.blood` turns each Joy-Con, held sideways, into one more `Pad`, learns where its stick rests and names its real buttons. macOS joins a pair into one controller without SL and SR, so `host.m` reads each as a HID device and leaves out the joined one. The main loop calls `Rests.join` right after `Host.poll`. Hints ask `joy_con.button` for a name, so write them with `@a` and the rest, never with a symbol. In a `--drive` script, `joy left 524288` pretends one.
