@@ -4,34 +4,41 @@ namespace sky_post.rumble_trial
 const ORDER: [sky_post.rumble.Kind; 3] = [.Pull, .Catch, .Land]
 const LEVEL: [f32; 3] = [0.42, 0.55, 0.62]
 
-@derive(Copy)
 struct Trial {
     pad: u64 = 0
     n: u64 = 0
     wait: f32 = 1.0
-    seconds: f32 = 0.0
-    done: bool = false
+    played: Vec<u64> = []
 }
 
-fn Trial.next(mut trial: Trial, snapshot: engine.input.Snapshot, dt: f32) -> Option<sky_post.rumble.Command> {
-    if trial.done { return .None }
-    trial.seconds += dt
+/// Wait for late arrivals. Never transfer the rest of a pattern to a different controller.
+fn Trial.next(mut trial: Trial, snapshot: engine.input.Snapshot, dt: f32, ready: bool = true) -> Option<sky_post.rumble.Command> {
+    if !ready { return .None }
     let present = false
     for p in 0..snapshot.pad_count.to_u64() {
         let pad = snapshot.pads[p]
         if !sky_post.rumble.capable(pad) { continue }
-        if trial.pad == 0 { trial.pad = pad.id }
+        let tested = for id in trial.played { if id == pad.id { break true } } else { false }
+        if trial.pad == 0 && !tested { trial.pad = pad.id }
         if pad.id == trial.pad { present = true }
     }
     if !present {
-        trial.done = trial.pad != 0 || trial.seconds >= 8.0
+        trial.pad = 0
+        trial.n = 0
+        trial.wait = 1.0
         return .None
     }
     trial.wait -= dt.min(0.1)
     if trial.wait > 0.0 { return .None }
-    if trial.n == ORDER.len() { trial.done = true; return .None }
+    if trial.n == ORDER.len() {
+        trial.pad = 0
+        trial.n = 0
+        trial.wait = 1.0
+        return .None
+    }
     let hit = sky_post.rumble.Hit { kind: ORDER[trial.n], strength: LEVEL[trial.n] }
     trial.n += 1
+    if trial.n == ORDER.len() { trial.played.push(trial.pad) }
     trial.wait = 1.5
     .Some(.Play(trial.pad, hit))
 }
@@ -40,24 +47,35 @@ priv fn run() needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engin
     let language = sky_post.languages.preferred(engine.Host.languages())
     let title = sky_post.languages.ALL[language.n].menu.vibration
     engine.Host.open(title, engine.WindowSize { width: 480, height: 300 })?
-    engine.MacHost.watch_vibration()
     engine.Host.set_icon("sky-post/art/icon.png")
     let icon = engine.Host.load_page("sky-post/art/icon-controls.png")?
     let scene = engine.render.Scene.new()
     let trial = Trial {}
+    let rests = engine.joy_con.Rests {}
+    let report_in = 0.25f32
     let last = std.perf.now_ns()
     let width: f32 = 0.0
     let height: f32 = 0.0
-    std.sys.Stdio.eprintln("Waiting for a controller. 1. Pull   2. Catch   3. Hard landing")
-    while !trial.done {
+    std.sys.Stdio.eprintln("Once per supported controller. 1. Pull   2. Catch   3. Hard landing")
+    std.sys.Stdio.eprintln("Listening for new controllers. Press Escape or close the window to finish.")
+    loop {
         let snapshot = engine.Host.poll()
         if snapshot.close_requested != 0 || snapshot.is_down(engine.input.KEY_ESCAPE) { break }
         let now = std.perf.now_ns()
-        let hit = trial.next(snapshot, (now - last).to_f32() / 1_000_000_000.0)
+        let dt = (now - last).to_f64() / 1_000_000_000.0
         last = now
+        rests.join(mut snapshot, dt)
+        report_in -= dt.to_f32()
+        let report = report_in <= 0.0
+        let ready = sky_post.rumble.match_pads(mut snapshot, report)
+        if report { report_in = 0.25 }
+        let previous = trial.pad
+        let hit = trial.next(snapshot, dt.to_f32(), ready)
+        if previous != 0 && trial.pad == 0 { engine.Host.rename(title) }
         if hit is .Some(command) {
             sky_post.rumble.send([command])
-            engine.Host.rename("$title  ${trial.n}/3")
+            let side = match engine.joy_con.side(trial.pad) { .Left => "  Joy-Con (L)", .Right => "  Joy-Con (R)", .Neither => "" }
+            engine.Host.rename("$title$side  ${trial.n}/3")
         }
         if width != snapshot.width.to_f32() || height != snapshot.height.to_f32() {
             width = snapshot.width.to_f32()
@@ -75,11 +93,23 @@ priv fn run() needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engin
         let _ = engine.Host.draw(frame, scene)?
     }
     if trial.pad != 0 { engine.MacHost.vibrate(trial.pad, []) }
-    if trial.n == 0 { std.sys.Stdio.eprintln("No controller with vibration in the active window.") }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { engine.MacHost, engine.Host.Mac } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--list" {
+            engine.MacHost.discover_controllers()
+            let snapshot = engine.Host.poll()
+            let rests = engine.joy_con.Rests {}
+            rests.join(mut snapshot, 0.0)
+            let _ = sky_post.rumble.match_pads(mut snapshot, true)
+            return 0
+        }
+        if args.len() > 0 {
+            std.sys.Stdio.eprintln("Usage: just rumble [--list]")
+            return 1
+        }
         run() catch { engine.HostError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
         0
     }

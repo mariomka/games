@@ -46,7 +46,6 @@ static id<MTLTexture> glows[GLOWS];
 static NSMutableArray<id<MTLBuffer>> *batches;
 static CGSize fixedSize;
 static BOOL staysBehind;
-static BOOL watchesVibration;
 static id<MTLTexture> stage;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
@@ -194,6 +193,7 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     closeRequested = YES;
+    keepControllerHaptics(NULL);
     return NO;
 }
 // Key-up events go to whichever app has focus, so held keys would stick.
@@ -697,16 +697,12 @@ static BOOL isReadAsJoyCon(GCController *controller) {
     return (readsJoyCons || staysBehind) && [controller.productCategory hasPrefix:@"Nintendo Switch Joy-Con"];
 }
 
-void engine_host_watch_vibration(void) { watchesVibration = YES; }
-
-static Pad readPad(GCController *controller, BOOL canVibrate) {
+static Pad readPad(GCController *controller) {
     GCExtendedGamepad *gamepad = controller.extendedGamepad;
     float x = gamepad.leftThumbstick.xAxis.value + gamepad.dpad.xAxis.value;
     float y = gamepad.leftThumbstick.yAxis.value + gamepad.dpad.yAxis.value;
     return (Pad){
         .id = (uint64_t)(uintptr_t)controller,
-        .can_vibrate = canVibrate && ![controller.productCategory hasPrefix:@"Nintendo Switch Joy-Con"] &&
-                       controller.haptics != nil,
         .stick_x = MAX(-1.0f, MIN(1.0f, x)),
         .stick_y = MAX(-1.0f, MIN(1.0f, y)),
         .buttons =
@@ -765,19 +761,45 @@ void engine_host_poll(Snapshot *out) {
                           .close_requested = closeRequested,
                           .commanded = {keysCommanded[0], keysCommanded[1]}};
         keysCommanded[0] = keysCommanded[1] = 0;
-        BOOL playing = watchesVibration && !staysBehind && window.isKeyWindow && NSApp.isActive &&
-                       !atomic_load(&suspended) && !closeRequested;
         for (GCController *controller in [(fakePads ?: @[]) arrayByAddingObjectsFromArray:GCController.controllers]) {
             if (out->pad_count == PAD_CAPACITY) break;
             if (controller.extendedGamepad && !isReadAsJoyCon(controller))
-                out->pads[out->pad_count++] = readPad(controller, playing);
+                out->pads[out->pad_count++] = readPad(controller);
         }
         readJoyCons(out);
-        if (watchesVibration) keepControllerHaptics(playing ? out : NULL);
         CGSize size = drawnSize();
         out->width = (uint32_t)size.width;
         out->height = (uint32_t)size.height;
         if (window) out->mouse = readMouse(size);
+    }
+}
+
+// The terminal-only inventory never owns a window. Both frameworks deliver devices asynchronously.
+void engine_host_discover_controllers(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        [NSApp finishLaunching];
+        listenToJoyCons();
+        (void)GCController.controllers;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3]];
+    }
+}
+
+uint32_t engine_host_check_vibration(Snapshot *out, uint64_t left, uint64_t right, uint32_t report) {
+    @autoreleasepool {
+        BOOL active = NSApp.isActive && !staysBehind && !atomic_load(&suspended) && !closeRequested;
+        BOOL ready = active && window.isKeyWindow;
+        if (report && window) {
+            static NSString *last;
+            NSString *reason = !active  ? @"The controller check is inactive. Bring it to the front."
+                               : !ready ? @"Click the controller window to give it focus."
+                                        : nil;
+            if (reason && reason != last) fprintf(stderr, "%s\n", reason.UTF8String);
+            last = reason;
+        }
+        matchControllerHaptics(out, left, right, ready, report != 0);
+        return ready;
     }
 }
 

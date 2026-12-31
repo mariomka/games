@@ -1,6 +1,6 @@
 namespace sky_post.rumble_trial
 
-test "the pad check plays each live shape once on the same supported controller and finishes" {
+test "the pad check plays each live shape once and keeps listening without repeating" {
     let trial = Trial {}
     let snapshot = engine.input.Snapshot { pad_count: 2 }
     snapshot.pads[0].id = 32
@@ -9,7 +9,7 @@ test "the pad check plays each live shape once on the same supported controller 
     for tick in 0..480u64 {
         if trial.next(snapshot, 1.0 / 60.0) is .Some(command) { log.record(tick, [command]) }
     }
-    assert trial.done && log.log.len() == 3
+    assert trial.played.len() == 1 && log.log.len() == 3
     for i in 0..3u64 {
         let (tick, id, hit) = log.log[i]
         assert id == 8 && hit.kind == ORDER[i]
@@ -17,16 +17,44 @@ test "the pad check plays each live shape once on the same supported controller 
     }
 }
 
-test "the pad check times out quietly, and never gives the tail to another controller" {
+test "an unsupported USB pad does not end discovery before the joined Joy-Con motors arrive" {
+    let trial = Trial {}
+    let snapshot = engine.input.Snapshot { pad_count: 1, joy_con_count: 2 }
+    snapshot.pads[0].id = 32
+    snapshot.joy_cons[0] = engine.joy_con.JoyCon { product: engine.joy_con.RIGHT_PRODUCT, serial: 11 }
+    snapshot.joy_cons[1] = engine.joy_con.JoyCon { product: engine.joy_con.LEFT_PRODUCT, serial: 22 }
+    let rests = engine.joy_con.Rests {}
+    rests.join(mut snapshot, 0.016)
+    for _ in 0..150u64 { assert trial.next(snapshot, 0.1).is_none() }
+    let ids = sky_post.rumble.halves(snapshot)
+    assert ids == [snapshot.pads[1].id, snapshot.pads[2].id]
+    snapshot.pads[1].can_vibrate = 1
+    snapshot.pads[2].can_vibrate = 1
+    let log = sky_post.rumble_sweep.Recorder {}
+    for tick in 0..1200u64 {
+        if trial.next(snapshot, 1.0 / 60.0) is .Some(command) { log.record(tick, [command]) }
+    }
+    assert log.log.len() == 6
+    for i in 0..6u64 {
+        let (_, id, hit) = log.log[i]
+        assert id == ids[i / 3] && hit.kind == ORDER[i % 3]
+    }
+}
+
+test "the controller window must have focus and a different controller starts with its own pull" {
     let trial = Trial {}
     let snapshot = engine.input.Snapshot { pad_count: 1 }
-    for _ in 0..90u64 { assert trial.next(snapshot, 0.1).is_none() }
-    assert trial.done
-    trial = Trial {}
     snapshot.pads[0] = engine.input.Pad { id: 17, can_vibrate: 1 }
+    for _ in 0..100u64 { assert trial.next(snapshot, 0.1, false).is_none() }
     for _ in 0..15u64 { let _ = trial.next(snapshot, 0.1) }
     assert trial.n == 1
+    for _ in 0..100u64 { assert trial.next(snapshot, 0.1, false).is_none() }
+    assert trial.n == 1
     snapshot.pads[0].id = 9
-    for _ in 0..40u64 { assert trial.next(snapshot, 0.1).is_none() }
-    assert trial.done && trial.n == 1
+    assert trial.next(snapshot, 0.1).is_none()
+    let next = for _ in 0..20u64 {
+        let command = trial.next(snapshot, 0.1)
+        if command.is_some() { break command }
+    } else { .None }
+    assert next is .Some(.Play(9, hit)) && hit.kind == .Pull
 }
