@@ -1,6 +1,6 @@
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 
-shim := "engine/mac/host.m"
+shim := "engine/mac/host.m engine/mac/haptics.m engine/mac/haptics.h"
 
 [group('Workspace')]
 default:

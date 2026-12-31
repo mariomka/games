@@ -1,0 +1,97 @@
+namespace sky_post.session
+
+priv fn pads() -> engine.input.Snapshot {
+    let report = engine.input.Snapshot { width: 1280, height: 720, pad_count: 2 }
+    report.pads[0] = engine.input.Pad { id: 9, can_vibrate: 1 }
+    report.pads[1] = engine.input.Pad { id: 17, can_vibrate: 1 }
+    report
+}
+
+priv fn with_motors() -> Session {
+    let session = Session.new(false)
+    session.begin()
+    session.party = .Pair([.Pad(17), .Pad(9)])
+    session.check_motors(pads())
+    session
+}
+
+test "a hard landing in the live world follows the assigned person across the order of the poll" {
+    for i in 0..2u64 {
+        let session = with_motors()
+        let pad: u64 = if i == 0 { 17 } else { 9 }
+        session.world.crew.bodies[i].center.y += 0.06
+        session.world.crew.bodies[i].velocity.y = -16.0
+        session.world.crew.bodies[i].grounded = false
+        session.advance(pads(), 1.0 / 30.0)
+        let commands = session.take_rumble(pads(), 1.0 / 30.0, true)
+        assert commands.len() == 1
+        let .Play(id, hit) = commands[0] else { assert false; return }
+        assert id == pad && hit.kind == .Land
+        assert session.take_rumble(pads(), 1.0 / 30.0, true).len() == 0
+    }
+}
+
+test "the guest, the companion, the keyboard and a missing pad never borrow another player's motor" {
+    let session = with_motors()
+    let snapshot = pads()
+    assert session.motors(snapshot) == [17u64, 9]
+    snapshot.pads[0].can_vibrate = 0
+    assert session.motors(snapshot) == [17u64, 0]
+    snapshot.pads[0] = engine.input.Pad { id: 42, can_vibrate: 1 }
+    assert session.motors(snapshot) == [17u64, 0]
+    session.party = .Pair([.LeftHand, .Pad(42)])
+    assert session.motors(snapshot) == [0u64, 42]
+    session.party = .Alone(.Pad(17))
+    session.play_as(.Some(1))
+    assert session.motors(snapshot) == [0u64, 17]
+    snapshot.pads[0].stick_y = 0.9
+    session.advance(snapshot, 1.0 / 60.0)
+    assert session.motors(snapshot) == [42u64, 17]
+    snapshot.pads[0].stick_y = 0.0
+    snapshot.pads[0].buttons = engine.input.PAD_LEFT_CLICK
+    snapshot.pads[1].buttons = engine.input.PAD_RIGHT_CLICK
+    session.advance(snapshot, 1.0 / 60.0)
+    assert session.motors(snapshot) == [17u64, 42]
+}
+
+test "a phone or a pair of sideways Joy-Cons keeps the switch hidden" {
+    let session = with_motors()
+    let snapshot = pads()
+    snapshot.pads[0].id = engine.input.SCREEN
+    session.check_motors(snapshot)
+    assert !session.menu.can_vibrate
+    snapshot.pads[0].id = 0x0100_0000_0000_0001
+    snapshot.pads[1].id = 0x0200_0000_0000_0002
+    session.check_motors(snapshot)
+    assert !session.menu.can_vibrate
+    session.check_motors(pads())
+    assert session.menu.can_vibrate
+}
+
+test "leaving live play stops even a half-played grip and forgets the next one" {
+    let grip = sky_post.rumble.Hit { kind: .Catch, strength: 0.5 }
+    for reason in 0..9u64 {
+        let session = with_motors()
+        let snapshot = pads()
+        session.rumble.pending = [.Some(grip); 2]
+        assert session.take_rumble(snapshot, 0.01, true).len() == 2
+        session.rumble.pending = [.Some(grip); 2]
+        match reason {
+            0 => session.menu.place = .Pause
+            1 => session.menu.place = .Options
+            2 => session.tell(.Intro, .GoOn)
+            3 => session.world.delivered = true
+            4 => session.menu.settings.vibration = false
+            5 => snapshot.pad_count = 0
+            6 => session.bot = .Some(sky_post.bot.Bot {})
+            7 => session.stage = .Landing
+            _ => ()
+        }
+        let stopped = session.take_rumble(snapshot, 0.01, reason != 8)
+        assert stopped.len() == 2 && stopped[0] == .Stop(17) && stopped[1] == .Stop(9)
+        assert session.take_rumble(snapshot, 0.01, false).len() == 0
+        let clean = with_motors()
+        clean.rumble = session.rumble
+        assert clean.take_rumble(pads(), 0.01, true).len() == 0
+    }
+}

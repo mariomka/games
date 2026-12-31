@@ -152,7 +152,7 @@ const asked = [...pageCode.matchAll(/say\.(\w+)|hint: "(\w+)"|{{(\w+)}}|"(needs_
 assert.ok(asked.length > 15);
 for (const say of languages) for (const name of asked) assert.ok(say[name], say.tag + " has no " + name);
 
-const {Snapshot, Pad, Mouse, Label, Frame} = structs;
+const {Snapshot, Pad, Mouse, Label, Frame, Pulse} = structs;
 
 // Moving the cutout from left to right reveals more sky on that side. The original safe
 // rectangle must keep the same world coordinates, even with the gesture bar below it.
@@ -229,12 +229,13 @@ const same = assemble(4, true);
 assert.deepEqual(same.words, landscape(4).words, "a phone draws from another landscape");
 assert.equal(same.geometry.index.size, Math.ceil(landscape(4).geometry.index.size / 8) * 4);
 
-for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
+for (const run of ["rumble", "climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
     const mode = run === "climb" ? 1 : typeof run === "number" ? run : 0;
     let game, meshes = 0, batches = 0, frames = 0, keys = 0n, page = "", saved = "", peak = 0;
     let other = new Uint8Array(), savedStory, full = false, attempts = 0;
     const shots = new Set(), spoken = [];
     const fingers = run === "touch" ? new Fingers() : null;
+    const hands = [{id: 17n, buttons: 0, x: 0}, {id: 9n, buttons: 0, x: 0}], effects = [];
     const pads = controllers(Pad, Snapshot);
     const targets = new Map();
     let tap, drift = 0, picture;
@@ -263,6 +264,16 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             view.setBigUint64(Snapshot.keys, keys, true);
             view.setUint32(Snapshot.width, fingers ? 852 : 1920, true);
             view.setUint32(Snapshot.height, fingers ? 393 : 1080, true);
+            if (run === "rumble") {
+                view.setUint32(Snapshot.pad_count, hands.length, true);
+                for (const [index, hand] of hands.entries()) {
+                    const p = Snapshot.pads + index * Pad.bytes;
+                    view.setBigUint64(p + Pad.id, hand.id, true);
+                    view.setFloat32(p + Pad.stick_x, hand.x, true);
+                    view.setUint32(p + Pad.buttons, hand.buttons, true);
+                    view.setUint32(p + Pad.can_vibrate, 1, true);
+                }
+            }
             if (!fingers) return;
             pads.poll(view, true, fingers);
             if (drift) {
@@ -297,6 +308,17 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
             }
         },
         engine_host_show_pointer() {},
+        engine_host_vibrate(id, at, count) {
+            assert.equal(run, "rumble", "vibration without a capable controller");
+            assert.equal(typeof count, "number");
+            const view = new DataView(game.memory.buffer);
+            const shape = Array.from({length: count}, (_, i) => {
+                const p = at + i * Pulse.bytes;
+                return [view.getUint32(p + Pulse.at, true), view.getUint32(p + Pulse.duration, true),
+                    view.getFloat32(p + Pulse.low, true), view.getFloat32(p + Pulse.high, true)];
+            });
+            effects.push({id, shape});
+        },
         engine_host_toggle_fullscreen() {},
         engine_host_audio_room() { return frames < 60 ? 735n : -1n; },
         engine_host_write_audio(at, length) {
@@ -359,6 +381,43 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         assert.match(page, /Partida nueva/);
         assert.match(page, /Mapas/);
         assert.doesNotMatch(page, /Salir/);
+        if (run === "rumble") {
+            const join = hand => { hand.buttons = 1; step(); hand.buttons = 0; step(); };
+            for (let n = 0; n < 3; n++) press(1);
+            press(49);
+            assert.match(page, /Vibración del mando/);
+            for (let n = 0; n < 5; n++) press(1);
+            press(49);
+            for (const file of saved.split("|")) assert.match(file, /\nvibration 0\n/);
+            press(2);
+            assert.doesNotMatch(saved, /vibration/);
+            press(53);
+            for (let n = 0; n < 3; n++) press(13);
+            press(49);
+            assert.match(page, /¿Quién juega\?/);
+            join(hands[1]);
+            join(hands[0]);
+            assert.match(page, /Todo listo/);
+            join(hands[0]);
+            for (let n = 0; n < 3600 && step() !== 1; n++) {}
+            for (let n = 0; n < 60; n++) step();
+            assert.equal(effects.length, 0, "menu or scene reached the controllers");
+            // Pull apart on the first lawn, before the step on the right.
+            hands[1].x = -1;
+            hands[0].x = 1;
+            for (let n = 0; n < 150 && !effects.length; n++) step();
+            assert.deepEqual(effects.map(effect => effect.id), [9n, 17n]);
+            for (const {shape} of effects) {
+                assert.deepEqual(shape.map(beat => beat.slice(0, 2)), [[0, 22], [22, 35]]);
+                assert.ok(shape[1][2] > shape[0][2] && shape[1][2] <= 0.53);
+            }
+            game.sky_suspend(handle);
+            step();
+            assert.deepEqual(effects.slice(2), [{id: 9n, shape: []}, {id: 17n, shape: []}]);
+            game.sky_close(handle);
+            console.log("Controller seats, settings, pull and pause passed in Wasm");
+            continue;
+        }
         if (fingers) {
             assert.ok(game.sky_paper(handle) < 0);
             for (const text of ["Mapas", "Con Pía", "Pía"]) {
@@ -496,6 +555,7 @@ for (const run of ["climb", "tour", "journey", "tales", "touch", 0, 1, 2, 3]) {
         press(1);
         press(49); // Space
         assert.match(page, /Música/);
+        assert.doesNotMatch(page, /Vibración del mando/);
         // A second tab reached the last checkpoint while this one was on the title.
         const winter = "correo-del-cielo 1\nplace 324\nletters 1\n";
         const roofs = "correo-del-cielo 1\nplace 4794\nletters 7\nrun-letters ";

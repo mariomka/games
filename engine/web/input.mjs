@@ -9,10 +9,10 @@ const codes = {
 };
 
 // `touch` says whether there are controls on the glass, and `layout` which. See `controls`.
-export function input(surface, memory, sound, signal, touch, layout) {
+export function input(surface, memory, sound, signal, touch, layout, motors) {
     const portrait = matchMedia("(orientation: portrait)");
     const view = surface.parentElement;
-    const pads = controllers(Pad, Snapshot);
+    const pads = controllers(Pad, Snapshot, motors);
     const panel = touch ? controls(sound, signal, layout) : null;
     let keys = 0n, pressed = 0n, commanded = 0n;
     let x = 0, y = 0, downX = 0, downY = 0, wheel = 0;

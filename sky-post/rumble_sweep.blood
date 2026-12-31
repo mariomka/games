@@ -1,0 +1,88 @@
+/// Two recording pads, no window. The same people as the checkpoint sweeps,
+/// with each map's own hands for the ship, forest, sea, moon and circus.
+namespace sky_post.rumble_sweep
+
+const PADS: [u64; 2] = [17, 9]
+const HZ: u64 = 120
+
+struct Recorder {
+    log: Vec<(u64, u64, sky_post.rumble.Hit)> = []
+}
+
+fn Recorder.record(mut recorder: Recorder, tick: u64, commands: [sky_post.rumble.Command]) {
+    for command in commands {
+        if command is .Play(id, hit) { recorder.log.push((tick, id, hit)) }
+    }
+}
+
+priv fn play(map: sky_post.maps.Map, clumsy: bool, seed: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let manner: u64 = if clumsy { 2 } else { 0 }
+    let people = sky_post.start_sweep.people(map, manner, .None, seed)
+    let ship: sky_post.storm.crowd.Manner = if clumsy { .Clumsy } else { .Normal }
+    let sailors = [sky_post.storm.crowd.Person.new(0, .Motor, ship, false, seed), sky_post.storm.crowd.Person.new(1, .Live, ship, false, seed + 100)]
+    let woods = sky_post.forest_sweep.MANNERS[manner]
+    let walkers = [sky_post.forest_sweep.Hands.new(woods, seed), sky_post.forest_sweep.Hands.new(woods, seed + 500)]
+    let sea: sky_post.sea.sweep.Manner = if clumsy { .Clumsy } else { .Normal }
+    let divers = [sky_post.sea.sweep.Person.new(0, sea, seed), sky_post.sea.sweep.Person.new(1, sea, seed + 100)]
+    let lunar = sky_post.moon_sweep.MANNERS[manner]
+    let flyers = [sky_post.moon_sweep.Hands { seat: 0, manner: lunar, seed }, sky_post.moon_sweep.Hands { seat: 1, manner: lunar, seed: seed + 500 }]
+    let circus = sky_post.circus.sweep.MANNERS[manner]
+    let acrobats = [sky_post.circus.sweep.Hands { manner: circus, seed }, sky_post.circus.sweep.Hands { manner: circus, seed: seed + 500 }]
+    let bot = sky_post.bot.Bot {}
+    let world = sky_post.world.World.on(map)
+    for i in 0..2u64 { world.crew.place(i, world.route.checkpoints[0].places[i]) }
+    let wait = match map { .Storm | .Sea => seed * 83, .Forest => seed * 61, _ => 0 }
+    for _ in 0..wait { world.step([engine.input.Intent {}; 2]) }
+    if map == .Sea { world.sea.gear.air = 1.0; world.falls = 0 }
+    let _ = world.take_moments()
+    let state = sky_post.rumble.State {}
+    let recorder = Recorder {}
+    let tick: u64 = 0
+    while !world.delivered && tick < 1800 * HZ {
+        let held = match map {
+            .Storm => [sailors[0].play(world), sailors[1].play(world)]
+            .Sea => [divers[0].play(world), divers[1].play(world)]
+            .Forest => {
+                let able = bot.play(world)
+                [walkers[0].play(able[0], tick), walkers[1].play(able[1], tick)]
+            }
+            .Moon => {
+                let able = bot.play(world)
+                [flyers[0].play(able[0]), flyers[1].play(able[1])]
+            }
+            .Circus => [acrobats[0].play(sky_post.circus.hands.know(world, 0, 0, 0)), acrobats[1].play(sky_post.circus.hands.know(world, 1, 0, 1))]
+            _ => people.play(world)
+        }
+        let was = sky_post.rumble.before(world)
+        let starts = [world.crew.bodies[0].center.x, world.crew.bodies[1].center.x]
+        world.step(held)
+        state.listen(was, world)
+        for moment in world.take_moments() {
+            let .Respawned(who) = moment else { continue }
+            let dragged = starts[1 - who] - world.crew.bodies[1 - who].center.x > 1.5
+            if map == .Islands && dragged { people.look_around(world) }
+        }
+        tick += 1
+        if tick % 2 == 0 && !world.delivered { recorder.record(tick, state.take(PADS, 2.0 * sky_post.world.DT)) }
+    }
+    let name = sky_post.maps.name(map)
+    let pair = if clumsy { "clumsy" } else { "normal" }
+    for (time, id, hit) in recorder.log {
+        let kind = match hit.kind { .Pull => "pull", .Catch => "catch", .Land => "land" }
+        let player = if id == PADS[0] { "pia" } else { "olmo" }
+        std.sys.Stdio.write_out("$name,$pair,$seed,$time,$player,$kind,${hit.strength}\n")?
+    }
+    let result = if world.delivered { "delivered" } else { "timeout" }
+    std.sys.Stdio.write_out("$name,$pair,$seed,$tick,pair,$result,${world.falls}\n")?
+}
+
+/// The last row of each game gives its length in ticks and its falls.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let seeds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 1 } else { 1u64 }
+    std.sys.Stdio.write_out("map,pair,seed,tick,carrier,event,strength_or_falls\n")?
+    for map in sky_post.maps.ALL {
+        if args.len() > 1 && args[1] != sky_post.maps.name(map) { continue }
+        for clumsy in [false, true] { for seed in 0..seeds { play(map, clumsy, seed + 1)? } }
+    }
+}

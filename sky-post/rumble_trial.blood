@@ -1,0 +1,86 @@
+/// A pad check on its own, without running a game or opening its save.
+namespace sky_post.rumble_trial
+
+const ORDER: [sky_post.rumble.Kind; 3] = [.Pull, .Catch, .Land]
+const LEVEL: [f32; 3] = [0.42, 0.55, 0.62]
+
+@derive(Copy)
+struct Trial {
+    pad: u64 = 0
+    n: u64 = 0
+    wait: f32 = 1.0
+    seconds: f32 = 0.0
+    done: bool = false
+}
+
+fn Trial.next(mut trial: Trial, snapshot: engine.input.Snapshot, dt: f32) -> Option<sky_post.rumble.Command> {
+    if trial.done { return .None }
+    trial.seconds += dt
+    let present = false
+    for p in 0..snapshot.pad_count.to_u64() {
+        let pad = snapshot.pads[p]
+        if !sky_post.rumble.capable(pad) { continue }
+        if trial.pad == 0 { trial.pad = pad.id }
+        if pad.id == trial.pad { present = true }
+    }
+    if !present {
+        trial.done = trial.pad != 0 || trial.seconds >= 8.0
+        return .None
+    }
+    trial.wait -= dt.min(0.1)
+    if trial.wait > 0.0 { return .None }
+    if trial.n == ORDER.len() { trial.done = true; return .None }
+    let hit = sky_post.rumble.Hit { kind: ORDER[trial.n], strength: LEVEL[trial.n] }
+    trial.n += 1
+    trial.wait = 1.5
+    .Some(.Play(trial.pad, hit))
+}
+
+priv fn run() needs { engine.Host, engine.MacHost, std.sys.Stdio } fails { engine.HostError } {
+    let language = sky_post.languages.preferred(engine.Host.languages())
+    let title = sky_post.languages.ALL[language.n].menu.vibration
+    engine.Host.open(title, engine.WindowSize { width: 480, height: 300 })?
+    engine.MacHost.watch_vibration()
+    engine.Host.set_icon("sky-post/art/icon.png")
+    let icon = engine.Host.load_page("sky-post/art/icon-controls.png")?
+    let scene = engine.render.Scene.new()
+    let trial = Trial {}
+    let last = std.perf.now_ns()
+    let width: f32 = 0.0
+    let height: f32 = 0.0
+    std.sys.Stdio.eprintln("Waiting for a controller. 1. Pull   2. Catch   3. Hard landing")
+    while !trial.done {
+        let snapshot = engine.Host.poll()
+        if snapshot.close_requested != 0 || snapshot.is_down(engine.input.KEY_ESCAPE) { break }
+        let now = std.perf.now_ns()
+        let hit = trial.next(snapshot, (now - last).to_f32() / 1_000_000_000.0)
+        last = now
+        if hit is .Some(command) {
+            sky_post.rumble.send([command])
+            engine.Host.rename("$title  ${trial.n}/3")
+        }
+        if width != snapshot.width.to_f32() || height != snapshot.height.to_f32() {
+            width = snapshot.width.to_f32()
+            height = snapshot.height.to_f32()
+            let page = engine.text.Page.new()
+            let size = width.min(height) * 0.54
+            page.show(icon, engine.text.rgba((width - size) * 0.5, (height - size) * 0.5, size, size), 0.0)
+            engine.Host.write(page)
+        }
+        let frame = engine.look.Look {}.frame(engine.look.View {
+            rig: engine.camera.Rig { pitch: 0.0 },
+            shot: engine.camera.Shot { target: math.Vec3.ZERO, distance: 5.0 },
+            width, height, seconds: 0.0, feet: [math.Vec3.ZERO; 2],
+        })
+        let _ = engine.Host.draw(frame, scene)?
+    }
+    if trial.pad != 0 { engine.MacHost.vibrate(trial.pad, []) }
+    if trial.n == 0 { std.sys.Stdio.eprintln("No controller with vibration in the active window.") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { engine.MacHost, engine.Host.Mac } {
+        run() catch { engine.HostError { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+        0
+    }
+}

@@ -15,6 +15,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
+#include "haptics.h"
 #include "types.h"
 
 enum {
@@ -45,6 +46,7 @@ static id<MTLTexture> glows[GLOWS];
 static NSMutableArray<id<MTLBuffer>> *batches;
 static CGSize fixedSize;
 static BOOL staysBehind;
+static BOOL watchesVibration;
 static id<MTLTexture> stage;
 static NSMutableArray<id<MTLBuffer>> *vertexBuffers, *indexBuffers;
 static NSMutableArray<NSImage *> *pictures;
@@ -173,6 +175,7 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
     }
     if ([name isEqual:NSWorkspaceScreensDidWakeNotification]) atomic_fetch_and(&suspended, ~SCREENS_ASLEEP);
     if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) atomic_fetch_and(&suspended, ~SESSION_AWAY);
+    if (atomic_load(&suspended)) keepControllerHaptics(NULL);
 }
 - (void)displayChanged:(NSNotification *)note {
     logDisplay(note);
@@ -196,6 +199,7 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
 // Key-up events go to whichever app has focus, so held keys would stick.
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
+    keepControllerHaptics(NULL);
     keysDown[0] = keysDown[1] = 0;
     mouseIsDown = NO;
 }
@@ -693,12 +697,16 @@ static BOOL isReadAsJoyCon(GCController *controller) {
     return (readsJoyCons || staysBehind) && [controller.productCategory hasPrefix:@"Nintendo Switch Joy-Con"];
 }
 
-static Pad readPad(GCController *controller) {
+void engine_host_watch_vibration(void) { watchesVibration = YES; }
+
+static Pad readPad(GCController *controller, BOOL canVibrate) {
     GCExtendedGamepad *gamepad = controller.extendedGamepad;
     float x = gamepad.leftThumbstick.xAxis.value + gamepad.dpad.xAxis.value;
     float y = gamepad.leftThumbstick.yAxis.value + gamepad.dpad.yAxis.value;
     return (Pad){
         .id = (uint64_t)(uintptr_t)controller,
+        .can_vibrate = canVibrate && ![controller.productCategory hasPrefix:@"Nintendo Switch Joy-Con"] &&
+                       controller.haptics != nil,
         .stick_x = MAX(-1.0f, MIN(1.0f, x)),
         .stick_y = MAX(-1.0f, MIN(1.0f, y)),
         .buttons =
@@ -757,12 +765,15 @@ void engine_host_poll(Snapshot *out) {
                           .close_requested = closeRequested,
                           .commanded = {keysCommanded[0], keysCommanded[1]}};
         keysCommanded[0] = keysCommanded[1] = 0;
+        BOOL playing = watchesVibration && !staysBehind && window.isKeyWindow && NSApp.isActive &&
+                       !atomic_load(&suspended) && !closeRequested;
         for (GCController *controller in [(fakePads ?: @[]) arrayByAddingObjectsFromArray:GCController.controllers]) {
             if (out->pad_count == PAD_CAPACITY) break;
             if (controller.extendedGamepad && !isReadAsJoyCon(controller))
-                out->pads[out->pad_count++] = readPad(controller);
+                out->pads[out->pad_count++] = readPad(controller, playing);
         }
         readJoyCons(out);
+        if (watchesVibration) keepControllerHaptics(playing ? out : NULL);
         CGSize size = drawnSize();
         out->width = (uint32_t)size.width;
         out->height = (uint32_t)size.height;

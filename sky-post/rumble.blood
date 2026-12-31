@@ -1,0 +1,205 @@
+/// The two ends of the rope. Listen at the physics rate, send at most one short
+/// pattern per pad per picture. What happens during a rest is never played later.
+namespace sky_post.rumble
+
+/// Let the spring take the weight for five ticks. A carrier at rest weighs 28.
+const LOAD_STEPS: u64 = 5
+const MIN_PULL: f32 = 36.0
+/// A little bounce around zero stretch cannot make the same tug count twice.
+const SLACK_STEPS: u64 = 20
+const SLACK: f32 = 0.24
+/// A full ordinary jump comes down at about 11 m/s.
+const HARD: f32 = 12.5
+const REST: f32 = 0.65
+
+fn capable(pad: engine.input.Pad) -> bool {
+    pad.can_vibrate != 0 && pad.id != 0 && pad.id != engine.input.SCREEN && !engine.joy_con.is_joy_con(pad.id)
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Pull, Catch, Land }
+
+@derive(Copy, Eq)
+pub struct Hit {
+    pub kind: Kind
+    /// Peak motor strength.
+    pub strength: f32
+}
+
+/// A rising pull, a grip followed by its weight, or a low thud that dies away.
+pub fn Hit.pattern(hit: Hit) -> [engine.Pulse; 2] {
+    let s = hit.strength
+    match hit.kind {
+        .Pull => [
+            engine.Pulse { at: 0, duration: 22, low: s * 0.44, high: s * 0.30 },
+            engine.Pulse { at: 22, duration: 35, low: s, high: s * 0.12 },
+        ]
+        .Catch => [
+            engine.Pulse { at: 0, duration: 26, low: s * 0.68, high: s * 0.55 },
+            engine.Pulse { at: 50, duration: 44, low: s, high: s * 0.09 },
+        ]
+        .Land => [
+            engine.Pulse { at: 0, duration: 39, low: s, high: s * 0.18 },
+            engine.Pulse { at: 39, duration: 34, low: s * 0.35, high: 0.0 },
+        ]
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Command { Play(u64, Hit), Stop(u64) }
+
+pub fn send(commands: [Command]) needs { engine.MacHost } {
+    for command in commands {
+        match command {
+            .Play(id, hit) => engine.MacHost.vibrate(id, hit.pattern())
+            .Stop(id) => engine.MacHost.vibrate(id, [])
+        }
+    }
+}
+
+/// What the collision and the catch are about to change.
+@derive(Copy)
+pub struct Before {
+    velocity: [math.Vec3; 2]
+    hung: [bool; 2]
+    first: u64
+}
+
+pub fn before(world: sky_post.world.World) -> Before {
+    let crew = world.crew
+    Before {
+        velocity: [crew.bodies[0].velocity, crew.bodies[1].velocity],
+        hung: [crew.carriers[0].has_hung, crew.carriers[1].has_hung],
+        first: world.moments.len(),
+    }
+}
+
+@derive(Copy)
+struct Motor {
+    id: u64 = 0
+    rest: f32 = 0.0
+    started: bool = false
+}
+
+pub struct State {
+    slack: u64 = 0
+    armed: bool = false
+    loading: u64 = 0
+    peak: f32 = 0.0
+    pending: [Option<Hit>; 2] = [.None; 2]
+    motors: [Motor; 2] = [Motor {}; 2]
+}
+
+priv fn State.offer(mut state: State, who: u64, hit: Hit) {
+    if state.pending[who] is .Some(old) {
+        if old.kind == .Catch || hit.kind == .Pull { return }
+    }
+    state.pending[who] = .Some(hit)
+}
+
+priv fn State.both(mut state: State, hit: Hit) {
+    state.loading = 0
+    state.armed = false
+    state.slack = 0
+    for i in 0..2u64 { state.offer(i, hit) }
+}
+
+priv fn State.catch_partner(mut state: State, speed: f32) {
+    let force = (speed / sky_post.tuning.HARD_LANDING).clamp(0.0, 1.0)
+    state.both(Hit { kind: .Catch, strength: 0.24 + 0.42 * force })
+}
+
+priv fn State.line(mut state: State, stretch: f32, pull: f32) {
+    if stretch < -SLACK {
+        state.slack = std.num.min(state.slack + 1, SLACK_STEPS)
+        if state.slack == SLACK_STEPS { state.armed = true }
+    } else { state.slack = 0 }
+    if state.armed && pull > 0.0 {
+        state.armed = false
+        state.loading = LOAD_STEPS
+        state.peak = 0.0
+    }
+    if state.loading == 0 { return }
+    state.peak = state.peak.max(pull)
+    state.loading -= 1
+    if state.loading == 0 && state.peak >= MIN_PULL {
+        let force = ((state.peak - MIN_PULL) / 100.0).min(1.0)
+        state.both(Hit { kind: .Pull, strength: 0.22 + 0.30 * force })
+    }
+}
+
+/// Only the moments of this step. A picture may cover several steps or none.
+pub fn State.listen(mut state: State, was: Before, world: sky_post.world.World) {
+    let crew = world.crew
+    let bodies = crew.bodies
+    let stretch = crew.rope.stretch(bodies[0].center, bodies[1].center)
+    state.line(stretch, crew.pull)
+    for i in 0..2u64 {
+        let falling = -was.velocity[i].y
+        let caught = !was.hung[i] && crew.carriers[i].hanging && crew.carriers[1 - i].bracing
+        if caught && !crew.is_carried && falling > sky_post.tuning.CATCH_SPEED { state.catch_partner(falling) }
+    }
+    for n in was.first..world.moments.len() {
+        match world.moments[n] {
+            .Respawned(_) => {
+                state = State { motors: state.motors }
+                return
+            }
+            .Landed(i) => {
+                // Use the impact after the rope has taken its share of the fall.
+                let light = sky_post.tuning.LOUD_LANDING
+                let impact = light + crew.carriers[i].landing * (sky_post.tuning.HARD_LANDING - light)
+                let fall = if world.route.map == .Sea { world.sea.gear.fell } else { impact }
+                if sky_post.partner.on_shoulders(bodies[i], bodies[1 - i]) {
+                    state.catch_partner(fall)
+                } else if fall > HARD {
+                    let force = ((fall - HARD) / (sky_post.tuning.HARD_LANDING - HARD)).min(1.0)
+                    state.offer(i, Hit { kind: .Land, strength: 0.25 + 0.43 * force })
+                }
+            }
+            // The high trapeze has its own rope. Grabbing a bar alone is no catch.
+            .Circus(.Caught(_)) => {
+                let top = world.circus.catcher
+                let speed = was.velocity[1 - top].sub(bodies[top].velocity).length()
+                state.catch_partner(speed)
+            }
+            // On the moon a deliberate tug gives an impulse even on paid-out rope.
+            .Tugged(_) => {
+                let change = bodies[0].velocity.distance(was.velocity[0]).max(bodies[1].velocity.distance(was.velocity[1]))
+                if change > 3.0 { state.both(Hit { kind: .Pull, strength: 0.20 + 0.32 * (change / 16.0).min(1.0) }) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// A rest follows the physical controller through a swap. Stop the old pattern
+/// as soon as the seat changes or play ends, including halfway through a catch.
+pub fn State.take(mut state: State, pads: [u64; 2], dt: f32) -> Vec<Command> {
+    let commands: Vec<Command> = []
+    let previous = state.motors
+    for i in 0..2u64 {
+        let old = previous[i]
+        if old.id != pads[i] && old.started {
+            commands.push(.Stop(old.id))
+            previous[i].started = false
+        }
+        previous[i].rest = (old.rest - dt).max(0.0)
+        if previous[i].rest == 0.0 { previous[i] = Motor {} }
+    }
+    if pads == [0u64, 0] { state = State {} }
+    for i in 0..2u64 {
+        let id = pads[i]
+        // A brief pause or loss of focus stops the effect without shortening its rest.
+        let vacant = id == 0 && previous[i].id != pads[1 - i]
+        let motor = if vacant { previous[i] } else { Motor {} }
+        for old in previous { if id != 0 && old.id == id { motor = old } }
+        if id != 0 && motor.rest == 0.0 && state.pending[i] is .Some(hit) {
+            commands.push(.Play(id, hit))
+            motor = Motor { id, rest: REST, started: true }
+        }
+        state.motors[i] = motor
+    }
+    state.pending = [.None; 2]
+    commands
+}

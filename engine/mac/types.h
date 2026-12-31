@@ -10,7 +10,7 @@ typedef struct Pad {
     float stick_x;
     float stick_y;
     uint32_t buttons;
-    uint32_t reserved;
+    uint32_t can_vibrate;
 } Pad;
 _Static_assert(sizeof(Pad) == 24, "Pad: size");
 _Static_assert(_Alignof(Pad) == 8, "Pad: align");
@@ -18,7 +18,20 @@ _Static_assert(offsetof(Pad, id) == 0, "Pad.id: offset");
 _Static_assert(offsetof(Pad, stick_x) == 8, "Pad.stick_x: offset");
 _Static_assert(offsetof(Pad, stick_y) == 12, "Pad.stick_y: offset");
 _Static_assert(offsetof(Pad, buttons) == 16, "Pad.buttons: offset");
-_Static_assert(offsetof(Pad, reserved) == 20, "Pad.reserved: offset");
+_Static_assert(offsetof(Pad, can_vibrate) == 20, "Pad.can_vibrate: offset");
+
+typedef struct Pulse {
+    uint32_t at;
+    uint32_t duration;
+    float low;
+    float high;
+} Pulse;
+_Static_assert(sizeof(Pulse) == 16, "Pulse: size");
+_Static_assert(_Alignof(Pulse) == 4, "Pulse: align");
+_Static_assert(offsetof(Pulse, at) == 0, "Pulse.at: offset");
+_Static_assert(offsetof(Pulse, duration) == 4, "Pulse.duration: offset");
+_Static_assert(offsetof(Pulse, low) == 8, "Pulse.low: offset");
+_Static_assert(offsetof(Pulse, high) == 12, "Pulse.high: offset");
 
 typedef struct Mouse {
     float x;
