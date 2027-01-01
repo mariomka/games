@@ -1,0 +1,145 @@
+/// Where the button of each carrier goes: over the head, or as near to it as there is room.
+namespace sky_post.session
+
+/// Steps of a button across the picture, so that it is not written again for nothing.
+const NOTCHES: f32 = 360.0
+/// Air around a button, in picture heights.
+const AIR: f32 = 0.008
+
+/// A button over the head of who has to press it, in notches of the picture height from the top left.
+@derive(Copy, Eq)
+pub struct Button { pub press: sky_post.words.Press, pub x: i32, pub y: i32 }
+
+pub fn Button.place(button: Button) -> math.Vec2 { math.Vec2.new(button.x.to_f32(), button.y.to_f32()).scale(1.0 / NOTCHES) }
+
+/// From the best to the last resort. Outwards is away from the partner.
+@derive(Copy, Eq)
+enum Spot { Above, AboveOutwards, AboveInwards, BesideOutwards, BesideInwards }
+
+/// The spot of a button, and what it takes to move it.
+@derive(Copy)
+struct Seat {
+    spot: Spot = .Above
+    /// Whether its carrier is on the left of the partner.
+    is_left: bool
+    /// How long the rope has been behind it, and how long there has been room over the head.
+    crossed: f32 = 0.0
+    free: f32 = 0.0
+}
+
+/// The rope may cross a button for this long, and the room over the head has to last this long, in seconds.
+const CROSSES: f32 = 0.35
+const SETTLES: f32 = 1.0
+/// Two in front of each other change sides only once they are this far past, in picture heights.
+const PASSES: f32 = 0.06
+
+/// The rope alone. Anything else moves a button at once.
+const ROPE_HARM: u64 = 1
+
+const SPOTS: [Spot; 5] = [.Above, .AboveOutwards, .AboveInwards, .BesideOutwards, .BesideInwards]
+
+/// What the buttons have to leave in sight, in picture heights.
+struct Surroundings {
+    people: [sky_post.title.Box; 2]
+    /// The rope, the hooks and the wheels.
+    line: Vec<math.Vec2>
+    /// The finds and the controls of a phone.
+    corners: Vec<sky_post.title.Box>
+    size: math.Vec2
+    aspect: f32
+}
+
+priv fn middle(box: sky_post.title.Box) -> f32 { (box.left + box.right) * 0.5 }
+
+fn Surroundings.box_at(around: Surroundings, at: math.Vec2) -> sky_post.title.Box {
+    let half = around.size.scale(0.5)
+    sky_post.title.Box { left: at.x - half.x, right: at.x + half.x, top: at.y - half.y, bottom: at.y + half.y }
+}
+
+/// The middle of a button there, always inside the picture.
+priv fn Surroundings.at(around: Surroundings, i: u64, spot: Spot, is_left: bool, is_pair: bool) -> math.Vec2 {
+    let (own, partner) = (around.people[i], around.people[1 - i])
+    let size = around.size
+    let outwards: f32 = if is_left { -1.0 } else { 1.0 }
+    let above = own.top - size.y * 0.5 - AIR
+    let level = own.top + size.y * 0.5
+    let over = middle(own)
+    // Two heads side by side share the room between them.
+    let is_level = (own.top - partner.top).abs() < size.y + AIR
+    if is_pair && is_level {
+        let half = (middle(own) + middle(partner)) * 0.5
+        let apart = (size.x + AIR) * 0.5
+        over = if is_left { over.min(half - apart) } else { over.max(half + apart) }
+    }
+    let aside = size.x * 0.5 + AIR
+    // A partner right beside them only pushes it along a little.
+    let is_crowded = partner.meets(around.box_at(math.Vec2.new(over, above)), 0.0)
+    if is_crowded {
+        let past = if is_left { partner.left - aside } else { partner.right + aside }
+        if (past - middle(own)).abs() <= aside { over = past }
+    }
+    let out = match spot {
+        .Above => math.Vec2.new(over, above)
+        .AboveOutwards => math.Vec2.new(middle(own) + outwards * aside, above)
+        .AboveInwards => math.Vec2.new(middle(own) - outwards * aside, above)
+        .BesideOutwards => math.Vec2.new(if is_left { own.left - aside } else { own.right + aside }, level)
+        .BesideInwards => math.Vec2.new(if is_left { own.right + aside } else { own.left - aside }, level)
+    }
+    let edge = size.scale(0.5).add(math.Vec2.new(AIR, AIR))
+    math.Vec2.new(out.x.clamp(edge.x, around.aspect - edge.x), out.y.clamp(edge.y, 1.0 - edge.y))
+}
+
+/// How much a button there would be in the way, 0 for not at all.
+priv fn Surroundings.harm(around: Surroundings, i: u64, at: math.Vec2, other: Option<sky_post.title.Box>) -> u64 {
+    let box = around.box_at(at)
+    let harm: u64 = 0
+    for person in around.people { if person.meets(box, 0.0) { harm += 4 } }
+    if around.corners.any(|corner| corner.meets(box, 0.0)) { harm += 4 }
+    if other is .Some(taken) && taken.meets(box, 0.0) { harm += 4 }
+    // It has to be plain whose it is.
+    let (own, partner) = (around.people[i], around.people[1 - i])
+    let to_own = at.distance(math.Vec2.new(middle(own), own.top))
+    let to_partner = at.distance(math.Vec2.new(middle(partner), partner.top))
+    if to_partner < to_own { harm += 2 }
+    if around.line.any(|point| box.left < point.x && point.x < box.right && box.top < point.y && point.y < box.bottom) { harm += ROPE_HARM }
+    harm
+}
+
+/// The buttons, after `dt` more seconds. One that is fine where it was stays there until there is lasting room over the head.
+fn Surroundings.place(around: Surroundings, presses: [Option<sky_post.words.Press>; 2], mut seats: [Option<Seat>; 2], dt: f32) -> [Option<Button>; 2] {
+    let buttons: [Option<Button>; 2] = [.None, .None]
+    let first: Option<sky_post.title.Box> = .None
+    let is_pair = presses[0].is_some() && presses[1].is_some()
+    for i in 0..2u64 {
+        let .Some(press) = presses[i] else {
+            seats[i] = .None
+            continue
+        }
+        let is_new = seats[i].is_none()
+        let past = middle(around.people[1 - i]) - middle(around.people[i])
+        let seat = seats[i] ?? Seat { is_left: if past == 0.0 { i == 0 } else { past > 0.0 } }
+        if past.abs() > PASSES { seat.is_left = past > 0.0 }
+        if is_pair && i == 1 && seats[0] is .Some(other) { seat.is_left = !other.is_left }
+        let is_left = seat.is_left
+        let harm = around.harm(i, around.at(i, seat.spot, is_left, is_pair), first)
+        let above = if seat.spot == .Above { harm } else { around.harm(i, around.at(i, .Above, is_left, is_pair), first) }
+        seat.crossed = if harm == ROPE_HARM { seat.crossed + dt } else { 0.0 }
+        seat.free = if above == 0 { seat.free + dt } else { 0.0 }
+        let must_move = harm > ROPE_HARM || seat.crossed > CROSSES || is_new && harm > 0
+        if must_move {
+            let least = harm
+            for spot in SPOTS {
+                let other = around.harm(i, around.at(i, spot, is_left, is_pair), first)
+                if other < least {
+                    seat = Seat { spot, is_left }
+                    least = other
+                }
+            }
+        } else if seat.spot != .Above && seat.free > SETTLES { seat = Seat { is_left } }
+        seats[i] = .Some(seat)
+        let at = around.at(i, seat.spot, is_left, is_pair)
+        first = .Some(around.box_at(at))
+        buttons[i] = .Some(Button { press, x: (at.x * NOTCHES).round().to_i32(), y: (at.y * NOTCHES).round().to_i32() })
+    }
+    buttons
+}

@@ -13,24 +13,10 @@ const HOP: f32 = 1.0
 const CLEARS: f32 = 1.5
 /// Before they have been on show there is nothing to blink. The lens of a phone may still be making room.
 const MAKES_ROOM: f32 = 0.25
-/// A button stands this far above the middle of its carrier, in metres.
-const OVER_HEAD: f32 = 1.85
-/// Steps of a button across the picture, so that it is not written again for nothing.
-const NOTCHES: f32 = 360.0
-/// How far apart two buttons stay, in picture heights.
-const BUTTON_WIDE: f32 = 0.2
-const BUTTON_TALL: f32 = 0.076
-
 /// Whoever taps a button or lets it go for a moment knows it, in seconds.
 const TAPS: f32 = 0.4
 /// A button to let go of comes and goes, this often a second.
 const BLINKS: f32 = 1.6
-
-/// A button over the head of who has to press it, in notches of the picture height from the top left.
-@derive(Copy, Eq)
-pub struct Button { pub press: sky_post.words.Press, pub x: i32, pub y: i32 }
-
-pub fn Button.place(button: Button) -> math.Vec2 { math.Vec2.new(button.x.to_f32(), button.y.to_f32()).scale(1.0 / NOTCHES) }
 
 @derive(Copy)
 struct Helping {
@@ -39,6 +25,7 @@ struct Helping {
     clear: f32 = 0.0
     have_shown: bool = false
     buttons: [Option<Button>; 2] = [.None, .None]
+    seats: [Option<Seat>; 2] = [.None, .None]
     /// What each has to press, and for how long they have not.
     cues: [Option<sky_post.words.Cue>; 2] = [.None, .None]
     waited: [f32; 2] = [0.0; 2]
@@ -187,7 +174,11 @@ pub fn Session.place_help(mut session: Session, screen: engine.input.Snapshot) {
         let is_out = cue.is_release && (session.coach.seconds * BLINKS).fract() > 0.55
         if helping.waited[i] >= TAPS && !is_out { presses[i] = .Some(cue.press) }
     }
-    helping.buttons = over_heads(presses, view, centers, people, aspect)
+    let has_button = presses[0].is_some() || presses[1].is_some()
+    if has_button {
+        let around = Surroundings { people, line: session.line(view, centers, aspect), corners: sky_post.words.corners(hud, screen), size: sky_post.words.button_size(hud, screen), aspect }
+        helping.buttons = around.place(presses, mut helping.seats, dt)
+    } else { helping.seats = [.None, .None] }
     session.helping = helping
 }
 
@@ -202,45 +193,20 @@ fn Session.body_box(session: Session, view: math.Mat4, i: u64, aspect: f32) -> s
     sky_post.title.Box { left: x - half * 0.6, right: x + half * 0.6, top: whole.top, bottom: y + half * 0.72 }
 }
 
-/// The rope, the wheels and the hooks matter as much as who holds on to them.
-fn Session.is_line_behind(session: Session, box: sky_post.title.Box, view: math.Mat4, centers: [math.Vec3; 2], aspect: f32) -> bool {
+/// The rope, the wheels and the hooks matter as much as who holds on to them. In picture heights.
+fn Session.line(session: Session, view: math.Mat4, centers: [math.Vec3; 2], aspect: f32) -> Vec<math.Vec2> {
     let points = sky_post.picture.led(session, centers)
     for wheel in sky_post.maps.wheels(session.world, centers) { points.push(wheel) }
     if session.world.route.map == .Moon { for hook in sky_post.moon.HOOKS { points.push(hook) } }
     for i in 0..2u64 { if sky_post.desert.kite_sight(session.world, i, true) is .Some(cloth) { points.push(cloth) } }
+    let out: Vec<math.Vec2> = []
     for point in points {
         let at = view.mul_vec4(point.extend(1.0))
-        if at.w <= 0.0 { continue }
-        let x = (0.5 + 0.5 * at.x / at.w) * aspect
-        let y = 0.5 - 0.5 * at.y / at.w
-        if box.left < x && x < box.right && box.top < y && y < box.bottom { return true }
-    }
-    false
-}
-
-/// Over each head, or beside it when the partner is there, and always inside the picture.
-priv fn over_heads(presses: [Option<sky_post.words.Press>; 2], view: math.Mat4, centers: [math.Vec3; 2], people: [sky_post.title.Box; 2], aspect: f32) -> [Option<Button>; 2] {
-    let out: [Option<Button>; 2] = [.None, .None]
-    for i in 0..2u64 {
-        let .Some(press) = presses[i] else { continue }
-        let at = view.mul_vec4(centers[i].add(math.Vec3.Y.scale(OVER_HEAD)).extend(1.0))
-        if at.w <= 0.0 { continue }
-        let x = (0.5 + 0.5 * at.x / at.w) * aspect
-        let y = 0.5 - 0.5 * at.y / at.w
-        let partner = people[1 - i]
-        let box = sky_post.title.Box { left: x - BUTTON_WIDE * 0.5, right: x + BUTTON_WIDE * 0.5, top: y - BUTTON_TALL * 0.5, bottom: y + BUTTON_TALL * 0.5 }
-        let is_to_left = centers[i].x < centers[1 - i].x || centers[i].x == centers[1 - i].x && i == 0
-        if box.meets(partner, 0.0) {
-            x = if is_to_left { partner.left - BUTTON_WIDE * 0.5 } else { partner.right + BUTTON_WIDE * 0.5 }
-        }
-        // Two heads side by side share the room between them.
-        if presses[1 - i].is_some() {
-            let middle = (people[0].left + people[0].right + people[1].left + people[1].right) * 0.25
-            let is_level = (people[0].top - people[1].top).abs() < BUTTON_TALL
-            if is_level { x = if is_to_left { x.min(middle - BUTTON_WIDE * 0.52) } else { x.max(middle + BUTTON_WIDE * 0.52) } }
-        }
-        let inside = math.Vec2.new(x.clamp(BUTTON_WIDE * 0.5, aspect - BUTTON_WIDE * 0.5), y.clamp(BUTTON_TALL * 0.6, 1.0 - BUTTON_TALL * 0.6))
-        out[i] = .Some(Button { press, x: (inside.x * NOTCHES).round().to_i32(), y: (inside.y * NOTCHES).round().to_i32() })
+        if at.w > 0.0 { out.push(math.Vec2.new((0.5 + 0.5 * at.x / at.w) * aspect, 0.5 - 0.5 * at.y / at.w)) }
     }
     out
+}
+
+fn Session.is_line_behind(session: Session, box: sky_post.title.Box, view: math.Mat4, centers: [math.Vec3; 2], aspect: f32) -> bool {
+    session.line(view, centers, aspect).any(|point| box.left < point.x && point.x < box.right && box.top < point.y && point.y < box.bottom)
 }
