@@ -125,6 +125,8 @@ check("a mouse in a hurry", "desktop", async player => {
         await until("the first person", has(/Jugador 1 de/), 2);
         await click(/Atrás$/);
         await until("the count", has(/Cuántos/), 2);
+        // The same place again would be a double click.
+        await wait(settled);
         await click(/Atrás$/);
         await until("the start", has(/^Partida nueva$/), 2);
         await press("ArrowRight");
