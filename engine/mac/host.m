@@ -1804,6 +1804,20 @@ void engine_host_press_mouse(float across, float down, uint32_t isDown) {
         [window.contentView mouseUp:mouseEvent(NSEventTypeLeftMouseUp, across, down)];
 }
 
+// Here AppKit decides, as it does for a hand, whether the click that brings the window forward also reaches
+// the picture. It only asks about windows on show, so this one is for a moment, out of sight and transparent.
+void engine_host_click_unfocused(float across, float down) {
+    @autoreleasepool {
+        window.alphaValue = 0;
+        [window setFrameOrigin:NSMakePoint(-20000, -20000)];
+        [window orderBack:nil];
+        [NSApp sendEvent:mouseEvent(NSEventTypeLeftMouseDown, across, down)];
+        [NSApp sendEvent:mouseEvent(NSEventTypeLeftMouseUp, across, down)];
+        [window orderOut:nil];
+        window.alphaValue = 1;
+    }
+}
+
 void engine_host_turn_wheel(float notches) {
     CGEventRef event =
         CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, (int32_t)(-notches * POINTS_PER_NOTCH));
