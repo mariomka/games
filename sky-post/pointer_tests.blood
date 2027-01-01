@@ -557,6 +557,72 @@ test "a page that opens under the mouse keeps its own selection until the mouse 
     assert desktop.session.menu.settings == sky_post.menu.Settings {}
 }
 
+/// What a hand did just before a click.
+@derive(Copy, Eq)
+enum Habit { Nothing, Key, Stick }
+
+/// A page where somebody has just used that.
+priv fn opened(place: sky_post.menu.Place, habit: Habit) -> Desktop {
+    let desktop = seated(1600, 900)
+    desktop.session.menu.asks = true
+    if place == .Pause || place == .Maps { desktop.session.show_page(if place == .Maps { "maps" } else { "pause" }) } else { desktop.session.menu.place = place }
+    if habit == .Stick {
+        desktop.snapshot.pad_count = 1
+        desktop.snapshot.pads[0] = engine.input.Pad { id: 7 }
+    }
+    desktop.wait()
+    match habit {
+        .Nothing => ()
+        .Key => desktop.tap(DOWN)
+        .Stick => {
+            desktop.snapshot.pads[0].stick_y = -1.0
+            desktop.wait()
+            desktop.snapshot.pads[0].stick_y = 0.0
+            desktop.wait()
+        }
+    }
+    desktop
+}
+
+test "one click does on every page what accepting the row does, and only once, whatever the hand used before" {
+    for place in [sky_post.menu.Place.Title, .Pause, .Options, .Solo, .Maps, .Keepsakes] {
+        for habit in [Habit.Nothing, .Key, .Stick] {
+            let items = opened(place, habit).session.menu.items()
+            for n in 0..items.len() {
+                // A click beside the dots of a volume only selects, and the row of maps is made of cards.
+                if items[n] is .Music | .Effects | .Map { continue }
+                let typed = opened(place, habit)
+                typed.session.menu.row = n
+                typed.tap(SPACE)
+                let clicked = opened(place, habit)
+                let rect = clicked.rect(.Row(n))
+                // The arrows of a value lie nearer to the middle and do something else.
+                let x = rect[0] + rect[2] * 0.1
+                let y = rect[1] + rect[3] * 0.5
+                assert clicked.session.pointer.at(x, y) == .Some(.Row(n))
+                // A tap on a trackpad: down and up between two frames, with no movement before it.
+                clicked.snapshot.mouse = engine.input.Mouse { x, y, pressed_x: x, pressed_y: y, is_inside: 1, has_pressed: 1 }
+                clicked.wait()
+                clicked.wait()
+                let wish = clicked.session.take_wish()
+                assert wish == typed.session.take_wish()
+                for _ in 0..3u64 {
+                    assert clicked.session.menu.place == typed.session.menu.place
+                    assert clicked.session.menu.settings == typed.session.menu.settings
+                    assert clicked.session.menu.start == typed.session.menu.start
+                    assert clicked.session.stage == typed.session.stage
+                    clicked.wait()
+                    typed.wait()
+                }
+                let untouched = opened(place, habit)
+                let is_same = clicked.session.menu.place == untouched.session.menu.place && clicked.session.stage == untouched.session.stage && clicked.session.menu.settings == untouched.session.menu.settings
+                // With one place to start from, going round it changes nothing.
+                assert !is_same || wish.is_some() || items[n] == .From
+            }
+        }
+    }
+}
+
 test "a key pressed while the mouse moves still counts" {
     let desktop = seated(1600, 900)
     desktop.snapshot.keys[SPACE / 64] = 1 << (SPACE % 64)
