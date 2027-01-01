@@ -1,0 +1,138 @@
+/// Plays every map with scripted people and counts what the game tells them: explanations, buttons over a
+/// head, and the signs and benches they stop at. It goes through whole sessions, so what it counts is
+/// what the page would show.
+namespace sky_post.hint_sweep
+
+const HINT_LIMIT: f32 = 1500.0
+const HINT_MANNERS: [str; 5] = ["clean", "slow", "clumsy", "mashing", "known"]
+
+/// A clean run on a save that has been told everything.
+const KNOWN: u64 = 4
+
+struct Told {
+    texts: u64 = 0
+    text_seconds: f32 = 0.0
+    signs: u64 = 0
+    seconds: f32 = 0.0
+    falls: u64 = 0
+    is_done: bool = false
+    buttons: u64 = 0
+    button_seconds: f32 = 0.0
+    /// How long the words had no room.
+    covered_seconds: f32 = 0.0
+    said: str = ""
+}
+
+/// The hands of some maps are never slow. These stop to think for a third of the time.
+priv fn thinks(world: sky_post.world.World, i: u64, seed: u64) -> bool {
+    let is_thinking = ((world.seconds + seed.to_f32() * 37.0) * 0.55 + i.to_f32() * 0.3).fract() < 0.35
+    is_thinking && world.crew.bodies[i].grounded
+}
+
+fn told(map: sky_post.maps.Map, manner: u64, hero: Option<u64>, seed: u64) -> Told {
+    let session = sky_post.session.Session.new(false)
+    session.go_to(map)
+    session.play_as(hero)
+    session.begin()
+    let is_known = manner == KNOWN
+    if is_known { session.story.learned = sky_post.coach.all() }
+    let hands: u64 = if is_known { 0 } else { manner }
+    let people = sky_post.start_sweep.people(map, hands, hero, seed)
+    let bot = sky_post.bot.Bot {}
+    let knows_all = hands == 0 && hero.is_none()
+    // Their own sweeps play these alone with other hands. Here the ordinary ones are enough.
+    let is_led = map is .Storm | .Forest | .Sea | .Moon
+    let is_slow = hands == 1 && map is .Storm | .Forest | .Sea | .Moon | .Circus
+    let screen = engine.input.Snapshot { width: 1280, height: 720 }
+    let out = Told {}
+    let last = sky_post.words.Hint.None
+    let seen_at: [f32; 2] = [-10.0, -10.0]
+    let dt = sky_post.world.DT
+    while !session.world.delivered && session.world.seconds < HINT_LIMIT {
+        let able = if knows_all { bot.play(session.world) } else if is_led { people.led(session.world) } else { people.play(session.world) }
+        if is_slow { for i in 0..2u64 { if thinks(session.world, i, seed) { able[i] = engine.input.Intent { brace_held: able[i].brace_held } } } }
+        session.hands = .Some(able)
+        let before = [session.world.crew.bodies[0].center.x, session.world.crew.bodies[1].center.x]
+        session.advance(screen, dt.to_f64())
+        for moment in session.take_moments() {
+            let .Respawned(who) = moment else { continue }
+            if map == .Islands && before[1 - who] - session.world.crew.bodies[1 - who].center.x > 1.5 { people.look_around(session.world) }
+        }
+        session.place_help(screen)
+        let page = sky_post.words.for_page(session, screen, .None)
+        let now = page.advice
+        let is_talk = now.is_aside()
+        if now != .None && !is_talk { out.text_seconds += dt }
+        if now != last && now != .None {
+            if is_talk { out.signs += 1 } else {
+                out.texts += 1
+                out.said.push(" ${session.world.seconds.to_u64()}s:${session.world.crew.bodies[0].center.x.max(0.0).to_u64()}m \"${page.advice_text()}\"\n")
+            }
+        }
+        last = now
+        if session.advice() != .None && now == .None && page.main == .Playing { out.covered_seconds += dt }
+        for i in 0..2u64 {
+            if page.buttons[i].is_none() { continue }
+            // One that blinks is still the same one.
+            if session.world.seconds - seen_at[i] > 1.0 { out.buttons += 1 }
+            seen_at[i] = session.world.seconds
+        }
+        if page.buttons[0].is_some() || page.buttons[1].is_some() { out.button_seconds += dt }
+    }
+    out.seconds = session.world.seconds
+    out.falls = session.world.falls
+    out.is_done = session.world.delivered
+    out
+}
+
+/// For each thing a map asks for, the first checkpoint after two people who know the way are done with it. `proofs.blood` has these rows.
+fn prove(map: sky_post.maps.Map, name: str) needs { std.sys.Stdio } {
+    let world = sky_post.world.World.on(map)
+    let bot = sky_post.bot.Bot {}
+    let done = sky_post.coach.Known {}
+    let verb: Option<sky_post.coach.Verb> = .None
+    while !world.delivered && world.seconds < HINT_LIMIT {
+        world.step(bot.play(world))
+        let _ = world.take_moments()
+        let now = sky_post.maps.hint(world).verb()
+        if now.is_none() || now == verb { continue }
+        if verb is .Some(last) && !done.has(last) {
+            done.learn(last)
+            let x = world.crew.bodies[0].center.x.max(world.crew.bodies[1].center.x)
+            for n in 0..world.route.checkpoints.len() {
+                let from = world.route.checkpoints[n].from
+                if from <= x { continue }
+                // What a saved game would say there.
+                let place = if map == .Volcano { sky_post.volcano.bank_key(n, 0) } else { (from * 10.0).to_u64() }
+                std.sys.Stdio.eprintln("$name $place ${last.name()}")
+                break
+            }
+        }
+        verb = now
+    }
+}
+
+/// `MAP PARTY MANNER SEED [say]`. Party 0 is two, 1 Pía alone, 2 Olmo alone. Manners are in the order of their names.
+/// `MAP proofs` prints the rows of `proofs.blood`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let .Some(map) = sky_post.maps.named(args[0]) else { return 2 }
+    if args.len() == 2 {
+        prove(map, args[0])
+        return 0
+    }
+    if args.len() < 4 { return 2 }
+    let party = number(args[1])
+    let manner = number(args[2])
+    let seed = number(args[3])
+    let hero: Option<u64> = if party == 0 { .None } else { .Some(party - 1) }
+    let out = told(map, manner, hero, seed)
+    std.sys.Stdio.eprintln("${args[0]},$party,${HINT_MANNERS[manner]},$seed,${out.texts},${tenths(out.text_seconds)},${out.signs},${tenths(out.seconds)},${out.falls},${if out.is_done { "done" } else { "STOP" }},${out.buttons},${tenths(out.button_seconds)},${tenths(out.covered_seconds)}")
+    if args.len() > 4 { std.sys.Stdio.eprintln(out.said) }
+    0
+}
+
+priv fn number(text: str) -> u64 { for n in 0..64u64 { if text == "$n" { break n } } else { 0 } }
+
+priv fn tenths(value: f32) -> str { "${(value * 10.0).round() / 10.0}" }
