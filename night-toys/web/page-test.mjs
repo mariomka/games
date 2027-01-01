@@ -230,13 +230,16 @@ try {
             await look("level");
             assert.deepEqual((await see()).log, []);
         }),
-        check("keys", false, async ({see, until, press, start}) => {
+        check("keys", false, async ({see, until, press, sign, start}) => {
             await start();
             assert.deepEqual((await see()).shown, []);
             await press("Enter");
             await until("the level", seen => seen.state === 1);
             await press("Escape");
             await until("the pause", seen => seen.state === 2);
+            // A mouse need not wait until the signs have grown.
+            await sign(0, 3);
+            await until("the level again", seen => seen.state === 1, 2);
         }),
         check("two halves of a pair of Joy-Con", false, async ({tab, until, start, evaluate, look}) => {
             // Controllers only count on a page that has the focus.

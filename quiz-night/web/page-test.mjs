@@ -108,6 +108,38 @@ for (const screen of ["iphone", "upright", "desktop"]) check("a whole game with 
     assert.deepEqual(log, []);
 });
 
+check("a mouse in a hurry", "desktop", async player => {
+    const {start, until, see, tab, press} = player;
+    const label = (labels, words) => labels.find(label => words.test(label.words));
+    // Each button as soon as it is on the page, each in another place, and once after a key.
+    const click = async (words, times = 1) => {
+        const [x, y, wide, high] = label((await until("the words " + words, has(words))).labels, words).box;
+        const at = {x: x + wide / 2, y: y + high / 2, button: "left"};
+        for (let n = 1; n <= times; n++) for (const type of ["mousePressed", "mouseReleased"]) await tab("Input.dispatchMouseEvent", {type, ...at, clickCount: n});
+    };
+    await start();
+    await wait(settled);
+    for (let round = 0; round < 3; round++) {
+        await click(/^Partida nueva$/);
+        await click(/Siguiente$/);
+        await until("the first person", has(/Jugador 1 de/), 2);
+        await click(/Atrás$/);
+        await until("the count", has(/Cuántos/), 2);
+        await click(/Atrás$/);
+        await until("the start", has(/^Partida nueva$/), 2);
+        await press("ArrowRight");
+        await wait(settled);
+    }
+    // The second half of a double click stays out of the next screen.
+    await click(/^Partida nueva$/);
+    await until("the count", has(/Cuántos/), 2);
+    await wait(settled);
+    await click(/Siguiente$/, 2);
+    await wait(settled);
+    assert.ok(has(/Jugador 1 de/)(await see()), "a double click went through to the next person");
+    assert.deepEqual((await see()).log, []);
+});
+
 check("a whole game with keys", "desktop", async player => {
     const {press, until, start, see, write, look} = player;
     await start();
