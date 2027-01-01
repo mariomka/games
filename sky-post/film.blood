@@ -108,6 +108,24 @@ const LEAP: f32 = 1.0
 const VIEW_ROOM: f32 = 0.7
 
 const SIGHT_SHARE: f32 = 0.42
+/// From the boots to the top of a hat, and the least share of the height of the picture it should take.
+const TALL: f32 = 1.9
+const LEGIBLE: f32 = 0.133
+/// The same where the landing of a flight, a find beside the advice, or the far deck needs the room.
+const LEGIBLE_ROOMY: f32 = 0.10
+const LEGIBLE_FAR: f32 = 0.085
+/// How much of the way ahead stays in the picture as it comes closer, from 0 to 1.
+const ONWARD: f32 = 0.7
+/// Kept clear around people and around what they need when the picture comes closer.
+const PEOPLE_ROOM: f32 = 1.6
+const MARK_ROOM: f32 = 1.8
+const BESIDE_ROOM: f32 = 0.5
+/// How long it takes to make up its mind to come closer, or to stop doing so.
+const CLOSES_SECONDS: f32 = 0.35
+/// It lags this much behind two who go down or up together.
+const SINKS_SECONDS: f32 = 0.5
+/// More room over a hat than under the boots, for a hop.
+const HAT_TALL: f32 = 0.4
 /// Space beside the letter for the brim of a hat, in screen widths.
 const HAT_ROOM: f32 = 0.055
 
@@ -179,6 +197,8 @@ pub struct Film {
     settled: f32 = 0.0
     /// How far back it means to be.
     room: f32 = 0.0
+    /// How much it comes closer to people who would be too small, from 0 to 1.
+    nearness: f32 = 1.0
     /// Where it means to look, and which way.
     aim: math.Vec3 = math.Vec3.ZERO
     heading: f32 = 0.0
@@ -234,6 +254,7 @@ pub fn Film.cut(mut film: Film, mut rig: engine.camera.Rig, world: sky_post.worl
     film.aside = SIDESTEPS[film.sidestep]
     film.aside_speed = 0.0
     film.cuts += 1
+    film.nearness = if film.may_close(world, take) { 1.0 } else { 0.0 }
     film.ahead = film.sight_ahead(world, take)
     film.reach = std.f32.INFINITY
     let shot = film.goal(rig, world, take)
@@ -277,6 +298,7 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
             film.back_to = .Some([places[0].lerp(middle, fade), places[1].lerp(middle, fade)])
         }
     }
+    film.nearness = (film.nearness + (if film.may_close(world, take) { take.dt } else { -take.dt }) / CLOSES_SECONDS).clamp(0.0, 1.0)
     film.turn(mut rig, shot, world, take)
     let farthest: f32 = 0.0
     for sight in film.sights(world, take) { farthest = farthest.max(sight.distance(middle)) }
@@ -325,11 +347,13 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
     film.room = film.room.lerp(room, 1.0 - (-(if room > film.room { BACKS } else { NEARS }) * take.dt).exp())
     let extra = film.room_to_return(rig, engine.camera.Shot { target: goal.target, distance: film.room }, take.aspect)
     film.room = extra.min(film.room + RETURN_SPEED * take.dt)
+    // It never looks farther ahead than it has backed off for, or whoever comes last would push it.
+    if !is_held { goal = beside_all(rig, engine.camera.Shot { target: goal.target, distance: shot.distance.max(film.room) }, [take.centers[0], take.centers[1]], take.aspect) }
     film.aim = math.Vec3.new(slackened(film.aim.x, goal.target.x, SLACK), slackened(film.aim.y, goal.target.y, SLACK), goal.target.z)
     let next = engine.camera.Shot {
         target: math.Vec3.new(
-            spring(shot.target.x, film.aim.x, mut film.speed.x, along, take.dt),
-            spring(shot.target.y, film.aim.y, mut film.speed.y, lift, take.dt),
+            pan(shot.target.x, film.aim.x, mut film.speed.x, along, PAN_ACCEL, take.dt),
+            pan(shot.target.y, film.aim.y, mut film.speed.y, lift, LIFT_ACCEL, take.dt),
             spring(shot.target.z, goal.target.z, mut film.speed.z, along, take.dt),
         ),
         distance: zoom(shot.distance, film.room, mut film.zoom, along, take.dt, world.route.map),
@@ -349,6 +373,9 @@ pub fn Film.follow(mut film: Film, mut rig: engine.camera.Rig, shot: engine.came
 /// How fast the camera gains or sheds speed, in metres per second squared.
 const ZOOM_ACCEL: f32 = 450.0
 const ZOOM_BRAKE: f32 = 380.0
+/// And how fast it gains it along the way, and up and down, where a fall cannot wait.
+const PAN_ACCEL: f32 = 200.0
+const LIFT_ACCEL: f32 = 450.0
 
 /// Where a fast approach would force the camera back, start backing up
 /// while there is still room to pick up speed.
@@ -430,6 +457,17 @@ pub fn spring(from: f32, goal: f32, mut speed: f32, stiffness: f32, dt: f32) -> 
     let fade = (-stiffness * dt).exp()
     speed = (speed - stiffness * push) * fade
     goal + (off + push) * fade
+}
+
+/// The same for where it looks, but it picks up speed gently even if the goal leaps.
+fn pan(from: f32, goal: f32, mut speed: f32, stiffness: f32, accel: f32, dt: f32) -> f32 {
+    let before = speed
+    let next = spring(from, goal, mut speed, stiffness, dt)
+    let most = accel * dt
+    let is_gentle = speed.abs() <= before.abs() || (speed - before).abs() <= most
+    if is_gentle { return next }
+    speed = before + (speed - before).clamp(-most, most)
+    from + (before + speed) * 0.5 * dt
 }
 
 /// Where it wants to be: the view it holds, or beside the carriers.
@@ -550,25 +588,126 @@ priv fn Film.shot_from(film: Film, rig: engine.camera.Rig, world: sky_post.world
         ready = rig.holding(ready, soon[0], soon[1], take.aspect)
     }
     let near = take.centers[0].lerp(take.centers[1], 0.5)
+    let marks: Vec<Mark> = []
     for sight in sights {
         let is_beside = sight.distance(take.centers[0]).min(sight.distance(take.centers[1])) < BESIDE
-        let shown = if is_beside { sight } else { near.lerp(sight, (film.reach / sight.distance(near).max(0.1)).min(1.0)) }
-        ready = rig.holding(ready, shown, shown, take.aspect)
+        marks.push(if is_beside { Mark { at: sight, room: BESIDE_ROOM } } else { Mark { at: near.lerp(sight, (film.reach / sight.distance(near).max(0.1)).min(1.0)) } })
     }
-    if parting is .Some(ends) { ready = rig.holding(ready, ends[0], ends[1], take.aspect) }
+    if parting is .Some(ends) { for end in ends { marks.push(Mark { at: end }) } }
     // A dark lamp within their reach is what the place is about.
     let lamps: u64 = if world.route.map == .Islands { sky_post.level.LAMPS.len() } else { 0 }
     for n in 0..lamps {
         let flame = sky_post.level.LAMPS[n].flame
         let is_near = (flame.x - take.centers[0].x).abs().min((flame.x - take.centers[1].x).abs()) < LAMP_SEEN
-        if is_near && !world.machines.lit[n] { ready = rig.holding(ready, flame, flame, take.aspect) }
+        if is_near && !world.machines.lit[n] { marks.push(Mark { at: flame }) }
     }
-    if has_arrived {
-        let flag = end.add(math.Vec3.new(0.4, 1.4, 0.0))
-        ready = rig.holding(ready, flag, flag, take.aspect)
-    }
+    if has_arrived { marks.push(Mark { at: end.add(math.Vec3.new(0.4, 1.4, 0.0)) }) }
+    for mark in marks { ready = rig.holding(ready, mark.at, mark.at, take.aspect) }
+    ready = rig.holding(ready, take.centers[0], take.centers[1], take.aspect)
+    // Both going down or up for long leave the picture behind, so there is room for that as well.
+    let sinking = math.Vec3.Y.scale(film.drift.y * SINKS_SECONDS)
+    let hat = math.Vec3.Y.scale(HAT_TALL)
+    let people = [take.centers[0], take.centers[1], soon[0].add(hat), soon[1].add(hat), take.centers[0].add(sinking), take.centers[1].add(sinking)]
+    let beside: Vec<math.Vec3> = if needs_room { hats(world, take).to_vec() } else { [] }
+    let near_shot = closer(rig, ready, people, marks, beside, take.aspect, readable_share(world))
+    let share = smooth(0.0, 1.0, film.nearness)
+    ready = engine.camera.Shot { target: ready.target.lerp(near_shot.target, share), distance: ready.distance.lerp(near_shot.distance, share) }
     ready.target.x -= past_wall(rig, ready, world, take.centers)
     rig.holding(ready, take.centers[0], take.centers[1], take.aspect)
+}
+
+/// How much of the picture somebody should take here. Less where coming closer would put what they
+/// need under the advice, or one of them behind the other.
+fn readable_share(world: sky_post.world.World) -> f32 {
+    match world.route.map {
+        .Winter => if world.winter.skating.whirl is .Flying(_) { LEGIBLE_FAR } else { LEGIBLE }
+        .Moon => if world.moon.stood.any(|stop| sky_post.moon.STOPS[stop].way is .Seesaw(_)) { LEGIBLE_ROOMY } else { LEGIBLE }
+        .Mine => if sky_post.mine.is_leaving_lift(world) { LEGIBLE_ROOMY } else { LEGIBLE }
+        .Sea => LEGIBLE_ROOMY
+        _ => LEGIBLE
+    }
+}
+
+/// From this far the one who stands farther back still takes that share of the picture.
+fn legible(rig: engine.camera.Rig, shot: engine.camera.Shot, people: [math.Vec3], share: f32) -> f32 {
+    let depth: f32 = 0.0
+    for person in people { depth = depth.min(person.sub(shot.target).dot(rig.back())) }
+    TALL * rig.pitch.cos() / (2.0 * (rig.fov_y * 0.5).tan() * share) + depth
+}
+
+/// Something they need to see, and the room around it.
+@derive(Copy)
+struct Mark { at: math.Vec3, room: f32 = MARK_ROOM }
+
+/// The same picture from nearer when people are too small in it: it slides over the empty side, no
+/// more than it takes, until everyone and every mark fits from as near as they can.
+fn closer(rig: engine.camera.Rig, shot: engine.camera.Shot, people: [math.Vec3], marks: [Mark], hats: [math.Vec3], aspect: f32, share: f32) -> engine.camera.Shot {
+    let enough = legible(rig, shot, people, share)
+    if shot.distance <= enough { return shot }
+    let across = Span.of(rig.right(), shot, rig, people, marks, (rig.fov_y * 0.5).tan() * aspect)
+    for hat in hats { across.clear_paper(hat.sub(shot.target), rig, letter_side(aspect)) }
+    let upright = Span.of(rig.up(), shot, rig, people, marks, (rig.fov_y * 0.5).tan())
+    let distance = enough.max(across.nearest()).max(upright.nearest()).min(shot.distance)
+    // What goes out of the picture is mostly what they leave behind, hardly the way ahead.
+    let onward = (shot.distance - distance) * across.tan * ONWARD
+    let slide = rig.right().scale(across.slide(distance, onward)).add(rig.up().scale(upright.slide(distance, 0.0)))
+    engine.camera.Shot { target: shot.target.add(slide), distance }
+}
+
+/// The same picture, moved along just enough to keep everybody in it from where it is. A fall has rules of its own.
+fn beside_all(rig: engine.camera.Rig, shot: engine.camera.Shot, people: [math.Vec3], aspect: f32) -> engine.camera.Shot {
+    let across = Span.of(rig.right(), shot, rig, people, [], (rig.fov_y * 0.5).tan() * aspect)
+    engine.camera.Shot { target: shot.target.add(rig.right().scale(across.slide(shot.distance, 0.0))), ..shot }
+}
+
+/// What has to fit along one side of the picture, each end as the plane through it that meets the eye.
+@derive(Copy)
+struct Span {
+    first: f32
+    last: f32
+    tan: f32
+    /// The same for whoever has to stay beside the paper, and the plane along its edge.
+    beside: f32 = std.f32.INFINITY
+    edge: f32 = 0.0
+}
+
+priv fn Span.of(along: math.Vec3, shot: engine.camera.Shot, rig: engine.camera.Rig, people: [math.Vec3], marks: [Mark], tan: f32) -> Span {
+    let span = Span { first: std.f32.INFINITY, last: -std.f32.INFINITY, tan }
+    for point in people { span.hold(point.sub(shot.target), along, rig.back(), PEOPLE_ROOM) }
+    for mark in marks { span.hold(mark.at.sub(shot.target), along, rig.back(), mark.room) }
+    span
+}
+
+priv fn Span.hold(mut span: Span, offset: math.Vec3, along: math.Vec3, back: math.Vec3, room: f32) {
+    let (at, depth) = (offset.dot(along), offset.dot(back) * span.tan)
+    span.first = span.first.min(at - depth - room)
+    span.last = span.last.max(at + depth + room)
+}
+
+priv fn Span.clear_paper(mut span: Span, hat: math.Vec3, rig: engine.camera.Rig, side: f32) {
+    span.edge = side * span.tan
+    span.beside = span.beside.min(hat.dot(rig.right()) + hat.dot(rig.back()) * span.edge)
+}
+
+/// The least distance from which both ends fit.
+priv fn Span.nearest(span: Span) -> f32 {
+    let bare = (span.last - span.first) * 0.5 / span.tan
+    if span.beside < std.f32.INFINITY { bare.max((span.last - span.beside) / (span.tan - span.edge)) } else { bare }
+}
+
+/// The move nearest to `wish` that fits both ends from there.
+priv fn Span.slide(span: Span, distance: f32, wish: f32) -> f32 {
+    let reach = distance * span.tan
+    let least = span.last - reach
+    wish.clamp(least, (span.first + reach).min(span.beside - distance * span.edge).max(least))
+}
+
+/// The farewell and a fall have a place of their own for people, so it comes no closer there.
+priv fn Film.may_close(film: Film, world: sky_post.world.World, take: Take) -> bool {
+    let end = world.route.finish.place.x
+    let last = take.centers[0].x.min(take.centers[1].x)
+    let has_arrived = last < end && end - last < MAILBOX_SEEN
+    film.back_to.is_none() && !world.delivered && !has_arrived
 }
 
 /// What they decide about, now and where they will be when it has made room for it.
@@ -621,14 +760,25 @@ priv fn near_letter(world: sky_post.world.World, centers: [math.Vec3; 2]) -> boo
     false
 }
 
+/// Where a hat may begin beside the paper, from -1 to 1 across the picture.
+fn letter_side(aspect: f32) -> f32 { (sky_post.words.letter_edge(aspect) + HAT_ROOM) * 2.0 - 1.0 }
+
+fn hats(world: sky_post.world.World, take: Take) -> [math.Vec3; 2] {
+    let out = take.centers
+    for i in 0..2u64 {
+        let left = if world.route.map == .Sorting { world.sorting.plant.letter_room(out[i]) } else { out[i] }
+        out[i] = left.add(math.Vec3.Y.scale(sky_post.crew.TUNING.half_height()))
+    }
+    out
+}
+
 /// Slide parallel to the picture just enough for the leftmost hat to clear the paper.
 priv fn beside_letter(rig: engine.camera.Rig, shot: engine.camera.Shot, world: sky_post.world.World, take: Take) -> engine.camera.Shot {
     let view = rig.view_projection(shot, take.aspect)
-    let edge = (sky_post.words.letter_edge(take.aspect) + HAT_ROOM) * 2.0 - 1.0
+    let edge = letter_side(take.aspect)
     let shift: f32 = 0.0
-    for center in take.centers {
-        let left = if world.route.map == .Sorting { world.sorting.plant.letter_room(center) } else { center }
-        let hat = view.mul_vec4(left.add(math.Vec3.Y.scale(sky_post.crew.TUNING.half_height())).extend(1.0))
+    for top in hats(world, take) {
+        let hat = view.mul_vec4(top.extend(1.0))
         shift = shift.min(hat.x - edge * hat.w)
     }
     let right = math.Vec3.new(rig.yaw.cos(), 0.0, -rig.yaw.sin())
