@@ -1,0 +1,147 @@
+/// The help in whole sessions: who sees it, where, and that it leaves everybody in sight.
+namespace sky_post.session
+
+const WIDE: engine.input.Snapshot = engine.input.Snapshot { width: 1280, height: 720 }
+
+priv fn stuck(tip: sky_post.words.Hint, knows: bool) -> Session {
+    let session = Session.new(false)
+    session.go_to(.Storm)
+    session.begin()
+    session.start_playing()
+    for _ in 0..60u64 { session.advance(WIDE, 1.0 / 60.0) }
+    session.tip = tip
+    session.get_stuck()
+    if knows { session.story.learned = sky_post.coach.all() }
+    session
+}
+
+priv fn look(mut session: Session, screen: engine.input.Snapshot, frames: u64 = 40) -> sky_post.words.Shown {
+    for _ in 0..frames {
+        session.clock_seconds += 1.0 / 60.0
+        session.place_help(screen)
+    }
+    sky_post.words.for_page(session, screen, .None)
+}
+
+test "new people read what to do, and those who know it only see their buttons" {
+    let fresh = stuck(.Storm(.Engine), false)
+    let words = look(mut fresh, WIDE)
+    assert words.advice == .Storm(.Engine) && words.buttons[0].is_none() && words.buttons[1].is_none()
+    let old = stuck(.Storm(.Engine), true)
+    let page = look(mut old, WIDE)
+    assert page.advice == .None && page.advice_text().len() == 0
+    for button in page.buttons { assert button is .Some(one) && one.press == .Jump }
+}
+
+test "reading it for long enough is kept in the story" {
+    let session = stuck(.Storm(.Engine), false)
+    let _ = look(mut session, WIDE, 120)
+    assert !session.story.learned.has(.Together)
+    let _ = look(mut session, WIDE, 90)
+    assert session.story.learned.has(.Together)
+}
+
+test "a button stands over the head of who has to press it, and goes while they do" {
+    let session = stuck(.Storm(.Engine), true)
+    let page = look(mut session, WIDE)
+    let view = session.rig.view_projection(session.shown_shot(), 16.0 / 9.0)
+    for i in 0..2u64 {
+        let .Some(button) = page.buttons[i] else { assert false; return }
+        let body = in_picture(view, session.shown_centers()[i], 16.0 / 9.0)
+        let place = button.place()
+        assert place.y < body.top && place.y > body.top - 0.15
+        assert (place.x - (body.left + body.right) * 0.5).abs() < 0.12
+    }
+    session.pressed[1].jump_held = true
+    let pressed = look(mut session, WIDE, 1)
+    assert pressed.buttons[0].is_some() && pressed.buttons[1].is_none()
+}
+
+test "alone only the person gets a button, never the companion" {
+    for hero in 0..2u64 {
+        let session = stuck(.Storm(.Engine), true)
+        session.play_as(.Some(hero))
+        let page = look(mut session, WIDE)
+        assert page.buttons[hero].is_some() && page.buttons[1 - hero].is_none()
+    }
+}
+
+test "the words give way to the buttons while they would cover somebody" {
+    let session = stuck(.Storm(.Engine), false)
+    let _ = look(mut session, WIDE)
+    session.shot.target.y -= 5.0
+    let at_top = false
+    for _ in 0..400u64 {
+        session.shot.target.y -= 0.02
+        let page = look(mut session, WIDE, 1)
+        let view = session.rig.view_projection(session.shown_shot(), 16.0 / 9.0)
+        let box = sky_post.words.advice_box(sky_post.words.explained(session), WIDE)
+        for center in session.shown_centers() {
+            if !in_picture(view, center, 16.0 / 9.0).meets(box, 0.0) { continue }
+            at_top = true
+            assert page.advice == .None
+        }
+    }
+    assert at_top
+}
+
+test "a menu, a letter and a scene have no help over them" {
+    let session = stuck(.Storm(.Engine), true)
+    session.menu.open(.Pause)
+    let paused = look(mut session, WIDE)
+    assert paused.advice == .None && paused.buttons[0].is_none() && paused.buttons[1].is_none()
+    session.menu.place = .Closed
+    session.world.reading = .Some(0)
+    session.world.letter_seconds = session.world.seconds
+    let reading = look(mut session, WIDE)
+    assert reading.main is .Letter(_) && reading.advice == .None && reading.buttons[0].is_none()
+}
+
+test "a sign only speaks to somebody who stops in front of it" {
+    let session = Session.new(false)
+    session.go_to(.Storm)
+    session.begin()
+    session.start_playing()
+    session.tip = .Storm(.Sign(0))
+    session.still = 0.2
+    assert session.advice() == .None
+    session.still = 1.0
+    assert session.advice() == .Storm(.Sign(0))
+}
+
+test "the words keep one place, inside the picture and clear of the finds, in every window" {
+    let session = stuck(.Storm(.Engine), false)
+    for (width, height) in [(1280u32, 720u32), (1024, 768), (800, 600), (1920, 1080), (640, 360), (2560, 1080)] {
+        let screen = engine.input.Snapshot { width, height }
+        let aspect = width.to_f32() / height.to_f32()
+        for language in ["es", "en"] {
+            session.menu.settings.language = sky_post.languages.tagged(language)
+            for tip in [sky_post.words.Hint.Storm(.Engine), .Storm(.Spar), .Storm(.Belt), .Moon(.Tug), .Forest(.Ride), .PullUp, .Rebuilt] {
+                session.tip = tip
+                let box = sky_post.words.advice_box(sky_post.words.explained(session), screen)
+                assert (box.top - 0.026 * sky_post.title.scale(aspect)).abs() < 0.001
+                assert box.left >= 0.0 && box.right <= aspect - 0.30 * sky_post.title.scale(aspect) && box.bottom < 0.16
+            }
+        }
+    }
+}
+
+test "every advice teaches something or is an aside, and never both" {
+    for map in sky_post.maps.ALL {
+        let world = sky_post.world.World.on(map)
+        let bot = sky_post.bot.Bot {}
+        for _ in 0..7200u64 {
+            world.step(bot.play(world))
+            let _ = world.take_moments()
+            let hint = sky_post.maps.hint(world)
+            if hint == .None { continue }
+            assert hint.is_aside() != hint.verb().is_some()
+        }
+    }
+}
+
+/// Takes them for stuck with what this place asks for.
+pub fn Session.get_stuck(mut session: Session) {
+    session.lesson = session.tip
+    session.coach.hold()
+}

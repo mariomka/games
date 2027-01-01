@@ -1,0 +1,263 @@
+/// Decides when somebody is stuck and what they have been told already. Pure: it never looks at the
+/// keyboard, the picture or the map. What each place asks for is in `lessons.blood`.
+namespace sky_post.coach
+
+/// Trying for this long without getting any further, in seconds.
+pub const PATIENCE: f32 = 6.0
+/// This many falls at one obstacle count as being stuck too.
+const FALLS: u64 = 2
+/// An explanation on show for this long has been read, in seconds.
+pub const READING: f32 = 3.0
+/// What has nothing to do with the obstacle takes longer to sink in.
+const GREETING: f32 = 4.0
+const TWO_KEYS: f32 = 6.0
+/// Getting further than this is progress, in metres along the way and up.
+const STEP_ON: f32 = 1.0
+const STEP_UP: f32 = 1.2
+/// Looking about between two tries does not stop the clock at once.
+const GRACE: f32 = 1.5
+/// After a fall they need a moment to find each other.
+const RETURNS: f32 = 1.0
+
+/// Everything the game explains. Each is explained once per save. Those of the last rows mean the same on
+/// every map, and the rest belong to one thing found on the way.
+@derive(Copy, Eq)
+pub enum Verb {
+    // With a button, all over the game.
+    Walk, Jump, Together, Brace, Pull, Leap, LetGo, Shoulders, Higher, Hurry, Trapeze, Reel, Swap, Sling, Spin, Cable, Balance, Tug, Kite, Lamp, Drum, Yank
+    // The islands.
+    Plates, Spread, Again, Baskets, Wind, Lull, Wheel, Barge, Lift, Light, Well, Ledge, Deliver, Company, Antic
+    // The winter.
+    Rings, Islet, Ball, Fat, Thaw, Ends, Refreeze, Lane, Stop, Perch, Gully, Bank, Lake, Loom
+    // The airship.
+    Rise, Barrels, Circuit, Column, Behind, Belt, Mill, Crane, Gallery, Nets, Sacks, Lightning, Refuge, Updraft, Turns, Rods, Buoy, Lamps, Rafts, Moor
+    // The roofs.
+    Awning, Tray, Smoke, Flue, Tram, Snags, Loose, Covers, Hoist, Pendulums, Cranks
+    // The desert.
+    Slope, Sinking, Dunes, Dive, Tassel, Streams, Arch, Bells, Kites, Ravine
+    // The forest.
+    Marks, Ditch, Beetle, Parcels, Aim, Targets, Puff, Fern, Ride, Thread, Bird, Owl
+    // The bottom of the sea.
+    Stream, Hatch, Press, Scales, Drop, Squid, Arm, Air
+    // The moon.
+    Slack, Hook, Lanterns, Seesaw, Flower, Anvil, Dark, Hail
+    // The circus.
+    Podiums, Skip, Friends, Twice, Star, Cannon, Fuse, Flies, HighRope, Aside, Relay, Carry
+    // The sorting office.
+    Platform, Shaft, Car, Reverse, Brake, Stamps, Pair, Fling, Tube
+    // The mine.
+    Bridge, Lanes, Echo, Sun, Cages, Night, Carts, Signals, Beacon
+    // The volcano.
+    Jet, Plug, Ask, Slant, Raft, Balloon
+}
+
+@derive(Copy, Eq)
+pub struct Now {
+    /// What this place asks for, if anything.
+    pub verb: Option<Verb> = .None
+    pub at: [math.Vec3; 2]
+    /// Standing, or held by the rope.
+    pub is_firm: [bool; 2] = [true, true]
+    /// Whether somebody presses something that could get them on.
+    pub is_trying: bool = false
+    /// A card, a bench, a greeting: time does not count.
+    pub is_resting: bool = false
+    /// A machine answered, or the map did something for them.
+    pub has_moved: bool = false
+    /// How many falls so far.
+    pub falls: u64 = 0
+    /// Whether going down is getting on too.
+    pub goes_down: bool = false
+}
+
+/// What to show about the place where they are stuck.
+@derive(Copy, Eq)
+pub enum Help { Nothing, Words, Button }
+
+@derive(Copy)
+pub struct Coach {
+    /// What this obstacle has asked for so far.
+    met: Known = Known {}
+    verb: Option<Verb> = .None
+    /// How far each has got, and the highest and the lowest they have stood since.
+    far: [f32; 2] = [-1000.0, -1000.0]
+    top: [f32; 2] = [-1000.0, -1000.0]
+    low: [f32; 2] = [1000.0, 1000.0]
+    /// How long they have tried without getting on, and how long ago they last pressed anything.
+    pub tried: f32 = 0.0
+    quiet: f32 = 100.0
+    pub falls: u64 = 0
+    pub failures: u64 = 0
+    since_fall: f32 = 100.0
+    /// Where the obstacle ends for the two of them: beyond what either had reached.
+    mark: math.Vec2 = math.Vec2.ZERO
+    pub is_on: bool = false
+    /// How long this help has lasted.
+    pub seconds: f32 = 0.0
+    /// What is being explained now, and for how long each thing could be read.
+    lesson: Option<Verb> = .None
+    read: [f32; 156] = [0.0; 156]
+}
+
+/// The moves of the rope follow one another at a single obstacle, and so do a spin and its launch.
+priv fn Verb.goes_on(verb: Verb) -> bool { verb is .Leap | .LetGo | .Pull | .Higher | .Shoulders | .Brace | .Spin | .Rings | .Bank }
+
+pub fn Coach.step(mut coach: Coach, now: Now, dt: f32) {
+    let has_fallen = now.falls > coach.falls
+    coach.since_fall = if has_fallen { 0.0 } else { coach.since_fall + dt }
+    coach.quiet = if now.is_trying { 0.0 } else { coach.quiet + dt }
+    if has_fallen {
+        coach.failures += now.falls - coach.falls
+        if !coach.is_on { coach.set_mark() }
+    }
+    coach.falls = now.falls
+    if (coach.is_on || coach.failures > 0) && coach.is_past(now) { coach.pass() }
+    let has_got_on = coach.measure(now)
+    let is_new = now.verb is .Some(verb) && !coach.met.has(verb)
+    if now.verb is .Some(verb) {
+        // Another thing to do means that the last one is done.
+        if is_new && !verb.goes_on() && !coach.met.is_empty() { coach.pass() }
+        coach.met.learn(verb)
+        if coach.verb != now.verb { coach.end_lesson() }
+        coach.verb = now.verb
+    }
+    if has_got_on || is_new || now.has_moved || has_fallen { coach.tried = 0.0 }
+    let counts = now.verb.is_some() && !now.is_resting && coach.quiet < GRACE && coach.since_fall > RETURNS
+    if counts { coach.tried += dt }
+    let is_stuck = coach.tried >= PATIENCE || coach.failures >= FALLS
+    if is_stuck && !coach.is_on {
+        coach.is_on = true
+        coach.seconds = 0.0
+        coach.set_mark()
+    }
+    if coach.is_on { coach.seconds += dt }
+}
+
+/// What to show now about `verb`, to people who have learned the `known` ones.
+pub fn Coach.help(coach: Coach, verb: Verb, known: Known) -> Help {
+    if !coach.is_on { return .Nothing }
+    if coach.lesson == .Some(verb) || !known.has(verb) { .Words } else { .Button }
+}
+
+/// Words about `verb` have been on show for a frame. Returns whether they have been read.
+pub fn Coach.hear(mut coach: Coach, verb: Verb, dt: f32) -> bool {
+    coach.lesson = .Some(verb)
+    let n = index(verb)
+    coach.read[n] += dt
+    let enough: f32 = match verb { .Company => TWO_KEYS, .Antic => GREETING, _ => READING }
+    coach.read[n] >= enough
+}
+
+/// The next time they get the button.
+pub fn Coach.end_lesson(mut coach: Coach) { coach.lesson = .None }
+
+priv fn Coach.pass(mut coach: Coach) {
+    coach.end_lesson()
+    coach.is_on = false
+    coach.failures = 0
+    coach.tried = 0.0
+    coach.met = Known {}
+}
+
+fn Coach.set_mark(mut coach: Coach) { coach.mark = math.Vec2.new(coach.far[0].max(coach.far[1]), coach.top[0].max(coach.top[1])) }
+
+/// Both stand beyond the furthest place of when they got stuck, or well above it.
+priv fn Coach.is_past(coach: Coach, now: Now) -> bool {
+    let are_firm = now.is_firm[0] && now.is_firm[1]
+    let is_beyond = now.at[0].x.min(now.at[1].x) > coach.mark.x + STEP_ON
+    let is_above = now.at[0].y.min(now.at[1].y) > coach.mark.y + STEP_UP
+    are_firm && (is_beyond || is_above)
+}
+
+/// Keeps the furthest place of each. Returns whether either got on.
+priv fn Coach.measure(mut coach: Coach, now: Now) -> bool {
+    let has_got_on = false
+    for i in 0..2u64 {
+        let at = now.at[i]
+        if at.x > coach.far[i] + STEP_ON {
+            coach.far[i] = at.x
+            coach.top[i] = at.y
+            coach.low[i] = at.y
+            has_got_on = true
+        }
+        if !now.is_firm[i] { continue }
+        if at.y > coach.top[i] + STEP_UP {
+            coach.top[i] = at.y
+            has_got_on = true
+        }
+        if now.goes_down && at.y < coach.low[i] - STEP_UP {
+            coach.low[i] = at.y
+            has_got_on = true
+        }
+    }
+    has_got_on
+}
+
+const NAMES: [(Verb, str); 156] = [
+    (.Walk, "walk"), (.Jump, "jump"), (.Together, "together"), (.Brace, "brace"), (.Pull, "pull"), (.Leap, "leap"),
+    (.LetGo, "letgo"), (.Shoulders, "shoulders"), (.Higher, "higher"), (.Hurry, "hurry"), (.Trapeze, "trapeze"), (.Reel, "reel"),
+    (.Swap, "swap"), (.Sling, "sling"), (.Spin, "spin"), (.Cable, "cable"), (.Balance, "balance"), (.Tug, "tug"),
+    (.Kite, "kite"), (.Lamp, "lamp"), (.Drum, "drum"), (.Yank, "yank"), (.Plates, "plates"), (.Spread, "spread"),
+    (.Again, "again"), (.Baskets, "baskets"), (.Wind, "wind"), (.Lull, "lull"), (.Wheel, "wheel"), (.Barge, "barge"),
+    (.Lift, "lift"), (.Light, "light"), (.Well, "well"), (.Ledge, "ledge"), (.Deliver, "deliver"), (.Company, "company"),
+    (.Antic, "antic"), (.Rings, "rings"), (.Islet, "islet"), (.Ball, "ball"), (.Fat, "fat"), (.Thaw, "thaw"),
+    (.Ends, "ends"), (.Refreeze, "refreeze"), (.Lane, "lane"), (.Stop, "stop"), (.Perch, "perch"), (.Gully, "gully"),
+    (.Bank, "bank"), (.Lake, "lake"), (.Loom, "loom"), (.Rise, "rise"), (.Barrels, "barrels"), (.Circuit, "circuit"),
+    (.Column, "column"), (.Behind, "behind"), (.Belt, "belt"), (.Mill, "mill"), (.Crane, "crane"), (.Gallery, "gallery"),
+    (.Nets, "nets"), (.Sacks, "sacks"), (.Lightning, "lightning"), (.Refuge, "refuge"), (.Updraft, "updraft"), (.Turns, "turns"),
+    (.Rods, "rods"), (.Buoy, "buoy"), (.Lamps, "lamps"), (.Rafts, "rafts"), (.Moor, "moor"), (.Awning, "awning"),
+    (.Tray, "tray"), (.Smoke, "smoke"), (.Flue, "flue"), (.Tram, "tram"), (.Snags, "snags"), (.Loose, "loose"),
+    (.Covers, "covers"), (.Hoist, "hoist"), (.Pendulums, "pendulums"), (.Cranks, "cranks"), (.Slope, "slope"), (.Sinking, "sinking"),
+    (.Dunes, "dunes"), (.Dive, "dive"), (.Tassel, "tassel"), (.Streams, "streams"), (.Arch, "arch"), (.Bells, "bells"),
+    (.Kites, "kites"), (.Ravine, "ravine"), (.Marks, "marks"), (.Ditch, "ditch"), (.Beetle, "beetle"), (.Parcels, "parcels"),
+    (.Aim, "aim"), (.Targets, "targets"), (.Puff, "puff"), (.Fern, "fern"), (.Ride, "ride"), (.Thread, "thread"),
+    (.Bird, "bird"), (.Owl, "owl"), (.Stream, "stream"), (.Hatch, "hatch"), (.Press, "press"), (.Scales, "scales"),
+    (.Drop, "drop"), (.Squid, "squid"), (.Arm, "arm"), (.Air, "air"), (.Slack, "slack"), (.Hook, "hook"),
+    (.Lanterns, "lanterns"), (.Seesaw, "seesaw"), (.Flower, "flower"), (.Anvil, "anvil"), (.Dark, "dark"), (.Hail, "hail"),
+    (.Podiums, "podiums"), (.Skip, "skip"), (.Friends, "friends"), (.Twice, "twice"), (.Star, "star"), (.Cannon, "cannon"),
+    (.Fuse, "fuse"), (.Flies, "flies"), (.HighRope, "highrope"), (.Aside, "aside"), (.Relay, "relay"), (.Carry, "carry"),
+    (.Platform, "platform"), (.Shaft, "shaft"), (.Car, "car"), (.Reverse, "reverse"), (.Brake, "brake"), (.Stamps, "stamps"),
+    (.Pair, "pair"), (.Fling, "fling"), (.Tube, "tube"), (.Bridge, "bridge"), (.Lanes, "lanes"), (.Echo, "echo"),
+    (.Sun, "sun"), (.Cages, "cages"), (.Night, "night"), (.Carts, "carts"), (.Signals, "signals"), (.Beacon, "beacon"),
+    (.Jet, "jet"), (.Plug, "plug"), (.Ask, "ask"), (.Slant, "slant"), (.Raft, "raft"), (.Balloon, "balloon"),
+]
+
+/// A set of verbs.
+@derive(Copy, Eq)
+pub struct Known { flags: [bool; 156] = [false; 156] }
+
+priv fn index(verb: Verb) -> u64 {
+    for n in 0..NAMES.len() { if NAMES[n].0 == verb { return n } }
+    NAMES.len()
+}
+
+pub fn Verb.name(verb: Verb) -> str { NAMES[index(verb)].1.clone() }
+
+pub fn Known.has(known: Known, verb: Verb) -> bool { known.flags[index(verb)] }
+
+pub fn Known.learn(mut known: Known, verb: Verb) { known.flags[index(verb)] = true }
+
+/// Somebody who has played it all.
+pub fn all() -> Known { Known { flags: [true; 156] } }
+
+pub fn Known.is_empty(known: Known) -> bool { !known.flags.any(|flag| flag) }
+
+pub fn Known.joined(known: Known, other: Known) -> Known {
+    let out = known
+    for n in 0..out.flags.len() { out.flags[n] = known.flags[n] || other.flags[n] }
+    out
+}
+
+/// The names, so that a new verb in the middle moves none of the others in a saved game.
+pub fn Known.text(known: Known) -> str {
+    let names: Vec<str> = []
+    for n in 0..NAMES.len() { if known.flags[n] { names.push(NAMES[n].1.clone()) } }
+    if names.is_empty() { "-" } else { std.text.join(names, ",") }
+}
+
+/// Names it does not have are left out.
+pub fn parsed(text: str) -> Known {
+    let known = Known {}
+    for name in text.split(",") { for n in 0..NAMES.len() { if NAMES[n].1 == name { known.flags[n] = true } } }
+    known
+}

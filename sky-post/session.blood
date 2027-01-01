@@ -12,36 +12,12 @@ const TIP_SECONDS: f32 = 1.4
 const LULL_SECONDS: f32 = 0.5
 /// Advice that can wait has to be wanted this long before it shows, or whoever steps on and off a mark makes it flash.
 const WISH_SECONDS: f32 = 0.15
-/// Advice hidden to uncover someone stays away at least this long, or it would blink.
-const HIDES_SECONDS: f32 = 0.5
 /// A passing foot on a partner's head is not a request for a boost.
 const SHOULDER_SECONDS: f32 = 0.12
-/// The companion keys get one quiet spell near the start of play.
-const COMPANY_SECONDS: f32 = 6.0
-const COMPANY_WINDOW: f32 = 18.0
-/// The button that greets gets one spell too, on the first islands once they are over the first gap.
-/// It starts in a quiet moment and only a swing cuts it short.
-const ANTIC_SECONDS: f32 = 4.0
+/// The button that greets is told once, on the first islands once they are over the first gap.
 const ANTIC_FROM_X: f32 = 24.0
 const ANTIC_UNTIL_X: f32 = 130.0
 const NOTICE_SECONDS: f32 = 8.0
-/// How far down the picture feet are when advice makes room, and when it comes back, from 0 to 1.
-const TOO_LOW: f32 = 0.77
-const HIGH_ENOUGH: f32 = 0.70
-/// How much of the picture raised advice takes, from a bit above it, and how far it reaches each side.
-const STRIP_TALL: f32 = 0.105
-/// About half the wheel of a hoist, in screen heights.
-const WHEEL_TALL: f32 = 0.10
-const STRIP_ABOVE: f32 = 0.02
-const STRIP_REACH: f32 = 0.33
-/// How far from the middle someone has to be for the strip to fit beside them.
-const STRIP_ASIDE: f32 = 0.11
-/// Advice that hops up and down cannot be read.
-const RAISED_SECONDS: f32 = 2.0
-/// Leave the low strip down a little longer when a find is above, still clear of both pairs of boots.
-const LAST_CLEAR: f32 = 0.82
-/// Before making way for a find, let a passing foot settle.
-const SETTLE_SECONDS: f32 = 0.17
 /// How far a carrier reaches from the middle, with a parcel on the back or a bubble around.
 const CARRIER_REACH: f32 = 1.25
 /// How far the title view turns to look along the route, in radians.
@@ -63,10 +39,6 @@ pub enum Stage {
     Telling
 }
 
-/// Raised advice steps to the side of someone in its place, or waits when neither side is free.
-@derive(Copy, Eq)
-pub enum Dodge { Center, Left, Right, Hidden }
-
 @derive(Copy)
 struct MenuPress {
     id: u64 = 0
@@ -84,10 +56,8 @@ pub struct Session {
     pub solo: Option<sky_post.solo.Solo> = .None
     /// Plays instead of that person in the solo demo.
     walker: Option<sky_post.walker.Walker> = .None
-    /// How long the two keys of a game alone have been on show.
-    introduced: f32 = 0.0
-    /// How long the button that greets has been on show.
-    antic_shown: f32 = 0.0
+    /// What scripted people press, in the sweeps. The companion still answers somebody who plays alone.
+    pub hands: Option<[engine.input.Intent; 2]> = .None
     /// Where this game began. It replaces the saved one only beyond.
     started: u64 = 0
     pub stage: Stage
@@ -112,14 +82,19 @@ pub struct Session {
     waiting_for_moon_landing: bool = false
     shoulder_seconds: f32 = 0.0
     sea_advice: sky_post.sea.words.Advice = sky_post.sea.words.Advice {}
-    /// Whether a carrier or a nearby find needs the lower part of the picture.
-    pub is_someone_low: bool = false
-    /// How long raised advice still stays up once nobody is low.
-    raised_seconds: f32 = 0.0
-    /// Where raised advice goes when someone stands in its place.
-    pub dodge: Dodge = .Center
-    /// How long the advice has been hidden.
-    hidden_seconds: f32 = 0.0
+    /// The last advice that was not a sign or a remark.
+    pub lesson: sky_post.words.Hint = .None
+    /// Decides who is stuck.
+    pub coach: sky_post.coach.Coach = sky_post.coach.Coach {}
+    /// Where the help has room.
+    helping: Helping = Helping {}
+    /// What each pressed in the last step, the companion included.
+    pressed: [engine.input.Intent; 2] = [engine.input.Intent {}; 2]
+    /// How long no person has pressed anything, and whether anybody has yet.
+    pub still: f32 = 0.0
+    has_played: bool = false
+    /// Whether the map answered them in the last frame.
+    was_answered: bool = false
     pub actors: [sky_post.actor.Actor; 2]
     pub effects: sky_post.effects.Effects
     rumble: sky_post.rumble.State = sky_post.rumble.State {}
@@ -166,7 +141,7 @@ pub struct Session {
     previous: [math.Vec3; 2]
     glides: [Glide; 2] = [Glide {}; 2]
     latches: [engine.input.JumpLatch; 2]
-    seats: engine.input.Seats
+    pub seats: engine.input.Seats
     pub antics: sky_post.antics.Antics = sky_post.antics.Antics {}
     /// What the antics of the last steps gave to see and hear.
     antic_news: Vec<sky_post.crew.Moment> = []
@@ -185,6 +160,7 @@ priv fn fresh_world(map: sky_post.maps.Map) -> sky_post.world.World {
 priv fn Session.restart_map(mut session: Session) {
     session.world = fresh_world(session.world.route.map)
     session.title = sky_post.title.Title {}
+    session.forget_help()
 }
 
 pub fn Session.new(is_demo: bool) -> Session {
@@ -262,6 +238,14 @@ pub fn Session.go_to(mut session: Session, map: sky_post.maps.Map) {
     session.lull = 0.0
     session.shoulder_seconds = 0.0
     session.sea_advice = sky_post.sea.words.Advice {}
+    session.forget_help()
+}
+
+/// Another place has nothing to do with the last obstacle.
+priv fn Session.forget_help(mut session: Session) {
+    session.coach = sky_post.coach.Coach { falls: session.world.falls }
+    session.lesson = .None
+    session.still = 0.0
 }
 
 /// Opens the page of maps, over the one it points at.
@@ -288,6 +272,7 @@ pub fn Session.visit(mut session: Session, x: f32) {
         session.previous[i] = session.world.crew.bodies[i].center
     }
     if session.world.route.map == .Moon { sky_post.moon.arrive(mut session.world) }
+    session.forget_help()
     session.start_playing()
 }
 
@@ -299,7 +284,6 @@ pub fn Session.play_as(mut session: Session, hero: Option<u64>) {
         if session.party is .Alone(source) { solo.choose(source) }
         session.solo = .Some(solo)
     }
-    session.introduced = 0.0
 }
 
 /// Lets a scripted person play next to the companion from here on.
@@ -421,6 +405,10 @@ pub fn Session.remember(mut session: Session, progress: sky_post.save.Progress) 
     session.menu.settings = progress.settings
     let is_older = progress.has_game() && !session.story.has_begun
     if is_older { session.story = sky_post.save.Story { map: .Islands, has_begun: true, ..session.story } }
+    if !session.story.has_lessons {
+        session.story.learned = sky_post.coach.proved(session.shelf)
+        session.story.has_lessons = true
+    }
     session.menu.can_continue = session.story.has_begun
     session.menu.seen = session.story.seen
     session.menu.last_start = sky_post.level.area_at(progress.reached.to_f32() / 10.0 + 6.0)
@@ -647,13 +635,6 @@ priv fn Session.forget_ledge_advice(mut session: Session) {
     if session.next_tip is .Moon(_) { session.next_tip = .None; session.next_tip_seconds = 0.0 }
 }
 
-/// The companion keys can still appear in the next quiet spell.
-pub fn Session.may_introduce(session: Session) -> bool {
-    let is_alone = session.solo is .Some(solo) && solo.guest.is_none()
-    let is_early = session.stage_seconds < COMPANY_WINDOW || session.tip == .Company
-    is_alone && is_early && session.introduced < COMPANY_SECONDS
-}
-
 /// Changes the advice once the old one could be read, or at once when it must be now.
 fn Session.advise(mut session: Session, dt: f32) {
     // The Moon still remembers the lost ledge until a foot touches down.
@@ -668,28 +649,10 @@ fn Session.advise(mut session: Session, dt: f32) {
     if session.world.route.map == .Sea { wanted = session.sea_advice.settle(wanted, session.world.sea.gear, dt) }
     session.shoulder_seconds = if wanted == .Higher { session.shoulder_seconds + dt } else { 0.0 }
     if wanted == .Higher && session.shoulder_seconds < SHOULDER_SECONDS { return }
-    // The opening lawn repeats the jump key just shown with the movement keys.
     let is_lawn = session.world.route.map == .Islands && wanted == .Jump
     let is_flying = session.world.route.map == .Forest && session.world.forest.sling.flight.is_some()
     let is_winter = session.world.route.map == .Winter
     let has_launched = is_winter && session.world.winter.skating.whirl is .Flying(_)
-    let is_quiet = !is_flying && !has_launched && wanted == .None && (session.tip == .Company || session.tip == .None && session.tip_seconds > TIP_SECONDS * 0.5)
-    let is_introducing = session.may_introduce() && (is_lawn || is_quiet)
-    if is_introducing {
-        wanted = .Company
-        if session.tip == .Company { session.introduced += dt }
-    } else if session.tip == .Company {
-        session.introduced = COMPANY_SECONDS
-    }
-    // Not to who has pressed it already, nor to a bot.
-    let is_told = session.antics.is_known || session.antic_shown >= ANTIC_SECONDS || session.bot.is_some() || session.walker.is_some()
-    let first_x = session.world.crew.bodies[0].center.x
-    let is_near_start = session.world.route.map == .Islands && first_x > ANTIC_FROM_X && first_x < ANTIC_UNTIL_X
-    let is_unhurried = if session.tip == .Antic { !swing_action(wanted) } else { wanted == .None && session.tip == .None && session.tip_seconds > TIP_SECONDS * 0.5 }
-    if is_near_start && is_unhurried && !is_told {
-        wanted = .Antic
-        if session.tip == .Antic { session.antic_shown += dt }
-    }
     let is_takeoff = session.tip == .Move && (wanted == .Roofs(.Throw) || wanted == .Forest(.Spot) || wanted == .Forest(.Load) || wanted == .Moon(.Tug) || wanted == .Jump && !is_lawn)
     let is_boarding = session.tip == .Roofs(.Throw) || session.tip == .Roofs(.Leap)
     let is_hooked = is_boarding && session.world.roofs.ride.is_some()
@@ -699,7 +662,7 @@ fn Session.advise(mut session: Session, dt: f32) {
     let has_swung = session.tip == .Moon(.Sling) && session.world.moon.since_hook < TIP_SECONDS
     let has_acted = session.tip is .Forest(tip) && (is_flying || tip.ends_with_action(wanted))
     let left_line = session.tip is .Sorting(advice) && advice.has_ended(session.world)
-    let finished = session.tip == .Company || session.tip == .Antic || session.tip == .Apart || session.tip == .Boost || session.tip == .Higher || has_let_go || has_swung || has_acted || left_line
+    let finished = session.tip == .Apart || session.tip == .Boost || session.tip == .Higher || has_let_go || has_swung || has_acted || left_line
     let is_sea_action = session.world.route.map == .Sea && sky_post.sea.words.is_urgent(session.tip, wanted)
     let is_jet_action = session.world.route.map == .Volcano && sky_post.volcano.words.is_urgent(session, wanted)
     let is_lamp_action = session.tip is .Mine(tip) && tip.ends_with_action(session.world, wanted)
@@ -724,8 +687,6 @@ fn Session.settle_on(mut session: Session, wanted: sky_post.words.Hint, is_urgen
     let has_settled = session.tip_seconds > TIP_SECONDS && (wanted != .None || session.lull > LULL_SECONDS)
     let is_due = is_urgent || session.tip == .None || has_settled
     if !is_due { return }
-    // Seen for a moment is seen: it does not come back.
-    if session.tip == .Antic && session.antic_shown > TIP_SECONDS { session.antic_shown = ANTIC_SECONDS }
     session.tip = wanted
     session.tip_seconds = 0.0
 }
@@ -737,7 +698,9 @@ priv fn Session.name_area(mut session: Session, shown: [math.Vec3; 2], aspect: f
     for wheel in sky_post.maps.wheels(session.world, shown) { people.push(in_picture(view, wheel, aspect)) }
     let has_letter = sky_post.words.open_letter(session.world).is_some()
     let texts = sky_post.maps.texts(session.world.route.map, sky_post.languages.ALL[session.menu.language().n])
-    session.title.follow(session.area_seconds, texts, session.area, aspect, people, session.tip.needs_title_space(), has_letter, dt)
+    // The words of the help have the same place as the name, but on a phone they go along the bottom.
+    let is_held = session.advice() != .None && !sky_post.words.has_screen(session)
+    session.title.follow(session.area_seconds, texts, session.area, aspect, people, is_held, has_letter, dt)
 }
 
 /// The part of the picture a carrier takes, bubble included.
@@ -748,164 +711,6 @@ pub fn in_picture(view: math.Mat4, center: math.Vec3, aspect: f32) -> sky_post.t
     let y = 0.5 - 0.5 * at.y / at.w
     let half = (0.5 * above.y / above.w - 0.5 * at.y / at.w).abs()
     sky_post.title.Box { left: x - half, right: x + half, top: y - half, bottom: y + half }
-}
-
-/// Is there room on the right, clear of the leap or swing?
-priv fn clear_on_right(view: math.Mat4, shown: [math.Vec3; 2], aspect: f32, top: f32, width: f32 = sky_post.words.BANK_WIDTH) -> bool {
-    let scale = sky_post.title.scale(aspect)
-    let label = sky_post.title.Box {
-        left: aspect * (0.97 - width), right: aspect * 0.97,
-        top, bottom: top + STRIP_TALL * scale,
-    }
-    for center in shown { if in_picture(view, center, aspect).meets(label, 0.0) { return false } }
-    true
-}
-
-struct UnderAdvice {
-    above: Option<f32> = .None
-    below: bool = false
-}
-
-/// A stamp or an envelope only needs room until it has been picked up. Use its resting place
-/// so the advice does not follow it up and down as it bobs.
-priv fn behind_advice(world: sky_post.world.World, view: math.Mat4, strip: f32, scale: f32) -> UnderAdvice {
-    let finds = UnderAdvice {}
-    let upper = strip * scale
-    let lower = 1.0 - sky_post.words.LOW_STRIP * scale
-    let middle = (world.crew.bodies[0].center.x + world.crew.bodies[1].center.x) * 0.5
-    for stamps in [true, false] {
-        let count = if stamps { world.route.stamps.len() } else { world.route.letters.len() }
-        for i in 0..count {
-            let taken = if stamps { world.stamps[i] } else { world.letters[i] }
-            if taken { continue }
-            let center = if stamps { world.route.stamps[i] } else { world.route.letters[i] }
-            // From one running jump ahead to just behind the pair.
-            let ahead = center.x - middle
-            if ahead < -1.5 || ahead > 8.0 { continue }
-            let at = view.mul_vec4(center.extend(1.0))
-            if at.w <= 0.0 { continue }
-            let x = 0.5 * at.x / at.w
-            if x.abs() >= STRIP_REACH { continue }
-            let y = 0.5 - 0.5 * at.y / at.w
-            if y > upper - STRIP_ABOVE * scale && y < upper + STRIP_TALL * scale { finds.above = .Some(x) }
-            if y > lower - STRIP_ABOVE * scale && y < lower + STRIP_TALL * scale { finds.below = true }
-        }
-    }
-    finds
-}
-
-/// Advice makes room when someone is low in the picture, and comes back once they are well above.
-priv fn Session.look_down(mut session: Session, shown: [math.Vec3; 2], aspect: f32, dt: f32) {
-    // The flight in from the title has no advice. Its last turn must not lift the first instruction.
-    if session.stage != .Playing {
-        session.is_someone_low = false
-        session.raised_seconds = 0.0
-        session.dodge = .Center
-        return
-    }
-    let view = session.rig.view_projection(session.shown_shot(), aspect)
-    let lowest: f32 = 0.0
-    let highest: f32 = 1.0
-    let is_blocked = false
-    let across: f32 = 0.0
-    let strip = sky_post.words.raised_top(session)
-    let at_sea = session.world.route.map == .Sea
-    let just_shown = session.tip_seconds == 0.0
-    let has_tip = !at_sea && session.tip != .None
-    let fresh = has_tip && just_shown
-    let kite = session.world.desert.kite
-    let has_kite = session.world.route.map == .Desert && kite.spread > 0.02
-    for i in 0..2u64 {
-        let center = shown[i]
-        // On the first frame allow for the next step of a fall before placing the paper.
-        let drop = if fresh { -session.world.crew.bodies[i].velocity.y.min(0.0) * sky_post.world.DT } else { 0.0 }
-        let feet = view.mul_vec4(center.sub(math.Vec3.Y.scale(1.0 + drop)).extend(1.0))
-        let sole = 0.5 - 0.5 * feet.y / feet.w
-        lowest = lowest.max(sole)
-        if at_sea { continue }
-        let height: f32 = if has_kite && i == kite.last { 3.0 } else { 0.9 }
-        let head = view.mul_vec4(center.add(math.Vec3.new(0.0, height, 0.0)).extend(1.0))
-        let crown = 0.5 - 0.5 * head.y / head.w
-        highest = highest.min(crown)
-        let x = 0.5 * head.x / head.w
-        if x.abs() < STRIP_REACH && crown < strip - STRIP_ABOVE + STRIP_TALL && sole > strip - STRIP_ABOVE {
-            is_blocked = true
-            across = x
-        }
-    }
-    // The advice about a hoist is no use on top of its wheel.
-    for wheel in sky_post.maps.wheels(session.world, shown) {
-        let at = view.mul_vec4(wheel.extend(1.0))
-        let x = 0.5 * at.x / at.w
-        let y = 0.5 - 0.5 * at.y / at.w
-        if x.abs() < STRIP_REACH && y < strip + STRIP_TALL + WHEEL_TALL {
-            is_blocked = true
-            across = if x > 0.0 { STRIP_REACH } else { -STRIP_REACH }
-        }
-    }
-    let has_letter = sky_post.words.open_letter(session.world).is_some()
-    let scale = sky_post.title.scale(aspect)
-    let boots = 1.0 - sky_post.words.LOW_STRIP * scale
-    // At sea only one carrier needs room for a bubble. The other stands on the deck in boots.
-    let bank = sky_post.words.bank_width(session.tip)
-    let clear_floor = bank.is_some() && lowest < boots && (!at_sea || in_picture(view, shown[1 - session.world.sea.gear.lead], aspect).bottom < boots)
-    let by_bank = clear_floor || bank is .Some(width) && clear_on_right(view, shown, aspect, boots, width)
-    let aside: Dodge = if by_bank {
-        .Right
-    } else if at_sea {
-        let people = [in_picture(view, shown[0], aspect), in_picture(view, shown[1], aspect)]
-        let side = if has_letter { Dodge.Right } else { session.dodge }
-        sky_post.sea.words.beside(people, aspect, strip, side, session.tip)
-    } else if !has_letter && sky_post.words.rope_width(session.world.route.map, session.tip) is .Some(share) {
-        let people = [in_picture(view, shown[0], aspect), in_picture(view, shown[1], aspect)]
-        sky_post.words.beside(people, aspect, strip, session.dodge, share)
-    } else if session.tip is .Winter(.Bank(_)) && clear_on_right(view, shown, aspect, strip * scale) {
-        .Right
-    } else if !is_blocked { .Center } else if across > STRIP_ASIDE { .Left } else if across < -STRIP_ASIDE { .Right } else { .Hidden }
-    let fixed = session.tip == .Well || session.tip == .LetGo
-    let can_move = aside == .Center && !fixed && sky_post.maps.season_of(session.world.route.map) == 0
-    let finds = if can_move { behind_advice(session.world, view, strip, scale) } else { UnderAdvice {} }
-    let over_find = finds.above.is_some() && !finds.below
-    // Once an instruction is down, a landing only moves it if the boots will actually
-    // reach the paper. At sea the whole bubble needs room.
-    let same = has_tip && !just_shown
-    // Keep the high jump and the area name clear. A new hint need not inherit the last one's sidestep.
-    let overhead = session.tip == .Moon(.Sling) || session.tip == .Roofs(.Wall)
-    let start_below = fresh && (overhead || session.title.place.is_some() || session.dodge != .Center)
-    let rise = if same || start_below { boots } else if over_find { LAST_CLEAR } else { TOO_LOW }
-    let clear = if same && aside == .Hidden { boots } else if over_find { TOO_LOW } else { HIGH_ENOUGH }
-    let is_low = !by_bank && lowest > if session.is_someone_low && !start_below { clear } else { rise }
-    // Both carriers take precedence. Only lift for a find when the top is free.
-    let drop_early = over_find && (just_shown || session.raised_seconds < RAISED_SECONDS - SETTLE_SECONDS)
-    let in_the_way = (aside != .Center || drop_early) && !is_low
-    // Both floor plates and the stamp between them enter at the bottom of the picture.
-    let on_floor = session.tip == .Plates && session.title.is_over
-    let lift = is_low || on_floor || finds.below && finds.above.is_none()
-    session.raised_seconds = if in_the_way { 0.0 } else if lift { RAISED_SECONDS } else if start_below { 0.0 } else { (session.raised_seconds - dt).max(0.0) }
-    let rising = lift && !session.is_someone_low
-    let was_unseen = session.dodge == .Hidden && session.is_someone_low
-    let stays_up = same && session.is_someone_low && !was_unseen && !in_the_way
-    session.is_someone_low = session.raised_seconds > 0.0 || stays_up
-    // Choose a side on the way up, never halfway through the instruction.
-    if rising && !has_letter && highest > strip + STRIP_TALL && finds.above is .Some(x) {
-        if x > STRIP_ASIDE { aside = .Left }
-        if x < -STRIP_ASIDE { aside = .Right }
-    }
-    session.hidden_seconds = if was_unseen { session.hidden_seconds + dt } else { 0.0 }
-    let is_same_advice = session.tip_seconds > session.hidden_seconds
-    let stays_hidden = was_unseen && is_same_advice && (session.hidden_seconds < HIDES_SECONDS || session.lull > 0.0)
-    if stays_hidden {
-        session.is_someone_low = true
-        return
-    }
-    // It stays aside until it comes down, so it does not hop.
-    if aside != .Center {
-        session.dodge = aside
-        return
-    }
-    let beside_letter = at_sea && session.dodge == .Right
-    let may_return = !session.is_someone_low || session.dodge == .Hidden || has_letter && !beside_letter || rising && !at_sea
-    if may_return { session.dodge = .Center }
 }
 
 /// Notes what they have found. A new game replaces the one to go on with at its first checkpoint,
@@ -999,7 +804,10 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
         session.is_leaving = false
         session.move_on()
     }
-    if is_playing { session.advise(dt) }
+    if is_playing {
+        session.advise(dt)
+        session.watch(dt)
+    }
     // A letter once put away stays away, even if they turn back.
     if sky_post.words.open_letter(session.world).is_none() { session.world.reading = .None }
     if is_playing && session.stage == .Playing && session.bot.is_none() { session.keep_progress() }
@@ -1009,6 +817,7 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let news = session.world.take_moments()
     for moment in session.antic_news { news.push(moment) }
     session.antic_news = []
+    session.was_answered = news.any(|moment| is_an_answer(moment))
     // Both a fall and a companion rejoining give the new place immediately.
     for moment in news {
         if moment is .Respawned(_) {
@@ -1019,7 +828,6 @@ pub fn Session.advance(mut session: Session, snapshot: engine.input.Snapshot, el
     let shown = session.shown_centers()
     session.shoot(aspect, moving_dt)
     if session.stage == .Playing { session.name_area(shown, aspect, moving_dt) }
-    session.look_down(shown, aspect, moving_dt)
     session.effects.answer(session.world, news)
     for moment in news { session.moments.push(moment) }
     session.effects.update(session.world, session.shot.target, moving_dt)
@@ -1189,6 +997,7 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
         intents = telling.scene().play.press(mut telling.bot, session.world)
         session.telling = .Some(telling)
     } else {
+        if session.hands is .Some(both) { intents = both }
         if session.bot is .Some(playing) {
             let bot = playing
             intents = bot.play(session.world)
@@ -1215,6 +1024,7 @@ priv fn Session.step(mut session: Session, held: [engine.input.Intent; 2]) {
             intents = [engine.input.Intent {}, engine.input.Intent {}]
         }
     }
+    session.pressed = intents
     session.previous = [session.world.crew.bodies[0].center, session.world.crew.bodies[1].center]
     let falls = session.world.falls
     let felt: Option<sky_post.rumble.Before> = if session.feels_play() { .Some(sky_post.rumble.before(session.world)) } else { .None }

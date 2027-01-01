@@ -1,0 +1,127 @@
+/// When somebody counts as stuck, and when the help goes.
+namespace sky_post.coach
+
+const FRAME: f32 = 1.0 / 60.0
+
+priv fn at(x: f32, verb: Option<Verb>) -> Now {
+    Now { verb, at: [math.Vec3.new(x, 0.0, 0.0), math.Vec3.new(x - 1.0, 0.0, 0.0)], is_trying: true }
+}
+
+priv fn run(mut coach: Coach, now: Now, seconds: f32) { for _ in 0..(seconds * 60.0).round().to_u64() { coach.step(now, FRAME) } }
+
+test "six seconds of trying without getting on bring the help, and not one less" {
+    let coach = Coach {}
+    run(mut coach, at(10.0, .Some(.Pull)), 5.8)
+    assert !coach.is_on && coach.help(.Pull, Known {}) == .Nothing
+    run(mut coach, at(10.0, .Some(.Pull)), 0.4)
+    assert coach.help(.Pull, Known {}) == .Words
+}
+
+test "the second fall at one obstacle brings the help, and the first does not" {
+    let coach = Coach {}
+    run(mut coach, at(10.0, .Some(.Leap)), 1.0)
+    run(mut coach, Now { falls: 1, ..at(10.0, .Some(.Leap)) }, 2.0)
+    assert !coach.is_on
+    coach.step(Now { falls: 2, ..at(10.0, .Some(.Leap)) }, FRAME)
+    assert coach.is_on
+}
+
+test "falls at two obstacles do not add up" {
+    let coach = Coach {}
+    run(mut coach, at(10.0, .Some(.Leap)), 1.0)
+    run(mut coach, Now { falls: 1, ..at(10.0, .Some(.Leap)) }, 1.0)
+    run(mut coach, Now { falls: 1, ..at(20.0, .Some(.Barrels)) }, 1.0)
+    run(mut coach, Now { falls: 2, ..at(20.0, .Some(.Barrels)) }, 1.0)
+    assert !coach.is_on
+}
+
+test "whoever looks at the view, reads or waits is not stuck" {
+    for now in [
+        Now { is_trying: false, ..at(10.0, .Some(.Pull)) },
+        Now { is_resting: true, ..at(10.0, .Some(.Pull)) },
+        at(10.0, .None),
+    ] {
+        let coach = Coach {}
+        run(mut coach, at(10.0, now.verb), 0.1)
+        run(mut coach, now, 30.0)
+        assert !coach.is_on
+    }
+}
+
+test "getting on, up or an answer from a machine start the count again" {
+    for (far, up, answer) in [(2.0f32, 0.0f32, false), (0.0, 2.0, false), (0.0, 0.0, true)] {
+        let coach = Coach {}
+        run(mut coach, at(10.0, .Some(.Rise)), 5.0)
+        let there = at(10.0 + far, .Some(.Rise))
+        for i in 0..2u64 { there.at[i].y += up }
+        coach.step(Now { has_moved: answer, ..there }, FRAME)
+        run(mut coach, there, 5.0)
+        assert !coach.is_on
+    }
+}
+
+test "the help goes in the same step in which both are past the obstacle, not with the first one" {
+    let coach = Coach {}
+    run(mut coach, at(10.0, .Some(.Leap)), 7.0)
+    assert coach.is_on
+    let one = at(10.0, .Some(.Leap))
+    one.at[0].x = 14.0
+    run(mut coach, one, 0.5)
+    assert coach.is_on
+    coach.step(at(14.0, .Some(.Leap)), FRAME)
+    assert !coach.is_on && coach.help(.Leap, Known {}) == .Nothing
+}
+
+test "once read, the same help is only the button from the next time on" {
+    let known = Known {}
+    let coach = Coach {}
+    run(mut coach, at(10.0, .Some(.Pull)), 7.0)
+    for _ in 0..120u64 { assert !coach.hear(.Pull, FRAME) }
+    for _ in 0..90u64 { if coach.hear(.Pull, FRAME) { known.learn(.Pull) } }
+    assert known.has(.Pull)
+    // It does not turn into a button before their eyes.
+    assert coach.help(.Pull, known) == .Words
+    run(mut coach, at(30.0, .Some(.Pull)), 7.0)
+    assert coach.is_on && coach.help(.Pull, known) == .Button
+    // Another thing is still new.
+    assert coach.help(.Shoulders, known) == .Words
+}
+
+test "what they know survives the saved game, and unknown names do no harm" {
+    for n in 0..NAMES.len() {
+        let entry = NAMES[n]
+        let known = Known {}
+        known.learn(entry.0)
+        assert parsed(known.text()) == known && !known.is_empty()
+        for m in 0..n { assert NAMES[m].1 != entry.1 && NAMES[m].0 != entry.0 }
+    }
+    assert parsed(all().text()) == all()
+    assert parsed("-").is_empty() && parsed("").is_empty() && parsed("nonsense,pull").has(.Pull)
+    assert !all().text().contains(" ")
+}
+
+test "an older game knows only what the places it reached show" {
+    let shelf = [sky_post.save.Progress {}; 12]
+    assert proved(shelf).is_empty()
+    shelf[sky_post.maps.chapter(.Islands)].reached = 800
+    let known = proved(shelf)
+    assert known.has(.Jump) && known.has(.Pull) && known.has(.Leap)
+    assert !known.has(.Baskets) && !known.has(.Sling) && !known.has(.Company) && !known.has(.Antic)
+}
+
+test "every row of proof is a place where a saved game of that map can stand" {
+    for proof in PROOFS {
+        let route = sky_post.maps.route(proof.map)
+        let has_place = for n in 0..route.checkpoints.len() {
+            let place = if proof.map == .Volcano { sky_post.volcano.bank_key(n, 0) } else { (route.checkpoints[n].from * 10.0).to_u64() }
+            if place == proof.place { break true }
+        } else { false }
+        assert has_place
+    }
+}
+
+/// Takes them for stuck right here.
+pub fn Coach.hold(mut coach: Coach) {
+    coach.is_on = true
+    coach.set_mark()
+}

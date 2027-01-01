@@ -1,0 +1,230 @@
+/// Shows help only to whoever is stuck: what to say, or the one button over a head, and where there is room.
+namespace sky_post.session
+
+/// Standing still for this long is looking about, in seconds. Then a sign can be read.
+const LOOKING: f32 = 0.5
+/// The button that greets is told in a longer pause.
+const PAUSE: f32 = 3.0
+/// Somebody alone gets the keys of the companion after the help about the place.
+const COMPANY_AFTER: f32 = 6.0
+/// Words that covered somebody stay away until there has been room for this long.
+const CLEARS: f32 = 1.5
+/// Before they have been on show there is nothing to blink. The lens of a phone may still be making room.
+const MAKES_ROOM: f32 = 0.25
+/// A button stands this far above the middle of its carrier, in metres.
+const OVER_HEAD: f32 = 1.85
+/// Steps of a button across the picture, so that it is not written again for nothing.
+const NOTCHES: f32 = 360.0
+/// How far apart two buttons stay, in picture heights.
+const BUTTON_WIDE: f32 = 0.11
+const BUTTON_TALL: f32 = 0.062
+
+/// Whoever taps a button or lets it go for a moment knows it, in seconds.
+const TAPS: f32 = 0.4
+/// A button to let go of comes and goes, this often a second.
+const BLINKS: f32 = 1.6
+
+/// A button over the head of who has to press it, in notches of the picture height from the top left.
+@derive(Copy, Eq)
+pub struct Button { pub press: sky_post.words.Press, pub x: i32, pub y: i32 }
+
+pub fn Button.place(button: Button) -> math.Vec2 { math.Vec2.new(button.x.to_f32(), button.y.to_f32()).scale(1.0 / NOTCHES) }
+
+@derive(Copy)
+struct Helping {
+    /// Whether the words wait because they would cover somebody, and for how long they would not.
+    is_covered: bool = true
+    clear: f32 = 0.0
+    have_shown: bool = false
+    buttons: [Option<Button>; 2] = [.None, .None]
+    /// What each has to press, and for how long they have not.
+    cues: [Option<sky_post.words.Cue>; 2] = [.None, .None]
+    waited: [f32; 2] = [0.0; 2]
+    /// When the page was last looked at.
+    seen_at: f32 = 0.0
+}
+
+/// Where the companion of somebody alone is. Nobody tells it what to do.
+priv fn Session.companion_seat(session: Session) -> Option<u64> { if session.solo is .Some(solo) && solo.guest.is_none() { .Some(solo.companion.seat) } else { .None } }
+
+priv fn Session.is_pressing(session: Session) -> bool {
+    for i in 0..2u64 {
+        if session.companion_seat() == .Some(i) { continue }
+        let hand = session.pressed[i]
+        if hand.run != math.Vec2.ZERO || hand.jump_held || hand.brace_held || hand.reels() { return true }
+    }
+    false
+}
+
+/// Running back or about is not trying yet.
+priv fn Session.is_trying(session: Session) -> bool {
+    for i in 0..2u64 {
+        if session.companion_seat() == .Some(i) { continue }
+        let hand = session.pressed[i]
+        if hand.run.x > 0.2 || hand.jump_held || hand.brace_held || hand.reels() { return true }
+    }
+    false
+}
+
+/// A machine answered or the map did its part, so what they do is working.
+fn is_an_answer(moment: sky_post.crew.Moment) -> bool {
+    moment is .Pressed | .Opened | .Charged | .Kindled(_) | .Launched(_) | .Hooked | .Bounced(_) | .Stormed(_) | .Blown(_) | .Lunar(_) | .Woods(_) | .Circus(_) | .Sorting(_) | .Volcano(_) | .Mine(_)
+}
+
+/// One frame of play.
+fn Session.watch(mut session: Session, dt: f32) {
+    session.still = if session.is_pressing() { 0.0 } else { session.still + dt }
+    session.has_played = session.has_played || session.still == 0.0
+    if !session.tip.is_aside() { session.lesson = session.tip }
+    let world = session.world
+    let is_reading = sky_post.words.open_letter(world).is_some() || session.notice_seconds > 0.0
+    let is_resting = is_reading || world.delivered || world.machines.resting().is_some() || session.antics.of(0).is_some() || session.antics.of(1).is_some()
+    // Whoever does not know the keys yet cannot press them.
+    let is_lost = session.lesson == .Move && !session.has_played
+    let now = sky_post.coach.Now {
+        verb: session.lesson.verb(),
+        at: [world.crew.bodies[0].center, world.crew.bodies[1].center],
+        is_firm: [world.crew.bodies[0].grounded || world.crew.carriers[0].hanging, world.crew.bodies[1].grounded || world.crew.carriers[1].hanging],
+        is_trying: is_lost || session.is_trying(),
+        is_resting,
+        has_moved: session.was_answered,
+        falls: world.falls,
+        goes_down: world.route.map == .Sea,
+    }
+    session.coach.step(now, dt)
+}
+
+/// The keys of the companion, to somebody alone who is still stuck after the help about the place.
+pub fn Session.may_introduce(session: Session) -> bool {
+    session.companion_seat().is_some() && session.coach.is_on && session.coach.seconds > COMPANY_AFTER && !session.story.learned.has(.Company)
+}
+
+/// The button that greets, in a pause near the start of the islands.
+priv fn Session.may_greet(session: Session) -> bool {
+    let is_told = session.story.learned.has(.Antic) || session.antics.is_known || session.bot.is_some() || session.walker.is_some()
+    let x = session.world.crew.bodies[0].center.x
+    let is_near_start = session.world.route.map == .Islands && x > ANTIC_FROM_X && x < ANTIC_UNTIL_X
+    let is_reading = sky_post.words.open_letter(session.world).is_some()
+    is_near_start && !is_reading && !is_told && !session.coach.is_on && session.still > PAUSE
+}
+
+/// What to say now in words, if anything.
+pub fn Session.advice(session: Session) -> sky_post.words.Hint {
+    if session.notice_seconds > 0.0 { return .Rebuilt }
+    if session.world.machines.resting().is_some() && session.tip.is_aside() { return session.tip }
+    if session.may_introduce() { return .Company }
+    if session.coach.is_on {
+        if session.lesson.verb() is .Some(verb) && session.coach.help(verb, session.story.learned) == .Words { return session.lesson }
+        return .None
+    }
+    if session.may_greet() { return .Antic }
+    let is_looking = session.still > LOOKING && session.tip.is_aside()
+    if is_looking { session.tip } else { .None }
+}
+
+/// Once the camera and the lens are in place: whether the words have room, and where the buttons go.
+pub fn Session.place_help(mut session: Session, screen: engine.input.Snapshot) {
+    let dt = (session.clock_seconds - session.helping.seen_at).clamp(0.0, 0.1)
+    let helping = Helping { seen_at: session.clock_seconds, ..session.helping }
+    helping.buttons = [.None, .None]
+    let is_playing = session.stage == .Playing && !session.menu.is_open()
+    if !is_playing {
+        session.helping = helping
+        return
+    }
+    let hud = sky_post.words.for_screen(session, screen.height)
+    let aspect = screen.width.to_f32().max(1.0) / screen.height.to_f32().max(1.0)
+    let view = session.rig.view_projection(session.shown_shot(), aspect)
+    let centers = session.shown_centers()
+    let people = [session.body_box(view, 0, aspect), session.body_box(view, 1, aspect)]
+    let has_words = hud.advice != .None
+    if has_words {
+        let box = sky_post.words.advice_box(hud, screen)
+        let is_free = !people.any(|person| person.meets(box, 0.0)) && !session.is_line_behind(box, view, centers, aspect)
+        helping.clear = if is_free { helping.clear + dt } else { 0.0 }
+        if !is_free { helping.is_covered = true }
+        if helping.clear >= if helping.have_shown { CLEARS } else { MAKES_ROOM } { helping.is_covered = false }
+        helping.have_shown = helping.have_shown || !helping.is_covered
+        let verb = hud.advice.verb()
+        if !helping.is_covered && verb is .Some(heard) {
+            let has_learned = session.coach.hear(heard, dt)
+            if has_learned { session.story.learned.learn(heard) }
+        } else if verb is .Some(told) && session.story.learned.has(told) {
+            // They have read it, so the button is enough from here on.
+            session.coach.end_lesson()
+        }
+        // A letter that made room on a small screen does not come back.
+        let has_replaced = hud.main == .Playing && session.world.reading.is_some()
+        if has_replaced { session.world.reading = .None }
+    } else {
+        helping.clear = 0.0
+        helping.is_covered = true
+        helping.have_shown = false
+    }
+    let is_button_due = session.coach.is_on && hud.main == .Playing && !session.may_introduce() && (!has_words || helping.is_covered)
+    let cues = if is_button_due { sky_post.words.buttons(session) } else { [Option<sky_post.words.Cue>.None; 2] }
+    let presses: [Option<sky_post.words.Press>; 2] = [.None, .None]
+    for i in 0..2u64 {
+        helping.waited[i] = if cues[i] == helping.cues[i] { helping.waited[i] + dt } else { 0.0 }
+        helping.cues[i] = cues[i]
+        let .Some(cue) = cues[i] else { continue }
+        let is_out = cue.is_release && (session.coach.seconds * BLINKS).fract() > 0.55
+        if helping.waited[i] >= TAPS && !is_out { presses[i] = .Some(cue.press) }
+    }
+    helping.buttons = over_heads(presses, view, centers, people, aspect)
+    session.helping = helping
+}
+
+/// Coat, hat and boots, and all of the bubble of whoever is in it.
+fn Session.body_box(session: Session, view: math.Mat4, i: u64, aspect: f32) -> sky_post.title.Box {
+    let whole = in_picture(view, session.shown_centers()[i], aspect)
+    let has_bubble = session.world.route.map == .Sea && session.world.sea.gear.lead != i
+    if has_bubble { return whole }
+    let x = (whole.left + whole.right) * 0.5
+    let y = (whole.top + whole.bottom) * 0.5
+    let half = (whole.bottom - whole.top) * 0.5
+    sky_post.title.Box { left: x - half * 0.6, right: x + half * 0.6, top: whole.top, bottom: y + half * 0.72 }
+}
+
+/// The rope, the wheels and the hooks matter as much as who holds on to them.
+fn Session.is_line_behind(session: Session, box: sky_post.title.Box, view: math.Mat4, centers: [math.Vec3; 2], aspect: f32) -> bool {
+    let points = sky_post.picture.led(session, centers)
+    for wheel in sky_post.maps.wheels(session.world, centers) { points.push(wheel) }
+    if session.world.route.map == .Moon { for hook in sky_post.moon.HOOKS { points.push(hook) } }
+    for i in 0..2u64 { if sky_post.desert.kite_sight(session.world, i, true) is .Some(cloth) { points.push(cloth) } }
+    for point in points {
+        let at = view.mul_vec4(point.extend(1.0))
+        if at.w <= 0.0 { continue }
+        let x = (0.5 + 0.5 * at.x / at.w) * aspect
+        let y = 0.5 - 0.5 * at.y / at.w
+        if box.left < x && x < box.right && box.top < y && y < box.bottom { return true }
+    }
+    false
+}
+
+/// Over each head, or beside it when the partner is there, and always inside the picture.
+priv fn over_heads(presses: [Option<sky_post.words.Press>; 2], view: math.Mat4, centers: [math.Vec3; 2], people: [sky_post.title.Box; 2], aspect: f32) -> [Option<Button>; 2] {
+    let out: [Option<Button>; 2] = [.None, .None]
+    for i in 0..2u64 {
+        let .Some(press) = presses[i] else { continue }
+        let at = view.mul_vec4(centers[i].add(math.Vec3.Y.scale(OVER_HEAD)).extend(1.0))
+        if at.w <= 0.0 { continue }
+        let x = (0.5 + 0.5 * at.x / at.w) * aspect
+        let y = 0.5 - 0.5 * at.y / at.w
+        let partner = people[1 - i]
+        let box = sky_post.title.Box { left: x - BUTTON_WIDE * 0.5, right: x + BUTTON_WIDE * 0.5, top: y - BUTTON_TALL * 0.5, bottom: y + BUTTON_TALL * 0.5 }
+        let is_to_left = centers[i].x < centers[1 - i].x || centers[i].x == centers[1 - i].x && i == 0
+        if box.meets(partner, 0.0) {
+            x = if is_to_left { partner.left - BUTTON_WIDE * 0.5 } else { partner.right + BUTTON_WIDE * 0.5 }
+        }
+        // Two heads side by side share the room between them.
+        if presses[1 - i].is_some() {
+            let middle = (people[0].left + people[0].right + people[1].left + people[1].right) * 0.25
+            let is_level = (people[0].top - people[1].top).abs() < BUTTON_TALL
+            if is_level { x = if is_to_left { x.min(middle - BUTTON_WIDE * 0.52) } else { x.max(middle + BUTTON_WIDE * 0.52) } }
+        }
+        let inside = math.Vec2.new(x.clamp(BUTTON_WIDE * 0.5, aspect - BUTTON_WIDE * 0.5), y.clamp(BUTTON_TALL * 0.6, 1.0 - BUTTON_TALL * 0.6))
+        out[i] = .Some(Button { press, x: (inside.x * NOTCHES).round().to_i32(), y: (inside.y * NOTCHES).round().to_i32() })
+    }
+    out
+}
