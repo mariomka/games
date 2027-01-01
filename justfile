@@ -1,6 +1,6 @@
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 
-shim := "engine/mac/host.m engine/mac/haptics.m engine/mac/haptics.h engine/mac/haptics_tests.m"
+shim := "engine/mac/host.m engine/mac/haptics.m engine/mac/haptics.h engine/mac/haptics_tests.m engine/mac/joy_con_tests.m"
 
 [group('Workspace')]
 default:
@@ -44,6 +44,13 @@ test-mac-haptics:
     mkdir -p build
     xcrun clang -std=c23 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework GameController -framework CoreHaptics -framework QuartzCore engine/mac/haptics_tests.m -o build/test-mac-haptics
     ./build/test-mac-haptics
+
+# Replay the reports of a Joy-Con whose other half goes and comes back, without a window or a real one.
+[group('Workspace')]
+test-mac-joy-con:
+    mkdir -p build
+    xcrun clang -std=c23 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework AVFAudio -framework Metal -framework GameController -framework CoreHaptics -framework QuartzCore -framework IOKit -framework ImageIO -framework UniformTypeIdentifiers engine/mac/joy_con_tests.m engine/mac/haptics.m -o build/test-mac-joy-con
+    ./build/test-mac-joy-con
 
 # Build all native games and the engine sandbox.
 [group('Workspace')]

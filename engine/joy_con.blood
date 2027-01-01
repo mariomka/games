@@ -24,6 +24,13 @@ const LONGEST_SILENCE: f32 = 0.5
 const LEFT: u64 = 0x0100_0000_0000_0000
 const RIGHT: u64 = 0x0200_0000_0000_0000
 
+/// A stick whose last word is old may have come back unseen. Only one pushed this far surely has more to say.
+const SURE_PUSH: f32 = 0.7
+
+/// Bit of `JoyCon.stick`. One without its other half only tells eighths of a turn, clockwise from up
+/// and already sideways, or 8 at rest. Its buttons come as in `ALONE_KEYS`.
+pub const HAT: u32 = 0x0100_0000
+
 /// What one Joy-Con said last, untouched.
 @repr(C, nopad)
 @derive(abi.C, Copy, Eq)
@@ -31,11 +38,11 @@ pub struct JoyCon {
     /// Its own number, the same after it goes and comes back.
     pub serial: u64 = 0
     pub product: u32 = 0
-    /// The three bytes of buttons of its report, the first one lowest.
+    /// The bytes of buttons of its report, the first one lowest.
     pub buttons: u32 = 0
     /// Its stick as sent: 12 bits across and then 12 bits up, with the Joy-Con upright.
     pub stick: u32 = 0
-    /// Seconds since it last said anything.
+    /// Seconds since it last said anything. Negative while it only speaks when something changes.
     pub silence: f32 = 0.0
 }
 
@@ -69,6 +76,19 @@ const RIGHT_KEYS: [Key; 9] = [
     Key { raw: 0x20, pad: engine.input.PAD_LEFT_SHOULDER },
     Key { raw: 0x0200, pad: engine.input.PAD_MENU },
     Key { raw: 0x0400, pad: engine.input.PAD_LEFT_CLICK },
+]
+
+/// The same for either half while the other one is away.
+const ALONE_KEYS: [Key; 9] = [
+    Key { raw: 0x01, pad: engine.input.PAD_A },
+    Key { raw: 0x02, pad: engine.input.PAD_B },
+    Key { raw: 0x04, pad: engine.input.PAD_Y },
+    Key { raw: 0x08, pad: engine.input.PAD_RIGHT_CLICK },
+    Key { raw: 0x4000, pad: engine.input.PAD_X },
+    Key { raw: 0x20, pad: engine.input.PAD_RIGHT_SHOULDER },
+    Key { raw: 0x10, pad: engine.input.PAD_LEFT_SHOULDER },
+    Key { raw: 0x0300, pad: engine.input.PAD_MENU },
+    Key { raw: 0x0c00, pad: engine.input.PAD_LEFT_CLICK },
 ]
 
 /// Where the stick of one Joy-Con rests, learnt by watching it.
@@ -107,15 +127,27 @@ priv fn Rests.read(mut rests: Rests, joy_con: JoyCon, dt: f32) -> engine.input.P
     let is_left = joy_con.product == LEFT_PRODUCT
     let pad = engine.input.Pad { id: joy_con.serial | (if is_left { LEFT } else { RIGHT }) }
     if joy_con.silence > LONGEST_SILENCE { return pad }
-    for key in if is_left { LEFT_KEYS } else { RIGHT_KEYS } { if (joy_con.buttons & key.raw) != 0 { pad.buttons |= key.pad } }
+    let is_hat = (joy_con.stick & HAT) != 0
+    for key in if is_hat { ALONE_KEYS } else if is_left { LEFT_KEYS } else { RIGHT_KEYS } { if (joy_con.buttons & key.raw) != 0 { pad.buttons |= key.pad } }
+    if is_hat {
+        let eighth = joy_con.stick & 0xf
+        if eighth < 8 {
+            let angle = eighth.to_f32() * std.f32.PI / 4.0
+            pad.stick_x = angle.sin()
+            pad.stick_y = angle.cos()
+        }
+        return pad
+    }
     let x = (joy_con.stick & 0xfff).to_f32()
     let y = (joy_con.stick >> 12 & 0xfff).to_f32()
     let slot = rests.slot(joy_con.serial)
-    rests.all[slot].watch(x, y, dt)
+    let is_old = joy_con.silence < 0.0
+    if !is_old { rests.all[slot].watch(x, y, dt) }
     let rest = rests.all[slot]
     if !rest.is_known && is_near_middle(x, y) { return pad }
     let across = ((x - rest.x) / REACH).clamp(-1.0, 1.0)
     let up = ((y - rest.y) / REACH).clamp(-1.0, 1.0)
+    if is_old && math.Vec2.new(across, up).length() < SURE_PUSH { return pad }
     // The left one lies on its left side and the right one on its right side.
     pad.stick_x = if is_left { -up } else { up }
     pad.stick_y = if is_left { across } else { -across }

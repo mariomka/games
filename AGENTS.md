@@ -37,7 +37,7 @@ Each game adds its own recipes in its `justfile`. `just --list` shows them all b
 - `engine` serves every game. After changing it, check that none looks or plays differently by accident.
 - C and Metal struct layouts come from the Blood structs. After changing one that crosses over, run `just types`; a test fails if you forget.
 - `physics`, `camera`, `input`, `clock`, `mesh` and a game's world are pure, so test them without a window.
-- `engine/joy_con.blood` turns each Joy-Con, held sideways, into one more `Pad`, learns where its stick rests and names its real buttons. macOS joins a pair into one controller without SL and SR, so `host.m` reads each as a HID device and leaves out the joined one. The main loop calls `Rests.join` right after `Host.poll`. Hints ask `joy_con.button` for a name, so write them with `@a` and the rest, never with a symbol. In a `--drive` script, `joy left 524288` pretends one.
+- `engine/joy_con.blood` turns each Joy-Con, held sideways, into one more `Pad`, learns where its stick rests and names its real buttons. macOS joins a pair into one controller without SL and SR, so `host.m` reads each as a HID device and leaves out the joined one. The main loop calls `Rests.join` right after `Host.poll`. Hints ask `joy_con.button` for a name, so write them with `@a` and the rest, never with a symbol. When one half leaves, macOS makes the other send report `0x3F` instead of `0x30`: only on changes, with a stick of eight directions; `just test-mac-joy-con` replays that. In a `--drive` script, `joy left 524288` pretends one.
 - Physics runs at a fixed 120 Hz. Never pass it the frame time.
 - Load paintings for the world with `Host.load_image` and those only drawn on pages with `Host.load_page`.
 

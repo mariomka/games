@@ -25,6 +25,8 @@ enum {
     PAD_CAPACITY = 4,
     JOY_CON_CAPACITY = 4,
     JOY_CON_REPORT = 0x30,
+    JOY_CON_CHANGE = 0x3F,
+    JOY_CON_HAT = 1 << 24,
     AUDIO_FRAMES = 3072,
     SHADE_TEXELS = 4096,
     GLOWS = 6,
@@ -71,6 +73,7 @@ static NSMutableArray<GCController *> *fakePads;
 typedef struct {
     IOHIDDeviceRef device;
     JoyCon last;
+    // Infinite for one that only speaks when something changes, for its silence means nothing.
     CFTimeInterval heard;
 } JoyConSlot;
 static JoyConSlot joyCons[JOY_CON_CAPACITY];
@@ -643,25 +646,36 @@ static void joyConCame(void *context, IOReturn result, void *sender, IOHIDDevice
     os_unfair_lock_unlock(&joyConLock);
 }
 
+static BOOL hasOtherHalf(int slot) {
+    for (int j = 0; j < JOY_CON_CAPACITY; j++)
+        if (joyCons[j].last.serial && joyCons[j].last.product != joyCons[slot].last.product) return YES;
+    return NO;
+}
+
+// macOS makes a pair speak all the time. The moment one half leaves, it tells the other one to speak only when
+// something changes, in a shorter report with the buttons in another order.
 static void joyConWent(void *context, IOReturn result, void *sender, IOHIDDeviceRef joyCon) {
     (void)context, (void)result, (void)sender;
     os_unfair_lock_lock(&joyConLock);
     for (int j = 0; j < JOY_CON_CAPACITY; j++)
         if (joyCons[j].device == joyCon) joyCons[j] = (JoyConSlot){0};
+    for (int j = 0; j < JOY_CON_CAPACITY; j++)
+        if (joyCons[j].heard && !hasOtherHalf(j)) joyCons[j].heard = INFINITY;
     os_unfair_lock_unlock(&joyConLock);
 }
 
 static void joyConSpoke(void *context, IOReturn result, void *sender, IOHIDReportType type, uint32_t number,
                         uint8_t *report, CFIndex length) {
     (void)context, (void)result, (void)type;
-    if (number != JOY_CON_REPORT || length < 12) return;
+    BOOL isChange = number == JOY_CON_CHANGE;
+    if ((number != JOY_CON_REPORT && !isChange) || length < 12) return;
     os_unfair_lock_lock(&joyConLock);
     for (int j = 0; j < JOY_CON_CAPACITY; j++) {
         if (joyCons[j].device != sender) continue;
         const uint8_t *stick = report + (joyCons[j].last.product == 0x2006 ? 6 : 9);
-        joyCons[j].last.buttons = report[3] | report[4] << 8 | report[5] << 16;
-        joyCons[j].last.stick = stick[0] | stick[1] << 8 | stick[2] << 16;
-        joyCons[j].heard = CACurrentMediaTime();
+        joyCons[j].last.buttons = isChange ? report[1] | report[2] << 8 : report[3] | report[4] << 8 | report[5] << 16;
+        joyCons[j].last.stick = isChange ? JOY_CON_HAT | (report[3] & 15) : stick[0] | stick[1] << 8 | stick[2] << 16;
+        joyCons[j].heard = isChange || !hasOtherHalf(j) ? INFINITY : CACurrentMediaTime();
     }
     os_unfair_lock_unlock(&joyConLock);
 }

@@ -131,3 +131,61 @@ test "the screen has a symbol for each action and never takes a Joy-Con identity
     assert button(touch, "@left") == "@:call" && button(touch, "@right") == "@:swap"
     assert button(touch, "@menu") == "@:pause" && button(touch, "@x") == "@:greet" && button(17, "@a") == "@a"
 }
+
+priv fn turned(eighth: u32) -> u32 { HAT | eighth }
+
+test "one left alone by the other half has its buttons and stick in another order, already sideways" {
+    for half in [left(0, CENTRE), right(0, CENTRE)] {
+        for pair in [(0x01u32, engine.input.PAD_A), (0x02, engine.input.PAD_B), (0x04, engine.input.PAD_Y), (0x08, engine.input.PAD_RIGHT_CLICK), (0x10, engine.input.PAD_LEFT_SHOULDER), (0x20, engine.input.PAD_RIGHT_SHOULDER), (0x4000, engine.input.PAD_X), (0x8000, 0), (0x3000, 0)] {
+            assert heard([JoyCon { buttons: pair.0, stick: turned(8), ..half }]).pads[0].buttons == pair.1
+        }
+        for menu in [0x0100u32, 0x0200] { assert heard([JoyCon { buttons: menu, stick: turned(8), ..half }]).pads[0].buttons == engine.input.PAD_MENU }
+        for click in [0x0400u32, 0x0800] { assert heard([JoyCon { buttons: click, stick: turned(8), ..half }]).pads[0].buttons == engine.input.PAD_LEFT_CLICK }
+        for way in [(0u32, 0.0f32, 1.0f32), (1, 0.707, 0.707), (2, 1.0, 0.0), (3, 0.707, -0.707), (4, 0.0, -1.0), (5, -0.707, -0.707), (6, -1.0, 0.0), (7, -0.707, 0.707), (8, 0.0, 0.0)] {
+            let pad = heard([JoyCon { stick: turned(way.0), ..half }]).pads[0]
+            assert (pad.stick_x - way.1).abs() < 0.01 && (pad.stick_y - way.2).abs() < 0.01
+        }
+    }
+}
+
+test "either half keeps its player and what it holds when the other one goes and comes back" {
+    for is_left in [true, false] {
+        let mine = if is_left { left(0x08_0000, CENTRE) } else { right(0x08, CENTRE) }
+        let other = if is_left { right(0, CENTRE) } else { left(0, CENTRE) }
+        let both = heard([mine, other])
+        let seats = engine.input.Seats {}.update(both)
+        let seat: u64 = if is_left { 0 } else { 1 }
+        let latch = engine.input.JumpLatch {}.observe(engine.input.intent(both, seats, seat).jump_held)
+        assert latch.take()
+        // The last report of the pair, the same button in a report of its own, and the pair again.
+        let last = JoyCon { silence: -1.0, ..mine }
+        for snapshot in [heard([last]), heard([JoyCon { buttons: 1, stick: turned(8), ..last }]), heard([mine, other])] {
+            seats = seats.update(snapshot)
+            assert seats.pad_ids[seat] == both.pads[seat].id
+            latch = latch.observe(engine.input.intent(snapshot, seats, seat).jump_held)
+            assert !latch.take()
+        }
+        let released = heard([mine, other])
+        released.pads[seat].buttons = 0
+        latch = latch.observe(engine.input.intent(released, seats, seat).jump_held)
+        latch = latch.observe(true)
+        assert latch.take()
+    }
+}
+
+test "a stick whose last word is old stays pushed only if it was pushed for sure, and teaches no rest" {
+    let pushed = JoyCon { silence: -1.0, ..left(0, stick(2048, 1100)) }
+    assert heard([pushed]).pads[0].stick_x > 0.9
+    let nudged = JoyCon { silence: -1.0, ..left(0, stick(2048, 1500)) }
+    assert heard([nudged]).pads[0].stick_x == 0.0
+    let rests = Rests {}
+    let resting = left(0, stick(1927, 2302))
+    for joy_con in [resting, JoyCon { silence: -1.0, ..left(0, stick(2200, 2048)) }, JoyCon { stick: turned(8), ..resting }, resting] {
+        for _ in 0..300u64 {
+            let snapshot = engine.input.Snapshot { joy_con_count: 1 }
+            snapshot.joy_cons[0] = joy_con
+            rests.join(mut snapshot, FRAME)
+            assert snapshot.pads[0].stick_x.abs() < 0.01 && snapshot.pads[0].stick_y.abs() < 0.01
+        }
+    }
+}

@@ -219,3 +219,51 @@ test "typing and confirming in one poll preserves the last letter and selects th
         assert table.game.cursor == 1 && table.game.players[0].name == "Muñeco"
     }
 }
+
+test "the Joy-Con in the hand goes on with the same question when the other half sleeps and wakes" {
+    for product in [engine.joy_con.LEFT_PRODUCT, engine.joy_con.RIGHT_PRODUCT] {
+        let is_left = product == engine.joy_con.LEFT_PRODUCT
+        let centre: u32 = 0x80_0800
+        let hat = engine.joy_con.HAT
+        let mine = engine.joy_con.JoyCon { serial: 1, product, stick: centre }
+        let other = engine.joy_con.JoyCon { serial: 2, product: if is_left { engine.joy_con.RIGHT_PRODUCT } else { engine.joy_con.LEFT_PRODUCT }, stick: centre }
+        // Down in the hand: left of an upright left one and right of an upright right one.
+        let down: u32 = if is_left { 1000 | 2048 << 12 } else { 3100 | 2048 << 12 }
+        let confirm: u32 = if is_left { 0x08_0000 } else { 0x08 }
+        let deck = quiz_night.deck.Deck {}
+        let table = quiz_night.game.Table.open(quiz_night.game.Game.new(1))
+        table.menu = .Closed
+        table.game.phase = .Question
+        table.game.card = quiz_night.deck.Card { prompt: "¿Qué?", answers: ["A", "B", "C", "D"] }
+        table.game.cursor = quiz_night.game.NONE
+        let controls = quiz_night.controls.Controls {}
+        let rests = engine.joy_con.Rests {}
+        let frozen = engine.joy_con.JoyCon { stick: down, silence: -1.0, ..mine }
+        // What it says, whether the other half is there, the answer under the cursor and whether it was given.
+        let steps: Vec<(engine.joy_con.JoyCon, bool, u64, bool)> = [
+            (mine, true, quiz_night.game.NONE, false),
+            (engine.joy_con.JoyCon { stick: down, ..mine }, true, 0, false),
+            (frozen, false, 0, false),
+            (engine.joy_con.JoyCon { stick: hat | 4, ..mine }, false, 0, false),
+            (engine.joy_con.JoyCon { stick: hat | 8, ..mine }, false, 0, false),
+            (engine.joy_con.JoyCon { stick: hat | 4, ..mine }, false, 1, false),
+            (engine.joy_con.JoyCon { stick: hat | 8, ..mine }, false, 1, false),
+            (mine, true, 1, false),
+            (engine.joy_con.JoyCon { buttons: confirm, ..mine }, true, 1, true),
+            (engine.joy_con.JoyCon { buttons: confirm, silence: -1.0, ..mine }, false, 1, true),
+            (engine.joy_con.JoyCon { buttons: 1, stick: hat | 8, ..mine }, false, 1, true),
+        ]
+        let holder: u64 = 0
+        for (said, is_pair, cursor, is_answered) in steps {
+            let snapshot = engine.input.Snapshot { joy_con_count: if is_pair { 2 } else { 1 } }
+            snapshot.joy_cons[0] = said
+            snapshot.joy_cons[1] = other
+            rests.join(mut snapshot, 0.1)
+            let _ = controls.read(snapshot, mut table, deck)
+            assert table.menu == .Closed && table.game.turn == 0 && table.game.cursor == cursor
+            assert table.game.phase == (if is_answered { .Reveal } else { .Question })
+            if cursor == 0 && holder == 0 { holder = controls.pad }
+            if holder != 0 { assert controls.pad == holder }
+        }
+    }
+}
