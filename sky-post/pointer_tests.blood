@@ -24,9 +24,9 @@ priv fn Desktop.wait(mut desktop: Desktop) {
     let _ = desktop.draw()
 }
 
-priv fn Desktop.draw(mut desktop: Desktop) -> engine.text.Page {
+priv fn Desktop.draw(mut desktop: Desktop, seconds: f64 = FRAME) -> engine.text.Page {
     let snapshot = desktop.snapshot
-    desktop.session.advance(snapshot, FRAME)
+    desktop.session.advance(snapshot, seconds)
     desktop.snapshot.mouse = engine.input.Mouse { has_moved: 0, has_pressed: 0, wheel: 0.0, ..snapshot.mouse }
     desktop.snapshot.keys = [0, 0]
     let icons: [u32; 16] = [1; 16]
@@ -618,6 +618,52 @@ test "one click does on every page what accepting the row does, and only once, w
                 let is_same = clicked.session.menu.place == untouched.session.menu.place && clicked.session.stage == untouched.session.stage && clicked.session.menu.settings == untouched.session.menu.settings
                 // With one place to start from, going round it changes nothing.
                 assert !is_same || wish.is_some() || items[n] == .From
+            }
+        }
+    }
+}
+
+test "resting, drifting and pushed sticks never take a click away, not even on a page that has just opened" {
+    // Drift around the dead zone, a stick that flickers across it every frame, and one that somebody pushes.
+    for (drift, flicker) in [(0.02f32, 0.0f32), (0.16, 0.06), (0.0, 0.3), (-0.9, 0.2)] {
+        let desktop = seated(1600, 900)
+        desktop.snapshot.pad_count = 2
+        desktop.snapshot.pads[0].id = 3
+        desktop.snapshot.pads[1].id = engine.joy_con.LEFT | 7
+        for (item, place) in [(sky_post.menu.Item.Options, sky_post.menu.Place.Options), (.Back, .Title), (.Solo, .Solo), (.Back, .Title), (.Keepsakes, .Keepsakes), (.Back, .Title)] {
+            for frame in 0..4u64 {
+                for p in 0..2u64 { desktop.snapshot.pads[p].stick_y = drift + if (frame + p) % 2 == 0 { flicker } else { -flicker } }
+                if frame != 0 {
+                    desktop.wait()
+                    continue
+                }
+                let rect = desktop.rect(.Row(desktop.row_of(item)))
+                let x = rect[0] + rect[2] * 0.1
+                let y = rect[1] + rect[3] * 0.5
+                desktop.snapshot.mouse = engine.input.Mouse { x, y, pressed_x: x, pressed_y: y, is_inside: 1, has_pressed: 1, is_down: 1 }
+                desktop.wait()
+                assert desktop.session.menu.place == place
+            }
+            assert desktop.session.menu.place == place
+        }
+    }
+}
+
+test "one click of AppKit on a window without the focus works each button of the menu, however slow the frames are" {
+    provide { engine.MacHost, engine.Host.Mac } {
+        engine.Host.stay_behind()
+        engine.Host.open("test", engine.WindowSize { width: 800, height: 450 })?
+        engine.Host.fix_size(engine.WindowSize { width: 1600, height: 900 })
+        for seconds in [1.0f64 / 120.0, 1.0 / 60.0, 0.1, 0.5] {
+            let desktop = seated(1600, 900)
+            for (item, place) in [(sky_post.menu.Item.Options, sky_post.menu.Place.Options), (.Back, .Title), (.Solo, .Solo), (.Back, .Title), (.Keepsakes, .Keepsakes), (.Back, .Title), (.Maps, .Maps)] {
+                let rect = desktop.rect(.Row(desktop.row_of(item)))
+                engine.MacHost.click_unfocused((rect[0] + rect[2] * 0.1) / 1600.0, (rect[1] + rect[3] * 0.5) / 900.0)
+                for _ in 0..2u64 {
+                    desktop.snapshot.mouse = engine.Host.poll().mouse
+                    let _ = desktop.draw(seconds)
+                    assert desktop.session.menu.place == place
+                }
             }
         }
     }
