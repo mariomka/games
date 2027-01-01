@@ -205,7 +205,7 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
 }
 @end
 
-// AppKit brings the mouse here, but not the click that only brings the window forward.
+// AppKit brings the mouse here.
 @interface PictureView : NSView
 @end
 
@@ -213,9 +213,10 @@ static BOOL mayDraw(BOOL behind, BOOL visible) { return behind || (visible && !a
 - (BOOL)acceptsFirstResponder {
     return YES;
 }
+// The click that brings the window forward also presses what is under it. Otherwise each return to a menu takes two.
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     (void)event;
-    return NO;
+    return YES;
 }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
