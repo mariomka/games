@@ -389,10 +389,10 @@ static void installLayer(void) {
     window.contentView.wantsLayer = YES;
 }
 
+static void readUntilActive(void);
+
 static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:staysBehind ? NSApplicationActivationPolicyAccessory
-                                           : NSApplicationActivationPolicyRegular];
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
     window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height)
                                          styleMask:style
@@ -425,6 +425,9 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     mousePlace = NSEvent.mouseLocation;
     installLayer();
     [window center];
+    // A regular app goes to the front right here, so everything slow comes before or after, never in between.
+    [NSApp setActivationPolicy:staysBehind ? NSApplicationActivationPolicyAccessory
+                                           : NSApplicationActivationPolicyRegular];
     if (!staysBehind) [window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
     // Asks macOS not to slow this app's timers or put it to sleep between frames.
@@ -437,6 +440,7 @@ static void openWindow(NSString *title, uint32_t width, uint32_t height) {
     // Busy apps in the background must not hold up a frame.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     [NSApp activate];
+    readUntilActive();
 }
 
 static BOOL openMetal(void) {
@@ -749,14 +753,27 @@ void engine_host_show_pointer(uint32_t isWanted) {
         [NSCursor unhide];
 }
 
+static BOOL readEvent(NSDate *limit) {
+    NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                        untilDate:limit
+                                           inMode:NSDefaultRunLoopMode
+                                          dequeue:YES];
+    if (event && !handleKey(event)) [NSApp sendEvent:event];
+    return event != nil;
+}
+
+// macOS tells the app that it is active with an event. Its queue is short: a mouse that moves while the game
+// loads fills it in a tenth of a second, and then macOS throws everything away, that event too. So read it
+// before loading. Somebody who goes to another app meanwhile keeps it in front, and the game goes on without.
+static void readUntilActive(void) {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:1];
+    while (!NSApp.isActive && limit.timeIntervalSinceNow > 0)
+        readEvent(limit);
+}
+
 void engine_host_poll(Snapshot *out) {
     @autoreleasepool {
-        NSEvent *event;
-        while ((event = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                           untilDate:nil
-                                              inMode:NSDefaultRunLoopMode
-                                             dequeue:YES])) {
-            if (!handleKey(event)) [NSApp sendEvent:event];
+        while (readEvent(nil)) {
         }
         *out = (Snapshot){.keys = {keysDown[0], keysDown[1]},
                           .close_requested = closeRequested,
